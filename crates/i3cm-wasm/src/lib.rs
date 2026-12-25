@@ -649,7 +649,7 @@ impl Runtime {
                 if t.object != p.object || t.module != module {
                     return Err(i3cm_store::pane::no_provider(p.agent));
                 }
-                if p.write && !self.store.may_on(session.client(), ctx, p.object, i3cm_core::Art::Write, None).await? {
+                if p.write && !self.store.pane_writable_on(session.client(), ctx, p.object, &t.type_name).await? {
                     return Err(i3cm_store::pane::no_write(p.object));
                 }
                 Ok(())
@@ -2092,6 +2092,23 @@ pub struct PaneCheck {
     pub write: bool,
 }
 
+/// The fields of an operation that name a room: by id, or by the name of a room of the module
+/// whose code sends the order.
+fn room_fields(op: &Op) -> Vec<&str> {
+    match op {
+        Op::Create { room, same_rooms_as, .. } => {
+            let fallback = match same_rooms_as {
+                Some(SameRooms::WithFallback(w)) => w.fallback.as_deref(),
+                _ => None,
+            };
+            room.as_deref().into_iter().chain(fallback).collect()
+        }
+        Op::Move { room, from, .. } => std::iter::once(room.as_str()).chain(from.as_deref()).collect(),
+        Op::Place { room, .. } | Op::Remove { room, .. } => vec![room.as_str()],
+        _ => vec![],
+    }
+}
+
 /// Is the operation one its module names in its `pane` declaration (`show` or `keys`)?
 fn is_pane_op(model: &Model, module: &str, op: &str) -> bool {
     model.catalog.modules.iter().any(|m| m.name == module && m.pane.as_ref().is_some_and(|p| p.show == op || p.keys == op))
@@ -2251,7 +2268,16 @@ async fn run_frame(
     let mut ctx = ctx;
     ctx.subject = ctx.subject.for_module(&module);
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
-    inst.call_run(&mut store, conn, &op, &params).await
+    // local names (`ref`) belong to the frame: it starts with none, and the caller's come back
+    // when it returns (a module called twice may name its objects the same)
+    let outer = order.session.lock().await.as_mut().map(|s| s.swap_local(Default::default()));
+    let r = inst.call_run(&mut store, conn, &op, &params).await;
+    if let Some(names) = outer
+        && let Some(s) = order.session.lock().await.as_mut()
+    {
+        s.swap_local(names);
+    }
+    r
 }
 
 impl Host for HostState {}
@@ -2448,8 +2474,9 @@ impl HostState {
                 .hint("name the object differently"))));
         }
         let mut created = Map::new();
-        // `room` may name a room of this module
-        let named = ops.iter().any(|o| matches!(o, Op::Create { room: Some(r), .. } | Op::Create { same_rooms_as: Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { fallback: Some(r), .. })), .. } | Op::Move { room: r, .. } | Op::Place { room: r, .. } | Op::Remove { room: r, .. } if Uuid::parse_str(r).is_err()));
+        // every room-valued field (`room`, the fallback of `sameRoomsAs`, `from` of a move) may
+        // name a room of this module
+        let named = ops.iter().flat_map(room_fields).any(|r| Uuid::parse_str(r).is_err());
         let ops: Vec<Op> = if named {
             let rooms = {
                 let g = self.order.session.lock().await;

@@ -26,6 +26,10 @@ pub struct PageDef {
     /// A text of the module's `.ftl` files that gives the title in the caller's language.
     #[serde(rename = "titleKey", default, skip_serializing_if = "Option::is_none")]
     pub title_key: Option<String>,
+    /// An SVG file of the module's `ui/icons/` (typecat requires one on `work` pages; the kernel
+    /// never refuses a module for a missing one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Who sees the page; without it, everyone who sees the module.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires: Option<PageRequires>,

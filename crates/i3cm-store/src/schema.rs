@@ -701,10 +701,38 @@ END $$",
     ]
 }
 
+/// The statement that gives the current rows of a type table the deletion mark of their object
+/// where the object is deleted and the row is not marked (objects deleted before deleting marked
+/// the rows of their types). It changes the rows in place, without a version, and finds nothing
+/// to do once it ran: the schema runs it once per table. No transaction carries the change, so a
+/// backup begun before does not get it: the restore applies the same rule (`mark_deleted`).
+pub fn deleted_rows_backfill(tb: &str) -> String {
+    format!(
+        "UPDATE {tb} x SET deleted_at = s.deleted_at FROM object_state s \
+         WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NOT NULL \
+         AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+    )
+}
+
 pub fn catalog_ddl(m: &Model) -> Vec<String> {
     let mut out: Vec<String> = STATE_FUNCTIONS.iter().map(|f| f.to_string()).collect();
     for tb in VERSIONED {
         out.extend(tx_ddl(tb));
+    }
+    // `@identifying` values (defining type, attribute): deleted objects still hold them, found
+    // through an index of the deleted rows
+    let mut identifying: std::collections::BTreeSet<(String, String)> = m
+        .catalog
+        .types
+        .iter()
+        .flat_map(|t| t.attributes.iter().filter(|a| a.identifying && !a.list).map(move |a| (t.name.clone(), a.name.clone())))
+        .collect();
+    for t in &m.catalog.types {
+        for a in &t.identifying {
+            if let Some(d) = m.defining_type(&t.name, a) {
+                identifying.insert((d.name.clone(), a.clone()));
+            }
+        }
     }
     for t in &m.catalog.types {
         let tb = type_table(t);
@@ -712,6 +740,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
             "CREATE TABLE IF NOT EXISTS {tb} (tenant_id uuid NOT NULL, object_id uuid NOT NULL, valid_from bigint NOT NULL, valid_to bigint, deleted_at timestamptz, PRIMARY KEY (tenant_id, object_id, valid_from))"
         ));
         out.push(format!("CREATE UNIQUE INDEX IF NOT EXISTS {tb}_cur ON {tb} (tenant_id, object_id) WHERE valid_to IS NULL"));
+        // once, before the indexes below: rows of objects deleted by an earlier version (which
+        // left the rows of the types unmarked) get the mark of the object
+        out.push(deleted_rows_backfill(&tb));
         // default order of lists (and keyset paging over it)
         out.push(format!(
             "CREATE INDEX IF NOT EXISTS {tb}_order ON {tb} (tenant_id, valid_from, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL"
@@ -734,7 +765,15 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
                     col(&a.name)
                 ));
                 out.extend(reserve_ddl(&tb, &a.name, sql));
-            } else if a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
+            }
+            if identifying.contains(&(t.name.clone(), a.name.clone())) && Col::of(&a.vt) != Col::Json {
+                out.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {tb}_{}_d ON {tb} (tenant_id, {}) WHERE valid_to IS NULL AND deleted_at IS NOT NULL",
+                    ident(&a.name),
+                    col(&a.name)
+                ));
+            }
+            if !a.unique && a.indexed && !a.list && Col::of(&a.vt) != Col::Json {
                 out.push(format!(
                     "CREATE INDEX IF NOT EXISTS {tb}_{}_i ON {tb} (tenant_id, {}, object_id) WHERE valid_to IS NULL AND deleted_at IS NULL",
                     ident(&a.name),

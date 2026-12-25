@@ -364,9 +364,19 @@ export function buildCatalog(typesDir, opts = {}) {
                 (t.uniqueInRoom ??= []).push(attr);
                 break;
               }
+              case "identifying":
+                // on the class: attributes of its @uniqueIn("room", attr) that stay taken while
+                // an object holding the value is deleted (checked after all decorators)
+                if (!d.args.length || !d.args.every((a) => ts.isStringLiteral(a)))
+                  throw new CatError("typecat.bad_identifying", "@identifying on a class takes the names of attributes of its @uniqueIn", { class: full });
+                (t.identifying ??= []).push(...d.args.map((a) => a.text));
+                break;
               default: throw new CatError("typecat.unknown_decorator", "unknown class decorator", { class: full, decorator: d.name });
             }
           }
+          for (const a of t.identifying ?? [])
+            if (!(t.uniqueInRoom ?? []).includes(a))
+              throw new CatError("typecat.bad_identifying", "@identifying on a class names an attribute of its @uniqueIn(\"room\", attr)", { class: full, attribute: a });
           for (const n of noGrep) {
             const tt = ownTexts.find((x) => x.name === `${ns}:${n}`);
             if (!tt) throw new CatError("typecat.unknown_text", "@noGrep names a text type the class does not declare", { class: full, text: n });
@@ -432,7 +442,7 @@ export function buildCatalog(typesDir, opts = {}) {
             }
             const vt = valueType(tn, full, name);
             for (const d of decos) {
-              if (!["indexed", "unique", "uniqueIn", "searchable"].includes(d.name))
+              if (!["indexed", "unique", "uniqueIn", "identifying", "searchable"].includes(d.name))
                 throw new CatError("typecat.unknown_decorator", "decorator not allowed on attribute", { type: full, attribute: name, decorator: d.name });
             }
             if (name.startsWith("_")) throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { type: full, attribute: name });
@@ -442,6 +452,8 @@ export function buildCatalog(typesDir, opts = {}) {
               throw new CatError("typecat.bad_unique_in", "@uniqueIn takes the scope \"room\"", { type: full, attribute: name });
             if (uIn && list)
               throw new CatError("typecat.bad_unique_in", "@uniqueIn applies to single values", { type: full, attribute: name });
+            if (has("identifying") && (list || !(has("unique") || uIn) || ["text", "money", "struct"].includes(vt.kind)))
+              throw new CatError("typecat.bad_identifying", "@identifying needs @unique or @uniqueIn(\"room\") on a single value that is not structured (no text, money or struct)", { type: full, attribute: name });
             const sDeco = decos.find((d) => d.name === "searchable");
             let weight;
             if (sDeco) {
@@ -451,7 +463,7 @@ export function buildCatalog(typesDir, opts = {}) {
               if (!["string", "text", "enum", "date", "formatted"].includes(vt.kind))
                 throw new CatError("typecat.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable", { type: full, attribute: name, kind: vt.kind });
             }
-            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(weight ? { searchable: weight } : {}) });
+            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(has("identifying") ? { identifying: true } : {}), ...(weight ? { searchable: weight } : {}) });
             });
           }
           ownTypes.push(t);
@@ -789,7 +801,7 @@ const PROFILE_ASSIGN = ["person", "account", "data"];
 const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
 // names the frame keeps for its own pages
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
-const PAGE_KEYS = ["name", "level", "title", "titleKey", "requires"];
+const PAGE_KEYS = ["name", "level", "title", "titleKey", "icon", "requires"];
 // a page requires one art: rights are loaded art by art, `*` would never hold
 const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide"];
 
@@ -814,7 +826,8 @@ export function pageTemplates(ns, uiDir) {
 // the module and not reserved, a known level, a title (and a titleKey its .ftl files define),
 // `requires` only off the operator level, with at least one condition, naming rights on `root` or
 // a room of the module; every
-// page but an operator page has its template in the module's template file. Returns the pages as
+// page but an operator page has its template in the module's template file; an `icon` names a
+// checked file of the module's ui/icons/, and a work page has one. Returns the pages as
 // the catalog carries them (profiles qualified with the module).
 function checkPages(mod, uiDir, q) {
   if (!Array.isArray(mod.pages)) throw new CatError("page.name", "pages is a list of pages", { module: mod.name });
@@ -859,6 +872,15 @@ function checkPages(mod, uiDir, q) {
     // the body of a page is a template of the module's template file; operator pages are declared only
     if (p.level !== "operator" && !templates.some((t) => t.name === p.name || (t.name === null && p.name === "main")))
       throw new CatError("page.no_template", `the page needs <template data-page="${mod.name}" data-name="${p.name}"> in the module's template file ui/${mod.name}.html`, params);
+    // the icon: a checked SVG file of the module's ui/icons/; a work page needs one (its row in
+    // the sidebar)
+    if (p.icon != null) {
+      if (typeof p.icon !== "string" || !Object.keys(mod.icons ?? {}).includes(p.icon))
+        throw new CatError("icon.missing", "the icon of a page is no checked file of the module's ui/icons/", { ...params, icon: typeof p.icon === "string" ? p.icon : null });
+      out.icon = p.icon;
+    } else if (p.level === "work") {
+      throw new CatError("page.no_icon", "a work page needs an icon: an SVG file of the module under ui/icons/", params);
+    }
     return out;
   });
 }

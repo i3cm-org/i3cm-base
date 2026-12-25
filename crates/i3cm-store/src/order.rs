@@ -984,7 +984,10 @@ impl Exec<'_> {
             }
         }
         for u in &checks {
-            if let Some(o) = unique_other(self.m, self.tx, tenant, u).await? {
+            if let Some((o, deleted)) = unique_other(self.m, self.tx, tenant, u).await? {
+                if deleted {
+                    return Err(held_by_deleted(u.carrier.as_deref().unwrap_or(&u.t), &u.attr, u.id));
+                }
                 let mut e = BaseError::conflict("integrity.not_unique", "another object in this room has the value")
                     .with("type", u.carrier.clone().unwrap_or_else(|| u.t.clone()))
                     .with("attribute", u.attr.clone())
@@ -995,6 +998,46 @@ impl Exec<'_> {
                     e = e.with("existing", o.to_string());
                 }
                 return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// `@unique` values declared `@identifying`: a deleted object (not yet removed for good) still
+    /// holds its value, so a live object written in this order with the same value refuses the
+    /// order with `value.not_unique` (`deleted`). The index of the value counts only live objects;
+    /// a delete committed while this order waited on the index is seen here, as each statement
+    /// reads what is committed.
+    async fn check_identifying(&self) -> Result<()> {
+        let tenant = self.tenant();
+        for id in &self.touched {
+            let Some(st) = state_of(self.tx, tenant, *id, None).await? else { continue };
+            if st.deleted.is_some() {
+                continue;
+            }
+            let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
+            for t in self.m.table_types(&set) {
+                let def = self.m.require_type(&t)?;
+                let tb = type_table(def);
+                for a in def.attributes.iter().filter(|a| a.unique && a.identifying && !a.list) {
+                    let c = col(&a.name);
+                    let held = self
+                        .tx
+                        .query_opt(
+                            &format!(
+                                "SELECT 1 FROM {tb} x WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NOT NULL AND x.object_id<>$2 \
+                                 AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at = x.deleted_at) \
+                                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
+                            ),
+                            &[&tenant, id],
+                        )
+                        .await
+                        .map_err(db)?
+                        .is_some();
+                    if held {
+                        return Err(held_by_deleted(&t, &a.name, *id));
+                    }
+                }
             }
         }
         Ok(())
@@ -1787,24 +1830,20 @@ impl Exec<'_> {
         Err(e.hint("frozen objects keep their data; write a new object instead, or derived texts with the right `derive`"))
     }
 
-    /// Deleting `x` would change a frozen object: `x` or one of its parts is frozen, or a frozen
-    /// object points to it through a datum end. The frozen object is named only to a caller who
-    /// reads it.
-    async fn delete_hits_frozen(&self, x: Uuid) -> Result<()> {
-        let (datum, _) = self.neighbours_split(x).await?;
-        for o in std::iter::once(x).chain(datum) {
-            if self.is_frozen(o).await? {
-                let mut e = BaseError::conflict(
-                    "object.frozen",
-                    "a frozen object would change: it, or a part of it, or an object pointing to it is frozen",
-                );
-                if self.store.readable_on(self.tx, self.ctx, o).await? {
-                    e = e.with("id", o.to_string());
-                }
-                return Err(e.hint("frozen objects keep their data, and what they point to stays"));
-            }
+    /// A part of a frozen whole is not deleted on its own (`object.frozen`): only the whole goes
+    /// as one, frozen or not. `all` is what the delete takes (the object and its parts); a whole
+    /// of any of them (at any level above it) that the delete does not take along and that is
+    /// frozen refuses it, so a part shared with a frozen whole stays. The whole is named only to a
+    /// caller who reads it. A frozen object deleted as a whole, its parts with it, and the targets
+    /// of references held by frozen objects may be deleted: the mark is a state, not content, and
+    /// the frozen version stays readable.
+    async fn delete_hits_frozen(&self, all: &[Uuid]) -> Result<()> {
+        let Some(w) = frozen_whole_left(self.m, self.tx, self.tenant(), all).await? else { return Ok(()) };
+        let mut e = BaseError::conflict("object.frozen", "a part of a frozen whole is deleted only with its whole");
+        if self.store.readable_on(self.tx, self.ctx, w).await? {
+            e = e.with("id", w.to_string());
         }
-        Ok(())
+        Err(e.hint("delete the frozen whole, which takes its parts with it"))
     }
 
     /// A link another open transaction creates to `id` (pending until it ends) that needs a type
@@ -2125,6 +2164,30 @@ impl Exec<'_> {
             exprs.join(",")
         );
         self.tx.execute(&sql, &refs(&params)).await.map_err(db)?;
+        Ok(())
+    }
+
+    /// The rows of the types of a deleted object get the mark too (a new version of each, or the
+    /// row of this order changed): a deleted object holds no `@unique` value and no place in the
+    /// index of one configuration per tenant. Values declared `@identifying` stay taken through
+    /// the check at the end of the order ([`Exec::check_identifying`]).
+    async fn mark_rows_deleted(&self, id: Uuid) -> Result<()> {
+        let set: BTreeSet<String> = types_of(self.tx, self.tenant(), id, None).await?.into_keys().collect();
+        for t in self.m.table_types(&set) {
+            let tb = type_table(self.m.require_type(&t)?);
+            let live = self
+                .tx
+                .query_opt(
+                    &format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"),
+                    &[&self.tenant(), &id],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if live {
+                self.version_type_row(id, &t, &Map::new(), Some(true)).await?;
+            }
+        }
         Ok(())
     }
 
@@ -3147,11 +3210,10 @@ impl Exec<'_> {
                         return Err(denied(Art::Delete, &t));
                     }
                 }
-                // nothing frozen changes: the object, its parts, what points to them as a datum
+                // a part of a frozen whole goes only with its whole; a frozen object as a whole
+                // and the targets of frozen references may be deleted
                 let all = self.with_parts(id).await?;
-                for x in &all {
-                    self.delete_hits_frozen(*x).await?;
-                }
+                self.delete_hits_frozen(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
                 // of the object and of each part (an account that is a part takes its assignments)
                 let mut cascade: Vec<Uuid> = vec![];
@@ -3181,6 +3243,7 @@ impl Exec<'_> {
                 let mut todo = vec![id];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
+                    self.mark_rows_deleted(x).await?;
                     self.touched.insert(x);
                     let (datum, lookup) = self.neighbours_split(x).await?;
                     self.touched.extend(datum);
@@ -3195,6 +3258,7 @@ impl Exec<'_> {
                         continue;
                     }
                     self.version_state(x, true).await?;
+                    self.mark_rows_deleted(x).await?;
                     self.touched.insert(x);
                     let (datum, lookup) = self.neighbours_split(x).await?;
                     self.touched.extend(datum);
@@ -4121,6 +4185,7 @@ impl Exec<'_> {
         self.settle_room_grant().await?;
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
+        self.check_identifying().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
         let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();
@@ -4160,7 +4225,11 @@ impl Exec<'_> {
                     continue;
                 }
                 let n = self.count_end(r, side, id).await?;
-                if n < end.min as i64 || end.max.map(|mx| n > mx as i64).unwrap_or(false) {
+                // a datum end of an object frozen before this order lost a link only through the
+                // delete of its target: its frozen version keeps the link, nobody can mend it
+                let short = n < end.min as i64
+                    && !(r.is_datum(side) && crate::read::frozen_version(self.tx, tenant, id).await?.is_some_and(|v| v < self.txn));
+                if short || end.max.map(|mx| n > mx as i64).unwrap_or(false) {
                     violations.push(json!({"error_id": "cardinality.violated", "object": id, "end": end.end, "reference": r.name, "count": n, "min": end.min, "max": end.max}));
                 }
             }
@@ -4205,6 +4274,17 @@ impl Exec<'_> {
     }
 }
 
+/// `value.not_unique` for an `@identifying` value a deleted object holds: it lies in the deleted
+/// objects until they are restored or removed for good. The deleted object is not named.
+fn held_by_deleted(t: &str, attr: &str, id: Uuid) -> BaseError {
+    BaseError::conflict("value.not_unique", "the value is held by a deleted object: it lies in the deleted")
+        .with("type", t)
+        .with("attribute", attr)
+        .with("id", id.to_string())
+        .with("deleted", true)
+        .hint("the value lies in the deleted: choose another value; it becomes free when the deleted object is removed for good")
+}
+
 /// One uniqueness check (`@uniqueIn("room")`): object `id`, attribute `attr` of table type `t`
 /// in `room`; with `carrier` among the objects carrying that type only. `key` is the lock key.
 pub(crate) struct UniqueCheck {
@@ -4214,6 +4294,42 @@ pub(crate) struct UniqueCheck {
     attr: String,
     room: Uuid,
     carrier: Option<String>,
+    /// `@identifying`: a deleted object still holds the value.
+    keep: bool,
+}
+
+/// The frozen whole that a delete of `all` (the object and its parts) leaves behind, if any: a
+/// whole of any of them, at any level above it, that the delete does not take along and that is
+/// frozen. Such a delete is refused (`object.frozen`, [`Exec::delete_hits_frozen`]), and `_may`
+/// answers `delete: false` for it ([`Store::may_now`]).
+pub(crate) async fn frozen_whole_left<C: GenericClient>(m: &Model, c: &C, tenant: Uuid, all: &[Uuid]) -> Result<Option<Uuid>> {
+    let taken: BTreeSet<Uuid> = all.iter().copied().collect();
+    let mut todo: Vec<Uuid> = all.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(p) = todo.pop() {
+        if !seen.insert(p) || seen.len() > 10_000 {
+            continue;
+        }
+        for r in m.catalog.references.iter().filter(|r| r.part_of) {
+            let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
+            for row in c.query(&sql, &[&tenant, &p]).await.map_err(db)? {
+                let w: Uuid = row.get(0);
+                if taken.contains(&w) {
+                    continue;
+                }
+                let frozen = c
+                    .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &w])
+                    .await
+                    .map_err(db)?
+                    .is_some_and(|r| r.get::<_, bool>(0));
+                if frozen {
+                    return Ok(Some(w));
+                }
+                todo.push(w);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The uniqueness checks the objects `ids` are subject to.
@@ -4241,6 +4357,7 @@ pub(crate) async fn unique_checks<C: GenericClient>(
                         attr: a.name.clone(),
                         room,
                         carrier: None,
+                        keep: a.identifying,
                     });
                 }
                 // declared on the class: among the objects carrying this type only
@@ -4253,6 +4370,7 @@ pub(crate) async fn unique_checks<C: GenericClient>(
                         attr: a.clone(),
                         room,
                         carrier: Some(t.clone()),
+                        keep: def.identifying.contains(a),
                     });
                 }
             }
@@ -4261,32 +4379,48 @@ pub(crate) async fn unique_checks<C: GenericClient>(
     Ok(checks)
 }
 
-/// Another current object in the room with the same value, if any.
-async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<Uuid>> {
+/// Another current object in the room with the same value, if any, and whether it is deleted
+/// (only for an `@identifying` value: a deleted object holds it until it is removed for good;
+/// a live holder is found first).
+async fn unique_other<C: GenericClient>(m: &i3cm_core::Model, tx: &C, tenant: Uuid, u: &UniqueCheck) -> Result<Option<(Uuid, bool)>> {
     let tb = type_table(m.require_type(&u.t)?);
     let c = crate::schema::col(&u.attr);
+    // the rows of a deleted object carry the mark as well, set in the same transaction as the
+    // object's (the same `now()`); a type taken off earlier, from a live object or before the
+    // object was deleted, does not hold the value
+    let live_row = |a: &str| {
+        if u.keep {
+            format!(" AND ({a}.deleted_at IS NULL OR {a}.deleted_at = s.deleted_at)")
+        } else {
+            format!(" AND {a}.deleted_at IS NULL")
+        }
+    };
     // with a carrier type: only the other objects that carry it count
     let only = match &u.carrier {
         Some(ct) => {
             let ctb = type_table(m.require_type(ct)?);
             format!(
-                " AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL AND z.deleted_at IS NULL)"
+                " AND EXISTS (SELECT 1 FROM {ctb} z WHERE z.tenant_id=x.tenant_id AND z.object_id=x.object_id AND z.valid_to IS NULL{})",
+                live_row("z")
             )
         }
         None => String::new(),
     };
+    let xl = live_row("x");
+    let sl = if u.keep { "" } else { " AND s.deleted_at IS NULL" };
     Ok(tx
         .query_opt(
             &format!(
-                "SELECT x.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND x.object_id<>$2 AND EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.room_id=$3 AND p.valid_to IS NULL){only} \
-                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) LIMIT 1"
+                "SELECT x.object_id, s.deleted_at IS NOT NULL FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL{sl} \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL{xl} AND x.object_id<>$2 AND EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.room_id=$3 AND p.valid_to IS NULL){only} \
+                 AND x.{c} = (SELECT y.{c} FROM {tb} y WHERE y.tenant_id=$1 AND y.object_id=$2 AND y.valid_to IS NULL AND y.deleted_at IS NULL) \
+                 ORDER BY s.deleted_at IS NOT NULL LIMIT 1"
             ),
             &[&tenant, &u.id, &u.room],
         )
         .await
         .map_err(db)?
-        .map(|r| r.get(0)))
+        .map(|r| (r.get(0), r.get(1))))
 }
 
 /// The first conflict with `@uniqueIn("room")` object `id` has now in one of the attributes
@@ -4310,7 +4444,7 @@ pub(crate) async fn unique_in_room_conflict<C: GenericClient>(
         tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&u.key]).await.map_err(db)?;
     }
     for u in &checks {
-        if let Some(o) = unique_other(m, tx, tenant, u).await? {
+        if let Some((o, _)) = unique_other(m, tx, tenant, u).await? {
             return Ok(Some((u.carrier.clone().unwrap_or_else(|| u.t.clone()), u.attr.clone(), o)));
         }
     }
@@ -4324,9 +4458,12 @@ pub(crate) async fn unique_in_room_conflict<C: GenericClient>(
 pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ctx: &Ctx, ids: &BTreeSet<Uuid>) -> Result<Vec<Value>> {
     let mut out = vec![];
     for u in unique_checks(&store.model, tx, ctx.tenant, ids).await? {
-        if let Some(o) = unique_other(&store.model, tx, ctx.tenant, &u).await? {
-            let mut v = serde_json::json!({"error_id": "integrity.not_unique", "object": u.id.to_string(), "type": u.carrier.clone().unwrap_or_else(|| u.t.clone()), "attribute": u.attr, "room": u.room.to_string()});
-            if store.readable_on(tx, ctx, o).await? {
+        if let Some((o, deleted)) = unique_other(&store.model, tx, ctx.tenant, &u).await? {
+            let id = if deleted { "value.not_unique" } else { "integrity.not_unique" };
+            let mut v = serde_json::json!({"error_id": id, "object": u.id.to_string(), "type": u.carrier.clone().unwrap_or_else(|| u.t.clone()), "attribute": u.attr, "room": u.room.to_string()});
+            if deleted {
+                v["deleted"] = Value::Bool(true);
+            } else if store.readable_on(tx, ctx, o).await? {
                 v["id"] = Value::String(o.to_string());
             }
             out.push(v);

@@ -7399,6 +7399,53 @@ async fn v12_env() -> Env {
     Env::with_dir(&cat, &db_url(), &dir).await
 }
 
+/// A second module `second` running the example's code (0.12.0), with settings of its own and its
+/// `mySettings` as a data source, so the example can call it with `call-data`.
+async fn nested_settings_env() -> Env {
+    let cat = catalog_variant("nested-settings", |cat| {
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "second:Settings", "ns": "second", "local": "Settings", "abstract": false, "extends": "base:PersonSettings",
+            "attributes": [{"name": "flag", "vt": {"kind": "boolean"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}));
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "second", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}, "aspects": [],
+            "operations": [{"name": "mySettings", "impersonates": ["second:system"], "dataSource": true}],
+            "hooks": [], "schedules": [], "carriers": [{"name": "second:system", "profiles": []}], "filters": [], "mandatory": true, "developmentOnly": false}));
+    });
+    let dir = std::env::temp_dir().join(format!("i3cm-nested-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v12_component(), dir.join("example.wasm")).unwrap();
+    std::fs::copy(v12_component(), dir.join("second.wasm")).unwrap();
+    static URL: OnceLock<String> = OnceLock::new();
+    Env::with_dir(&cat, URL.get_or_init(|| db_named("nested_settings_test")), &dir).await
+}
+
+/// A module called from another module's code in a person's request reads that person's settings
+/// of its own module, as when the person calls it directly (each frame narrows the person's own
+/// profile from the request, not from the calling module's frame).
+#[test]
+fn a_module_called_from_another_reads_the_persons_settings() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = nested_settings_env().await;
+        e.activate().await;
+        let (_, t) = person(&e, &format!("nested-{}", rand_u128()), &["example:writer"]).await;
+        let (code, v) = call(&e, Method::PUT, &t, "/v1/settings/second", Some(json!({"values": {"flag": true}}))).await;
+        assert_eq!(code, 200, "{v}");
+        let id = v["id"].clone();
+        let (code, direct) = call(&e, Method::POST, &t, "/v1/modules/second/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{direct}");
+        assert_eq!((&direct["settings"]["id"], &direct["settings"]["values"]["flag"]), (&id, &json!(true)), "called directly: {direct}");
+        let (code, nested) =
+            call(&e, Method::POST, &t, "/v1/modules/example/ops/dataCall", Some(json!({"op": "second:mySettings", "params": {}}))).await;
+        assert_eq!(code, 200, "{nested}");
+        assert_eq!(nested["error"], Value::Null, "called from the example: {nested}");
+        assert_eq!(nested["settings"], direct["settings"], "called from the example: {nested}");
+        // the example itself still sees only its own settings
+        let (code, own) = call(&e, Method::POST, &t, "/v1/modules/example/ops/mySettings", Some(json!({}))).await;
+        assert_eq!(code, 200, "{own}");
+        assert_eq!((own["settings"]["type"].as_str(), own["settings"]["version"].as_i64()), (Some("example:Settings"), Some(0)), "{own}");
+    });
+}
+
 /// Module code reads the time in the tenant's zone with `tenant-time` (0.12.0): the zone, now and
 /// today as `today()` has it in a filter, and wall-clock times in the zone as instants, across
 /// both changes of summer time (a time in the gap moves forward, a doubled time is the earlier).
@@ -8286,6 +8333,82 @@ fn a_module_part_failing_the_catalog_check_is_left_out_at_start() {
     let Err(e) = load_model_checked(&base, Some(&dir), &|_, _, _| Verdict::Load) else { panic!("a mandatory module stops the start") };
     assert!(format!("{e:#}").contains("amb") && format!("{e:#}").contains("path.ambiguous"), "{e:#}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Module code names its rooms by name in every room-valued field: a move with a room id in `room`
+/// and the name of the module's room in `from` resolves `from`.
+#[test]
+fn module_code_names_the_room_a_move_leaves() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (root, ex) = (rooms["root"].as_str().unwrap().to_string(), rooms["example"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "room": ex, "types": {"example:Note": {"title": "mover"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e.op("orderRaw", json!({"order": {"ops": [{"op": "move", "id": n, "room": root, "from": "example"}]}})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        let rooms: Vec<uuid::Uuid> = c
+            .query(
+                "SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&e.tenant, &uuid::Uuid::parse_str(&n).unwrap()],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(rooms, vec![uuid::Uuid::parse_str(&root).unwrap()], "moved from the named room to the root");
+    });
+}
+
+/// Local names (`ref`) belong to one frame of module code: a module called twice in one operation
+/// may name its new objects the same; a name made in a callee is not seen by its caller, one made
+/// in an earlier order() of the same frame is.
+#[test]
+fn local_names_belong_to_one_frame() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let create = |title: &str| json!({"ops": [{"op": "create", "ref": "doc", "types": {"example:Note": {"title": title}}}]});
+        let call = |title: &str| json!({"op": "example:orderRaw", "params": {"order": create(title)}});
+        // two calls of the same operation, both naming their object `doc`
+        let (code, v) = e.op("steps", json!({"steps": [call("first doc"), call("second doc")]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (v["results"][0]["doc"].as_str().unwrap(), v["results"][1]["doc"].as_str().unwrap());
+        assert_ne!(a, b, "two objects: {v}");
+        // a name from a callee is not seen by the caller
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [call("callee doc"), {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "x"}}}]}}]}),
+            )
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.unknown_ref")), "{v}");
+        // a name from an earlier order() of the same frame is
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [{"order": create("own doc")}, {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "own doc 2"}}}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&"own doc 2".to_string()));
+        // the caller's own names come back after a call: its `doc` stays its own
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [{"order": create("outer doc")}, call("inner doc"), {"order": {"ops": [{"op": "update", "id": "doc", "types": {"example:Note": {"title": "outer doc 2"}}}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&"outer doc 2".to_string()) && notes.contains(&"inner doc".to_string()), "{notes:?}");
+    });
 }
 
 /// Module code holds an object through order(): no version, and the operation goes on.

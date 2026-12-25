@@ -6,6 +6,37 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Behaviour change: deleting frees unique values; frozen objects may be deleted.** A deleted
+  object no longer holds a `@unique` value or the place of the one configuration of a module, so a
+  new object or configuration can take it (`config.exists` no longer counts a deleted one).
+  Values unique per room ignored deleted objects already. The new decorator `@identifying` (with
+  `@unique` or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value
+  taken while its object is deleted, until it is removed for good; `value.not_unique` then names
+  `deleted: true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of
+  a frozen whole on its own is still refused with `object.frozen`. A reference from a frozen object
+  no longer stops deleting its target, and through the frozen object a deleted target stays readable
+  in its frozen state. Rows of objects an earlier version deleted are marked once when the schema is
+  updated.
+- **Fix: nested module calls keep the person's own settings.** A module called from another
+  module's code (`call`, `call-data`, a hook inside module code) lost the person's settings rights,
+  so `person-settings` and reads of its settings answered `object.not_found`. Each module now
+  narrows from the rights the request loaded.
+- **Duplicates by content hash.** `_content.sha256 = '…'` and `_content.sha256 in (…)` in filters
+  look the objects up by an index on the hash instead of walking every object of the type; upper
+  case hex is read as lower case.
+- **Behaviour change: `work` pages need an `icon`**, an SVG in the module's `ui/icons/`: `typecat`
+  refuses a `work` page without one (`page.no_icon`) and an icon that is no checked file there
+  (`icon.missing`); the server never refuses a module for it. `GET /v1/ui/pages` answers `icon` as
+  the file's address.
+- **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
+  needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
+  object carries, and `pane.keys` audit lines record the length of the input, never its text. A
+  module can check for it before it relies on that.
+- **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
+  objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
+  restore gives them the mark of their object. Without it a tenant whose deleted object had a
+  unique value (or was a module's configuration) that is in use again was refused with
+  `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
 - **Readers get into the online office.** A person who may read a document but not write it was
   offered "Open in office", which failed with 404 `rights.denied`, and was not offered "View in
   office". `POST /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a
@@ -14,7 +45,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   caller who may write the content (`_may.content`), otherwise "View in office".
 - **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
   booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
-  effective (all `false` on a frozen object; locks of others do not count). `write` is the right
+  effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
+  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts belongs to a frozen whole the
+  delete would leave behind; locks of
+  others do not count). `write` is the right
   `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
   is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be
   determined. Older kernels do not send it: clients treat a missing `_may` as unknown. The Rust

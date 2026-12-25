@@ -191,6 +191,7 @@ pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
             drone: false,
             root: Uuid::nil(),
             personal: Uuid::nil(),
+            unnarrowed: None,
         },
         root,
         inactive: Default::default(),

@@ -282,7 +282,8 @@ pub struct ObjectView {
 }
 
 /// `_may` of an object: whether the reader may write, delete and freeze it now, and write its
-/// content (an office edit session); all false on a frozen object.
+/// content (an office edit session); on a frozen object all false but `delete` (a frozen object
+/// may be deleted as a whole).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct May {
     pub write: bool,

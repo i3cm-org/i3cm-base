@@ -270,7 +270,9 @@ struct Mods {
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
 /// modules with their state and color start for module code), `module-transactions` (WIT 0.13.0:
 /// explicit transactions, `fail` and `may-with` for module code, module operations by route inside a
-/// transaction with `?transaction=`), `redact` (`i3cm-server redact` and
+/// transaction with `?transaction=`), `pane-typed` (typing into an agent's pane needs `write` on
+/// the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
+/// length, never the text), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code).
@@ -293,6 +295,7 @@ pub const FEATURES: &[&str] = &[
     "module-list",
     "module-transactions",
     "operator-tenant",
+    "pane-typed",
     "redact",
     "solo-http",
     "tenant-time",

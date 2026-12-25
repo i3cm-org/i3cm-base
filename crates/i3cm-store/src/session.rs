@@ -472,6 +472,13 @@ impl Session {
             .with("objects", serde_json::Value::Array(objects)))
     }
 
+    /// Put `names` in place of the local names of the order and return the ones it held: each
+    /// frame of module code (an operation, a call, a hook) starts with its own empty table, and
+    /// the outer one is put back when the frame returns.
+    pub fn swap_local(&mut self, names: HashMap<String, Uuid>) -> HashMap<String, Uuid> {
+        std::mem::replace(&mut self.state.local, names)
+    }
+
     pub fn resolve_id(&self, s: &str) -> Option<Uuid> {
         self.state.local.get(s).copied().or_else(|| Uuid::parse_str(s).ok())
     }
