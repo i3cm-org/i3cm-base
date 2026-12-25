@@ -2457,9 +2457,10 @@ impl Store {
         id: Uuid,
         pick: impl Fn(&str) -> bool,
     ) -> Result<(String, Vec<Vec<Uuid>>, i64)> {
-        let st = state_of(c, ctx.tenant, id, None).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        let gone = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
+        let st = state_of(c, ctx.tenant, id, None).await?.ok_or_else(gone)?;
         if st.deleted.is_some() {
-            return Err(BaseError::not_found("object.not_found", "object not found"));
+            return Err(gone());
         }
         let set = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&set.keys().cloned().collect());
