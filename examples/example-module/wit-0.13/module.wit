@@ -286,11 +286,12 @@ interface host {
     /// would name them. Answers JSON `{"blockers": [{"object", "type", "field", "target",
     /// "transaction"?}], "total", "more_hidden", "hidden_settings"?}`: at most 100 blockers the
     /// identity may read (`target` null when it may not read the target), `total` the number it
-    /// may see, `more_hidden` whether there are others. Read-only: the deletes are tried and
-    /// undone, without hooks, and the order goes on unchanged. A delete that would be refused
-    /// for another reason answers that error (`rights.denied`, `room.not_empty`, …); the order
-    /// goes on unchanged then too. An empty list answers what the order's own deletes so far
-    /// leave in the way.
+    /// may see, `more_hidden` whether there are others. Read-only and without the right to
+    /// delete: an id deleted already in this order is not deleted again, the others are tried as
+    /// the guardian role would and undone, without hooks; the order goes on unchanged. A trial
+    /// refused for another reason (`object.frozen`, `room.not_empty`, a park or personal room the
+    /// guardian role does not reach, …) answers that error; the order goes on unchanged then too.
+    /// An empty list answers what the order's own deletes so far leave in the way.
     blockers: func(ids: list<string>) -> result<string, string>;
     /// Open an explicit transaction (0.13.0) for this module and the handle's account (the
     /// person, or the carrier after `impersonate`), as `POST /v1/transactions`: `request` is JSON
