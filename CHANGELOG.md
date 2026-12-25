@@ -4,6 +4,65 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Security: content and text routes no longer tell an unreadable object apart from an unknown
+  one.** Orders already answered `object.not_found` for an object the caller cannot read, before
+  anything else about it. The direct content routes checked the object's parts and the caller's
+  rights first: `PUT`/`GET /v1/objects/{id}/content`, `PUT`/`GET`/`DELETE
+  /v1/objects/{id}/texts/{textType}`, `POST /v1/objects/{id}/wopi-session` and the autosave
+  buffer routes (`GET`/`DELETE …/wopi-buffer`, `POST …/wopi-buffer/adopt`) answered 400
+  `type.no_such_part` for an object without content or without a type carrying the text, and 404
+  `rights.denied` instead of `object.not_found` for one that has it. A caller who could read no
+  part of an object thus learned that it exists and which kind of parts it has; nothing of its
+  data, content or texts was disclosed, and nothing could be written. This affects all earlier
+  releases (the office routes since 0.10.0). These routes now decide existence by the rule of
+  orders: who cannot see the object there (a hidden one included, unless the caller may hide it)
+  gets 404 `object.not_found` with `params.id`, exactly as for an unknown id; the id is now also
+  named for an unknown one. For an object the caller sees the answers stay: `type.no_such_part`
+  without the part, `rights.denied` without the right. The office's WOPI calls
+  (`/wopi/files/{id}`) answer 404 as before, whether the account of the pass can no longer read
+  the object or only lacks the right on its content. Clients: on these routes treat 404
+  `object.not_found` as "unknown or not readable"; `rights.denied` and `type.no_such_part` now
+  only come for objects the caller sees. Nothing to do for operators beyond the upgrade.
+- **Pages of the UI may frame further origins (`I3CM_FRAME_ORIGINS`).** The UI image reads
+  `I3CM_FRAME_ORIGINS`: origins separated by spaces, each written like `I3CM_OFFICE_ORIGIN`
+  (`https://apps.example.org`; a wildcard host such as `https://*.example.org` is allowed). They
+  join `frame-src` of the page's content security policy beside the online office, so a module
+  page may frame an app on another origin while an office is configured. They do not join
+  `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its
+  meaning: empty or one origin, in `frame-src` and `form-action`. An origin written the same way
+  in both variables appears once. `compose.ui.yaml` passes the variable on (empty by default). The
+  server does not read `I3CM_FRAME_ORIGINS`; its WOPI origin check still uses the office origin
+  alone.
+- **The UI image checks origins more strictly.** `I3CM_OFFICE_ORIGIN` and every entry of
+  `I3CM_FRAME_ORIGINS` must be `http://` or `https://`, a host (a name of ASCII letters, digits,
+  `-` and `.`, or an IPv6 address in brackets), an optional port and at most a trailing `/`;
+  entries of `I3CM_FRAME_ORIGINS` may also put `*.` before the name or use the port `:*`, the
+  office origin may not. Before, the office origin could also hold `$` and `\`, which nginx
+  expands or unescapes in the policy header (a `$name` taken from the request, a line break), as
+  well as a path, user information or `_` in the host. Such a value now stops the start of the
+  container with a message naming the variable. An IPv6 host in brackets
+  (`http://[2001:db8::1]:9980`), which the old check refused, is now accepted. Values written by
+  `i3cm-server offers` pass unchanged, unless the host ends in a dot or a label starts or ends
+  with `-`.
+
+### Upgrade notes
+
+- **Check `I3CM_OFFICE_ORIGIN` of the UI image before the upgrade.** The new image refuses a value
+  that is more than an origin: a path or query (`https://office.example.com/browser`), user
+  information, `_` or a non-ASCII character in the host (write the punycode form), a trailing dot
+  after the host, a wildcard, `$` or `\`. With such a value the UI container does not start (with
+  `compose.ui.yaml` it restarts again and again) and the web interface is unreachable; the kernel
+  and the data are not affected. `docker compose logs web` shows the reason, for example
+  `i3cm-ui: I3CM_OFFICE_ORIGIN: 'https://office.example.com/browser' is not an origin: …`. To
+  recover, set the variable to scheme, host and optional port (`https://office.example.com`) where
+  you set it: the environment or `.env` of the compose project, or, with the offers, the office
+  URL by running `i3cm-server offers enable` or `offers external` again
+  ([office.md](docs/operator/office.md)). Then recreate the container
+  (`docker compose … up -d web`; with the offers, bring up all services with the start line
+  `offers enable` prints, so the server and the office read the new URL too).
+
 ## 0.13.0-alpha.3 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest

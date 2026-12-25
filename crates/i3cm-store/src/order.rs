@@ -697,7 +697,7 @@ pub(crate) async fn check_visible(
 /// caller may grant where it lies; or an object of types whose modules are not active in the
 /// tenant that the caller may read as if they were (so who reads it may still clean it up). A
 /// hidden object only for a caller who may hide it.
-async fn seen_by(store: &Store, c: &Client, ctx: &Ctx, id: Uuid) -> Result<bool> {
+pub(crate) async fn seen_by<C: GenericClient>(store: &Store, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
     if store.readable_on(c, ctx, id).await? {
         return Ok(true);
     }

@@ -14,12 +14,13 @@ let slots = 0;
  * "No hits for …") or why the search failed; a holder that loads by itself sets it with
  * `report({ n, more })`. Escape clears a text (`clear`, the key goes no further, so a surrounding
  * dialog stays open); on an empty field it fires `leave` (a picker closes).
- * Properties: `t` (the frame's texts), `search` ((text, signal) => Promise<{ items, more }>, the
- * list's own route; without it the slot only reports the text), `min`, `delay`, `value`.
+ * Properties: `t` (the frame's texts), `search` ((text, signal) => Promise<{ items, more, total? }>,
+ * the list's own route; `total`: how many rows it holds in all, when the route says; without it
+ * the slot only reports the text), `min`, `delay`, `value`.
  * Attributes: `label` (the accessible name, default "Search"), `placeholder` (default "Search…"),
  * both through `t`.
  * Events: `query` (detail: the trimmed text, when it is asked), `results` (detail: { text, items,
- * more }), `error` (detail: { text, error }), `clear` (the text was cleared or is too short again:
+ * more, total }), `error` (detail: { text, error }), `clear` (the text was cleared or is too short again:
  * show everything), `leave`.
  */
 export class BaseSearchSlot extends HTMLElement {
@@ -33,8 +34,10 @@ export class BaseSearchSlot extends HTMLElement {
     onresult: (r, text) => {
       if (!r) { this.say(""); return; }
       const items = Array.isArray(r.items) ? r.items : [];
-      this.say(hitCount({ n: items.length, more: !!r.more, q: text }, this.#t));
-      this.fire("results", { text, items, more: !!r.more });
+      // a list that knows how many rows it holds in all (a tab's `total`) says so
+      const total = Number.isInteger(r.total) && r.total >= 0 ? r.total : null;
+      this.say(hitCount({ n: total ?? items.length, more: total == null && !!r.more, q: text }, this.#t));
+      this.fire("results", { text, items, more: !!r.more, total });
     },
     onerror: (error, text) => { this.say(searchMessage(error, this.#t)[0], true); this.fire("error", { text, error }); },
     onclear: () => { this.say(""); this.fire("clear"); },
@@ -46,7 +49,9 @@ export class BaseSearchSlot extends HTMLElement {
   get delay() { return this.#ctl.delay; }
   set delay(ms) { this.#ctl.delay = Math.max(0, Number(ms) || 0); }
   connectedCallback() { if (!this.input) this.render(); }
-  disconnectedCallback() { this.#ctl.cancel(); }
+  /** Taken out of the document, the slot stops searching; moved (taken out and put back at once,
+   *  as a holder that renders anew does), it goes on. */
+  disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) this.#ctl.cancel(); }); }
   /** A new label or placeholder changes the field in place (the focus stays). */
   attributeChangedCallback() {
     if (!this.input) return;

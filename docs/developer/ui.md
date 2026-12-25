@@ -251,6 +251,20 @@ A module may bring its own web components and further code for the browser:
   `api` (`ApiError`) are passed on. Offset paging can repeat or skip rows when the list changes
   while it is read. Example:
   `const { items, truncated } = await fetchAll(this.api, "/v1/types/ns%3ATask/objects?attr=due");`
+* **Children of a node:** `GET /v1/aspects/{aspect}/children` is paged by key, and `fetchAll` is
+  not for it. Read the next page with `after=<I3cm-Next>`, the value of the header passed back
+  unchanged (encoded as a query value): it is opaque, for the files of an object it looks like
+  `<node>#<k>`, so never build it from the rows. The header is absent at the end of the listing.
+  The server leaves out objects the caller cannot read after paging, so a short or even empty page
+  is not the end: go on while `I3cm-Next` is sent. Once a page of a listing carried the header,
+  the listing is paged by key: a page without it is its end, also when it is full. A server that
+  never sends the header ends the list with a page shorter than `limit`; after a full page go on
+  with `offset=` the number of rows read so far. Do not build an `after` from the rows for such a
+  server: it may not take `after` in every view, and the files of an object all carry the node of
+  the object. With `I3cm-Next`, `offset` only still works for short lists. Stop when the same
+  cursor comes twice, and cap the pages one user action reads. The frame reads the header from
+  its own origin; with an `apiBase` on another origin the server has to expose it
+  (`Access-Control-Expose-Headers: I3cm-Next`), or the frame cannot see it and pages by offset.
 * **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
@@ -267,8 +281,11 @@ A module may bring its own web components and further code for the browser:
   page talks only to its own origin, and `api(path)` accepts only paths with one leading `/` (no
   `//host`, no scheme, no tab or line break; the token never goes to another host). `frame-src` and
   `form-action` allow the page's origin and the configured online office (`I3CM_OFFICE_ORIGIN`),
-  `frame-src` also `blob:` (PDF preview); `img-src` allows `data:` and `blob:`; inline styles are
-  allowed (`style-src 'unsafe-inline'`). The frame may be framed by its own origin only
+  `frame-src` also `blob:` (PDF preview) and the origins the operator lists in `I3CM_FRAME_ORIGINS`
+  (a module page that frames an app on another origin needs it there, otherwise the browser blocks
+  the frame and reports a `frame-src` violation in the console; see
+  [configuration.md](../operator/configuration.md)); `img-src` allows `data:` and `blob:`; inline
+  styles are allowed (`style-src 'unsafe-inline'`). The frame may be framed by its own origin only
   (`frame-ancestors 'self'`), the operator page by none.
 
 ```ts
@@ -304,7 +321,14 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open` (detail:
   the item). Set `source = async (offset, limit) => items` (an item is
   `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`); setting it
-  loads the first page. `pageSize` is 50; the attribute `label` is the accessible name.
+  loads the first page; "Load more" is offered while a page is full. A list paged by key answers
+  `{ items, next }` instead: `next` comes back as the third argument
+  (`source(offset, limit, next)`, null for the first page) and "Load more" is offered while it is
+  not null, also after a short page. An answer that comes after the list was loaded again or got
+  a new `source` is dropped; before a `source` is set the list shows nothing. While a page loads
+  the list is `aria-busy`; after "Load more" the focus moves to the first row added, else to the
+  new "Load more", unless it was moved elsewhere meanwhile. `pageSize` (50) is read for each page;
+  the attribute `label` is the accessible name.
 * `<base-action>`: a button that runs an operation of a module (see Actions).
 * `<base-grid-view>`: columns, server-side paging (25 rows, "Previous" and "Next") and sorting by
   clicking a column header (ascending, descending), fires `open` for a row. It **always** offers
@@ -647,10 +671,13 @@ checks everything again.
   all (no number, no JSON, an amount without a currency); everything else is checked by the server.
 * **References:** the chosen targets by display name, each with a button to remove it, and
   "Choose…" (or "Change…") opening a picker: the objects of the target type from
-  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more", a filter over the
-  entries loaded so far (display name, or the start of the id), usable by keyboard (in the
-  options arrows, Enter or Space, Escape; in the filter Escape closes the picker and arrow down
-  goes to the options). A reference to any type (`*`) has a field for an object id instead. An end
+  `GET /v1/types/{type}/objects`, 50 per step with `after` and "Load more". Above the options a
+  [search slot](#the-search-slot) searches the target type on the server (`q`, `prefix=true`,
+  paged with `after` like the plain list) where the server's lists take the slot; with an older
+  server it is a filter over the entries loaded so far instead (display name, or the start of the
+  id; labelled "filter loaded entries"). Usable by keyboard: in the options arrows, Enter or
+  Space, Escape; in the slot or the filter arrow down goes to the options, Escape clears a text
+  and, on an empty field, closes the picker. A reference to any type (`*`) has a field for an object id instead. An end
   that allows one target replaces the choice; others collect. For an edit the current targets
   are read from `GET /v1/objects/{id}/ends/{end}` (`limit` 200, `offset`), page by page: the
   header `I3cm-Next` gives the offset of the next page. The server leaves out targets the
@@ -788,10 +815,8 @@ Known limits:
   input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
-* The filter of the picker looks only at the entries already loaded; a far entry is reached with
-  "Load more". The kernel offers the search on the server for it: `GET /v1/types/{type}/objects`
-  takes the search slot `q` and `prefix` (see [api.md](api.md#search-slot-of-lists)); the picker
-  does not use it yet.
+* With an older server the filter of the picker looks only at the entries already loaded; a far
+  entry is reached with "Load more".
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -942,16 +967,22 @@ or `truncated` is set.
     above the others when an object was deleted or there was an unplaced change.
 
   The tree is refreshed even when another node is shown by the time the operation answers.
-* **Refreshing a tree entry:** its children are read again, as many pages as were loaded
-  ("Load more" included), and matched with the entries there:
-  * entries are matched by object id; entries without one by node, else name;
+* **Refreshing a tree entry:** its children are read again, following `I3cm-Next` until as many
+  entries as were loaded ("Load more" included) are read again or the list ends, at most 20 pages
+  more than were loaded, and matched with the entries there:
+  * entries are matched by object id; files by node, name and, for files of the same name, their
+    place among them in the listing; entries without an object id by node, else name;
   * labels and counts are updated in place (a count can appear or go), new entries are added;
-  * entries that are gone are removed, unless the node shown is that entry or lies below it;
+  * entries that are gone are removed, unless the node shown is that entry or lies below it; when
+    the cap stops the reading before the list ends and before as many entries as were loaded,
+    nothing is removed (what was not read again is not gone);
   * the entries follow the server's order; an entry is moved only when it is out of place and
     keeps what is below it;
   * "Load more" goes when the list ends, appears when the list grew past a page, and shows the
-    number loaded; it reads on from what is loaded at the time of the click (a click while the
-    entry loads or is matched does nothing, and an entry already shown is not added twice);
+    number of entries shown; it reads on after what is loaded at the time of the click (a click
+    while the entry loads or is matched does nothing, and an entry already shown is not added
+    twice); a failed "Load more" stays with the error and can be clicked again;
+  * "(empty)" shows when the entry has no entries left and the list has ended;
   * expanded children and the selection stay;
   * an entry that is still loading is marked and refreshed once more when its load ends.
 * **No `_written`:** nothing is known about what changed. The node shown is loaded again, as
@@ -1350,14 +1381,25 @@ places `<base-aspect-tree>`, and an object opens on the object page (see
 
 Left, a tree: the built-in views and every aspect at the top, children loaded when a node is
 expanded, 50 at a time with "Load more", and Administration at the end (see [Pages](#pages)).
+The children are paged by key: "Load more" (in the tree and in Contents) reads on with
+`after=<I3cm-Next>` and is offered while the server sends the header, also after a short page; a
+page left empty (its entries may not be read) is followed by the next one, at most 20 pages per
+click; once a page carried the header, a page without it ends the list. A server that never
+sends `I3cm-Next` is read on by offset after a full page. In the tree "Load more" also loads with
+Enter and Space, the entry is `aria-busy` while it loads, and the focus moves from "Load more" to
+the first entry added, else to the new "Load more", unless it was moved elsewhere meanwhile. A
+failed "Load more" stays with the error and can be clicked again. "(empty)" shows
+when a node has no entries and its list has ended. A relative link of an index is looked up in
+at most 200 pages of children per step; when the name is not found there and the list goes on,
+the index says "Not found in the first n entries:" with the link, else "Not found:".
 Right, the selected entry, the module template if there is one, and tabs; or a page, which takes
 the place of this detail pane while the tree stays:
 
 | Tab | Source |
 |---|---|
 | Details | attributes from `node` (objects only) |
-| one per aspect tab | `tab`: with `columns` a grid view, without a list view; a row opens its object |
-| Contents | the children of the node as a list view (also the type lists of `_type`) |
+| one per aspect tab | `tab`: with `columns` a grid view, without a list view; a row opens its object; a [search slot](#the-search-slot) above it |
+| Contents | the children of the node as a list view (also the type lists of `_type`), a [search slot](#the-search-slot) above it |
 | Index | the Markdown index from `index`, rendered so that its content cannot act (see below); `[[target\|label]]`, `[[target]]` and relative links open their node (relative paths are walked with `children`, `/_id/<id>` opens the object in the `_id` view; a target that does not exist is reported above the index) |
 | Files | the files of an object, with preview and download |
 | Versions | `GET /v1/objects/{id}/versions`, past states from `GET /v1/objects/{id}?at=<version>` (objects only) |
@@ -2101,14 +2143,14 @@ late is dropped. After the first page the focus moves to the heading of the hits
 the number is one live region (`role="status"`) for the page's life, so screen readers announce it.
 
 The endpoint filters by rights; the frame shows what it answers. An error shows in place
-(`role="alert"`): a refused query (400, e.g. `search.too_many_terms`) with the server's
+(`role="alert"`): a refused query (400, e.g. `search.bad_query`) with the server's
 description and hint (in the language the frame asked for, where the server has it), 404
 `rights.denied` as "You may not search here.", 503 `search.unavailable` as "The search is not
-available right now. Try again later."; 401 signs out, as every request of the frame does. The
+available right now. Try again later.", `search.too_many_terms` and `search.query_too_long` in
+the frame's words (at most 32 words, at most 1 KiB); 401 signs out, as every request of the frame does. The
 snippet's marks are found by splitting at `**`, so a text that itself contains `**` may be marked
 in the wrong places (text only, never mark-up). The texts are English and German, like the rest
-of the frame (a test checks that each has a German entry). The reference picker of the object
-form does not search yet.
+of the frame (a test checks that each has a German entry).
 
 ### The search slot
 
@@ -2122,7 +2164,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 
 | Property, method or attribute | Meaning |
 |---|---|
-| `search` | `(text, signal) => Promise<{items, more}>`: the list's own route; `more` says there is a further page. Without it the slot only reports the text |
+| `search` | `(text, signal) => Promise<{items, more, total?}>`: the list's own route; `more` says there is a further page, `total` (where the route counts its rows, as a tab does) how many rows there are in all. Without it the slot only reports the text |
 | `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
 | `t` | the frame's texts |
 | `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
@@ -2136,12 +2178,71 @@ Escape clears the text and goes no further, so a surrounding dialog stays open; 
 the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
 `clear` each time. Keys of an input method that is still composing are left to it. The logic without the
 DOM (when a text is asked, the debounce, the hit count, what Escape does) is in
-`ui/lib/search-slot.js`.
+`ui/lib/search-slot.js`. A slot taken out of the document stops its search; one that is only
+moved (a holder that renders anew puts it back at once) goes on.
 
-Today the slot can search with `GET /v1/search`, which takes `types`, `room` and `where`
-([api.md](api.md#full-text-search)). Planned: the frame's lists, trees and pickers each get a
-slot; it searches on the server within the condition of the list and the person's rights and is
-paged like the list.
+**Where the frame shows it.** The server's lists take the words of a search as a filter: `q`
+and `prefix=true` on `GET /v1/types/{type}/objects`, `/v1/rooms/{id}/objects`,
+`/v1/objects/{id}/ends/{end}`, `/v1/aspects/{aspect}/tab` and `/children`
+([api.md](api.md#search-slot-of-lists)). The answer is the list as without `q`, cut down to
+what the search finds: the same order, the same paging, `total` and `I3cm-Next` count what is
+left. The frame puts a slot
+
+* above the Contents of a node (`children`: only the object nodes it finds, no groups or files;
+  paged on with the cursor of `I3cm-Next`, a page may be short or empty and still go on, so
+  "Load more" stays while there is a cursor; the count line says how many the first page shows,
+  "More than {n} hits" when it goes on, "No hits so far; “Load more” reads on" for an empty
+  page that goes on),
+* above every tab of a node, list or grid (`tab`: paged by offset as before; the count line of
+  a grid says `total`, that of a list without columns how many its first page shows; sorting and
+  the download as CSV or XLSX keep the text, so they cover only what it finds),
+* in the reference picker of the object form (`types/{type}/objects`, see above; "Load more"
+  pages the hits on, the count line then counts what is loaded; a failed further page shows its
+  error in the picker and "Load more" stays, to try again).
+
+Clearing the slot (or a text shorter than 2 characters) shows the plain list again. An error
+shows in the slot's line: `search.too_many_terms`, `search.query_too_long` and 503
+`search.unavailable` in the frame's words, others with the server's description; the list
+below does not repeat it.
+
+The lists of devices, drones and modules and the version history have no slot: their routes
+(`/v1/devices`, `/v1/drones`, `/v1/modules`, `/v1/objects/{id}/versions`) take no `q`.
+
+**An older server** ignores `q` on these routes and answers the whole list, which must not look
+searched. The frame therefore asks once per page (`listSearch(api)`): it sends `prefix=probe` to
+`GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
+(400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
+decides by the error id, never by the status alone: the older server answers 400 too, for the
+probe's type it does not know (`type.unknown`), and a 400 without an id comes from something in
+between (a proxy), not from the server; both count as no slot. Without that answer the frame
+shows no slot above its lists, and the picker filters only what it loaded. No answer at all (no
+network, a server error) counts as no slot this time and is asked again next time.
+
+**In module code.** A module's own list passes the slot's text to its route with
+`slotParams(text)` (`{ q, prefix: "true" }` for 2 characters or more, `{}` otherwise) or
+`withSlot(path, text)` (from `@i3cm/ui`, logic in `ui/lib/search-slot.js`), and asks
+`listSearch(api)` before it shows a slot:
+
+```js
+import { listSearch, withSlot } from "@i3cm/ui";
+
+if (await listSearch(this.api)) {
+  const slot = document.createElement("base-search-slot");
+  slot.setAttribute("label", "Search the invoices");
+  slot.t = this.t;
+  slot.search = async (text, signal) => {
+    const r = await this.api(withSlot(`/v1/rooms/${room}/objects?limit=50`, text), { signal });
+    const items = await r.json();
+    this.show(items);                                   // the module shows the hits itself
+    return { items, more: r.headers.get("I3cm-Next") != null };
+  };
+  slot.addEventListener("clear", () => this.showAll());
+  this.prepend(slot);
+}
+```
+
+`aborted(error)` tells an aborted request (also one the frame's `api` wraps as a network error)
+from a failure.
 
 ## Running it
 

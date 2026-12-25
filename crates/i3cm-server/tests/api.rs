@@ -4063,6 +4063,120 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// A request on a content route of the API: status and error body.
+async fn content_call(c: &Client, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+    let mut r = reqwest::Client::new().request(method, format!("{}{path}", c.base_url())).bearer_auth(c.token());
+    r = match body {
+        Some(b) => r.json(&b),
+        None => r.header("content-type", "text/plain").body("x"),
+    };
+    let resp = r.send().await.unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap_or_default())
+}
+
+/// What a caller is told about object `id` on the content routes, with the id written as `ID`
+/// (to compare the answers for different objects).
+async fn content_answers(c: &Client, id: Uuid) -> Vec<(u16, String)> {
+    use reqwest::Method;
+    let mut out = vec![];
+    for (m, path, body) in [
+        (Method::PUT, format!("/v1/objects/{id}/content"), None),
+        (Method::GET, format!("/v1/objects/{id}/content"), None),
+        (Method::PUT, format!("/v1/objects/{id}/texts/sample:mail.md"), None),
+        (Method::GET, format!("/v1/objects/{id}/texts/sample:mail.md"), None),
+        (Method::DELETE, format!("/v1/objects/{id}/texts/sample:mail.md"), None),
+        (Method::POST, format!("/v1/objects/{id}/wopi-session"), Some(json!({"mode": "view"}))),
+        (Method::POST, format!("/v1/objects/{id}/wopi-session"), Some(json!({"mode": "edit"}))),
+    ] {
+        let (code, v) = content_call(c, m, &path, body).await;
+        out.push((code, v.to_string().replace(&id.to_string(), "ID")));
+    }
+    out
+}
+
+/// Read first on the content routes: to a caller who cannot read an object it does not exist.
+/// Writing or reading its content or a text and opening an office session answer
+/// `object.not_found` exactly as for an unknown id, whether the object has such a part or not;
+/// neither its existence nor its part types leak. A reader who may not write is refused
+/// (`rights.denied`), a readable object without the part says so (`type.no_such_part`).
+#[tokio::test]
+async fn content_routes_read_first() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let _office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let mut o = Order::new();
+    o.create(
+        "m",
+        None,
+        json!({"sample:Mail": {"receivedAt": "2026-11-24T08:15:00+01:00", "sender": "anna@example.org", "subject": "Angebot"}}),
+    );
+    o.create("l", None, json!({"t:LeaveRequest": {"days": 2}}));
+    let r = env.admin.order(&o).await.unwrap();
+    let (mail, leave) = (r.created["m"], r.created["l"]);
+    env.admin.put_content(mail, b"From: anna@example.org\r\n\r\nHallo".to_vec(), "message/rfc822", Some("mail.eml")).await.unwrap();
+    env.admin.put_text(mail, "sample:mail.md", "Hallo").await.unwrap();
+
+    // a caller who reads none of them: every answer as for an unknown id
+    let (_, stranger) = env.person("rf-none", &[]).await;
+    let unknown = content_answers(&stranger, Uuid::new_v4()).await;
+    for (code, body) in &unknown {
+        assert_eq!(*code, 404, "{body}");
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["error_id"], "object.not_found", "{body}");
+        assert_eq!(v["params"]["id"], "ID", "{body}");
+    }
+    for id in [doc, mail, leave] {
+        assert_eq!(content_answers(&stranger, id).await, unknown, "{id}");
+    }
+
+    // a reader of scans who may not write them
+    let (pid, reader) = env.person("rf-reader", &[]).await;
+    env.admin.assign("t:read-stamp", pid).await.unwrap();
+    let put = |c: &Client, id: Uuid, path: &str| {
+        let (c, path) = (c.clone(), format!("/v1/objects/{id}{path}"));
+        async move { content_call(&c, reqwest::Method::PUT, &path, None).await }
+    };
+    let (code, v) = put(&reader, doc, "/content").await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    // a scan has no mail text: readable, so the missing part is told
+    let (code, v) = put(&reader, doc, "/texts/sample:mail.md").await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("type.no_such_part")), "{v}");
+    let (code, v) = content_call(&reader, reqwest::Method::DELETE, &format!("/v1/objects/{doc}/texts/sample:mail.md"), None).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("type.no_such_part")), "{v}");
+    // the reader opens a view session, an edit session falls back to view
+    let (code, v) = session(&reader, doc, "edit").await;
+    assert_eq!((code, v["mode"].as_str()), (200, Some("view")), "{v}");
+    // the mail and the leave request stay unknown to the scan reader
+    assert_eq!(content_answers(&reader, mail).await, unknown);
+    assert_eq!(content_answers(&reader, leave).await, unknown);
+
+    // a reader of mails who may not write them: refused, not unknown
+    let (mid, mreader) = env.person("rf-mail", &[]).await;
+    env.admin.assign("t:read-mail", mid).await.unwrap();
+    for path in ["/content", "/texts/sample:mail.md"] {
+        let (code, v) = put(&mreader, mail, path).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{path}: {v}");
+    }
+    let (code, v) = content_call(&mreader, reqwest::Method::DELETE, &format!("/v1/objects/{mail}/texts/sample:mail.md"), None).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    assert_eq!(mreader.get_text(mail, "sample:mail.md").await.unwrap(), "Hallo");
+
+    // a reader of leave requests: the request has no content, and that is told
+    let (lid, lreader) = env.person("rf-leave", &[]).await;
+    env.admin.assign("t:read-leave", lid).await.unwrap();
+    let (code, v) = put(&lreader, leave, "/content").await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("type.no_such_part")), "{v}");
+    let (code, v) = session(&lreader, leave, "view").await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("type.no_such_part")), "{v}");
+    let (code, v) = content_call(&lreader, reqwest::Method::GET, &format!("/v1/objects/{leave}/content"), None).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("type.no_such_part")), "{v}");
+
+    // nothing was written
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    assert_eq!(env.admin.get_text(mail, "sample:mail.md").await.unwrap(), "Hallo");
+}
+
 /// A frozen document opens for viewing only: asking for `edit` gives a view pass, CheckFileInfo
 /// tells the office it may not write, and the office cannot lock or save (no text typed into an
 /// office that can never be stored).

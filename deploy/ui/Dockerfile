@@ -15,12 +15,14 @@ RUN rm -rf /ui/test
 FROM nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
 COPY deploy/ui/nginx-main.conf /etc/nginx/nginx.conf
 COPY deploy/ui/nginx.conf /etc/nginx/templates/default.conf.template
+COPY deploy/ui/04-i3cm-frame.envsh /docker-entrypoint.d/04-i3cm-frame.envsh
 COPY deploy/ui/05-i3cm-tmp.sh /docker-entrypoint.d/05-i3cm-tmp.sh
 COPY --from=files /ui /usr/share/nginx/html
 # the template becomes /tmp/nginx/default.conf at start; only variables starting with I3CM_ are
 # replaced (nginx's own stay)
 ENV NGINX_ENVSUBST_OUTPUT_DIR=/tmp/nginx NGINX_ENVSUBST_FILTER=^I3CM_ \
-    I3CM_LISTEN_PORT=8080 I3CM_KERNEL_URL=http://server:8480 I3CM_OFFICE_ORIGIN=
+    I3CM_LISTEN_PORT=8080 I3CM_KERNEL_URL=http://server:8480 I3CM_OFFICE_ORIGIN= \
+    I3CM_FRAME_ORIGINS= I3CM_FRAME_SOURCES=
 LABEL org.opencontainers.image.title="i3cm-ui" \
       org.opencontainers.image.description="i3cm web interface: static files behind nginx, the API passed to the kernel" \
       org.opencontainers.image.licenses="Apache-2.0" \

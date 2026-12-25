@@ -41,6 +41,8 @@ services:
       # origin of an online office for the content security policy (empty: none; see
       # i3cm-server offers)
       I3CM_OFFICE_ORIGIN: ${I3CM_OFFICE_ORIGIN:-}
+      # further origins pages of the UI may frame, separated by spaces (empty: none)
+      I3CM_FRAME_ORIGINS: ${I3CM_FRAME_ORIGINS:-}
       # the kernel (the default of the image)
       I3CM_KERNEL_URL: http://server:8480
     read_only: true
