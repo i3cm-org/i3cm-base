@@ -113,9 +113,10 @@ of the operator tenant with the profile `base:backupReader`; the API it uses is 
    person with `base:operator`:
 
    ```sh
-   curl -X PUT -H "Authorization: Bearer $I3CM_OPERATOR_TOKEN" \
+   curl -X PUT -H "Authorization: Bearer $I3CM_OPERATOR_TOKEN" -H "Content-Type: application/json" \
         -d '{"tenants": ["<tenant id>", "<tenant id>"]}' $URL/v1/operator/backup-scopes/<drone id>
-   curl -X PUT ... -d '{"allTenants": true}' $URL/v1/operator/backup-scopes/<drone id>
+   curl -X PUT ... -H "Content-Type: application/json" -d '{"allTenants": true}' \
+        $URL/v1/operator/backup-scopes/<drone id>
    curl ... $URL/v1/operator/backup-scopes/<drone id>              # show
    curl ... $URL/v1/operator/backup-scopes                         # every scope
    curl -X DELETE ... $URL/v1/operator/backup-scopes/<drone id>    # end
