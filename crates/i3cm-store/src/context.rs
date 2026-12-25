@@ -131,6 +131,9 @@ pub struct OrderCtx {
     pub wopi_adopt: Option<(Uuid, String, String)>,
     /// The explicit transaction this request belongs to: its writes are pending.
     pub transaction: Option<Uuid>,
+    /// The objects the order's `delete` operations named: a blocker names them as its target
+    /// although the caller may not read them (the caller gave their ids).
+    pub named_deletes: std::collections::BTreeSet<Uuid>,
     /// The request is the end of [`Self::transaction`] (`endTransaction`).
     pub tx_end: bool,
     /// The end is a dry run: everything runs and is checked, then rolled back; the transaction

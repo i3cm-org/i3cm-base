@@ -873,6 +873,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
 | `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted, and restored once deleted objects can be restored; a delete counts as `state` only, not as `attributes`, though the rows of the object's types carry the mark), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/blockers` | the references that stand in the way of deleting the object (needs `delete` on it; `limit`, `after`, next anchor in `I3cm-Next`; the anchor is a position, so references that change between two pages may shift one entry of the same holder and field; one request looks at no more than 10,000 references per reference table and 2,000 holders, beyond that `total_capped` and no next page), see [References, rights and deletion](#references-rights-and-deletion) |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)). `q` and `prefix`: the [search slot](#search-slot-of-lists) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
@@ -1566,8 +1567,9 @@ ends are data.
   whole versions no part. More than 10 000 wholes above the changed objects refuse the order
   (409 `partOf.too_many_wholes`). An object at a lookup end keeps its version,
   and a write lock someone else holds on it does not stop linking to it; its cardinalities are
-  still checked on the end state of the order. Deleting an object ends its links at both kinds of
-  ends; the objects at datum ends of those links get a version.
+  still checked on the end state of the order. Deleting an object keeps its links (see
+  **Deleting** below); the objects at their other ends get no version, except the wholes of a
+  deleted part.
 * **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
   that link to or unlink from the same object run one after the other, as do orders that delete an
   object linked to it. Two links at once cannot both take the last free place: the second is
@@ -1607,11 +1609,92 @@ ends are data.
   those rows again and checks `@unique`, `@uniqueIn` and `@identifying` values anew: a value taken
   in the meantime is reported with the objects concerned.
 * Group memberships need `grant` on the membership.
-* **Deleting** an object ends all its references at both ends. It is refused only if an object at the
-  other end would fall below the minimum of its end (`integrity.violated`, `cardinality.violated`;
-  not at a datum end of a frozen object, see [Freezing](#freezing)).
-  Parts (`@partOf`) are deleted with their whole; the right to delete the whole suffices. The rows
-  of a deleted object's types carry the mark as well, so it holds no unique value any more.
+* **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
+  whole; the right to delete the whole suffices. The groups, memberships, assignments and settings
+  that end with an object (its own rooms, the assignments and memberships of an account or group)
+  are deleted with it, and only these kernel records of rights end their links. The rows of a
+  deleted object's types carry the mark as well, so it holds no unique value any more.
+* **References protect their target.** Nothing is deleted that a live reference still points at.
+  The *deleted set* of an order is everything it deletes: the objects it deletes and what goes
+  with them (parts, the records that end with them). At the end of the order, after the `delete`
+  hooks of module code and together with the cardinalities, the kernel refuses the order with
+  409 `object.referenced` when a reference from an object outside the set points at an object of
+  the set. A reference points at the object at its target end (the holder's own fields never stop
+  its delete); a `@mutual` reference points both ways. So an order may unlink references first and
+  then delete, or delete the referencing objects together with their target (an entry with its
+  lines, two objects that point at each other). A clone's link `clonedFrom` (`base:clonedFrom`,
+  see [Cloning](#cloning)) protects its source like any reference: unlink it at the clone
+  (`{"op": "unlink", "id": "<clone>", "end": "clonedFrom"}`) or delete the clone first; the
+  refusal names it with `field` `clonedFrom` and `type` `*` (any object may hold it).
+  * **Counts:** every reference held by a live object outside the set, required or optional, also
+    by hidden objects. A pending reference of another open
+    [explicit transaction](transactions.md) counts too: the delete is refused and the entry names
+    the transaction, instead of the transaction failing at its end.
+  * **Does not count:** references inside the set; references held by deleted objects; references
+    held by frozen objects (they show the target as it was when they were frozen, see
+    [Freezing](#freezing)); placements (lying in a room is no reference, see `room.not_empty`);
+    the kernel's own references: the room tree (`base:Room.parent`), the records of rights that
+    end with their account or group (`base:Assignment.holder`, `base:GroupMembership.group` and
+    `.member`, `base:PersonSettings.person`), the person who invited an agent
+    (`base:AgentAccount.sponsor`) and the person and agent of a delegation
+    (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
+    references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
+  * **The refusal** names up to 100 references in `params.blockers`, sorted by field and
+    object: each `{"object", "type", "field", "target"}`, the referencing object, the type that
+    declares its referencing end, that end's name, and the object of the set it points at, plus
+    `transaction` for a pending reference of an open transaction. A reference is named only when
+    the caller may read the referencing object; its target when the order's `delete` named it
+    (the caller gave that id: so too in a dry run, the blockers route and `blockers`) or the
+    caller may read it (as it was before the delete), otherwise `target` is `null`. `params.total` is the number of
+    references the caller may see, counted up to 1000: `params.total_capped: true` (only then
+    present) says it is a lower bound, as when one reference table holds more than 1000 of them
+    (the kernel reads at most so many per table and direction for the refusal);
+    `params.more_hidden` (always present) is `true` when there are
+    others, without number or field (with `total_capped`, of those it looked at). A tenant administrator sees more of them, but not those held by a person's own settings
+    (`base:PersonSettings` in a personal room, which only that person reads): when one of the
+    hidden references is such a setting, `hidden_settings: true` says so, without naming the
+    person; the people who chose the object in their settings have to choose something else. A
+    dry run (`dry_run`) answers the same.
+
+    ```json
+    {"error_id": "object.referenced", "description": "live references point at what the order deletes",
+     "params": {"blockers": [{"object": "<invoice>", "type": "sales:Invoice", "field": "offer", "target": "<offer>"}], "total": 1, "more_hidden": false},
+     "hint": "remove the references first: …"}
+    ```
+
+    A required reference cannot be unlinked: delete or end the referencing object first, through
+    an operation of its module where only that module writes it (for
+    example the member record of another module whose required `account` points at the account
+    to be deleted).
+  * **All of them:** `GET /v1/objects/{id}/blockers` lists every reference in the way of deleting
+    the object, as the refusal would, page by page: `{"blockers", "total", "more_hidden"}` (and
+    `hidden_settings`, `total_capped`), items as in the refusal, `total` counted up to 1000 as
+    there, `?limit=` (1 to 1000, default 100), `?after=` with the anchor from the header
+    `I3cm-Next` of the page before (absent at the end; `query.bad_after` for an anchor of
+    something else). The anchor is opaque; it names the referencing object and the field, never
+    a target. The caller needs the right to delete the object; the delete is tried as an order
+    would apply it and rolled back, without the `delete` hooks of module code. So the route takes
+    the row locks a delete takes (it waits for a writer of the object or its parts, and others
+    wait for it) and answers the delete's other refusals as a delete would: `rights.denied`,
+    `object.frozen`, `room.not_empty`, `lock.held` and the like, instead of a list. The list is
+    a snapshot, not a promise.
+  * **The whole order counts:** the check covers every delete of the order, also those made by
+    module code in hooks and in operations called with `call`, of any module; it runs once, at
+    the end. Module code asks beforehand with `blockers` (see [modules](modules.md)) instead of
+    letting the order fail.
+  * **Cardinalities** do not count deleted objects. A minimum at the target end still holds: if an
+    entry needs at least one line, its last line cannot be deleted alone (`integrity.violated`,
+    `cardinality.violated`), though the line points at the entry; entry and lines together can.
+    Not at a datum end of a frozen object (see [Freezing](#freezing)).
+  * **New references** to a deleted object are refused with 409 `object.deleted` (`object.not_found`
+    for a caller who could not read it). Linking holds the target until the order ends and
+    deleting locks the object it deletes, so a delete and a link to the same object run one after
+    the other: whichever comes second sees the other. Unlinking is no new reference: a live object
+    may let go of one that is deleted already, also one the same order deleted, whichever side
+    holds the reference and at a datum end too (name the live object as `id`). Only the live
+    object is written and needs the right (write at a datum end, read at a lookup end); the
+    deleted one gets no version.
+  * Objects deleted by an earlier version of the kernel had their links ended; they stay so.
 * A **room** is deleted only without child rooms and without live objects that lie only there
   (`room.not_empty` with the counts); objects deleted or moved earlier in the same order no longer
   count. Objects that also lie elsewhere lose this placement, and so do their parts. The root room
@@ -2452,8 +2535,9 @@ lies (a room it declares under the root, not its park room); it is created by th
 `activate` hook) or at the first write, never by the kernel. As it lies in the tree, tenant
 administrators (the guardian role) and rights at the root reach it as well; the module's profiles
 add who else reads or writes it. `colorScheme` links the color scheme chosen for the module; the
-kernel does not check what it points to (a module checks it in a hook), and deleting the target
-ends the link.
+kernel does not check what it points to (a module checks it in a hook), and the link protects its
+target: it is not deleted while the configuration names it (`object.referenced`, see
+[References, rights and deletion](#references-rights-and-deletion)).
 
 `GET /v1/modules/{module}/config` answers the object (as `GET /v1/objects/{id}`) for a caller who
 may read it, `404 object.not_found` for everyone else and when there is none, and

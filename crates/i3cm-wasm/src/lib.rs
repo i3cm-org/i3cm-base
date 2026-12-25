@@ -1668,11 +1668,29 @@ async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IRes
         }
         _ => return Ok(vec![]),
     };
+    // a deleted end gets no unlink hook: only the live object lets go (and is written)
+    let deleted = |x: Uuid| async move {
+        if on != "unlink" {
+            return Ok::<bool, BaseError>(false);
+        }
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                &[&ctx.tenant, &x],
+            )
+            .await
+            .map_err(|e| BaseError::internal(e.to_string()))?;
+        Ok(r.is_some())
+    };
     let mut out = vec![];
     for (r, a, b) in links {
         let Some(def) = model.ref_def(&r) else { continue };
-        out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
-        out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        if !deleted(a).await? {
+            out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
+        }
+        if !deleted(b).await? {
+            out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        }
     }
     Ok(out)
 }
@@ -3620,6 +3638,25 @@ impl HostConnection for HostState {
             }
         };
         self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), o.fallback, o.except_own).await
+    }
+
+    async fn blockers(&mut self, s: Resource<ConnRep>, ids: Vec<String>) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.conn(&s)?;
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
+        let mut want = vec![];
+        for id in &ids {
+            match sess.resolve_id(id) {
+                Some(u) => want.push(u),
+                None => return Ok(Err(err(BaseError::not_found("object.not_found", "object not found").with("id", id.clone())))),
+            }
+        }
+        let store = self.order.store.clone();
+        Ok(sess
+            .blockers_if_deleted(&store, &c.ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX)
+            .await
+            .map(|v| v.to_string())
+            .map_err(err))
     }
 
     async fn begin_transaction(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {

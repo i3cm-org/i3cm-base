@@ -1085,7 +1085,12 @@ impl Store {
                 out.push(x);
             }
             for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
+                // deleted parts keep their link to the whole: they are no parts any more
+                let sql = format!(
+                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
+                    crate::schema::ref_table(r)
+                );
                 for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
                     todo.push(row.get(0));
                 }

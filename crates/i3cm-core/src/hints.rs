@@ -708,6 +708,15 @@ pub const HINTS: &[(&str, &str)] = &[
         "object.frozen",
         "a frozen object keeps its data: write a new object that refers to it; derived texts are written with the right `derive`",
     ),
+    (
+        "object.referenced",
+        "unlink the references named in `blockers` or delete the referencing objects in the same order; a required reference cannot be unlinked, so delete or end the referencing object first, or, where only its module writes it, through an operation of the module the referencing object belongs to",
+    ),
+    (
+        "blockers.unavailable",
+        "a delete of these objects would be refused for a reason that concerns objects your identity cannot read; ask with an identity that may read them, or leave the delete out",
+    ),
+    ("object.deleted", "link to an object that is not deleted; a deleted object takes no new references"),
     ("ends.at_unsupported", "only datum ends keep their state per version; read a lookup end without `at`"),
     ("via.incomplete", "give `at`, `via` and `end` together, as the entry of the frozen object's end names them"),
     ("version.unknown", "take a version from the object's version list or the `at` of an entry of its end"),

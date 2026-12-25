@@ -163,8 +163,10 @@ An existing object the transaction does not write, but links to (the target of a
 creates or ends, an object it holds with `hold`), gets a delete lock of the transaction instead
 (mode `delete`, see [Delete locks](api.md#delete-locks)). Others still write it: its attributes,
 its content, its other links, and may take a write lock on it. Until the transaction ends or rolls back,
-nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of
-(`lock.held` with `holders`), or detaches a type that a link pending in the transaction needs
+nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of:
+a pending reference of the transaction to it counts as a live reference (409 `object.referenced`,
+its entry naming the `transaction`), a lock without such a reference refuses with `lock.held` and
+`holders`. Nor does anyone detach a type that a link pending in the transaction needs
 (`lock.held` with `reference` and `type`); a purge waits as for every object of an open
 transaction (`purge.in_transaction`). A person who may only read a shared object (a color scheme
 picked in their settings) thus blocks nobody's writes to it. Once the transaction writes the
@@ -172,8 +174,9 @@ object as well, the lock becomes a write lock. Conversely, nobody else can link 
 that an open transaction deletes until that transaction ends (`lock.held`). The end checks the
 targets of the transaction's links once more: one that is gone or lacks the type its reference
 needs refuses the end (`integrity.violated` with `reference.target_deleted` or
-`reference.type_lost`), and so does a committed link of another object that points at an object
-the transaction deletes (`reference.target_deleted`). An object the transaction only holds, without a link, is protected by its delete lock
+`reference.type_lost`). What the transaction deletes is checked at its end like the deletes of
+any order: a live reference from outside that points at it refuses the end with
+`object.referenced` (see [Deleting](api.md#references-rights-and-deletion)). An object the transaction only holds, without a link, is protected by its delete lock
 alone; the end does not check it again. `GET /v1/locks` names the transaction's lock once, with
 the strongest mode it holds on any object.
 

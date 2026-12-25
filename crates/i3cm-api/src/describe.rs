@@ -40,6 +40,7 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/objects/{id}/move", "Move to another room"),
     ("post", "/v1/objects/{id}/freeze", "Freeze with its parts: the data stay as they are"),
     ("get", "/v1/objects/{id}/versions", "History"),
+    ("get", "/v1/objects/{id}/blockers", "References in the way of deleting the object (paged with after; needs delete)"),
     ("get", "/v1/objects/{id}/ends/{end}", "Objects at a reference end (search slot: q, prefix)"),
     ("get", "/v1/objects/{id}/content", "Binary content, streamed, with Range; `at` for an older version, `tenant` for backup readers"),
     ("put", "/v1/objects/{id}/content", "Store binary content directly (deprecated; use uploads)"),
