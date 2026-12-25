@@ -55,7 +55,8 @@ fn db_url() -> String {
 /// topics to documents whose end is named `clones`, as packages built before the name was reserved
 /// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
 /// brings tasks marked `@noClone` that are no facet, and their steps. A page can also be a part of a
-/// note, and so can a twig, a part of documents declared after notes (pages before).
+/// note, and so can a twig, a part of documents declared after notes (pages before). Module `c3`
+/// imprints a posting with an account (a topic) on every fee of `c`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -94,6 +95,8 @@ fn model() -> Model {
     c.types.push(ty("c:Config", json!([at("title")]), &[], json!({"extends": "base:ModuleConfig"})));
     c.types.push(ty("tk:Task", json!([at("task")]), &[], json!({"noClone": true})));
     c.types.push(ty("tk:Step", json!([at("step")]), &[], json!({})));
+    c.types.push(ty("c:Fee", json!([at("title")]), &[], json!({})));
+    c.types.push(ty("c3:Posting", json!([at("code")]), &["c:Fee"], json!({"imprintsOn": ["c:Fee"]})));
     for (name, derived) in [("c:txt", false), ("c:md", true)] {
         c.text_types.push(
             serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "c:Doc", "grep": true, "derived": derived}))
@@ -120,6 +123,7 @@ fn model() -> Model {
     c.references.push(r("c:Page.note", "c:Page", "note", 0, "c:Note", "notePages", true, json!({})));
     c.references.push(r("c:Twig.doc", "c:Twig", "doc", 0, "c:Doc", "twigs", true, json!({})));
     c.references.push(r("c:Twig.note", "c:Twig", "note", 0, "c:Note", "noteTwigs", true, json!({})));
+    c.references.push(r("c3:Posting.account", "c3:Posting", "account", 0, "c:Topic", "postings", false, json!({})));
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     let all = [
         "c:Doc",
@@ -135,6 +139,7 @@ fn model() -> Model {
         "c:Receipt",
         "c:Serial",
         "c:Need",
+        "c:Fee",
     ];
     c.modules.push(
         serde_json::from_value(json!({"name": "c", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
@@ -144,7 +149,8 @@ fn model() -> Model {
                 {"name": "c:all", "rights": [plus(&["*"], &all)]},
                 {"name": "c:docs", "rights": [plus(&["read", "create"], &["c:Doc", "c:Topic", "c:Page"]),
                     {"sign": "block", "art": ["read"], "types": ["c:Note"], "room": "root"}]},
-                {"name": "c:docs-reader", "rights": [plus(&["read"], &["c:Doc", "c:Topic"])]}
+                {"name": "c:docs-reader", "rights": [plus(&["read"], &["c:Doc", "c:Topic"])]},
+                {"name": "c:fees", "rights": [plus(&["read", "create", "write", "delete"], &["c:Fee", "c:Topic"])]}
             ]}))
         .unwrap(),
     );
@@ -152,6 +158,11 @@ fn model() -> Model {
         serde_json::from_value(
             json!({"name": "c2", "requires": ["base", "c"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}),
         )
+        .unwrap(),
+    );
+    c.modules.push(
+        serde_json::from_value(json!({"name": "c3", "requires": ["base", "c"], "rooms": [], "i18n": {}, "mandatory": true,
+            "profiles": [{"name": "c3:all", "rights": [plus(&["*"], &["c3:Posting"])]}]}))
         .unwrap(),
     );
     c.modules.push(
@@ -823,4 +834,28 @@ async fn a_clone_is_bounded_in_parts_and_links() {
     let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
     assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
     env.store.set_test_clone_caps(None);
+}
+
+/// A type the caller cannot read that the model puts on every object of a type taken over
+/// (`@imprintsOn`) comes along without its values and the links it holds, and counts in
+/// `omitted.unreadable`.
+#[tokio::test]
+async fn an_imprinted_type_the_caller_cannot_read_comes_along_empty_and_counts() {
+    let env = env().await;
+    let account = env.make("c:Topic", "revenue").await;
+    let mut o = Order::new();
+    o.create("f", None, json!({"c:Fee": {"title": "fee"}, "c3:Posting": {"code": "4711"}}));
+    o.link("c3:Posting.account", "f", account);
+    let f = env.admin.order(&o).await.unwrap().created["f"];
+    let fees = env.user(&["c:fees"]).await;
+    let v = fees.post_value("/orders", &json!({"ops": [clone_op(f, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"], json!({"from": f, "parts": 0, "omitted": {"unreadable": 1, "deletedLinks": [], "noClone": []}}), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    let o = env.admin.get_object(c, None).await.unwrap();
+    assert_eq!(types(&o), vec!["c3:Posting".to_string(), "c:Fee".to_string()], "the model puts the posting on every fee");
+    assert_eq!(attr(&o, "c3:Posting", "code"), Value::Null, "its values stay with the source");
+    assert!(env.admin.ends(c, "account", 10, 0).await.unwrap().is_empty(), "and the links it holds");
+    // the admin reads everything: nothing is left out
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(f, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["omitted"]["unreadable"], json!(0), "{v}");
 }

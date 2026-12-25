@@ -1763,7 +1763,9 @@ taken over are not held: one deleted meanwhile fails as a `link` to it does.
 **What is left out:**
 
 - What the caller cannot read: a type, a part, a link target. It is counted in
-  `omitted.unreadable` and never named.
+  `omitted.unreadable` and never named. A type the caller cannot read that comes with the types
+  taken over (`@imprintsOn`, `brings`) is still on the clone, as the model wants it, but without
+  its values and without the links it holds; it counts in `omitted.unreadable` too.
 - Links to deleted objects (a frozen source keeps them in its frozen state): listed by the name of
   their end in `omitted.deletedLinks`, as far as the caller could read the target.
 - Facets marked `@noClone`; without a mark every facet marked `@noFreeze` (work still to do, such

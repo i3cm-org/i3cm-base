@@ -317,6 +317,10 @@ impl Exec<'_> {
                 continue;
             }
             let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+            // an implied type the caller cannot read (`@imprintsOn`, `brings`) comes along with
+            // the types that imply it, without its values and the links it holds: counted as
+            // left out in part
+            omitted.unreadable += set.iter().filter(|(t, implied)| **implied && closure.contains(*t) && !all_readable(t)).count() as u64;
             let tables = self.m.table_types(&closure);
             // values: what the caller reads, without values unique per attribute and those
             // marked `@noClone` (values unique per room of a class come along: their type decides)
