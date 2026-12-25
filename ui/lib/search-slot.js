@@ -4,6 +4,11 @@
 //   searchAsYouType({ fetch, … })     debounce, cancel and drop late answers while the person types
 //   hitCount({ n, more, q, shown }, T) the line above the hits: "{n} hits", "More than {n} hits", none
 //   escapeAction(text)                what Escape does: "clear" a text, else "leave"
+//   slotParams(text, opts)            the query parameters `q` and `prefix` of a list's route
+//   withSlot(path, text, opts)        a list's path with them
+//   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
+//   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
+//   aborted(error)                    whether an error is only the abort of a stale request
 
 /** Characters a slot needs before it asks (a list, a tree, a picker). */
 export const SLOT_MIN = 2;
@@ -101,4 +106,74 @@ export function searchAsYouType({ fetch, onstart, onresult, onerror, onclear, mi
     get busy() { return pending != null || ctl != null; },
   };
   return c;
+}
+
+/**
+ * The query parameters of the search slot for a list's route (`GET /v1/types/{type}/objects`,
+ * `/v1/rooms/{id}/objects`, `/v1/objects/{id}/ends/{end}`, `/v1/aspects/{aspect}/tab` and
+ * `/children`): `{ q, prefix: "true" }` for a text long enough (`min`, trimmed), else `{}` (the
+ * plain list). `prefix: false` leaves `prefix` out (whole words only, a search sent with Enter).
+ */
+export function slotParams(text, { prefix = true, min = SLOT_MIN } = {}) {
+  const q = String(text ?? "").trim();
+  if (!queryable(q, min)) return {};
+  return prefix ? { q, prefix: "true" } : { q };
+}
+
+/** `path` with the parameters of `slotParams(text, opts)` added (after the query it already has). */
+export function withSlot(path, text, opts) {
+  const p = new URLSearchParams(slotParams(text, opts)).toString();
+  if (!p) return path;
+  return path + (path.includes("?") ? (/[?&]$/.test(path) ? "" : "&") : "?") + p;
+}
+
+/**
+ * The probe: a list route with a `prefix` that is neither `true` nor `false`. A server whose lists
+ * take the search slot refuses it as a bad query string (400, before it reads anything); one that
+ * does not know the slot ignores the parameter and answers the list (or that the type is unknown).
+ */
+export const PROBE_PATH = "/v1/types/i3cm.probe/objects?limit=1&prefix=probe";
+
+/**
+ * What the answer to the probe says. `outcome` is `{ ok: true }` for an answer that is not an
+ * error, else the error (`status`, `error_id`). True: a 400 without an error id of its own (the
+ * query string itself was refused), or one of the query string (`query.*`, `request.*`). False:
+ * the list or another refusal (the server ignored `prefix`). Null: unknown (no answer, signed
+ * out, a server error): ask again later.
+ */
+export function probeVerdict(outcome) {
+  if (outcome?.ok) return false;
+  const status = outcome?.status, id = outcome?.error_id;
+  if (typeof status !== "number" || status === 401 || status === 408 || status === 429 || status >= 500) return null;
+  if (status === 400) return !id || /^(query|request)\./.test(String(id));
+  return false;
+}
+
+const support = new WeakMap();
+/**
+ * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. It
+ * sends the probe once per `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
+ * one (no answer, a server error) is false this time and asked again next time. An older server
+ * ignores `q`, so a list "searched" there would show everything: without support no slot is shown.
+ */
+export function listSearch(api) {
+  if (typeof api !== "function") return Promise.resolve(false);
+  let p = support.get(api);
+  if (!p) {
+    p = Promise.resolve()
+      .then(() => api(PROBE_PATH, { retry: false }))
+      .then(() => ({ ok: true }), (e) => e ?? {})
+      .then((o) => {
+        const v = probeVerdict(o);
+        if (v == null) support.delete(api);
+        return v === true;
+      });
+    support.set(api, p);
+  }
+  return p;
+}
+
+/** Whether `e` is only the abort of a request a newer one replaced (also wrapped as a network error). */
+export function aborted(e) {
+  return e?.name === "AbortError" || e?.cause?.name === "AbortError";
 }

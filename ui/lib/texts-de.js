@@ -39,4 +39,7 @@ export const SEARCH_DE = {
   "Search": "Suchen", "Search…": "Suchen…", "Suggestions": "Vorschläge",
   "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",
   "{shown} of {n} hits": "{shown} von {n} Treffern", "{shown} of more than {n} hits": "{shown} von mehr als {n} Treffern",
+  "Search in {list}": "Suchen in {list}",
+  "Too many words: a search takes at most 32.": "Zu viele Wörter: Eine Suche nimmt höchstens 32.",
+  "The search text is too long: at most 1 KiB.": "Der Suchtext ist zu lang: höchstens 1 KiB.",
 };

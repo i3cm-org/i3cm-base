@@ -4,7 +4,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installDom, settle } from "../lib/testing.js";
-import { queryable, searchAsYouType, hitCount, escapeAction, SLOT_MIN, HEADER_MIN, SLOT_DELAY } from "../lib/search-slot.js";
+import { queryable, searchAsYouType, hitCount, escapeAction, SLOT_MIN, HEADER_MIN, SLOT_DELAY,
+  slotParams, withSlot, probeVerdict, listSearch, aborted, PROBE_PATH } from "../lib/search-slot.js";
+import { ApiError } from "../lib/api-error.js";
+import { NetworkError } from "../lib/failure.js";
 
 /** A timer the test runs by hand. */
 function handTimer() {
@@ -203,7 +206,7 @@ test("the slot asks its search while typing and says how many hits there are", a
   type(s, "zu");
   await wait();
   assert.deepEqual(asked, [["zu", true]]);
-  assert.deepEqual(events, [["clear", null], ["query", "zu"], ["results", { text: "zu", items: [1, 2, 3], more: true }]]);
+  assert.deepEqual(events, [["clear", null], ["query", "zu"], ["results", { text: "zu", items: [1, 2, 3], more: true, total: null }]]);
   assert.equal(s.count.textContent, "More than 3 hits");
   type(s, "zux");
   await wait();
@@ -294,6 +297,11 @@ test("the slot: an error event, report() for a holder that loads itself, min, re
   type(slow, "ab");
   await wait();
   slow.disconnectedCallback();
+  await Promise.resolve();
+  assert.equal(signal.aborted, false, "moved, not removed: the search goes on");
+  slow.isConnected = false;
+  slow.disconnectedCallback();
+  await Promise.resolve();
   assert.equal(signal.aborted, true);
 });
 
@@ -344,4 +352,69 @@ test("every text of the slot has a German entry in the frame", () => {
   assert.ok(keys.size >= 6, `found ${keys.size} texts`);
   const missing = [...keys].filter((k) => !de.includes(`"${k}": "`));
   assert.deepEqual(missing, []);
+});
+
+// ---- the search slot of the server's lists ----
+test("slotParams: q and prefix from two characters, trimmed; nothing for a short or blank text", () => {
+  assert.deepEqual(slotParams("  rechnung mai "), { q: "rechnung mai", prefix: "true" });
+  assert.deepEqual(slotParams("ab"), { q: "ab", prefix: "true" });
+  assert.deepEqual(slotParams("a"), {});
+  assert.deepEqual(slotParams("   "), {});
+  assert.deepEqual(slotParams(null), {});
+  assert.deepEqual(slotParams("ab", { prefix: false }), { q: "ab" });
+  assert.deepEqual(slotParams("abc", { min: 4 }), {});
+  assert.deepEqual(slotParams("😀😀"), { q: "😀😀", prefix: "true" }, "code points, as the slot counts");
+});
+
+test("withSlot adds q and prefix after the query a path already has", () => {
+  assert.equal(withSlot("/v1/rooms/r/objects", "a b"), "/v1/rooms/r/objects?q=a+b&prefix=true");
+  assert.equal(withSlot("/v1/types/t%3AT/objects?limit=50", "x&y"), "/v1/types/t%3AT/objects?limit=50&q=x%26y&prefix=true");
+  assert.equal(withSlot("/v1/x?", "ab"), "/v1/x?q=ab&prefix=true");
+  assert.equal(withSlot("/v1/x?a=1", "a"), "/v1/x?a=1", "too short: the plain list");
+});
+
+test("probeVerdict: a refused query string means the lists take q; the list or another refusal means not", () => {
+  assert.equal(probeVerdict({ status: 400, error_id: null }), true, "the query string was refused before anything was read");
+  assert.equal(probeVerdict(new ApiError(400, {})), true);
+  assert.equal(probeVerdict({ status: 400, error_id: "query.invalid" }), true);
+  assert.equal(probeVerdict({ status: 400, error_id: "type.invalid" }), false, "another refusal: prefix was ignored");
+  assert.equal(probeVerdict({ ok: true }), false, "an older server lists and ignores prefix");
+  assert.equal(probeVerdict({ status: 404, error_id: "type.unknown" }), false);
+  assert.equal(probeVerdict({ status: 403 }), false);
+  for (const o of [{ status: 401 }, { status: 503 }, { status: 500 }, { status: 429 }, new NetworkError(new Error("x")), {}, null]) assert.equal(probeVerdict(o), null, JSON.stringify(o));
+});
+
+test("listSearch probes once per api and keeps the answer; an unknown answer is asked again", async () => {
+  assert.equal(PROBE_PATH.includes("prefix=probe"), true);
+  let n = 0;
+  const newer = async (path, init) => { n++; assert.equal(path, PROBE_PATH); assert.equal(init.retry, false); throw new ApiError(400, {}); };
+  assert.equal(await listSearch(newer), true);
+  assert.equal(await listSearch(newer), true);
+  assert.equal(n, 1);
+  const older = async () => ({ ok: true, json: async () => [] });
+  assert.equal(await listSearch(older), false);
+  let m = 0;
+  const flaky = async () => { m++; if (m === 1) throw new NetworkError(new Error("offline")); throw new ApiError(400, {}); };
+  assert.equal(await listSearch(flaky), false, "no answer: not this time");
+  assert.equal(await listSearch(flaky), true, "asked again");
+  assert.equal(await listSearch(null), false);
+});
+
+test("aborted: an abort, also wrapped as a network error; not other errors", () => {
+  const abort = Object.assign(new Error("x"), { name: "AbortError" });
+  assert.equal(aborted(abort), true);
+  assert.equal(aborted(new NetworkError(abort)), true);
+  assert.equal(aborted(new NetworkError(new TypeError("failed"))), false);
+  assert.equal(aborted(new ApiError(400, {})), false);
+  assert.equal(aborted(null), false);
+});
+
+test("the slot counts the rows of a list that knows its total", async () => {
+  const s = slot(async () => ({ items: [1, 2], total: 37 }));
+  const got = [];
+  s.addEventListener("results", (ev) => got.push(ev.detail));
+  type(s, "ab");
+  await wait();
+  assert.equal(s.count.textContent, "37 hits");
+  assert.deepEqual(got, [{ text: "ab", items: [1, 2], more: false, total: 37 }]);
 });
