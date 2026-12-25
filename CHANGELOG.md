@@ -8,20 +8,40 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **Pages of the UI may frame further origins (`I3CM_FRAME_ORIGINS`).** The UI image reads
   `I3CM_FRAME_ORIGINS`: origins separated by spaces, each written like `I3CM_OFFICE_ORIGIN`
-  (`https://apps.example.org`, a wildcard host such as `https://*.example.org` is passed on). They
+  (`https://apps.example.org`; a wildcard host such as `https://*.example.org` is allowed). They
   join `frame-src` of the page's content security policy beside the online office, so a module
   page may frame an app on another origin while an office is configured. They do not join
-  `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its meaning
-  and stays in `frame-src`; an origin named in both appears once; it still takes exactly one
-  origin. `compose.ui.yaml` passes the variable on (empty by default). The WOPI origin check of
-  the server stays with the office origin.
+  `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its
+  meaning: empty or one origin, in `frame-src` and `form-action`. An origin written the same way
+  in both variables appears once. `compose.ui.yaml` passes the variable on (empty by default). The
+  server does not read `I3CM_FRAME_ORIGINS`; its WOPI origin check still uses the office origin
+  alone.
 - **The UI image checks origins more strictly.** `I3CM_OFFICE_ORIGIN` and every entry of
-  `I3CM_FRAME_ORIGINS` must be `http://` or `https://`, a host (a name, `*.` before a name, or an
-  IPv6 address in brackets), an optional port or `:*` and at most a trailing `/`. Before, the
-  office origin could also hold `$` and `\`, which nginx expands or unescapes in the policy
-  header (a `$name` taken from the request, a line break), as well as a path. Such a value now
-  stops the start of the container with a message naming the variable; the values
-  `i3cm-server offers` writes pass unchanged.
+  `I3CM_FRAME_ORIGINS` must be `http://` or `https://`, a host (a name of ASCII letters, digits,
+  `-` and `.`, or an IPv6 address in brackets), an optional port and at most a trailing `/`;
+  entries of `I3CM_FRAME_ORIGINS` may also put `*.` before the name or use the port `:*`, the
+  office origin may not. Before, the office origin could also hold `$` and `\`, which nginx
+  expands or unescapes in the policy header (a `$name` taken from the request, a line break), as
+  well as a path, user information or `_` in the host. Such a value now stops the start of the
+  container with a message naming the variable. An IPv6 host in brackets
+  (`http://[2001:db8::1]:9980`), which the old check refused, is now accepted. Values written by
+  `i3cm-server offers` pass unchanged, unless the host ends in a dot or a label starts or ends
+  with `-`.
+
+### Upgrade notes
+
+- **Check `I3CM_OFFICE_ORIGIN` of the UI image before the upgrade.** The new image refuses a value
+  that is more than an origin: a path or query (`https://office.example.com/browser`), user
+  information, `_` or a non-ASCII character in the host (write the punycode form), a trailing dot
+  after the host, a wildcard, `$` or `\`. With such a value the UI container does not start (with
+  `compose.ui.yaml` it restarts again and again) and the web interface is unreachable; the kernel
+  and the data are not affected. `docker compose logs web` shows the reason, for example
+  `i3cm-ui: I3CM_OFFICE_ORIGIN: 'https://office.example.com/browser' is not an origin: …`. To
+  recover, set the variable to scheme, host and optional port (`https://office.example.com`) where
+  you set it: the environment or `.env` of the compose project, or, with the offers, the office
+  URL by running `i3cm-server offers enable` or `offers external` again
+  ([office.md](docs/operator/office.md)). Then recreate the container
+  (`docker compose … up -d web`).
 
 ## 0.13.0-alpha.3 (2026-12-25)
 

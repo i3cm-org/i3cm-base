@@ -50,7 +50,7 @@ test("the template becomes a valid policy with and without an office", () => {
 // list or stops with a message naming the variable
 const envsh = new URL("../../deploy/ui/04-i3cm-frame.envsh", import.meta.url).pathname;
 const source = (env) =>
-  spawnSync("sh", ["-ec", '. "$0"; printf "%s|%s%s%s%s" "$I3CM_FRAME_SOURCES" "$(command -v i3cm_frame_check || true)" "${i3cm_frame_sources-}" "${i3cm_frame_origin-}" "${i3cm_frame_noglob-}"', envsh], {
+  spawnSync("sh", ["-ec", '. "$0"; printf "%s|%s%s%s%s" "$I3CM_FRAME_SOURCES" "$(command -v i3cm_frame_check || true)" "${i3cm_frame_sources-}" "${i3cm_frame_origin-}" "${i3cm_frame_noglob-}${i3cm_frame_name-}${i3cm_frame_host-}${i3cm_frame_hint-}"', envsh], {
     env: { PATH: process.env.PATH, ...env },
     encoding: "utf8",
   });
@@ -94,6 +94,12 @@ test("a wrong origin stops the start with a message naming its variable", () => 
     [{ I3CM_FRAME_ORIGINS: "https://a.example.org/path" }, "I3CM_FRAME_ORIGINS"],
     [{ I3CM_OFFICE_ORIGIN: "https://office.example.com/?x" }, "I3CM_OFFICE_ORIGIN"],
     [{ I3CM_FRAME_ORIGINS: "https://a.example.org:123456" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://*.[::1]" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://user@a.example.org" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "http://my_office:9980" }, "I3CM_FRAME_ORIGINS"],
+    // the office origin receives the session form: no wildcard
+    [{ I3CM_OFFICE_ORIGIN: "https://*.example.com" }, "I3CM_OFFICE_ORIGIN"],
+    [{ I3CM_OFFICE_ORIGIN: "https://office.example.com:*" }, "I3CM_OFFICE_ORIGIN"],
   ]) {
     const r = source(env);
     assert.notEqual(r.status, 0, JSON.stringify(env));

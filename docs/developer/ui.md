@@ -267,9 +267,11 @@ A module may bring its own web components and further code for the browser:
   `//host`, no scheme, no tab or line break; the token never goes to another host). `frame-src` and
   `form-action` allow the page's origin and the configured online office (`I3CM_OFFICE_ORIGIN`),
   `frame-src` also `blob:` (PDF preview) and the origins the operator lists in `I3CM_FRAME_ORIGINS`
-  (a module page that frames an app on another origin needs it there); `img-src` allows `data:` and
-  `blob:`; inline styles are allowed (`style-src 'unsafe-inline'`). The frame may be framed by its
-  own origin only (`frame-ancestors 'self'`), the operator page by none.
+  (a module page that frames an app on another origin needs it there, otherwise the browser blocks
+  the frame and reports a `frame-src` violation in the console; see
+  [configuration.md](../operator/configuration.md)); `img-src` allows `data:` and `blob:`; inline
+  styles are allowed (`style-src 'unsafe-inline'`). The frame may be framed by its own origin only
+  (`frame-ancestors 'self'`), the operator page by none.
 
 ```ts
 // i3cm/ui/test.ts

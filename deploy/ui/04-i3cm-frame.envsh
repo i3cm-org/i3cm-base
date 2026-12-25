@@ -3,18 +3,28 @@
 # step (20-envsubst-on-templates.sh): what it exports reaches the template. It checks the origins
 # the content security policy names and joins them into I3CM_FRAME_SOURCES, the sources of
 # frame-src. A wrong value stops the start with a message instead of a policy that blocks or allows
-# the wrong pages. Sourced, not run: no `set -e`, and only names starting with i3cm_ or I3CM_.
+# the wrong pages. Sourced, not run: it sets no shell options of its own for good (the
+# entrypoint's `set -e` applies) and leaves no names behind except the exported I3CM_FRAME_SOURCES.
 #
-# I3CM_OFFICE_ORIGIN: empty, or the one origin of an online office (frame-src and form-action).
+# I3CM_OFFICE_ORIGIN: empty, or the one origin of an online office (frame-src and form-action;
+#   no wildcard: it receives the session form).
 # I3CM_FRAME_ORIGINS: empty, or further origins pages of the UI may frame (frame-src only),
 #   separated by spaces, each written like I3CM_OFFICE_ORIGIN.
 i3cm_frame_check() {
-    # $1 the variable's name, $2 one origin: scheme, host (a name, optionally behind `*.`, or an
-    # IPv6 address in brackets) and an optional port or `:*`, at most a trailing `/`. Nothing else
-    # passes: no `$` or `\` (nginx would expand or unescape them in the header), no path, no
-    # quotes, `;`, `,` or braces.
-    if ! printf '%s' "$2" | grep -Eq '^https?://(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}|\*))?/?$'; then
-        echo "i3cm-ui: $1: '$2' is not an origin: expected scheme://host[:port] such as https://office.example.com (a wildcard only as https://*.example.com, no path)" >&2
+    # $1 the variable's name, $2 one origin: scheme, host (a name, optionally preceded by `*.`, or
+    # an IPv6 address in brackets) and an optional port or `:*`, at most a trailing `/`. Nothing
+    # else passes: no `$` or `\` (nginx would expand or unescape them in the header), no path, no
+    # user information, no quotes, `;`, `,` or braces. $3 set: no wildcard at all.
+    i3cm_frame_name='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*'
+    if [ -n "${3:-}" ]; then
+        i3cm_frame_host="($i3cm_frame_name|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?"
+        i3cm_frame_hint='no wildcard, no path'
+    else
+        i3cm_frame_hint='a wildcard only as https://*.example.com, no path'
+        i3cm_frame_host="((\*\.)?$i3cm_frame_name|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}|\*))?"
+    fi
+    if ! printf '%s' "$2" | grep -Eq "^https?://$i3cm_frame_host/?\$"; then
+        echo "i3cm-ui: $1: '$2' is not an origin: expected scheme://host[:port] such as https://office.example.com ($i3cm_frame_hint)" >&2
         exit 1
     fi
 }
@@ -26,7 +36,7 @@ if [ -n "${I3CM_OFFICE_ORIGIN:-}" ]; then
             exit 1
             ;;
     esac
-    i3cm_frame_check I3CM_OFFICE_ORIGIN "$I3CM_OFFICE_ORIGIN"
+    i3cm_frame_check I3CM_OFFICE_ORIGIN "$I3CM_OFFICE_ORIGIN" exact
     i3cm_frame_sources=$I3CM_OFFICE_ORIGIN
 fi
 # word splitting on spaces, tabs and newlines; no globbing of entries such as https://*.example.org
@@ -42,5 +52,5 @@ for i3cm_frame_origin in ${I3CM_FRAME_ORIGINS:-}; do
 done
 [ -n "$i3cm_frame_noglob" ] || set +f
 export I3CM_FRAME_SOURCES="$i3cm_frame_sources"
-unset i3cm_frame_sources i3cm_frame_origin i3cm_frame_noglob
+unset i3cm_frame_sources i3cm_frame_origin i3cm_frame_noglob i3cm_frame_name i3cm_frame_host i3cm_frame_hint
 unset -f i3cm_frame_check
