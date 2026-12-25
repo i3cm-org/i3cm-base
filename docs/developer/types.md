@@ -88,17 +88,17 @@ export class JournalLine {
   (see [Default views](#default-views)).
   Cloning (see [Cloning](api.md#cloning)): `@noClone` on a facet (a type with `@requires`,
   `@requiresAll` or `@imprintsOn`, or a subtype of one) leaves it out of a clone: a job or a
-  protocol belongs to the original, not to its copy. On a type that is no facet (a task that can
-  be attached to any object) it leaves the type out when the object carries a type of another
-  module not so marked; an object of the module's own types alone is cloned whole. Without a mark a
-  clone leaves out every facet marked `@noFreeze` and every facet a named filter of a module names
-  as its `type`; `@keepOnClone` (only on a facet, else `keepOnClone.not_facet`) keeps a facet of
-  the latter kind, never one marked `@noFreeze` (`clone.conflict`). Main types are never left out.
-  `@notClonable` on any type refuses the clone of an object that carries it (`409 object.no_clone`),
-  for every caller, the module's carrier too; a part of such a type is left out of the clone of
-  its whole. All three are inherited by subtypes; `@keepOnClone` together with `@noClone` or
-  `@notClonable` in one line of inheritance is `clone.conflict`. The catalog carries them as
-  `noClone`, `keepOnClone` and `notClonable`.
+  protocol belongs to the original, not to its copy. On a type that is no facet (a task that can be
+  attached to any object) it leaves the type out when the object carries a type of another module
+  not so marked; an object of the module's own types alone is cloned whole. Without a mark a clone
+  leaves out every facet marked `@noFreeze` and every facet a named filter of a module names as its
+  `type`; `@keepOnClone` (only on a facet, else `keepOnClone.not_facet`) keeps a facet of the latter
+  kind, never one marked `@noFreeze` (`clone.conflict`). Types that are no facets are never left out
+  by default. `@notClonable` on any type refuses the clone of an object that carries it (`409
+  object.no_clone`), for every caller, the module's carrier too; a part of such a type is left out
+  of the clone of its whole. All three are inherited by subtypes; `@keepOnClone` together with
+  `@noClone` or `@notClonable` in one line of inheritance is `clone.conflict`. The catalog carries
+  them as `noClone`, `keepOnClone` and `notClonable`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order; a deleted object holds neither kind of value: a new object may
   take it), `@identifying` (with `@unique` or `@uniqueIn("room")` on a single value, else
