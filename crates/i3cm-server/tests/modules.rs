@@ -9379,6 +9379,9 @@ fn clones_run_create_hooks_and_answer_in_module_code() {
             hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
             let read = json!({"sign": "+", "art": ["read"], "types": ["example:Note", "example:Doc"], "room": "root"});
             ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:clone-reader", "rights": [read]}));
+            // read where the profile is assigned only
+            let here = json!({"sign": "+", "art": ["read"], "types": ["example:Note", "example:Doc"]});
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:clone-room-reader", "rights": [here]}));
         });
         let e = Env::with_catalog(&cat, &db_named("clone_hooks")).await;
         e.activate().await;
@@ -9447,6 +9450,36 @@ fn clones_run_create_hooks_and_answer_in_module_code() {
         assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
         assert_eq!((v["params"]["clonedFrom"].clone(), v["params"]["type"].clone()), (json!(w), json!("example:Note")), "{v}");
         assert_eq!(v["params"]["op"]["ref"], json!("c"), "{v}");
+
+        // the clone of a part lies in the rooms of its whole: its hooks see that room as
+        // `op.room` only when the caller can read it
+        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "open", "types": {"base:Room": {"name": "clone open"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "open", "to": root.to_string()},
+            {"op": "create", "ref": "closed", "types": {"base:Room": {"name": "clone closed"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "closed", "to": root.to_string()},
+            {"op": "create", "ref": "w", "room": "closed", "types": {"example:Note": {"title": "hidden whole"}}},
+            {"op": "create", "ref": "d", "room": "open", "types": {"example:Doc": {"name": "hookreport before"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (open, closed, part) = (v["created"]["open"].clone(), v["created"]["closed"].clone(), v["created"]["d"].clone());
+        // a reader of the part's own room only, not of the whole's
+        let (near_id, near) = person(&e, &format!("clone-near-{}", rand_u128()), &[]).await;
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:clone-room-reader", "carrier": near_id, "room": open})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = call(&e, reqwest::Method::GET, &near, &format!("/v1/objects/{}", part.as_str().unwrap()), None).await;
+        assert_eq!(code, 200, "the part is readable in its own room");
+        let (code, _) = call(&e, reqwest::Method::GET, &near, &format!("/v1/objects/{}", closed.as_str().unwrap()), None).await;
+        assert_eq!(code, 404, "the whole's room is not");
+        let (code, v) = order(json!([{"op": "clone", "id": part, "ref": "c"}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["room"], closed, "a caller who reads the room sees it: {v}");
+        let (code, v) = call(&e, reqwest::Method::POST, &near, "/v1/orders", Some(json!({"ops": [{"op": "clone", "id": part, "ref": "c"}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["room"], Value::Null, "a room the caller cannot read is not named: {v}");
+        assert!(!v.to_string().contains(closed.as_str().unwrap()), "{v}");
 
         // a transaction hook sees the clone as a `create` (here with the update after it)
         let (code, v) = order(json!([{"op": "create", "ref": "t", "types": {"example:Note": {"title": "plain"}}}])).await;

@@ -49,6 +49,10 @@ pub struct CloneStep {
     /// Rooms and wholes taken from the source that errors do not name.
     #[serde(default)]
     pub hidden: Vec<Uuid>,
+    /// The room hooks see as `op.room`: the first of `rooms`, `None` when it is one of `hidden`
+    /// the caller cannot read (hooks learn nothing the caller cannot read).
+    #[serde(default)]
+    pub hook_room: Option<Uuid>,
     /// Its explicit types.
     pub explicit: BTreeSet<String>,
     /// The values taken over, per type part.
@@ -142,10 +146,13 @@ impl Exec<'_> {
 
     /// Lay out the clone of operation `op` (`Op::Clone`): the objects to create, parents first.
     /// Checks in this order: the source is readable (`object.not_found`), it can be cloned
-    /// (`object.no_clone`), the values given are of types the clone carries
-    /// (`clone.unknown_type`), the bounds (`clone.too_many_parts`, `clone.too_many_links`). The
-    /// rights to create are checked per object as for `create`, after its `before` hooks
-    /// ([`Exec::clone_one`]).
+    /// (`object.no_clone`), where the clone lies (`clone.room_at_part`,
+    /// `create.room_and_same_rooms`), something of the source is left to clone
+    /// (`object.no_clone` with `reason`), the values given are of types the clone carries
+    /// (`clone.unknown_type`), the bounds as the walk meets them (`clone.too_many_links`,
+    /// `clone.too_many_parts`), the wholes of a cloned part are not frozen (`object.frozen`),
+    /// the source held still (`order.retry`). The rights to create are checked per object as for
+    /// `create`, after its `before` hooks ([`Exec::clone_one`]).
     ///
     /// The objects read, and the wholes a part's clone hangs at, are then held shared until the
     /// order ends (in id order, as `hold` takes them), and the source is read again under the
@@ -218,6 +225,11 @@ impl Exec<'_> {
                 (Some(r), None) => (vec![self.resolve(r)?], vec![]),
                 (None, None) => (vec![self.ctx.root], vec![]),
             }
+        };
+        // the room hooks see: not one taken from the source that the caller cannot read
+        let hook_room = match rooms.first() {
+            Some(r) if !hidden.contains(r) || self.store.readable_on(self.tx, self.ctx, *r).await? => Some(*r),
+            _ => None,
         };
         let mut omitted = Omitted::default();
         let mut steps: Vec<CloneStep> = vec![];
@@ -450,6 +462,7 @@ impl Exec<'_> {
                 local: root.then(|| local.clone()),
                 rooms: rooms.clone(),
                 hidden: hidden.clone(),
+                hook_room,
                 explicit,
                 values,
                 types: hook_types,

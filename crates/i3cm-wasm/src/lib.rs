@@ -2038,9 +2038,10 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
 fn hook_op_json(op: &Op) -> Value {
     match op {
         Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
-        // an object of a clone: as a `create` of the types and values taken over
+        // an object of a clone: as a `create` of the types and values taken over, in its first
+        // room (`null` for a room of the source the caller cannot read)
         Op::CloneOne { step } => {
-            let mut o = json!({ "op": "create", "room": step.rooms.first(), "types": step.types });
+            let mut o = json!({ "op": "create", "room": step.hook_room, "types": step.types });
             if let Some(l) = &step.local {
                 o["ref"] = json!(l);
             }
