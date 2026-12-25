@@ -98,6 +98,17 @@ test("rejects reserved names as opposite end", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "_id">; }`)), (e) => e.id === "typecat.reserved_name");
 });
 
+test("rejects the end names of base:clonedFrom at either end of a module reference", () => {
+  for (const src of [
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clones">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clonedFrom">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clonedFrom!: Ref<B, "copies">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clones?: Ref<B, "originals">[]; }`,
+  ])
+    assert.throws(() => buildCatalog(one(src)), (e) => e.id === "reference.reserved_end" && e.params.reference.startsWith("m:A."), src);
+  assert.doesNotThrow(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { origin!: Ref<B, "copies">; }`)));
+});
+
 test("rejects the removed @card decorator", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { @card("1") b!: Ref<B, "as">; }`)), (e) => e.id === "typecat.compile_error");
 });
@@ -832,8 +843,10 @@ test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into th
   assert.equal(ty("x:Ticket").attributes.find((a) => a.name === "counter").noClone, true);
   assert.equal(ok.cat.references.find((r) => r.name === "x:Ticket.owner").noClone, true);
   assert.ok(!("noClone" in ty("x:Doc").attributes[0]));
-  // only on a facet
-  assert.deepEqual(build(`@ns("x") @noClone export class Alone {}\n`).errs, ["noClone.not_facet"]);
+  // on a type that is no facet as well (decided per object by the kernel); @keepOnClone only on a facet
+  const alone = build(`@ns("x") @noClone export class Alone {}\n`);
+  assert.deepEqual(alone.errs, []);
+  assert.equal(alone.cat.types.find((t) => t.name === "x:Alone").noClone, true);
   assert.deepEqual(build(`@ns("x") @keepOnClone export class Alone {}\n`).errs, ["keepOnClone.not_facet"]);
   // conflicts in one line of inheritance
   assert.deepEqual(build(`@ns("x") @noClone @keepOnClone @requires(Doc) export class Both {}\n`).errs, ["clone.conflict"]);

@@ -1339,8 +1339,6 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze and @noFreeze on the same type or in one line of inheritance", { type: t.name }, at(t.name));
     if (t.autoFreeze && c.some((x) => structural.has(x.name)))
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
-    if (t.noClone && !c.some(attachable))
-      fail("noClone.not_facet", "@noClone on a type without @requires, @requiresAll or @imprintsOn: only a facet is left out of a clone; @notClonable refuses the clone", { type: t.name }, at(t.name));
     if (t.keepOnClone && !c.some(attachable))
       fail("keepOnClone.not_facet", "@keepOnClone on a type without @requires, @requiresAll or @imprintsOn: only a facet is left out of a clone by default", { type: t.name }, at(t.name));
     if (c.some((x) => x.keepOnClone) && c.some((x) => x.noClone || x.notClonable))
@@ -1486,6 +1484,7 @@ function checkDefaultViews(types, modules, moduleOf, positions, issues) {
 // Names at a type: attributes, own reference ends and opposite ends of references pointing to it,
 // including those of its supertypes. Two equal names conflict when they come from the same module
 // or one of them from the base; names from unrelated modules are told apart by qualification.
+const RESERVED_ENDS = ["clonedFrom", "clones"];
 function checkNames(types, references, moduleOf) {
   const own = new Map(types.map((t) => [t.name, []]));
   const add = (type, entry) => { if (own.has(type)) own.get(type).push(entry); };
@@ -1495,6 +1494,10 @@ function checkNames(types, references, moduleOf) {
     const m = moduleOf.get(r.name);
     if (r.target.end.startsWith("_"))
       throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { reference: r.name, end: r.target.end });
+    // the ends of the kernel's link of a clone to its source, at every object
+    for (const end of [r.holder.end, r.target.end])
+      if (RESERVED_ENDS.includes(end))
+        throw new CatError("reference.reserved_end", "clonedFrom and clones are the ends of the kernel's reference base:clonedFrom at every object", { reference: r.name, end });
     add(r.holder.type, { name: r.holder.end, what: `reference ${r.name}`, module: m });
     const back = { name: r.target.end, what: `opposite end of ${r.name}`, module: m };
     if (r.target.type === "*") for (const t of types) add(t.name, back);
