@@ -324,6 +324,7 @@ token-not_found = liste deine Tokens und nimm eine ihrer Kennungen
 tool-unknown = nimm eines der Werkzeuge, die die Doku nennt
 type-abstract = hänge einen konkreten Untertyp an
 type-settings_implied = entferne das @brings oder @imprintsOn, das Einstellungen einer Person mit einem anderen Typ verbindet
+type-bad_identifying = markiere mit @identifying nur einen einzelnen, nicht strukturierten Wert, der @unique oder @uniqueIn ist; an einer Klasse ein Attribut, das ihr @uniqueIn nennt
 type-bad_searchable = markiere nur Attribute vom Typ string, text, enum, date oder formatted mit @searchable, mit einem Gewicht von A bis D
 type-already_attached = ändere stattdessen den angehängten Typ
 type-implied = löse den Typ, der diesen mit sich bringt

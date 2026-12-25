@@ -757,6 +757,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("token.not_found", "list your tokens and use one of their ids"),
     ("tool.unknown", "use one of the tools the documentation lists"),
     ("type.abstract", "attach a concrete subtype"),
+    (
+        "type.bad_identifying",
+        "mark with @identifying only a single, unstructured value that is @unique or @uniqueIn; on a class, an attribute its @uniqueIn names",
+    ),
     ("type.bad_searchable", "mark only string, text, enum, date or formatted attributes with @searchable, with a weight A to D"),
     ("type.already_attached", "update the attached type instead"),
     ("type.implied", "detach the type that implies this one"),

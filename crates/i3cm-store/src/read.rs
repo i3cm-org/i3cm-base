@@ -539,7 +539,13 @@ impl Store {
         // a caller reading an earlier version needs the rights of now (where the object lies now;
         // where it lay then for an object deleted since)
         let path = match (at, mode) {
-            (Some(_), AtMode::History | AtMode::Via) => match pre {
+            // a pinned state (through a frozen object) of an object deleted since: the rights as if
+            // the mark were missing, where it lies now (a deleted object keeps its placements)
+            (Some(_), AtMode::Via) => match Self::state_now(c, ctx.tenant, id, pre).await? {
+                Some(l) if !l.places.is_empty() => l.places,
+                _ => st.places.clone(),
+            },
+            (Some(_), AtMode::History) => match pre {
                 // as `live_places`: where it lies now, unless deleted since
                 Some(m) => m.get(&id).filter(|l| l.deleted.is_none()).map(|l| l.places.clone()),
                 None => Self::live_places(c, ctx.tenant, id).await?,
@@ -1135,6 +1141,7 @@ impl Store {
         at: Option<i64>,
         limit: i64,
         offset: i64,
+        pinned: bool,
     ) -> Result<Option<Vec<(Uuid, Uuid)>>> {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
         let Some((def, side)) = self.model.end_by_name(&set, end) else { return Ok(None) };
@@ -1143,8 +1150,10 @@ impl Store {
             Side::Target => ("b_id", "a_id"),
         };
         let order = if def.ordered { "x.rank NULLS LAST, x.seq" } else { "x.seq" };
+        // pinned (the frozen version of a frozen object): what was deleted since stays
+        let live = if pinned { "" } else { " AND s.deleted_at IS NULL" };
         let sql = format!(
-            "SELECT x.{other}, x.id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+            "SELECT x.{other}, x.id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL{live} \
              WHERE x.tenant_id=$1 AND x.{this}=$2 AND {} ORDER BY {order} LIMIT $3 OFFSET $4",
             ref_table(def),
             at_cond("x.", at, 5)
@@ -1169,7 +1178,7 @@ impl Store {
     ) -> Result<Vec<Uuid>> {
         self.view(c, ctx, id, None, "en").await?;
         let rows = self
-            .end_rows(c, ctx, id, end, None, limit, offset)
+            .end_rows(c, ctx, id, end, None, limit, offset, false)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let mut out = vec![];
@@ -1214,7 +1223,7 @@ impl Store {
             let mut offset = 0i64;
             let mut cut = false;
             'pages: for page in 0..REFS_SCAN_PAGES {
-                let Some(rows) = self.end_rows(c, ctx, id, &n, None, per_end + 1, offset).await? else { break };
+                let Some(rows) = self.end_rows(c, ctx, id, &n, None, per_end + 1, offset, false).await? else { break };
                 let full = rows.len() as i64 > per_end;
                 for (other, _) in rows.into_iter().take(per_end as usize) {
                     if self.readable(c, ctx, other).await? {
@@ -1286,7 +1295,11 @@ impl Store {
             )
             .hint("take `at` from the entry of the end (`GET /v1/objects/{F}/ends/{end}`)")),
             (Some(v), None) => {
-                let mode = if frozen_version(c, ctx.tenant, id).await? == Some(v) { AtMode::Via } else { AtMode::History };
+                // a deleted frozen object is read at its frozen version only with `history`
+                // (through another frozen object it shows without)
+                let pinned = frozen_version(c, ctx.tenant, id).await? == Some(v)
+                    && state_of(c, ctx.tenant, id, None).await?.is_some_and(|st| st.deleted.is_none());
+                let mode = if pinned { AtMode::Via } else { AtMode::History };
                 Ok((self.view_mode(c, ctx, id, Some(v), lang, mode).await?, Some(v)))
             }
             (Some(v), Some((f, end))) => {
@@ -1645,8 +1658,12 @@ impl Store {
             add(kind, &rs);
         }
         for t in &tables {
+            // a row that only carries the deletion mark of the object (its version is the delete,
+            // the same `now()` as the state's mark) is no change of attributes
             let sql = format!(
-                "SELECT valid_from, $3::text FROM {} WHERE tenant_id=$1 AND object_id=$2 AND pending_tx IS NULL",
+                "SELECT x.valid_from, $3::text FROM {} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.pending_tx IS NULL \
+                 AND NOT (x.deleted_at IS NOT NULL AND EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=x.tenant_id AND s.object_id=x.object_id \
+                 AND s.valid_from=x.valid_from AND s.deleted_at = x.deleted_at))",
                 type_table(self.model.require_type(t)?)
             );
             let rs = c.query(&sql, &[&ctx.tenant, &id, t]).await.map_err(db)?;
@@ -1807,7 +1824,7 @@ impl Store {
         };
         // one more row than asked tells whether there is a next page
         let mut rows = self
-            .end_rows(&**c, ctx, id, end, at, limit + 1, offset)
+            .end_rows(&**c, ctx, id, end, at, limit + 1, offset, at.is_some() && mode == AtMode::Via)
             .await?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         let next = if rows.len() as i64 > limit {

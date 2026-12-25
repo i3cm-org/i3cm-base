@@ -602,6 +602,10 @@ pub struct TypeDef {
     /// Attributes (own or inherited) unique per room among the objects carrying this type.
     #[serde(rename = "uniqueInRoom", default, skip_serializing_if = "Vec::is_empty")]
     pub unique_in_room: Vec<String>,
+    /// Attributes of `unique_in_room` whose value stays taken while an object holding it is
+    /// deleted, until it is removed for good (`@identifying("attr")` on the class).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifying: Vec<String>,
     /// An object created with this type is frozen at the end of the creating order (`@autoFreeze`).
     #[serde(rename = "autoFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_freeze: bool,
@@ -690,6 +694,11 @@ pub struct AttrDef {
     /// type in the same room).
     #[serde(rename = "uniqueIn", default, skip_serializing_if = "Option::is_none")]
     pub unique_in: Option<String>,
+    /// A value by which a module recognises what it has seen (`@identifying`, with `@unique` or
+    /// `@uniqueIn`): it stays taken while an object holding it is deleted, until the object is
+    /// removed for good.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identifying: bool,
     /// Found by the full-text search (`@searchable`), with the weight of its words: `A` (highest)
     /// to `D`; `B` when the decorator names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

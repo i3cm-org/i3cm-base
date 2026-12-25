@@ -126,6 +126,14 @@ export function uniqueIn(_scope: "room"): FieldDeco;
  *  that carry this type, e.g. `@uniqueIn("room", "contentHash")` on a subtype of a document. */
 export function uniqueIn(_scope: "room", _attr: string): ClassDeco;
 export function uniqueIn(_scope: "room", _attr?: string): any { return _attr === undefined ? noopF : noopC; }
+/** With `@unique` or `@uniqueIn("room")`: a value by which the module recognises what it has seen
+ *  (a message id, a content hash). It stays taken while an object holding it is deleted, until
+ *  the object is removed for good; a new object with it gets `value.not_unique` with
+ *  `deleted: true`. Other unique values become free when their object is deleted. */
+export function identifying(target: any, key: string): void;
+/** On a class: attributes of its `@uniqueIn("room", attr)` that stay taken while deleted. */
+export function identifying(...attrs: string[]): ClassDeco;
+export function identifying(a?: any, _key?: any): any { return typeof a === "string" ? noopC : undefined; }
 
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
