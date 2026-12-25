@@ -1,5 +1,6 @@
 import { el } from "../lib/dom.js";
 import { renderDescription } from "../lib/markdown.js";
+import { iconCss } from "../lib/icons.js";
 import { searchPath, nextMarker, hitView, snippetParts, searchMessage, searchNotes, SEARCH_PAGE } from "../lib/search.js";
 import { searchAsYouType, hitCount, escapeAction, HEADER_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
@@ -276,7 +277,8 @@ export class BaseSearchResults extends HTMLElement {
   hit(v) {
     const T = this.t;
     const icon = el("span", { class: "sr-icon", "aria-hidden": "true" });
-    if (v.icon) icon.style?.setProperty("--sr-icon", `url("${this.iconBase}${v.icon}")`);
+    const css = iconCss(this.iconBase, v.icon);
+    if (css) icon.style?.setProperty("--sr-icon", css);
     else icon.setAttribute("class", "sr-icon sr-icon-none");
     // a hit without a valid object id cannot be opened: its name is text, not a link
     const title = v.href ? el("a", { class: "sr-title", href: v.href, onclick: (ev) => { ev.preventDefault?.(); this.open(v); } }, v.title)

@@ -32,6 +32,7 @@ import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
+import { iconCss } from "./lib/icons.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -845,6 +846,17 @@ function openPageSafe(key, opts) { return openPage(key, opts).catch((e) => { if 
 /** The title of a page as the server resolved it (with the module's title where two in one place are equal). */
 function pageTitle(p) { return p.label ?? p.title; }
 /**
+ * The icon of a page (`icon` of the pages answer) as a decorative mask in the colour of the text,
+ * or null when the page has none or its address fails the check; the title stays the name.
+ */
+function pageIcon(p, attrs = {}) {
+  const css = iconCss(config.apiBase, p.icon);
+  if (!css) return null;
+  const s = el("span", { class: "page-icon", "aria-hidden": "true", ...attrs });
+  s.style.setProperty("--page-icon", css);
+  return s;
+}
+/**
  * A link to a page (menus, overview); a link to the page already in the address opens it again (no
  * hashchange then). Chosen in a menu, the menu closes and the focus goes to the menu's own button.
  */
@@ -855,13 +867,13 @@ function pageLink(p, attrs = {}) {
     closeMenu();
     menu?.querySelector("summary")?.focus();
     if (location.hash === href) { e.preventDefault(); openPageSafe(p.key); }
-  } }, pageTitle(p));
+  } }, pageIcon(p), pageTitle(p));
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
-  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageTitle(p)) }));
+  workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
   $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
@@ -881,10 +893,13 @@ function adminNode(groups) {
   syncItems(node, groups.map((g) => ({
     key: `group:${g.module ?? ""}`, label: g.title ?? T("This tenant"),
     make: () => { const it = setScope(el("fluent-tree-item", { slot: "item" }), g.module); info.set(it, { page: ADMIN_PAGE.key }); return it; },
-    kids: g.pages.map((p) => ({ key: `page:${p.key}`, label: pageTitle(p), make: () => { const it = el("fluent-tree-item", { slot: "item" }); info.set(it, { page: p.key }); return it; } })),
+    kids: g.pages.map((p) => ({ key: `page:${p.key}`, label: pageTitle(p), icon: p, make: () => { const it = el("fluent-tree-item", { slot: "item" }); info.set(it, { page: p.key }); return it; } })),
   })));
 }
-/** Make the tree items below `parent` those wanted ({key, label, make, kids}), in order, reusing the items there. */
+/**
+ * Make the tree items below `parent` those wanted ({key, label, icon, make, kids}), in order, reusing
+ * the items there; `icon` (a page) puts its icon in the item's `start` slot.
+ */
 function syncItems(parent, wanted) {
   const have = new Map([...parent.children].filter((c) => c.localName === "fluent-tree-item" && c.dataset.key).map((c) => [c.dataset.key, c]));
   let prev = null;
@@ -894,6 +909,12 @@ function syncItems(parent, wanted) {
     have.delete(w.key);
     const label = [...it.childNodes].find((x) => x.nodeType === 3);
     if (!label) it.prepend(w.label); else if (label.data !== w.label) label.data = w.label;
+    if (w.icon !== undefined) {
+      const was = it.querySelector(":scope > .page-icon"), mark = w.icon && pageIcon(w.icon, { slot: "start" });
+      if (!mark) was?.remove();
+      else if (!was) it.prepend(mark);
+      else if (was.style.getPropertyValue("--page-icon") !== mark.style.getPropertyValue("--page-icon")) was.replaceWith(mark);
+    }
     if (w.kids) syncItems(it, w.kids);
     const at = prev ? prev.nextElementSibling : parent.querySelector(":scope > fluent-tree-item");
     if (at !== it) parent.insertBefore(it, at);
