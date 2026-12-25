@@ -158,7 +158,14 @@ A module may bring its own web components and further code for the browser:
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
   (`<base-action>`, `<base-grid-view>`, `<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`,
   Fluent) are used by their tags; the declarations type the last three for
-  `document.createElement`.
+  `document.createElement`. **Texts of the building blocks:** a building block of the frame
+  (`<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`, `<base-source-workbench>`,
+  `<base-search-slot>`, `<base-version-history>`, `<base-object-form>`, …) that has no `t` of its
+  own shows the frame's texts in the person's language, also where module code places it. The
+  frame registers its translation once at start (`ui/lib/frame-texts.js`); outside the frame (unit
+  tests, another host) a building block shows the English key. Module code sets `t` only to
+  override those texts; a module's own `t` from its `.ftl` files lacks the frame's texts, so the
+  block would fall back to English.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`
   (does not parse or type-check against the DOM and `@i3cm/ui`), `ui.tag_name` (a tag outside the
   namespace: tags start with `<ns>-` and are literal), `ui.import` (any other import).
@@ -1299,10 +1306,17 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
 * **Node context:** with `&a=<aspect>&n=<node>` the frame reads the node
   (`GET /v1/aspects/{aspect}/node?node=`) and gives the page's components the `context`
   `{id, aspect, type, node, attrs}`, for an aspect of any module or of none: the only condition is
-  that the caller can read the node, and that is the server's answer. A node the caller cannot
+  that the caller can read the node, and that is the server's answer. A folder written as the
+  kernel writes it (`f:<object id>:<key>`) and the root (`n=`, empty) of an aspect of
+  `GET /v1/aspects` have no details and are not read: their context is
+  `{id: null, aspect, type: null, node: {node}, attrs: {}}`. Any other node is read: the root of
+  an aspect the caller does not read gets the notice below, a node without details the kernel
+  refuses (400 `aspect.bad_node`, a malformed folder) gives `context` null without notice. A node the caller cannot
   read (403, 404, or an answer without a node) gives `context` null and the notice "This object is
-  not available to you." above the page; another failure is named in the error bar. The page is
-  shown in every case.
+  not available to you." above the page. A node that has no details (400 `aspect.bad_node`: a
+  folder or the root of an aspect) gives `context` null without a notice; the server answers a
+  malformed or unknown node the same way, so that gives no notice either. Another failure is named
+  in the error bar. The page is shown in every case.
 * **Listed, but no template:** a page the server lists whose template the frame did not find shows
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the
@@ -1335,9 +1349,14 @@ page does not read that list yet and shows none of them.
   attributes, references with both end names and cardinalities, generalisation, part-of, and
   dashed prerequisites. The context menu shows referenced or referencing types, hides a type or
   opens it (`open-type` event); `pick()` waits for the user to click a type. Boxes can be moved;
-  with `storage-key`, shown types and positions are kept in `localStorage`.
+  with `storage-key`, shown types and positions are kept in `localStorage`. `label` is the
+  accessible name (default "Type diagram"); it, the empty line, the hint of `pick()` and the menu
+  go through `t` (see "Texts of the building blocks").
 * `<base-issue-list>`: problems of a check (`issues`) sorted by severity, file and line, with a
-  summary and an optional `note`; fires `reveal` with the chosen issue.
+  summary ("No errors", "1 error" or "{n} errors", "1 warning" or "{n} warnings") and an optional
+  `note`; fires `reveal` with the chosen issue. The summary, the label (default "Issues"), the
+  severities read to screen readers and "Nothing to report." go through `t`; `note` is shown as
+  given.
 * `<base-source-workbench>`: the three components put together for source files stored as
   objects with content: a container type per module, a file type with a path attribute. Left the
   packages of the catalog (types, aspects, profiles and rooms, and the module code: operations,
@@ -1357,7 +1376,9 @@ page does not read that list yet and shows none of them.
   read in pages of 500, each object once by its id; a page without a new id ends the list, and
   after 500 pages reading stops with an error. "New module" takes a name by the rule of
   `i3cm scaffold` (a letter, then letters, digits, `_` or `-`, at most 64 characters), refuses
-  any other, and writes the first `module.ts` with the name as a string literal.
+  any other, and writes the first `module.ts` with the name as a string literal. Its texts go
+  through `t`, which it hands on to the three components; the bar takes its labels when the
+  element is connected.
 
 Module code builds its own tool page from the three components and the helpers `@i3cm/ui` exports
 for them: `packages(catalog, editable)` (the modules of a catalog for a left column: names of their
@@ -1433,8 +1454,7 @@ Known limits: the tree has no virtual scrolling (Fluent's tree renders every loa
 keeps it bounded); opening a node by link or address does not expand the tree to it; columns cannot
 be resized; there is no data grid in Fluent Web Components, so `base-grid-view` renders a plain
 table styled with the theme tokens. A few texts of the frame are English in every language: the
-tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
-count of the grid, the lock line and the notes of "Sign out".
+tab title "Preview" of a file, the lock line and the notes of "Sign out".
 
 ## Pages by level
 
@@ -1775,34 +1795,101 @@ From 0.13.
 
 ### Building blocks
 
-From 0.13. A module puts building blocks into the template of a page as custom elements.
-Attributes are text; an object comes from `context`. All building blocks use the default views,
-the rights and the error display of the frame.
+From 0.13, except `<base-aspect-tree>`, which is built. A module puts building blocks into the
+template of a page as custom elements. Attributes are text; an object comes from `context`. All
+building blocks use the default views, the rights and the error display of the frame.
 
-**`<base-aspect-tree>`** shows the tree of an aspect, as today's frame shows one branch, with the
-detail of the selected node beside it or on the object page.
+**`<base-aspect-tree>`** shows the trees of aspects in a page, made of the frame's own tree code:
+entries, children paged by `I3cm-Next` with "Load more", "(empty)", `aria-busy` while an entry
+loads (and on the `fluent-tree` while it is opened to a node), keyboard and roles of
+`fluent-tree`. The frame registers it for every page; its decisions
+are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tree.test.mjs`).
 
 | Attribute | Syntax | Meaning |
 |---|---|---|
-| `aspect` (required) | `<ns>:<aspect>`, several separated by spaces, or `*` | the aspects whose trees are shown; `*` is every aspect the person may read |
-| `room` | `<room id>` | only this room instead of every readable one |
-| `detail` | `pane` (default) or `page` | the detail beside the tree, or the object page (`#o=<id>`) |
+| `aspect` (required) | `<ns>:<aspect>`, several separated by spaces, or `*` | the aspects whose trees are shown; `*` is every aspect the person may read (`GET /v1/aspects`, as the tree of all aspects) |
+| `room` | `<room id>` | not supported yet: the tree shows every room the person may read, and the frame logs a warning in the console |
+| `detail` | `pane` (default), `page` or `none` | the detail beside the tree, the object of an object node, or no detail of its own |
 
-* **Several aspects:** with more than one aspect the building block shows a selector above the
-  tree.
-* **Address:** the chosen aspect and the selected node are part of the page's address:
-  `#p=<module>/<page>&a=<aspect>&n=<node>`, so Back, Forward and links work. This is the address
-  of a page opened for a node, which exists today (see [Addresses](#addresses)), and it keeps its
-  one meaning: the node the page is about. The frame reads the node once, gives it to the page's
-  components as `context`, and the building block selects it in its tree. Nothing collides: there
-  is one node per address. If the address names an aspect the building block does not show, the
-  building block selects nothing; the node context of the page holds all the same. The address
-  `#a=<aspect>&n=<node>` without `#p=` is the node in the tree of all aspects of today's frame.
-  Planned from 0.13 the frame redirects it to the object page of the node's object, or starts as
-  usual (see [Start and the Inbox](#start-and-the-inbox)).
-* **Detail in the pane:** with `detail="pane"` the module's node templates render the detail, as
-  today: a `<template>` chosen by `data-aspect` and `data-type` (see
-  [Frame and modules](#frame-and-modules)). The tree and the navigation stay the frame's.
+```html
+<template data-page="wiki" data-name="main">
+  <base-aspect-tree aspect="*" detail="none"></base-aspect-tree>
+  <wiki-viewer></wiki-viewer>
+</template>
+```
+
+* **Aspects:** named aspects are shown in the order of the attribute, each once; an aspect the
+  person may not read is left out. `*` shows every readable aspect in the order of
+  `GET /v1/aspects`. Without an aspect to show the building block says "No entries.".
+* **Several aspects:** a selector ("View", German "Sicht") above the tree, a labelled `<select>`. Choosing an
+  aspect shows its tree as it was left, selects nothing, sets `context` to null, dispatches
+  `select` with null and adds a history entry `&a=<aspect>` without `n`.
+* **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
+  node `""`, its top entry). A selection gives the page's components `context` anew (every
+  module element of the page outside the building block, and `<base-action>` its `id` and
+  `attrs`) and dispatches the event `select` on the building block, with the context as
+  `detail` (a `CustomEvent` that does not bubble; listen on the element). The page is not built
+  anew.
+* **Context:** `{id, aspect, type, node, attrs}`. For an object or a group the frame reads
+  `GET /v1/aspects/{aspect}/node`, as for a page opened for a node: `node` is the node of that
+  answer. The root of a shown aspect, a folder and a file have no details (the kernel answers
+  400 `aspect.bad_node`), so nothing is asked: the context is
+  `{id: null, aspect, type: null, node, attrs: {}}`, `node` being the entry of the listing
+  (`{node, displayName, …}`; a folder the tree lists is taken as it is, whatever its id; a file with `file: true` and `name`, the name as the frame takes it,
+  `name`, else `displayName`). A node the person cannot read (403, 404, an answer without a
+  node) gives `null` and the notice "This object is not available to you." above the page;
+  400 `aspect.bad_node` gives `null` without a notice; another failure is named in the error
+  bar.
+* **Address:** the selection is the page's `a` and `n` (`f` for a file):
+  `#p=<module>/<page>&a=<aspect>&n=<node>`, the address of a page opened for a node (see
+  [Addresses](#addresses)). A node the person selects adds a history entry (`pushState`), so Back
+  returns to the node before. Without `a` at the start the building block completes the address
+  with `&a=<first aspect>` and replaces the entry (`replaceState`). A new node drops `v`, `q`,
+  `filter` and `all` from the address; the same node keeps them; every other parameter stays in
+  its place. Selecting the node of the address writes nothing.
+* **Back and Forward:** the building block marks the history entries it writes and the one it
+  starts on (`history.state`, the address is unchanged). Going to such an entry of the page shown
+  selects the node of its address (or nothing), sets `context` anew from it and dispatches
+  `select`; it writes no address and the page is not built anew. The context is set also when
+  the tree cannot be opened to the node. Any other change of the address, a link among them,
+  builds the page anew, as before. An entry that other code rewrites with `replaceState` and a
+  state of its own (or null) loses the mark; Back to it builds the page anew.
+* **The start:** the building block reads the address in a microtask after it is connected,
+  so a component of the page may preset `a` (or `a` and `n`) with `history.replaceState` in its
+  `connectedCallback`. Without `a` the first aspect is shown, collapsed, nothing selected,
+  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (none without `n`); the
+  frame has read the context for the page already, and no `select` is dispatched. An address
+  naming an aspect the building block does not show selects nothing; the page's context holds
+  all the same.
+* **Opening a node:** the tree expands the chain of nodes above it
+  (`GET /v1/aspects/{aspect}/path`) entry by entry and reads on with "Load more", at most 20
+  pages per level. A node it does not find is not selected; the context is set all the same. A
+  newer selection, a click of the person, a switch of the aspect and Back or Forward end an
+  opening still running: it selects nothing.
+* **`select(aspect, node)`:** selects the node from code, in the tree and as `context`, and
+  resolves to whether the tree shows it. It writes no address and dispatches no `select`. An
+  aspect the building block does not show changes nothing (false).
+* **`context`:** the property always holds the context of the node selected, `null` while none
+  is: after the start the context the frame gave the page for the node of the address, after a
+  selection, Back, Forward or `select()` the one set then. A further building block of the page
+  holds the context of its own selection.
+* **Detail `pane`:** beside the tree, in a region named "Details", the title of the node and the
+  module's node template, chosen by `data-aspect` and `data-type` (see
+  [Frame and modules](#frame-and-modules)), filled as in the detail pane. It is read again when a component in it reports a change (`i3cm-changed`). The
+  tabs of the detail pane (Details, Contents, Index, Files, Versions) are not shown yet.
+* **Detail `page`:** an object node opens its object, with an entry of its own in the history.
+  Until the object page exists this is the stable object address `#a=_id&n=o:<id>`; with 0.13 it
+  is `#o=<id>`. Other nodes are selected as with `none`.
+* **Detail `none`:** the building block draws only the tree. A component of the page shows the
+  node, from `context` or from the `select` event.
+* **One per page:** only the first building block of a page reads and writes the address, marks
+  history entries and sets the page's `context`. A further one logs a warning in the console and
+  works on its own: it shows its first aspect, selects without an address, keeps its selection in
+  its own `context` property and dispatches `select`, and leaves the page's context alone.
+* **The view last used** (see [Start and the Inbox](#start-and-the-inbox)) keeps only `#p=…`,
+  never `a` or `n`.
+* **Not yet:** `room`; the tabs in the pane; signals in trees (`data-signal`, below); reading the
+  tree again after a write.
 
 **`<base-kind-list>`** shows the list of a [display kind](#display-kinds): filter chips, a search,
 grouping, and rows from the default view plus up to two fields, with the links "Object" and the
@@ -1852,7 +1939,7 @@ contract of icons, at the latest with the other building blocks in 0.13.
   0.12.x, together with the markers of display kinds and the colour contract of icons; a module
   that uses `@signals` sets `minKernel`.
 * **In trees:** a node template carries `data-signal="<key>"` or
-  `data-signal-attr="<attribute>"`; `<base-aspect-tree>` evaluates it.
+  `data-signal-attr="<attribute>"`; `<base-aspect-tree>` evaluates it (planned, with `<base-signal>`).
 
 ```ts
 // types of a module (planned)
@@ -2166,7 +2253,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 |---|---|
 | `search` | `(text, signal) => Promise<{items, more, total?}>`: the list's own route; `more` says there is a further page, `total` (where the route counts its rows, as a tab does) how many rows there are in all. Without it the slot only reports the text |
 | `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
-| `t` | the frame's texts |
+| `t` | the texts (English is the key); without it the frame's texts in the person's language. Set it only to override them |
 | `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
 | `value` | the text; setting it searches it at once |
 | `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
@@ -2228,8 +2315,7 @@ import { listSearch, withSlot } from "@i3cm/ui";
 
 if (await listSearch(this.api)) {
   const slot = document.createElement("base-search-slot");
-  slot.setAttribute("label", "Search the invoices");
-  slot.t = this.t;
+  slot.setAttribute("label", this.t("search-invoices"));   // the module's own text; the slot's come from the frame
   slot.search = async (text, signal) => {
     const r = await this.api(withSlot(`/v1/rooms/${room}/objects?limit=50`, text), { signal });
     const items = await r.json();

@@ -1,7 +1,8 @@
 import { el } from "../lib/dom.js";
 import { versionList, diffStates, changeCount, showValue } from "../lib/versions.js";
 
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
 /** What changed in a version (`kinds` of the list), as shown. */

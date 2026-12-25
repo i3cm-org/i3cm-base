@@ -4,7 +4,8 @@ import { fieldsOf, toInput, fromInput, valuesOf, buildOrder, errorsByField, merg
 import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
 import "./search-slot.js";
 
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const json = { "Content-Type": "application/json" };

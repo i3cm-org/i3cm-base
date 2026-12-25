@@ -1,8 +1,8 @@
 import { el } from "../lib/dom.js";
 import { searchMessage } from "../lib/search.js";
+import { frameTexts } from "../lib/frame-texts.js";
 import { searchAsYouType, queryable, hitCount, escapeAction, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
-const T0 = (s) => s;
 let slots = 0;
 
 /**
@@ -14,7 +14,7 @@ let slots = 0;
  * "No hits for …") or why the search failed; a holder that loads by itself sets it with
  * `report({ n, more })`. Escape clears a text (`clear`, the key goes no further, so a surrounding
  * dialog stays open); on an empty field it fires `leave` (a picker closes).
- * Properties: `t` (the frame's texts), `search` ((text, signal) => Promise<{ items, more, total? }>,
+ * Properties: `t` (the texts; without it the frame's texts in the person's language), `search` ((text, signal) => Promise<{ items, more, total? }>,
  * the list's own route; `total`: how many rows it holds in all, when the route says; without it
  * the slot only reports the text), `min`, `delay`, `value`.
  * Attributes: `label` (the accessible name, default "Search"), `placeholder` (default "Search…"),
@@ -25,7 +25,7 @@ let slots = 0;
  */
 export class BaseSearchSlot extends HTMLElement {
   static observedAttributes = ["label", "placeholder"];
-  #t = T0;
+  #t = frameTexts;
   search = null;
   #ctl = searchAsYouType({
     min: SLOT_MIN, delay: SLOT_DELAY,
@@ -42,7 +42,7 @@ export class BaseSearchSlot extends HTMLElement {
     onerror: (error, text) => { this.say(searchMessage(error, this.#t)[0], true); this.fire("error", { text, error }); },
     onclear: () => { this.say(""); this.fire("clear"); },
   });
-  set t(fn) { this.#t = fn ?? T0; this.render(); }
+  set t(fn) { this.#t = fn ?? frameTexts; this.render(); }
   get t() { return this.#t; }
   get min() { return this.#ctl.min; }
   set min(n) { this.#ctl.min = Number(n) || SLOT_MIN; }

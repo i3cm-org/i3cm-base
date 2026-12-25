@@ -78,6 +78,14 @@
     background: var(--colorNeutralBackground1); padding: 8px 4px;
   }
   fluent-tree-item { white-space: nowrap; }
+  /* the building block <base-aspect-tree> in a page: the tree, its detail beside it (detail="pane") */
+  base-aspect-tree { display: block; min-width: 0; }
+  base-aspect-tree[data-detail="pane"] { display: grid; grid-template-columns: minmax(200px, 320px) 1fr; gap: 16px; }
+  base-aspect-tree .at-nav { min-width: 0; overflow: auto; }
+  base-aspect-tree .at-choose { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  base-aspect-tree .at-pane { min-width: 0; }
+  base-aspect-tree .at-pane h2 { margin: 0 0 8px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
+  @media (max-width: 720px) { base-aspect-tree[data-detail="pane"] { grid-template-columns: 1fr; } }
   .more { color: var(--colorBrandForeground1); font-style: italic; }
   .count { color: var(--colorNeutralForeground3); margin-left: 6px; }
   section#detail { overflow: auto; padding: 16px 24px; min-width: 0; }
