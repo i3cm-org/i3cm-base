@@ -4,7 +4,12 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-alpha.4 (2026-12-25)
+
+Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
+stable release stays 0.12.10. 0.13.0-alpha.4 is 0.13.0-alpha.3 with the changes below; read the
+notes of 0.13.0-alpha.3 and 0.13.0-alpha.2 for everything else. The upgrade notes of
+0.13.0-alpha.2 apply to an upgrade from 0.12.x; from 0.13.0-alpha.3 only the notes below apply.
 
 - **Security: content and text routes no longer tell an unreadable object apart from an unknown
   one.** Orders already answered `object.not_found` for an object the caller cannot read, before
@@ -17,14 +22,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   part of an object thus learned that it exists and which kind of parts it has; nothing of its
   data, content or texts was disclosed, and nothing could be written. This affects all earlier
   releases (the office routes since 0.10.0). These routes now decide existence by the rule of
-  orders: who cannot see the object there (a hidden one included, unless the caller may hide it)
-  gets 404 `object.not_found` with `params.id`, exactly as for an unknown id; the id is now also
-  named for an unknown one. For an object the caller sees the answers stay: `type.no_such_part`
-  without the part, `rights.denied` without the right. The office's WOPI calls
-  (`/wopi/files/{id}`) answer 404 as before, whether the account of the pass can no longer read
-  the object or only lacks the right on its content. Clients: on these routes treat 404
-  `object.not_found` as "unknown or not readable"; `rights.denied` and `type.no_such_part` now
-  only come for objects the caller sees. Nothing to do for operators beyond the upgrade.
+  orders: a caller for whom the object does not exist in an order (a hidden one included, unless
+  the caller may hide it) gets 404 `object.not_found` with `params.id`, exactly as for an unknown
+  id; the id is now also named for an unknown one. For an object the caller sees the answers
+  stay: `type.no_such_part` without the part, `rights.denied` without the right. The office's
+  WOPI calls (`/wopi/files/{id}`) answer 404 as before, whether the account of the pass can no
+  longer read the object or only lacks the right on its content. Clients: on these routes treat
+  404 `object.not_found` as "unknown or not readable"; `rights.denied` and `type.no_such_part`
+  now only come for objects the caller sees. Nothing to do for operators beyond the upgrade.
 - **Pages of the UI may frame further origins (`I3CM_FRAME_ORIGINS`).** The UI image reads
   `I3CM_FRAME_ORIGINS`: origins separated by spaces, each written like `I3CM_OFFICE_ORIGIN`
   (`https://apps.example.org`; a wildcard host such as `https://*.example.org` is allowed). They
