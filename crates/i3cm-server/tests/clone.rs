@@ -859,3 +859,56 @@ async fn an_imprinted_type_the_caller_cannot_read_comes_along_empty_and_counts()
     let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(f, "c", None)]})).await.unwrap();
     assert_eq!(v["cloned"]["c"]["omitted"]["unreadable"], json!(0), "{v}");
 }
+
+/// The link of a clone to its source protects the source like any reference: deleting the
+/// source is refused with `object.referenced`, naming `clonedFrom` at the clone, until the clone
+/// unlinks it. Deleting a clone and its source together is fine.
+#[tokio::test]
+async fn a_clone_protects_its_source_until_it_unlinks() {
+    let env = env().await;
+    let x = env.make("c:Topic", "source").await;
+    let mut o = Order::new();
+    o.clone_object("c", x, None);
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    let mut del = Order::new();
+    del.delete(x);
+    let e = env.admin.order(&del).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.referenced", "{e:?}");
+    let p = params(&e);
+    assert_eq!(p["blockers"], json!([{"object": c, "type": "*", "field": "clonedFrom", "target": x}]), "{e:?}");
+    assert_eq!((p["total"].clone(), p["more_hidden"].clone()), (json!(1), json!(false)), "{e:?}");
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "unlink", "id": c, "end": "clonedFrom"}]})).await.unwrap();
+    env.admin.order(&del).await.unwrap();
+    assert_eq!(err_id(&env.admin.get_object(x, None).await.unwrap_err()), "object.not_found");
+    // the source and its clone in one order
+    let y = env.make("c:Topic", "source two").await;
+    let mut o = Order::new();
+    o.clone_object("c", y, None);
+    let cy = env.admin.order(&o).await.unwrap().created["c"];
+    let mut both = Order::new();
+    both.delete(y);
+    both.delete(cy);
+    env.admin.order(&both).await.unwrap();
+}
+
+/// An order that deletes a target and in the same order unlinks the live holder's link to it is
+/// accepted: the check runs on the end state.
+#[tokio::test]
+async fn deleting_a_target_and_unlinking_its_holder_in_one_order() {
+    let env = env().await;
+    let t = env.make("c:Topic", "target").await;
+    let mut o = Order::new();
+    o.create("d", None, json!({"c:Doc": {"title": "holder"}}));
+    o.link("c:Doc.topic", "d", t);
+    let d = env.admin.order(&o).await.unwrap().created["d"];
+    let mut del = Order::new();
+    del.delete(t);
+    assert_eq!(err_id(&env.admin.order(&del).await.unwrap_err()), "object.referenced");
+    env.admin
+        .post_value("/orders", &json!({"ops": [{"op": "delete", "id": t}, {"op": "unlink", "id": d, "end": "topic", "target": t}]}))
+        .await
+        .unwrap();
+    assert_eq!(err_id(&env.admin.get_object(t, None).await.unwrap_err()), "object.not_found");
+    assert!(env.admin.ends(d, "topic", 10, 0).await.unwrap().is_empty());
+    assert!(env.admin.get_object(d, None).await.is_ok(), "the holder stays");
+}
