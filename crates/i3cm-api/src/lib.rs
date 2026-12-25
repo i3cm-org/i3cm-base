@@ -302,6 +302,7 @@ pub const FEATURES: &[&str] = &[
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
+    "list-search",
     "module-agents",
     "module-list",
     "module-transactions",

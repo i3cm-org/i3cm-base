@@ -99,6 +99,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the caller may read nowhere answered 200 with nothing locked; it now answers 404
   `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
   (it was 400).
+- **Feature `list-search`.** `GET /v1/version` names `list-search` among its `features`: the
+  lists take the search slot (`q`, `prefix`).
 
 ### Upgrade notes
 

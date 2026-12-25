@@ -687,6 +687,7 @@ async fn version_names_the_features() {
         "host-trust-audit",
         "keys-by-prefix",
         "keys-reload",
+        "list-search",
         "pane-typed",
     ] {
         assert!(f.contains(&want), "{v}");
