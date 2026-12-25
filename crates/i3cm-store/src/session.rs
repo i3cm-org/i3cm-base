@@ -64,6 +64,10 @@ struct State {
     rules_dirty: bool,
     /// Placements the kernel wrote for the order (rules, parts following their wholes).
     movements: u64,
+    /// Objects made by a clone (required values checked on the end state).
+    cloned: BTreeSet<Uuid>,
+    /// What each clone reports, by the id of the clone.
+    clones: BTreeMap<Uuid, serde_json::Value>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -76,6 +80,8 @@ enum ExecTask<'a> {
     Assure(&'a str, &'a [Uuid]),
     /// Freeze what the order marked (before its transaction hooks).
     Freeze,
+    /// Lay out a clone (`Op::Clone`) into the steps given.
+    ClonePlan(&'a Op, &'a mut Vec<crate::order::CloneStep>),
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -343,6 +349,7 @@ impl Session {
             st.to_freeze.marked.extend(sets.freeze);
             st.to_freeze.explicit.extend(sets.freeze_explicit);
             st.unnamed.extend(sets.unnamed);
+            st.cloned.extend(sets.cloned);
             st.marked = true;
             st.rules_dirty = true;
         }
@@ -380,6 +387,7 @@ impl Session {
             freeze: st.to_freeze.marked.clone(),
             freeze_explicit: st.to_freeze.explicit.clone(),
             unnamed: st.unnamed.clone(),
+            cloned: st.cloned.clone(),
         }
     }
 
@@ -647,6 +655,8 @@ impl Session {
             unnamed: st.unnamed,
             seen: st.seen,
             pre_checked,
+            cloned: st.cloned,
+            clones: st.clones,
         };
         let mut res = ex.apply(op).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
@@ -661,7 +671,11 @@ impl Session {
         }
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
-        let created = ex.new_objects.difference(&before).next().copied();
+        // a clone creates its parts as well: it answers the clone
+        let created = match op {
+            Op::Clone { local, .. } => ex.local.get(local).copied(),
+            _ => ex.new_objects.difference(&before).next().copied(),
+        };
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
         self.state = State {
             marked,
@@ -689,6 +703,8 @@ impl Session {
             seen: ex.seen,
             rules_dirty: true,
             movements,
+            cloned: ex.cloned,
+            clones: ex.clones,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -792,6 +808,22 @@ impl Session {
         res
     }
 
+    /// Lay out the clone of `op` (`Op::Clone`, after [`Session::check_before_hooks`]): one
+    /// `Op::CloneOne` per object, parents first, each applied with its hooks. Nothing is written.
+    pub async fn clone_plan(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<Op>> {
+        let dirty = self.state.rules_dirty;
+        let mut steps = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::ClonePlan(op, &mut steps)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        Ok(steps.into_iter().map(|step| Op::CloneOne { step: Box::new(step) }).collect())
+    }
+
+    /// What the clone with id `id` reports (`cloned` of the answer), once it is made.
+    pub fn clone_report(&self, id: Uuid) -> Option<serde_json::Value> {
+        self.state.clones.get(&id).cloned()
+    }
+
     /// Run `f` on an executor of this session's state (outside a single operation).
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
@@ -825,12 +857,15 @@ impl Session {
             // placement rules move objects: what was visible is asked again
             seen: Default::default(),
             pre_checked: false,
+            cloned: st.cloned,
+            clones: st.clones,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
+            ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
@@ -860,6 +895,8 @@ impl Session {
             seen: ex.seen,
             rules_dirty: true,
             movements,
+            cloned: ex.cloned,
+            clones: ex.clones,
         };
         res
     }
@@ -933,6 +970,8 @@ impl Session {
                 unnamed: st.unnamed,
                 seen: Default::default(),
                 pre_checked: false,
+                cloned: st.cloned,
+                clones: st.clones,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -965,9 +1004,12 @@ impl Session {
                 Err(e) => Err(e),
             };
             let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone()))
+            // what each clone of the order reports, under its `ref`
+            let cloned: BTreeMap<String, serde_json::Value> =
+                ex.local.iter().filter_map(|(name, id)| ex.clones.get(id).map(|r| (name.clone(), r.clone()))).collect();
+            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned))
         };
-        let (written, new_objects, unlinked) = written;
+        let (written, new_objects, unlinked, cloned) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
         let (res, report) = match res {
             Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
@@ -979,7 +1021,7 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements };
+                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements, cloned };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
@@ -1048,7 +1090,7 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements })
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

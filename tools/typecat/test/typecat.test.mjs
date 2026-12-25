@@ -810,6 +810,43 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
 });
 
+test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
+  const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const build = (src) => {
+    const issues = [];
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return { cat, issues, errs: issues.filter((i) => i.severity === "error").map((i) => i.error_id) };
+  };
+  const ok = build(`@ns("x") @noClone @requires(Doc) export class Job { step?: string; }
+@ns("x") @keepOnClone @requires(Doc) export class Mark { n?: string; }
+@ns("x") @notClonable export class Ticket { @noClone counter?: string; @noClone owner?: Ref<Doc, "ownedTickets">; }
+@ns("x") export class Sub extends Ticket {}
+`);
+  assert.deepEqual(ok.errs, [], JSON.stringify(ok.issues));
+  const ty = (n) => ok.cat.types.find((t) => t.name === n);
+  assert.equal(ty("x:Job").noClone, true);
+  assert.equal(ty("x:Mark").keepOnClone, true);
+  assert.equal(ty("x:Ticket").notClonable, true);
+  assert.ok(!("notClonable" in ty("x:Sub")), "inherited in the kernel, not repeated in the catalog");
+  assert.ok(!("noClone" in ty("x:Doc")), "left out when not set");
+  assert.equal(ty("x:Ticket").attributes.find((a) => a.name === "counter").noClone, true);
+  assert.equal(ok.cat.references.find((r) => r.name === "x:Ticket.owner").noClone, true);
+  assert.ok(!("noClone" in ty("x:Doc").attributes[0]));
+  // only on a facet
+  assert.deepEqual(build(`@ns("x") @noClone export class Alone {}\n`).errs, ["noClone.not_facet"]);
+  assert.deepEqual(build(`@ns("x") @keepOnClone export class Alone {}\n`).errs, ["keepOnClone.not_facet"]);
+  // conflicts in one line of inheritance
+  assert.deepEqual(build(`@ns("x") @noClone @keepOnClone @requires(Doc) export class Both {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noClone @requires(Doc) export class A {}\n@ns("x") @keepOnClone export class B extends A {}\n`).errs, ["clone.conflict"], "inherited");
+  assert.deepEqual(build(`@ns("x") @notClonable @keepOnClone @requires(Doc) export class C {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noFreeze @keepOnClone @requires(Doc) export class W {}\n`).errs, ["clone.conflict"], "not lifted at @noFreeze");
+  // not at a part reference; a warning at a required attribute
+  assert.deepEqual(build(`@ns("x") export class Page { @noClone @partOf doc!: Ref<Doc, "pages">; }\n`).errs, ["noClone.part_of"]);
+  const req = build(`@ns("x") export class Num { @noClone no!: string; }\n`);
+  assert.deepEqual(req.errs, []);
+  assert.deepEqual(req.issues.filter((i) => i.error_id === "noClone.required").map((i) => i.params), [{ type: "x:Num", attribute: "no" }]);
+});
+
 test("@movesWithHost only on a facet, and into the catalog", () => {
   const src = `import { ns, requires, imprintsOn, movesWithHost } from "../../lib";
 @ns("x") export class Task { subject!: string; }

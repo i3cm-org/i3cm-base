@@ -348,6 +348,9 @@ export function buildCatalog(typesDir, opts = {}) {
               }
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
+              case "noClone": t.noClone = true; break;
+              case "keepOnClone": t.keepOnClone = true; break;
+              case "notClonable": t.notClonable = true; break;
               case "retries": {
                 // a processing type: the kernel counts failed attempts and attaches its failure type
                 const txt = d.args.length === 1 ? d.args[0].getText() : d.args.length === 0 ? "3" : "";
@@ -413,9 +416,12 @@ export function buildCatalog(typesDir, opts = {}) {
               const [target, end, back] = tn.typeArguments ?? [];
               if (!target || !end) throw new CatError("typecat.ref_args", "Ref<T, End> needs two arguments", { type: full, attribute: name });
               for (const d of decos) {
-                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min"].includes(d.name))
+                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min", "noClone"].includes(d.name))
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
+              // a part is cloned with its whole or not at all: its link to the whole always comes along
+              if (has("noClone") && has("partOf"))
+                throw new CatError("noClone.part_of", "@noClone on a @partOf reference: a cloned part always hangs at the clone of its whole", { type: full, attribute: name });
               if (has("rightsRelevant") && issues) {
                 // no longer needed: a reference is rights-relevant when a profile's rights path runs over it
                 issues.push({ severity: "warning", source: "typecat", error_id: "ref.rights_relevant_ignored",
@@ -447,14 +453,18 @@ export function buildCatalog(typesDir, opts = {}) {
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...(has("noClone") ? { noClone: true } : {}), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);
             for (const d of decos) {
-              if (!["indexed", "unique", "uniqueIn", "identifying", "searchable"].includes(d.name))
+              if (!["indexed", "unique", "uniqueIn", "identifying", "searchable", "noClone"].includes(d.name))
                 throw new CatError("typecat.unknown_decorator", "decorator not allowed on attribute", { type: full, attribute: name, decorator: d.name });
             }
+            // left empty in a clone: a required one makes the clone fail unless a hook or a later update sets it
+            if (has("noClone") && !optional && issues)
+              issues.push({ severity: "warning", source: "typecat", error_id: "noClone.required",
+                description: "@noClone on a required attribute: a clone fails with value.required unless a hook or a later update in the same order sets it", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
             if (name.startsWith("_")) throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { type: full, attribute: name });
             const uIn = decos.find((d) => d.name === "uniqueIn");
             const scope = uIn && uIn.args[0] && ts.isStringLiteral(uIn.args[0]) ? uIn.args[0].text : undefined;
@@ -473,7 +483,7 @@ export function buildCatalog(typesDir, opts = {}) {
               if (!["string", "text", "enum", "date", "formatted"].includes(vt.kind))
                 throw new CatError("typecat.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable", { type: full, attribute: name, kind: vt.kind });
             }
-            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(has("identifying") ? { identifying: true } : {}), ...(weight ? { searchable: weight } : {}) });
+            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(has("identifying") ? { identifying: true } : {}), ...(weight ? { searchable: weight } : {}), ...(has("noClone") ? { noClone: true } : {}) });
             });
           }
           ownTypes.push(t);
@@ -1329,6 +1339,14 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze and @noFreeze on the same type or in one line of inheritance", { type: t.name }, at(t.name));
     if (t.autoFreeze && c.some((x) => structural.has(x.name)))
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
+    if (t.noClone && !c.some(attachable))
+      fail("noClone.not_facet", "@noClone on a type without @requires, @requiresAll or @imprintsOn: only a facet is left out of a clone; @notClonable refuses the clone", { type: t.name }, at(t.name));
+    if (t.keepOnClone && !c.some(attachable))
+      fail("keepOnClone.not_facet", "@keepOnClone on a type without @requires, @requiresAll or @imprintsOn: only a facet is left out of a clone by default", { type: t.name }, at(t.name));
+    if (c.some((x) => x.keepOnClone) && c.some((x) => x.noClone || x.notClonable))
+      fail("clone.conflict", "@keepOnClone and @noClone or @notClonable on the same type or in one line of inheritance", { type: t.name }, at(t.name));
+    if (c.some((x) => x.keepOnClone) && c.some((x) => x.noFreeze))
+      fail("clone.conflict", "@keepOnClone on a facet marked @noFreeze: work still to do never comes along with a clone", { type: t.name }, at(t.name));
     if (t.movesWithHost && !attachable(t))
       fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
   }

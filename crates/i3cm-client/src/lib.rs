@@ -292,6 +292,9 @@ pub struct May {
     /// None from a kernel that does not send it (unknown).
     #[serde(default)]
     pub content: Option<bool>,
+    /// May clone it (readable and no type that cannot be cloned); none from a kernel before 0.13.
+    #[serde(default)]
+    pub clone: Option<bool>,
 }
 
 impl ObjectView {

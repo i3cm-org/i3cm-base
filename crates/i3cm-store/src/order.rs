@@ -18,8 +18,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
+mod clone;
 mod grants;
 mod rules;
+pub use clone::{CloneStep, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 pub(crate) use grants::{profile_info, rebuild_room_grant_on};
@@ -224,6 +226,23 @@ pub enum Op {
         text_type: String,
         content: String,
     },
+    /// A new object like object `id`: its types, values, content, texts, the links it holds and
+    /// its parts, in room `room` (or the rooms of `sameRoomsAs`); a clone of a part hangs at the
+    /// same whole. `ref` names the clone in the operations after it.
+    Clone {
+        id: String,
+        #[serde(rename = "ref")]
+        local: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(rename = "sameRoomsAs", default, skip_serializing_if = "Option::is_none")]
+        same_rooms_as: Option<SameRooms>,
+    },
+    /// Internal: one object of a clone, as the kernel laid it out from the source.
+    #[serde(skip_deserializing)]
+    CloneOne {
+        step: Box<CloneStep>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +262,10 @@ pub struct OrderResult {
     /// wholes (none: left out).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub movements: u64,
+    /// Per `ref` of a `clone`: the source, the number of parts cloned along and what was left
+    /// out (none without a clone in the order).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cloned: BTreeMap<String, Value>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -525,6 +548,11 @@ pub(crate) struct Exec<'a> {
     pub(crate) searched: BTreeSet<Uuid>,
     /// Placements written by placement rules and by parts following their wholes (`movements`).
     pub(crate) moved: std::sync::atomic::AtomicU64,
+    /// Objects made by a clone: their required values and references are checked on the end
+    /// state (`value.required`), not when they are created.
+    pub(crate) cloned: BTreeSet<Uuid>,
+    /// What each clone of the order reports, by the id of the clone.
+    pub(crate) clones: BTreeMap<Uuid, Value>,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -642,7 +670,8 @@ pub(crate) async fn check_visible(
         | Op::SetContent { id, .. }
         | Op::Text { id, .. }
         | Op::SetText { id, .. }
-        | Op::Unlink { id, end: Some(_), .. } => must.extend(resolve(id)),
+        | Op::Unlink { id, end: Some(_), .. }
+        | Op::Clone { id, .. } => must.extend(resolve(id)),
         Op::Link { reference, from, to, .. } => {
             must.extend(resolve(from));
             let name = store.model.ref_def(reference).map(|d| d.name.as_str());
@@ -2316,6 +2345,12 @@ impl Exec<'_> {
     }
 
     async fn insert_type_row(&self, id: Uuid, t: &str, values: &Map<String, Value>) -> Result<()> {
+        self.insert_type_row_as(id, t, values, false).await
+    }
+
+    /// [`Exec::insert_type_row`]; `lenient`: a required attribute may stay empty (a clone, checked
+    /// on the end state).
+    async fn insert_type_row_as(&self, id: Uuid, t: &str, values: &Map<String, Value>, lenient: bool) -> Result<()> {
         let def = self.m.require_type(t)?;
         if let Some(k) = values.keys().find(|k| !def.attributes.iter().any(|a| &a.name == *k)) {
             return Err(BaseError::invalid("attribute.unknown", "unknown attribute").with("type", t).with("attribute", k.clone()));
@@ -2323,7 +2358,9 @@ impl Exec<'_> {
         let mut cols = vec!["tenant_id".to_string(), "object_id".into(), "valid_from".into()];
         let mut params: Vec<Param> = vec![Box::new(self.tenant()), Box::new(id), Box::new(self.txn)];
         for a in &def.attributes {
-            let v = to_val(a, values.get(&a.name).unwrap_or(&Value::Null)).map_err(|e| e.with("type", t))?;
+            let given = values.get(&a.name).unwrap_or(&Value::Null);
+            let v =
+                if lenient && given.is_null() { i3cm_core::values::Val::Null } else { to_val(a, given).map_err(|e| e.with("type", t))? };
             cols.push(col(&a.name));
             params.push(param(&v, Col::of(&a.vt), a.list));
         }
@@ -2957,11 +2994,28 @@ impl Exec<'_> {
     /// Create object `id` with `types` in `rooms` (each needs create there), the first room
     /// being where an assignment or a room lies.
     async fn create_in(&mut self, id: Uuid, rooms: &[Uuid], types: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
+        self.create_as(id, rooms, types, None).await
+    }
+
+    /// [`Exec::create_in`]; `explicit` for a clone: the types attached of their own (`types` then
+    /// holds the values per type part, implied ones too), a required value may stay empty until
+    /// the end state, and `@autoFreeze` does not freeze the clone.
+    async fn create_as(
+        &mut self,
+        id: Uuid,
+        rooms: &[Uuid],
+        types: &BTreeMap<String, Map<String, Value>>,
+        explicit: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
         let tenant = self.tenant();
+        let clone = explicit.is_some();
         let room = *rooms.first().ok_or_else(|| BaseError::internal("create without a room"))?;
         // an assignment at a park room is reserved, before it is a write there (any type
         // that is one or brings one counts)
-        let bringing: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+        let bringing: BTreeSet<String> = match explicit {
+            Some(e) => e.clone(),
+            None => types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect(),
+        };
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
         self.check_failure_types(&brought)?;
@@ -2977,10 +3031,13 @@ impl Exec<'_> {
             self.hold_target_room(*r).await?;
             paths.push(one(&anc_path(self.tx, tenant, *r).await?));
         }
-        if types.is_empty() {
+        if types.is_empty() && !clone {
             return Err(BaseError::invalid("order.no_types", "an object needs at least one type"));
         }
-        let explicit: BTreeSet<String> = types.keys().cloned().collect();
+        let explicit: BTreeSet<String> = match explicit {
+            Some(e) => e.clone(),
+            None => types.keys().cloned().collect(),
+        };
         if !self.ctx.subject.kernel() {
             for module in self.parks_of_rooms(rooms).await? {
                 self.check_park_types(&module, &explicit)?;
@@ -3045,14 +3102,14 @@ impl Exec<'_> {
         }
         let empty = Map::new();
         for t in &tables {
-            self.insert_type_row(id, t, values.get(t).unwrap_or(&empty)).await?;
+            self.insert_type_row_as(id, t, values.get(t).unwrap_or(&empty), clone).await?;
         }
         self.new_objects.insert(id);
         self.touched.insert(id);
         self.searched.insert(id);
         // created with an `@autoFreeze` type: frozen at the end of the order, without the
-        // right `freeze`
-        if self.m.auto_freezes(closure.iter()) {
+        // right `freeze` (not a clone: it is frozen only by an explicit `freeze`)
+        if !clone && self.m.auto_freezes(closure.iter()) {
             self.to_freeze.marked.insert(id);
         }
         // a room lies in its parent: the room it is created in
@@ -3088,6 +3145,12 @@ impl Exec<'_> {
         }
         self.check_delegated(op).await?;
         match op {
+            Op::Clone { .. } => {
+                for step in self.clone_plan(op).await? {
+                    self.clone_one(&step).await?;
+                }
+            }
+            Op::CloneOne { step } => self.clone_one(step).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
                 if let Some(l) = local
@@ -4438,6 +4501,7 @@ impl Exec<'_> {
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         self.check_identifying().await?;
+        self.check_cloned().await?;
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
         let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();

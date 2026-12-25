@@ -682,7 +682,8 @@ impl Store {
     }
 
     /// What the caller may do with object `id` now (`_may` of `GET /v1/objects/{id}`): `write`,
-    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `content`
+    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `clone`
+    /// whether it can be cloned (also when frozen), `content`
     /// whether an office session on it may edit (the right to write its content part, as a
     /// content write checks it). Effective, not only the right: a deleted object, or one the
     /// caller cannot read, answers false for all four. A frozen object answers false for `write`,
@@ -711,6 +712,7 @@ impl Store {
         if !readable {
             return Ok(May::default());
         }
+        let clone = !types.keys().any(|t| self.model.not_clonable(t));
         let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
         let parts = self.parts_closure(c, ctx.tenant, id).await?;
         let content = match self.content_part(&types) {
@@ -722,13 +724,14 @@ impl Store {
         let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?
             && crate::order::frozen_whole_left(&self.model, c, ctx.tenant, &all).await?.is_none();
         if frozen {
-            return Ok(May { delete, ..May::default() });
+            return Ok(May { delete, clone, ..May::default() });
         }
         Ok(May {
             write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[]).await?,
             delete,
             freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts).await?,
             content,
+            clone,
         })
     }
 
@@ -2024,4 +2027,8 @@ pub struct May {
     /// May write the content (an office session edits): the right on the type part that holds
     /// the content, which a content write checks; `write` asks every explicit type.
     pub content: bool,
+    /// May clone it: it is readable and carries no type that cannot be cloned (`@notClonable`,
+    /// the structural types of the base). Says nothing about a target room.
+    #[serde(default)]
+    pub clone: bool,
 }

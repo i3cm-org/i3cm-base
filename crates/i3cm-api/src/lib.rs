@@ -273,7 +273,8 @@ struct Mods {
 /// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
 /// list), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
-/// prefix), `keys-reload` (the key file read at every check), `agent-invitations`
+/// prefix), `keys-reload` (the key file read at every check), `clone` (the order operation
+/// `clone`, `_may.clone`, `cloned` in the answer of `order()`), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
@@ -292,6 +293,7 @@ pub const FEATURES: &[&str] = &[
     "cli-audit",
     "cli-json",
     "cli-out",
+    "clone",
     "db-url-file",
     "events",
     "failures",
@@ -2476,7 +2478,10 @@ async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) 
         .filter(|x| x.holder.type_name == t || x.target.type_name == t)
         .filter(|x| active(&x.name) && active(&x.holder.type_name) && active(&x.target.type_name))
         .collect();
-    Ok(Json(json!({"type": def, "references": refs})))
+    // whether objects of the type can be cloned, and whether a clone leaves the type out
+    let clonable = !s.model.not_clonable(&t);
+    let drops = s.model.drops_on_clone(&t);
+    Ok(Json(json!({"type": def, "references": refs, "clonable": clonable, "leftOutOnClone": drops})))
 }
 
 async fn list(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>, Query(q): Query<ListQuery>) -> R<Json<Value>> {

@@ -62,6 +62,18 @@ export function derivedTexts(..._names: string[]): ClassDeco { return noopC; }
 export const autoFreeze: ClassDeco = noopC;
 /** An object carrying this type cannot be frozen (`object.no_freeze`). */
 export const noFreeze: ClassDeco = noopC;
+/** Left out of a clone (`{"op": "clone"}`). On a facet (a type with `@requires`, `@requiresAll` or
+ *  `@imprintsOn`): the facet is not attached to the clone (a job or a protocol belongs to the
+ *  original, not to its copy). On an attribute or a reference the type holds: not taken over.
+ *  Facets with `@noFreeze` and facets a named filter of a module names as its `type` are left out
+ *  without it. Inherited by subtypes. */
+export const noClone: (target: any, key?: string) => void = () => {};
+/** A facet that a named filter names as its `type` comes along with a clone after all (not one
+ *  with `@noFreeze`). Inherited by subtypes; not with `@noClone` or `@notClonable` in one line. */
+export const keepOnClone: ClassDeco = noopC;
+/** Objects carrying this type cannot be cloned (409 `object.no_clone`), by anyone, also its
+ *  module's carrier. A part of such a type is left out of the clone of its whole. Inherited. */
+export const notClonable: ClassDeco = noopC;
 /** A processing type: work a drone or a schedule does on objects of this type (an order subtype,
  *  or the result type of work on frozen objects). The kernel counts failed attempts (`fail`, and an
  *  expired lock taken by a filter on this type) and after `n` of them (default 3, at most 20)

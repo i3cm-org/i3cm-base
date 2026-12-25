@@ -234,7 +234,9 @@ pub fn check(m: &Model) -> Result<()> {
     // references
     let mut ends: HashMap<(String, String), String> = HashMap::new();
     for r in &c.references {
-        if m.type_def(&r.holder.type_name).is_none() {
+        // only the kernel's link of a clone to its source is held by any object
+        let any_holder = r.name == crate::catalog::CLONED_FROM && r.holder.type_name == ANY;
+        if !any_holder && m.type_def(&r.holder.type_name).is_none() {
             return Err(err("reference.unknown_type", "reference holder is unknown").with("reference", r.name.clone()));
         }
         if !known(&r.target.type_name) {

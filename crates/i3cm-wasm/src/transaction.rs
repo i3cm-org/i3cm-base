@@ -118,7 +118,7 @@ pub(crate) fn record(model: &Model, inactive: &BTreeSet<String>) -> Record {
 /// The kind of change an operation makes at its object, for transaction hooks.
 fn kind_of(op: &Op) -> Option<&'static str> {
     Some(match op {
-        Op::Create { .. } => "create",
+        Op::Create { .. } | Op::CloneOne { .. } => "create",
         Op::Update { .. } => "update",
         Op::Delete { .. } => "delete",
         Op::Attach { .. } => "attach",
