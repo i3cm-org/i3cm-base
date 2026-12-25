@@ -708,8 +708,10 @@ fn a_delegated_account_ends_no_rights() {
         // nor through the cascade of a delete: a room with a block in it, an account with a token
         let shelf = e.room("shelf").await;
         let shelf_block = e.assign("agents:keeper", other, Some(shelf), false).await;
+        // the carrier cannot read `shelf`: it does not exist for it, before the cascade is looked at
         let (_, v) = carrier(json!([{"op": "delete", "id": shelf}])).await;
-        assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("base:Assignment")), "{v}");
+        let shelf_s = shelf.to_string();
+        assert_eq!((v["error_id"].as_str(), v["params"]["id"].as_str()), (Some("object.not_found"), Some(shelf_s.as_str())), "{v}");
         assert!(live(shelf).await && live(shelf_block).await, "the room and its block stay");
         let (bot, _) = e.agent("bot").await;
         let (_, v) = carrier(json!([{"op": "delete", "id": bot}])).await;
@@ -717,7 +719,7 @@ fn a_delegated_account_ends_no_rights() {
         assert!(live(bot).await, "the account and its token stay");
 
         // no room moves (it would leave the blocks of its old ancestors); a document moves. The
-        // carrier cannot read `shelf`: an unlink by end of an unreadable object answers
+        // carrier cannot read `shelf`: a move or an unlink by end of an unreadable object answers
         // `object.not_found` before any other check
         let parent = |room: Uuid| {
             let e = &e;
@@ -728,7 +730,7 @@ fn a_delegated_account_ends_no_rights() {
         };
         let before = parent(shelf).await;
         for (ops, want) in [
-            (json!([{"op": "move", "id": shelf, "room": mroom}]), ("grant.reserved", Some("base:Room"), None)),
+            (json!([{"op": "move", "id": shelf, "room": mroom}]), ("object.not_found", None, Some(0))),
             (
                 json!([{"op": "unlink", "id": shelf, "end": "parent"}, {"op": "link", "reference": "base:Room.parent", "from": shelf, "to": mroom}]),
                 ("object.not_found", None, Some(0)),

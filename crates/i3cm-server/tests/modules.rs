@@ -8549,8 +8549,8 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
 
 /// An object the caller cannot read does not exist for it, whatever rights the caller has on its
 /// types: attach, detach and delete answer `object.not_found` as for an unknown id, before the
-/// rights and before the state errors (`type.already_attached`, `type.not_attached`,
-/// `object.frozen`), and no `before` hook of module code sees the operation. A caller who reads
+/// rights and before the state errors (`type.already_attached`, `type.not_attached`), also for a
+/// frozen object, and no `before` hook of module code sees the operation. A caller who reads
 /// the object gets the specific errors and the hooks run.
 #[test]
 fn unreadable_objects_tell_nothing_to_attach_detach_and_delete() {
@@ -8603,7 +8603,8 @@ fn unreadable_objects_tell_nothing_to_attach_detach_and_delete() {
             ),
             ("detach an attached type", json!({"op": "detach", "id": nd, "type": "example:Doc"}), nd.clone(), None),
             ("detach a type not attached", json!({"op": "detach", "id": n, "type": "example:Doc"}), n.clone(), Some((400, "type.not_attached"))),
-            ("delete a frozen object", json!({"op": "delete", "id": f}), f.clone(), Some((409, "object.frozen"))),
+            // a reader may delete a frozen object as a whole: no state error to compare with
+            ("delete a frozen object", json!({"op": "delete", "id": f}), f.clone(), None),
             (
                 "attach with a refusing before hook",
                 json!({"op": "attach", "id": l, "type": "example:Note", "values": {"title": "on a label"}}),
