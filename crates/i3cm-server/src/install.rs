@@ -2480,6 +2480,7 @@ mod bundle_tests {
         let pre = Some("0.13.0-alpha.2");
         assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.1"), Some(("0.13.0-alpha.2".into(), KERNEL_TOO_OLD)));
         assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.2"), None);
+        assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.3"), None);
         assert_eq!(kernel_refused_by(&with(pre), "0.13.0-alpha.10"), None, "numeric identifiers compare as numbers");
         assert_eq!(kernel_refused_by(&with(pre), "0.13.0-beta.1"), None);
         assert_eq!(kernel_refused_by(&with(pre), "0.13.0"), None);
