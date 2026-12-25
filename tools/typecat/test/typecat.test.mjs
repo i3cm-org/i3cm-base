@@ -1249,6 +1249,37 @@ customElements.define("test-bench", TestBench);
   assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
 });
 
+test("module browser code: the search slot helpers and <base-search-slot> are typed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uislot-"));
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { I3cmElement, el, slotParams, withSlot, listSearch, aborted } from "@i3cm/ui";
+import type { Api } from "@i3cm/ui";
+class TestPicker extends I3cmElement {
+  override update(): void {
+    const api: Api = (p, init) => fetch(p, init);
+    const params: { q?: string; prefix?: "true" } = slotParams("gar", { prefix: true, min: 2 });
+    const path: string = withSlot("/v1/types/test:A/objects?limit=50", "gar");
+    const slot = document.createElement("base-search-slot");
+    slot.setAttribute("label", "Search in A");
+    slot.t = (k: string) => k;
+    slot.min = 2;
+    slot.delay = 150;
+    slot.search = (text: string, signal: AbortSignal) => api(withSlot(path, text), { signal })
+      .then((r) => r.json())
+      .then((items: unknown[]) => ({ items, more: false }));
+    slot.addEventListener("results", () => slot.report({ n: 1, more: false }));
+    void listSearch(api).then((yes: boolean) => { slot.hidden = !yes; }, (e: unknown) => { if (!aborted(e)) throw e; });
+    slot.value = params.q ?? "";
+    slot.focus();
+    this.replaceChildren(el("div", {}, slot));
+  }
+}
+customElements.define("test-picker", TestPicker);
+`);
+  assert.deepEqual(compileUi("test", dir).issues, []);
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { withSlot } from "@i3cm/ui";\nconst n: number = withSlot("/x", "y");\ndocument.createElement("base-search-slot").min = "2";\nexport { n };\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+});
+
 test("pack: module.json names the version module.ts declares, else the package's", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pver-"));
   fs.cpSync(uiRepo, repo, { recursive: true });

@@ -159,6 +159,34 @@ export interface BaseDiagram extends HTMLElement {
   /** The next type the user clicks (for "set reference"); null when Escape cancels. */
   pick(prompt?: string): Promise<string | null>;
 }
+/** The query parameters of the search slot for a list's route: `{ q, prefix: "true" }` for a text of
+ *  at least `min` characters (trimmed; default 2), else `{}` (the plain list). `prefix: false` leaves
+ *  `prefix` out (whole words only). */
+export function slotParams(text: string | null | undefined, opts?: { prefix?: boolean; min?: number }): { q?: string; prefix?: "true" };
+/** `path` with the parameters of `slotParams(text, opts)` added after the query it already has. */
+export function withSlot(path: string, text: string | null | undefined, opts?: { prefix?: boolean; min?: number }): string;
+/** Whether the server's lists take the search slot; asked once per `api` and kept. */
+export function listSearch(api: Api): Promise<boolean>;
+/** Whether `e` is only the abort of a request a newer one replaced. */
+export function aborted(e: unknown): boolean;
+
+/** `<base-search-slot>`: the search field above a list, a tree or a picker. It searches while the
+ *  person types (from `min` characters, about `delay` ms after the last key); Enter and setting
+ *  `value` search at once. Attributes `label`, `placeholder`. Events: `query` (`detail`: the
+ *  text), `results` (`detail`: `{ text, items, more, total }`), `error` (`detail`:
+ *  `{ text, error }`), `clear`, `leave`. */
+export interface BaseSearchSlot extends HTMLElement {
+  /** The texts (key → text in the person's language). */
+  t: (key: string) => string;
+  /** The list's own route; without `total` the slot only reports the text. */
+  search: ((text: string, signal: AbortSignal) => Promise<{ items: unknown[]; more?: boolean; total?: number }>) | null;
+  min: number;
+  delay: number;
+  value: string;
+  /** For a holder that loads by itself: how many hits there are. */
+  report(counts?: { n?: number; more?: boolean }): void;
+  focus(): void;
+}
 /** `<base-issue-list>`: issues sorted by severity, file and line, with a summary. Event `reveal`
  *  (`detail`: the chosen {@link Issue}). */
 export interface BaseIssueList extends HTMLElement {
@@ -171,5 +199,6 @@ declare global {
     "base-code-editor": BaseCodeEditor;
     "base-diagram": BaseDiagram;
     "base-issue-list": BaseIssueList;
+    "base-search-slot": BaseSearchSlot;
   }
 }
