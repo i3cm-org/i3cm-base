@@ -62,10 +62,10 @@ pane is close to a shell on its host, so two things must hold:
    `operation.pane_only` (409); the length limit, the write check and the audit line cannot be
    gone around. Their answer is passed on as it is, without `_written`. `i3cm showpane` prints its
    `text`, or the answer as JSON.
-6. **Audit.** (Changed with 0.13: the line names the length of the input, `{agent, length,
-   enter}`, never its text, and input asks `write` on the declared pane type only.) Each input
-   writes a line `pane.keys` with `{agent, keys, enter}` word for word, in
-   the operation's own order. When the operation fails, the line goes with it. An input refused
+6. **Audit.** Each input writes a line `pane.keys` with `{agent, keys, enter}` word for word, in
+   the operation's own order. (Changed with 0.13: the line names the length of the input,
+   `{agent, length, enter}`, never its text, and input asks `write` on the declared pane type
+   only.) When the operation fails, the line goes with it. An input refused
    before (too long, no right, no pane, a browser token) leaves no line. At most 1,024 characters
    (Unicode scalar values, not bytes) per request (`pane.keys_too_long`, 400), so the whole input
    fits the line. A snapshot writes a line `pane.show` with `{agent}` and no content, at most one

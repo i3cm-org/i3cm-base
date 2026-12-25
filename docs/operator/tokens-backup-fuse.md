@@ -242,6 +242,8 @@ belong to `--phase contents`, `--until` to `rows` and `all`.
 - Rows that meet rows of the instance (ids or token secrets that exist already) refuse the tenant
   (`restore.rows_conflict`); nothing is written for it. A tenant removed for good and restored
   under the same id is listed as living again.
+- Rows of objects deleted before the upgrade to 0.13 get their object's deletion mark on restore,
+  as the upgrade marks them in the database, so a value freed since then does not clash.
 - Module records are `state` rows: a module whose version was recorded again after `--until` (or
   after the end of a directory that stops early) has no version up to there. The restore records
   its version as unknown (`moduleVersionsUnknown` in the report); the module sync then runs the

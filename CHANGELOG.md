@@ -22,8 +22,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   so `person-settings` and reads of its settings answered `object.not_found`. Each module now
   narrows from the rights the request loaded.
 - **Duplicates by content hash.** `_content.sha256 = '…'` and `_content.sha256 in (…)` in filters
-  select the objects from the hashes by index instead of walking every object of the type; upper
+  look the objects up by an index on the hash instead of walking every object of the type; upper
   case hex is read as lower case.
+- **Behaviour change: `work` pages need an `icon`**, an SVG in the module's `ui/icons/`: `typecat`
+  refuses a `work` page without one (`page.no_icon`) and an icon that is no checked file there
+  (`icon.missing`); the server never refuses a module for it. `GET /v1/ui/pages` answers `icon` as
+  the file's address.
 - **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
   needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
   object carries, and `pane.keys` audit lines record the length of the input, never its text. A
@@ -42,7 +46,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **`_may` on an object.** `GET /v1/objects/{id}` (current state only) answers `_may` with the
   booleans `write`, `delete`, `freeze` and `content`: what the caller may do with the object now,
   effective (on a frozen object all `false` but `delete`, which follows the rights as a frozen
-  object may be deleted as a whole; `delete` is `false` for a part of a frozen whole; locks of
+  object may be deleted as a whole; `delete` is `false` only where the object or one of its parts belongs to a frozen whole the
+  delete would leave behind; locks of
   others do not count). `write` is the right
   `PATCH` needs (every explicit type), `content` the one a content write and the office need. It
   is not in `?at=` reads, batch reads, lists or summaries, and is left out when it cannot be

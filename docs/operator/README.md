@@ -940,9 +940,10 @@ a pickup ticket of the tenant: someone with an upload token of the tenant upload
 and hands over the ticket. `"deleteBlob": true` removes the replaced files at once where nothing
 else names them; it needs `--data-dir` (or `I3CM_DATA_DIR`).
 
-* **A redacted object can never be deleted or purged afterwards**, nor can a whole it is a part
-  of, nor what it points to through data ends: every redacted object is frozen. If the object must
-  go entirely, purge it with `purge-object` instead of redacting it.
+* **A redacted object can never be purged afterwards**, nor can a whole it is a part of, nor what
+  it points to through data ends: every redacted object is frozen. It can still be deleted as a
+  whole; a part only with its whole. If the object must go entirely, purge it with `purge-object`
+  instead of redacting it.
 * An account, group, room or other type marked `@noFreeze` is frozen by a redaction only with
   `--freeze-structure`: afterwards it can never change again (an account can no longer be
   deactivated through its attributes). Without the flag nothing is written.
