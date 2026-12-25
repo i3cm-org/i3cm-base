@@ -464,7 +464,8 @@ versions (`@noFreeze`).
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
 sets it, and it never changes (`409 base.managed`). Such an account also carries
 `deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
-deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
+deactivated or deleted) or `admin` (anyone else, through an update). The `sponsor` link stays when
+the sponsor is deleted and carries no mark of it: check that the sponsor still exists. Only the kernel writes it
 (`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 
