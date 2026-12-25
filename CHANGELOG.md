@@ -9,10 +9,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Security: `--help` no longer shows secret values from the environment.** clap printed the
   current value of every option backed by an environment variable in `--help`, so
   `i3cm-server --help` and the help of every subcommand (`--db` is global) showed
-  `I3CM_DATABASE_URL` with its password to anyone who could run the binary or read its output;
-  `i3cm-loadtest --help` showed `I3CM_TOKEN` and `I3CM_LOADTEST_DATABASE_URL` the same way. This
-  affects every release up to and including 0.12.10 and 0.13.0-alpha.2 (it has been so since the
-  first one, under the earlier `BASE_*` names as well). The help now names the variable without its
+  `I3CM_DATABASE_URL` with its password; `i3cm-loadtest --help` showed `I3CM_TOKEN` and
+  `I3CM_LOADTEST_DATABASE_URL` the same way. The value comes from the environment of whoever runs
+  the help, so the exposure is help output that was shared or recorded: CI logs, pasted terminals,
+  screen recordings. This affects every release up to and including 0.12.10 and 0.13.0-alpha.1,
+  and the tag v0.13.0-alpha.2; `i3cm-server` has shown its database URL this way since the first
+  tag, v0.2.0, then as `BASE_DATABASE_URL`. The help now names the variable without its
   value for `I3CM_DATABASE_URL`, `I3CM_PUBLIC_URL`, `I3CM_REGISTRY` (URLs that may carry
   credentials), `I3CM_TOKEN` and `I3CM_LOADTEST_DATABASE_URL`. `i3cm-server dev` prints the URL of
   its embedded database with the password replaced by `***`. Operators who passed the database URL

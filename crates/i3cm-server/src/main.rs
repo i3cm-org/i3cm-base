@@ -599,6 +599,8 @@ fn database_url(url: Option<&str>, file: Option<&std::path::Path>) -> std::resul
 
 /// `url` with the password of its userinfo replaced by `***`, for output: a PostgreSQL URL
 /// carries its password, and what is printed ends up in terminals and logs.
+/// Only the userinfo is redacted (not `password=` in the query, nor key-value connection strings):
+/// its one caller builds the URL itself.
 fn redact_url_password(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
     // the last `@` ends the userinfo even where the password holds `@` or `/` unencoded
