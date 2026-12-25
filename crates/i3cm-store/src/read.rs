@@ -2482,7 +2482,9 @@ impl Store {
         id: Uuid,
         pick: impl Fn(&str) -> bool,
     ) -> Result<(String, Vec<Vec<Uuid>>, i64)> {
-        if !ctx.subject.kernel() && !self.readable_on(c, ctx, id).await? {
+        // the same rule as orders ([`crate::order::check_visible`]): readable, a group,
+        // membership or assignment the caller may grant, or readable as if its modules were active
+        if !ctx.subject.kernel() && !crate::order::seen_by(self, c, ctx, id).await? {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
         }
         self.type_with(c, ctx, id, pick).await

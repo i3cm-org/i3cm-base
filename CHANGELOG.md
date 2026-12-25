@@ -16,11 +16,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `rights.denied` instead of `object.not_found` for one that has it. A caller who could read no
   part of an object thus learned that it exists and which kind of parts it has; nothing of its
   data, content or texts was disclosed, and nothing could be written. This affects all earlier
-  releases. These routes now read first: who cannot read the object (a hidden one included,
-  unless the caller may hide it) gets 404 `object.not_found` with `params.id`, exactly as for an
-  unknown id. For a readable object the answers stay: `type.no_such_part` without the part,
-  `rights.denied` without the right. The WOPI calls of the office answer 404 in both cases, as
-  before.
+  releases (the office routes since 0.10.0). These routes now decide existence by the rule of
+  orders: who cannot see the object there (a hidden one included, unless the caller may hide it)
+  gets 404 `object.not_found` with `params.id`, exactly as for an unknown id; the id is now also
+  named for an unknown one. For an object the caller sees the answers stay: `type.no_such_part`
+  without the part, `rights.denied` without the right. The office's WOPI calls
+  (`/wopi/files/{id}`) answer 404 as before, whether the account of the pass can no longer read
+  the object or only lacks the right on its content. Clients: on these routes treat 404
+  `object.not_found` as "unknown or not readable"; `rights.denied` and `type.no_such_part` now
+  only come for objects the caller sees. Nothing to do for operators beyond the upgrade.
 
 ## 0.13.0-alpha.3 (2026-12-25)
 
