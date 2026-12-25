@@ -9375,7 +9375,7 @@ fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["answer"]["blockers"], want, "{v}");
         assert_eq!((v["answer"]["total"].as_i64(), v["answer"]["more_hidden"].as_bool()), (Some(1), Some(false)), "{v}");
-        assert!(v["wrote"]["created"]["n"].is_string(), "{v}");
+        assert!(v["wrote"]["n"].is_string(), "{v}");
         assert!(e.notes().await.contains(&"after asking".to_string()));
         let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
         assert_eq!(code, 200, "nothing was deleted");
