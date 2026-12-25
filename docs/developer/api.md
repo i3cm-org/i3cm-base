@@ -1658,17 +1658,24 @@ end names `clonedFrom` and `clones` are reserved (typecat: `reference.reserved_e
 package built before brings such an end and loads with a warning in the log: at the module's type
 its end keeps the name (`GET /v1/objects/{id}/ends/clones`, paths in filters) and the kernel's end
 is hidden there and at its subtypes; at any other type (also one that shares objects with it) the
-name means the kernel's end. A frozen source gives the state it was frozen in, in everything taken
-over: types, values, links, content and texts (a derived text written after freezing is not taken
-over); the clone is open, and `@autoFreeze` does not freeze it: only an explicit `freeze` does.
-`created_by` is the account of the order. A clone is a copy, not a view of the source: a later
+name means the kernel's end. A path that names no type takes the module's end, as does an object
+that carries the module's type besides others. A frozen source gives the state it was frozen in, in
+everything taken over: types, values, links, content and texts (a derived text written after
+freezing is not taken over); the clone is open, and `@autoFreeze` does not freeze it: only an
+explicit `freeze` does. `created_by` is the account of the order. A clone is a copy, not a view of the source: a later
 redaction or erasure of the source does not reach its clones (the content is shared by its hash, the
 values and texts are copied).
 
-**The source while it is cloned:** the kernel reads the source and its parts, then holds them
-shared until the order ends, so no other order changes them meanwhile. If one changed between the
-read and the hold, the clone reads them again; after three such reads it is 409 `order.retry`.
-Targets of the links taken over are not held: one deleted meanwhile fails as a `link` to it does.
+**The source while it is cloned:** the kernel reads the source and its parts (for a part also the
+wholes its clone hangs at), holds them shared and reads them again under the hold; the clone is
+made from that second read. Nothing held changes until the order ends: every write to an object
+(also placing, freezing and a derived text, which give no new version) waits for the hold. A
+second read that meets objects the first did not (a part added meanwhile) holds them as well and
+reads once more; after three reads it is 409 `order.retry`. The source is held like an object at a
+lookup end (see [References, rights and deletion](#references-rights-and-deletion)) for the rest
+of the order, so the order can no longer move to a newer number: a later operation of the same order that meets an object a later order changed
+first answers 409 `order.retry` (repeat it with the same `Idempotency-Key`). Targets of the links
+taken over are not held: one deleted meanwhile fails as a `link` to it does.
 
 **What is left out:**
 

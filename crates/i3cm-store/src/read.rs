@@ -2809,6 +2809,12 @@ pub(crate) fn end_step<'a>(
             }
         }
     }
+    // an end of a module named like an end of `base:clonedFrom`: a type of the object found it, so
+    // the object carries the module's type, and its end hides the kernel's (as
+    // `Model::end_by_name`)
+    if found.len() > 1 && found.iter().any(|f| f.reference == i3cm_core::catalog::CLONED_FROM) {
+        found.retain(|f| f.reference != i3cm_core::catalog::CLONED_FROM);
+    }
     match found.len() {
         1 => Ok(found.remove(0)),
         0 if reference.is_some() => Err(BaseError::invalid("reference.wrong_end", "the end belongs to another reference")

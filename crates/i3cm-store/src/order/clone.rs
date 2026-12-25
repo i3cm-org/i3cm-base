@@ -30,7 +30,8 @@ pub const MAX_CLONE_PARTS: usize = 10_000;
 /// The most links one clone takes over, of all its objects together.
 pub const MAX_CLONE_LINKS: usize = 10_000;
 
-/// How often a clone reads its source again when it changed before it was held.
+/// How often a clone reads its source: the first read, the read under the hold, and one more
+/// when that one met objects the first did not.
 const CLONE_READS: usize = 3;
 
 /// One object of a clone, as [`Exec::clone_plan`] laid it out.
@@ -146,24 +147,27 @@ impl Exec<'_> {
     /// rights to create are checked per object as for `create`, after its `before` hooks
     /// ([`Exec::clone_one`]).
     ///
-    /// The objects read are then held shared until the order ends (in id order, as `hold` takes
-    /// them), so no other order changes them while the clone is made; one that changed between
-    /// the read and the hold makes the clone read them again (`order.retry` after
-    /// [`CLONE_READS`] reads). Objects the links point to out of the source are not held.
+    /// The objects read, and the wholes a part's clone hangs at, are then held shared until the
+    /// order ends (in id order, as `hold` takes them), and the source is read again under the
+    /// hold: every change of what the clone reads (values, types, placements, freezing, texts,
+    /// content, the links an object holds, the parts hanging at it, deleting) locks the object
+    /// for update, so nothing read under the hold changes until the order ends, also changes
+    /// that give no new version (placing, freezing, a derived text). That read is taken when it
+    /// read only held objects; one that met new ones (a part added before the hold) holds them
+    /// and reads again (`order.retry` after [`CLONE_READS`] reads). Objects the links point to
+    /// out of the source are not held.
     pub(crate) async fn clone_plan(&mut self, op: &Op) -> Result<Vec<CloneStep>> {
-        let tenant = self.tenant();
+        let mut held: BTreeSet<Uuid> = BTreeSet::new();
         for _ in 0..CLONE_READS {
             let (steps, read) = self.clone_read(op).await?;
-            let ids: Vec<Uuid> = read.keys().copied().filter(|i| !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
-            self.hold(&ids, false).await?;
-            let rows = self
-                .tx
-                .query("SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids])
-                .await
-                .map_err(db)?;
-            if rows.iter().all(|r| read.get(&r.get::<_, Uuid>(0)) == Some(&r.get::<_, i64>(1))) {
+            // objects of this order (made or locked for update by it) hold already
+            let new: Vec<Uuid> =
+                read.into_iter().filter(|i| !held.contains(i) && !self.new_objects.contains(i) && !self.locked.contains(i)).collect();
+            if new.is_empty() {
                 return Ok(steps);
             }
+            self.hold(&new, false).await?;
+            held.extend(new);
         }
         let id = match op {
             Op::Clone { id, .. } => self.resolve(id)?,
@@ -174,9 +178,9 @@ impl Exec<'_> {
             .hint("repeat the order (with the same Idempotency-Key)"))
     }
 
-    /// One read of the source for [`Exec::clone_plan`]: the steps, and the version of every
-    /// object read (as its view reported it, read before anything else of it).
-    async fn clone_read(&mut self, op: &Op) -> Result<(Vec<CloneStep>, BTreeMap<Uuid, i64>)> {
+    /// One read of the source for [`Exec::clone_plan`]: the steps, and every object whose state
+    /// they rest on (the objects read and the wholes a part's clone hangs at).
+    async fn clone_read(&mut self, op: &Op) -> Result<(Vec<CloneStep>, BTreeSet<Uuid>)> {
         let Op::Clone { id, local, room, same_rooms_as, types: given } = op else {
             return Err(BaseError::internal("not a clone"));
         };
@@ -222,9 +226,9 @@ impl Exec<'_> {
         let mut first = Some(view);
         let (max_parts, max_links) = self.store.clone_caps();
         let (mut parts_seen, mut links_seen) = (0usize, 0usize);
-        // the objects read, with their versions, and where each object of the source went: the
-        // index of its step, `None` when it is left out
-        let mut read: BTreeMap<Uuid, i64> = BTreeMap::new();
+        // the objects read (the wholes of a part: their rooms and whether they are frozen), and
+        // where each object of the source went: the index of its step, `None` when it is left out
+        let mut read: BTreeSet<Uuid> = wholes.iter().map(|(_, w, _)| *w).collect();
         let mut placed: BTreeMap<Uuid, Option<usize>> = BTreeMap::new();
         let mut step_of: BTreeMap<Uuid, usize> = BTreeMap::new();
         while let Some((x, at)) = queue.pop_front() {
@@ -256,7 +260,7 @@ impl Exec<'_> {
                     }
                 },
             };
-            read.insert(x, view.version);
+            read.insert(x);
             // a frozen object: everything as it was frozen (a derived text may have changed since)
             let fv = view.frozen_version;
             let view = match fv {
@@ -536,7 +540,8 @@ impl Exec<'_> {
             self.link(reference, &id.to_string(), &b.to_string(), rank).await?;
         }
         for (reference, holder, rank) in &step.incoming {
-            self.link(reference, &holder.to_string(), &id.to_string(), rank).await?;
+            let r = self.link(reference, &holder.to_string(), &id.to_string(), rank).await;
+            hide_ids(r, &step.hidden)?;
         }
         // only the clone itself links to its source: a link per part would keep every part of
         // the source alive as long as any copy of it lives

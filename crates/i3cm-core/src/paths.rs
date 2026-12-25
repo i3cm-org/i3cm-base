@@ -1159,4 +1159,18 @@ mod reserved_end_tests {
         }
         assert_eq!(super::step(&m, "old:Y", "clonedFrom").unwrap().reference, CLONED_FROM);
     }
+
+    /// The end of an object by name: the module's end only where the object carries its type.
+    #[test]
+    fn an_object_finds_the_module_end_only_at_its_type() {
+        let m = model();
+        let set = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<std::collections::BTreeSet<String>>();
+        for ts in [&["old:X"][..], &["old:Sub"], &["old:Y", "old:X"], &["old:T", "old:X"]] {
+            assert_eq!(m.end_by_name(&set(ts), "clones").unwrap().0.name, "old:X.clones", "{ts:?}");
+        }
+        for ts in [&["old:T"][..], &["old:Y"]] {
+            let (r, side) = m.end_by_name(&set(ts), "clones").unwrap();
+            assert_eq!((r.name.as_str(), side), (CLONED_FROM, crate::catalog::Side::Target), "{ts:?}");
+        }
+    }
 }

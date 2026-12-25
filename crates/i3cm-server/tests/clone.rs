@@ -55,7 +55,7 @@ fn db_url() -> String {
 /// topics to documents whose end is named `clones`, as packages built before the name was reserved
 /// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
 /// brings tasks marked `@noClone` that are no facet, and their steps. A page can also be a part of a
-/// note.
+/// note, and so can a twig, a part of documents declared after notes (pages before).
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -79,6 +79,7 @@ fn model() -> Model {
     ));
     c.types.push(ty("c:Page", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c:Note", json!([at("title")]), &[], json!({})));
+    c.types.push(ty("c:Twig", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c:Lock", json!([at("title")]), &[], json!({"notClonable": true})));
     c.types.push(ty("c:Job", json!([at("step")]), &["c:Doc"], json!({"noFreeze": true})));
     c.types.push(ty("c:Flag", json!([at("flag")]), &["c:Doc"], json!({})));
@@ -117,9 +118,24 @@ fn model() -> Model {
     c.references.push(r("c:Doc.first", "c:Doc", "first", 0, "c:Page", "firstOf", false, json!({})));
     c.references.push(r("c:Topic.clones", "c:Topic", "clones", 0, "c:Doc", "topicCopies", false, json!({})));
     c.references.push(r("c:Page.note", "c:Page", "note", 0, "c:Note", "notePages", true, json!({})));
+    c.references.push(r("c:Twig.doc", "c:Twig", "doc", 0, "c:Doc", "twigs", true, json!({})));
+    c.references.push(r("c:Twig.note", "c:Twig", "note", 0, "c:Note", "noteTwigs", true, json!({})));
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
-    let all =
-        ["c:Doc", "c:Page", "c:Note", "c:Lock", "c:Job", "c:Flag", "c:Mark", "c:Ticket", "c:Topic", "c:Receipt", "c:Serial", "c:Need"];
+    let all = [
+        "c:Doc",
+        "c:Page",
+        "c:Note",
+        "c:Twig",
+        "c:Lock",
+        "c:Job",
+        "c:Flag",
+        "c:Mark",
+        "c:Ticket",
+        "c:Topic",
+        "c:Receipt",
+        "c:Serial",
+        "c:Need",
+    ];
     c.modules.push(
         serde_json::from_value(json!({"name": "c", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
             "filters": [{"name": "c:flagged", "type": "c:Flag", "where": "flag = 'x'"}, {"name": "c:marked", "type": "c:Mark", "where": "mark = 'x'"},
@@ -651,6 +667,14 @@ async fn a_module_end_named_clones_hides_the_kernel_end_at_its_type() {
     let mut want = vec![topic, copy];
     want.sort();
     assert_eq!(found, want, "a path over the module's end");
+    // an object of the module's type and an unrelated one: still the module's end, also to unlink
+    let mut o = Order::new();
+    o.attach(topic, "tk:Step", json!({"step": "one"}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(ids(env.admin.ends(topic, "clones", 10, 0).await.unwrap()), vec![d], "with a type of another module");
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "unlink", "id": topic, "end": "clones"}]})).await.unwrap();
+    assert!(env.admin.ends(topic, "clones", 10, 0).await.unwrap().is_empty(), "the module's link ended");
+    assert_eq!(ids(env.admin.ends(copy, "clonedFrom", 10, 0).await.unwrap()), vec![topic], "the kernel's link stays");
     // the kernel's end at other types
     let mut o = Order::new();
     o.clone_object("c", d, None);
@@ -745,6 +769,38 @@ async fn a_part_reached_twice_is_cloned_once() {
     assert!(![d, n, p].contains(&pages[0]) && !notes.contains(&n));
     // the source keeps its own
     assert_eq!(ends(n, "notePages").await, vec![p]);
+}
+
+/// The same where the part's later whole is cloned before the part: a twig of the document and of
+/// its note is queued after the note (its reference comes later), so the note's clone exists
+/// when the twig's is made, and the twig's clone hangs at it directly.
+#[tokio::test]
+async fn a_part_reached_twice_hangs_at_a_whole_cloned_before_it() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d", None, json!({"c:Doc": {"title": "d"}}));
+    o.create("n", None, json!({"c:Note": {"title": "n"}}));
+    o.link("c:Note.doc", "n", "d");
+    o.create("t", None, json!({"c:Twig": {"title": "t"}}));
+    o.link("c:Twig.doc", "t", "d");
+    o.link("c:Twig.note", "t", "n");
+    let r = env.admin.order(&o).await.unwrap();
+    let (d, n, t) = (r.created["d"], r.created["n"], r.created["t"]);
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
+    assert_eq!(v["_written"]["created"].as_array().map(Vec::len), Some(3), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    let ends = |id: Uuid, end: &'static str| {
+        let admin = &env.admin;
+        async move { admin.ends(id, end, 10, 0).await.unwrap().into_iter().map(|s| s.id).collect::<Vec<Uuid>>() }
+    };
+    let twigs = ends(c, "twigs").await;
+    let notes = ends(c, "notes").await;
+    assert_eq!((twigs.len(), notes.len()), (1, 1));
+    assert_eq!(ends(notes[0], "noteTwigs").await, twigs, "the same clone hangs at the clone of the note");
+    assert_eq!(ends(twigs[0], "note").await, notes);
+    assert!(![d, n, t].contains(&twigs[0]) && !notes.contains(&n));
+    assert_eq!(ends(n, "noteTwigs").await, vec![t]);
 }
 
 /// A clone takes at most so many parts and so many links (bounds made small for the test): 409

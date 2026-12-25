@@ -31,7 +31,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   of a part (it hangs at the same whole), 409 `object.frozen` for a part of a frozen whole, 409
   `clone.too_many_parts` beyond 10 000 parts, 409 `clone.too_many_links` beyond 10 000 links of the
   object and its parts together, 409 `order.retry` when the source kept changing while it was read
-  (the source and its parts are held shared until the order ends). A part hanging at two objects of
+  (the source and its parts are held shared until the order ends, and read again under the hold;
+  a later operation of the order that meets an object a later order changed first answers
+  `order.retry`). A part hanging at two objects of
   the source is cloned once. Module hooks: the `create` hooks of every type taken
   over run per object of the clone, with `op` in the shape of a create and the new parameter
   `clonedFrom`, and the right `create` is checked after the `before` hooks, as for a create; links
@@ -58,8 +60,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the first start, nothing to do.
 - A module package built before the end names `clonedFrom` and `clones` were reserved still
   loads, with a warning in the log; at the module's type its end keeps the name and hides the
-  kernel's. Rebuild such a module with
-  another end name.
+  kernel's, also at an object that carries types of other modules besides and in a path that names
+  no type. Rebuild such a module with another end name.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 
