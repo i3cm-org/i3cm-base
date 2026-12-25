@@ -892,7 +892,15 @@ export const filters: Record<string, FilterDef> = {
   Placing, removing and moving an object (`place`, `remove`, `move`) run no hook: they set no
   values, and the rights `place` and `remove` decide them. Limit: the hooks run for the type named in the operation only. Types attached or
   detached along with it (imprinted or implied by rules) and the parts deleted with a whole run no
-  hooks of their own; a check that must hold for them belongs on the named type or on the whole. Links have their own events (below). Content and text hooks run on every way of writing: orders,
+  hooks of their own; a check that must hold for them belongs on the named type or on the whole.
+  **Deleting and references:** a delete keeps the object's links, and live references from
+  outside protect their target: the order is refused with `object.referenced` at its end, after
+  the `delete` hooks (see [Deleting](api.md#references-rights-and-deletion)). A module whose
+  objects point at what gets deleted releases those references first, or in its `delete` hook:
+  an `after` hook may add `unlink` (or a `delete` of its own referencing objects) to the order;
+  it runs with the rights of the caller, so it needs write on the referencing object. A hook
+  releases only references of its own module; references of other modules stay and refuse the
+  delete. Links have their own events (below). Content and text hooks run on every way of writing: orders,
   `PUT …/content`, `PUT …/texts/…`, files written through views and the tools. A `textType` must
   be a text an object of the type can carry (`text.wrong_type`). Hooks of a module not active in a
   tenant do not run there.

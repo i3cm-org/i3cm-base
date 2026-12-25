@@ -88,15 +88,27 @@ fn parse_anchor(s: &str) -> Result<(String, Uuid, String, Uuid)> {
     Ok(v)
 }
 
+/// References in the way that the caller may not see: any at all, and whether one of them is held
+/// by a person's own settings (`base:PersonSettings`, in a personal room only that person reads).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Hidden {
+    pub any: bool,
+    pub settings: bool,
+}
+
 /// `object.referenced`: the references the caller may see (`references`, at most
-/// [`NAMED_MAX`]), their number (`count`), and `more_hidden` when there are others.
-pub(crate) fn referenced_error(references: Vec<Value>, count: usize, more_hidden: bool) -> BaseError {
+/// [`NAMED_MAX`]), their number (`count`), and `more_hidden` when there are others
+/// (`hidden_settings` when one of those is held by a person's own settings).
+pub(crate) fn referenced_error(references: Vec<Value>, count: usize, hidden: Hidden) -> BaseError {
     let pending = references.iter().any(|r| r.get("transaction").is_some());
     let mut e = BaseError::conflict("object.referenced", "live references point at what the order deletes")
         .with("count", count)
         .with("references", Value::Array(references));
-    if more_hidden {
+    if hidden.any {
         e = e.with("more_hidden", true);
+    }
+    if hidden.settings {
+        e = e.with("hidden_settings", true);
     }
     let mut hint = String::from(
         "remove the references first: unlink them, or delete the referencing objects in the same order; a required reference (such as the account of another module's member record) cannot be unlinked, so delete or end the referencing object; GET /v1/objects/{id}/blockers lists them all",
@@ -104,8 +116,11 @@ pub(crate) fn referenced_error(references: Vec<Value>, count: usize, more_hidden
     if pending {
         hint.push_str("; a reference of an open transaction (`transaction`) counts until the transaction ends or is rolled back");
     }
-    if more_hidden {
-        hint.push_str("; references you cannot read are not named, a tenant administrator sees them all");
+    if hidden.any {
+        hint.push_str("; references you cannot read are not named: a tenant administrator sees more of them");
+    }
+    if hidden.settings {
+        hint.push_str(", but not those of a person's own settings (`hidden_settings`), which only that person reads: ask the people who use the object to choose something else in their settings");
     }
     e.hint(hint)
 }
@@ -200,22 +215,27 @@ impl Exec<'_> {
         all: &[Blocker],
         after: Option<&str>,
         limit: usize,
-    ) -> Result<(Vec<Value>, usize, bool, Option<String>)> {
+    ) -> Result<(Vec<Value>, usize, Hidden, Option<String>)> {
         let after = after.map(parse_anchor).transpose()?;
         let mut holders: BTreeMap<Uuid, bool> = BTreeMap::new();
         let mut targets: BTreeMap<Uuid, bool> = BTreeMap::new();
-        let (mut page, mut count, mut hidden, mut next, mut last) = (vec![], 0usize, false, None, None);
+        let (mut page, mut count, mut hidden, mut next, mut last) = (vec![], 0usize, Hidden::default(), None, None);
         for b in all {
             let seen = match holders.get(&b.object) {
                 Some(v) => *v,
                 None => {
                     let v = self.new_objects.contains(&b.object) || self.store.readable_on(self.tx, self.ctx, b.object).await?;
                     holders.insert(b.object, v);
+                    // a person's own settings: said, never named
+                    if !v && !hidden.settings {
+                        let types = crate::read::types_of(self.tx, self.tenant(), b.object, None).await?;
+                        hidden.settings = self.m.set_is_a(types.keys(), "base:PersonSettings");
+                    }
                     v
                 }
             };
             if !seen {
-                hidden = true;
+                hidden.any = true;
                 continue;
             }
             count += 1;
@@ -276,8 +296,12 @@ impl Exec<'_> {
     /// The end of an order: `object.referenced` when a live reference from outside points at
     /// something the order deleted.
     pub(crate) async fn check_referenced(&self) -> Result<()> {
+        let t0 = std::time::Instant::now();
         let set = self.deleted_in_order().await?;
         let all = self.blockers_of(&set).await?;
+        if !set.is_empty() {
+            tracing::debug!(deleted = set.len(), blockers = all.len(), micros = t0.elapsed().as_micros() as u64, "reference check");
+        }
         if all.is_empty() {
             return Ok(());
         }
@@ -291,6 +315,6 @@ impl Exec<'_> {
         let set = self.deleted_in_order().await?;
         let all = self.blockers_of(&set).await?;
         let (refs, count, hidden, next) = self.blocker_page(&all, after, limit).await?;
-        Ok(json!({"references": refs, "count": count, "more_hidden": hidden, "next": next}))
+        Ok(json!({"references": refs, "count": count, "more_hidden": hidden.any, "hidden_settings": hidden.settings, "next": next}))
     }
 }

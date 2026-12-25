@@ -4,6 +4,44 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Deleting keeps links; live references protect their target.** A delete puts the mark on the
+  object and leaves its links standing; the objects at their other ends get no new version (the
+  wholes of a deleted part still do). Only the kernel's records of rights end with what they
+  belong to (assignments, memberships, settings of an account or group). In exchange the kernel
+  refuses at the end of the order, after the `delete` hooks, with 409 `object.referenced` when a
+  live reference from an object outside the deleted set points at an object in it. The refusal
+  names up to 100 references the caller may read (`object`, `field`, `reference`, `target` or
+  `target_hidden`, `transaction` for a pending reference of an open transaction), their `count`,
+  `more_hidden` for others, and `hidden_settings` when one of those is held by a person's own
+  settings (which not even a tenant administrator reads); a dry run answers the same. References inside the deleted set, from deleted
+  or frozen objects, placements and the kernel's own references (room tree, records of rights,
+  sponsor and delegation, module references) do not count; references of hidden objects do.
+  `GET /v1/objects/{id}/blockers` lists them all, paged with `after`, for a caller who may delete
+  the object. A new link to a deleted object is refused with 409 `object.deleted`. Rights and
+  filter paths no longer lead through deleted objects. See
+  [Deleting](docs/developer/api.md#references-rights-and-deletion).
+
+### Upgrade notes
+
+- Modules must release their references before an object they point at is deleted: unlink them
+  (or delete the referencing objects) in the same order or earlier, or in the module's `delete`
+  hook, which may add `unlink` of its own module's references with the caller's rights. Deletes
+  that used to end such links now fail with `object.referenced`. A required reference cannot be
+  unlinked: the referencing object has to be deleted or ended first.
+- Clients that expected the other end of a deleted object's link to get a new version no longer
+  see one.
+- Deleting an object that an open explicit transaction holds only through a pending reference
+  (it links to it) is now refused with 409 `object.referenced`, the entry naming the
+  `transaction`, instead of 409 `lock.held` with `holders`. Clients and modules that waited for
+  or retried on `lock.held` there should treat this `object.referenced` the same way: it goes
+  away when the transaction ends without the reference or is rolled back. A delete lock of a
+  transaction without such a reference still answers `lock.held`.
+- `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
+  like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
+  deleted while a setting or a module configuration names it.
+
 ## 0.13.0-alpha.4 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest
