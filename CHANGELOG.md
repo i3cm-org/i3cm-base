@@ -6,6 +6,48 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Deleting keeps links; live references protect their target.** A delete puts the mark on the
+  object and leaves its links standing; the objects at their other ends get no new version (the
+  wholes of a deleted part still do). Only the kernel's records of rights end with what they belong
+  to (assignments, memberships, settings of an account or group). In exchange the kernel refuses at
+  the end of the order, after the `delete` hooks, with 409 `object.referenced` when a live reference
+  from an object outside the deleted set points at an object in it. The refusal names up to 100
+  references the caller may read in `params.blockers` (`object`, `type`, `field`, `target` or
+  `null`, `transaction` for a pending reference of an open transaction), their number in `total`
+  (counted up to 1000, `total_capped: true` beyond), `more_hidden` for others, and `hidden_settings`
+  when one of those is held by a person's own settings (which not even a tenant administrator
+  reads); a dry run answers the same. The check covers every delete of the order, also those of
+  hooks and called operations. Module code asks beforehand with the new host function `blockers`
+  (WIT `i3cm:module@0.13.0`), read-only, without aborting its order; a live id the handle cannot
+  read answers `object.not_found`, an id the order deleted already needs no read right, and a trial
+  refusal that would name what the handle cannot read answers `blockers.unavailable`. A live object
+  may unlink one that is deleted already, whichever side holds the reference. References inside the
+  deleted set, from deleted or frozen objects, placements and the kernel's own references (room
+  tree, records of rights, sponsor and delegation, module references) do not count; references of
+  hidden objects do. `GET /v1/objects/{id}/blockers` lists them all, paged with `after`, for a
+  caller who may delete the object; it takes the row locks of the delete and answers its other
+  refusals. A new link to a deleted object is refused with 409 `object.deleted`. Rights and filter
+  paths no longer lead through deleted objects. See
+  [Deleting](docs/developer/api.md#references-rights-and-deletion).
+
+### Upgrade notes
+
+- Modules must release their references before an object they point at is deleted: unlink them
+  (or delete the referencing objects) in the same order or earlier, or in the module's `delete`
+  hook, which may add `unlink` of its own module's references with the caller's rights. Deletes
+  that used to end such links now fail with `object.referenced`. A required reference cannot be
+  unlinked: the referencing object has to be deleted or ended first.
+- Clients that expected the other end of a deleted object's link to get a new version no longer
+  see one.
+- Deleting an object that an open explicit transaction holds only through a pending reference
+  (it links to it) is now refused with 409 `object.referenced`, the entry naming the
+  `transaction`, instead of 409 `lock.held` with `holders`. Clients and modules that waited for
+  or retried on `lock.held` there should treat this `object.referenced` the same way: it goes
+  away when the transaction ends without the reference or is rolled back. A delete lock of a
+  transaction without such a reference still answers `lock.held`.
+- `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
+  like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
+  deleted while a setting or a module configuration names it.
 - **Module browser code: `Context.type` may be null.** For the root of an aspect, a folder and a
   file the frame gives the page's components `type: null`; the types of `@i3cm/ui` now say so
   (`type: string | null`), so module code that reads `context.type` as a string has to handle

@@ -5,7 +5,8 @@ package i3cm:module@0.13.0;
 /// 0.13.0 (kernel 0.13) adds explicit transactions for module code: `begin-transaction`,
 /// `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions`, and `order` takes
 /// `"transaction": "<id>"`; it also adds `fail`, a failed attempt of processing work, and
-/// `may-with`, `may` with options (`exceptOwn`). The kernel
+/// `may-with`, `may` with options (`exceptOwn`), and `blockers`, what would stand in the way of a
+/// delete. The kernel
 /// still runs components built against 0.12 (`wit/compat/module-0.12.0.wit`), 0.11, 0.10, 0.9,
 /// 0.8, 0.7 and 0.6.
 ///
@@ -279,6 +280,24 @@ interface host {
     /// plain `may`. With another art or `art@ns:Type` it is
     /// refused (`module.bad_art`); malformed options are `module.bad_may_options`.
     may-with: func(id: string, art: string, options: string) -> result<bool, string>;
+    /// What would stand in the way of deleting `ids` (0.13.0; ids or local names of this order)
+    /// if this order deleted them now: the references from live objects outside what would be
+    /// deleted that point into it, as the refusal `object.referenced` at the end of the order
+    /// would name them. Answers JSON `{"blockers": [{"object", "type", "field", "target",
+    /// "transaction"?}], "total", "more_hidden", "hidden_settings"?}`: at most 100 blockers the
+    /// identity may read (`target` null when it may not read the target), `total` the number it
+    /// may see, `more_hidden` whether there are others. Read-only and without the right to
+    /// delete: an id deleted already in this order needs no read right and is not deleted again;
+    /// any other id the identity cannot read answers `object.not_found`, as an unknown id does.
+    /// The others are tried as the guardian role would and undone, without hooks; the order goes
+    /// on unchanged. A trial refused for another reason (`object.frozen`, `room.not_empty`, a park
+    /// or personal room the guardian role does not reach, …) answers that error; the order goes on
+    /// unchanged then too. A refusal that would name an object the identity cannot read (a lock's
+    /// holders, a part, an account) answers `blockers.unavailable` instead, naming no ids, and
+    /// `room.not_empty` comes without its counts. `total` is counted up to 1000
+    /// (`"total_capped": true` beyond).
+    /// An empty list answers what the order's own deletes so far leave in the way.
+    blockers: func(ids: list<string>) -> result<string, string>;
     /// Open an explicit transaction (0.13.0) for this module and the handle's account (the
     /// person, or the carrier after `impersonate`), as `POST /v1/transactions`: `request` is JSON
     /// `{"ttl": seconds, "expect": {"<id>": version}}` (both optional; an empty string is `{}`).

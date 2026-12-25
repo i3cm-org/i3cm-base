@@ -76,6 +76,48 @@ enum ExecTask<'a> {
     Assure(&'a str, &'a [Uuid]),
     /// Freeze what the order marked (before its transaction hooks).
     Freeze,
+    /// One page of the references in the way of what the order deleted (anchor, size, only
+    /// those pointing at these targets, answer).
+    Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
+    /// What the order deleted so far.
+    Deleted(&'a mut Vec<Uuid>),
+    /// Whether the caller may read each object (as before its delete, if deleted).
+    Readable(&'a [Uuid], &'a mut Vec<bool>),
+}
+
+/// What a trial in the order changes of a [`Session`], to undo it.
+struct Saved {
+    state: State,
+    txn: i64,
+    checked: Option<usize>,
+    run_of: Option<Uuid>,
+    kernel_off: std::collections::BTreeSet<Uuid>,
+    frozen_skipped: BTreeMap<String, u64>,
+    guards: u32,
+    tx_changes: Option<serde_json::Value>,
+}
+
+/// The ids in an error's parameters (strings that are UUIDs, at any depth).
+fn ids_in(v: &serde_json::Value, out: &mut BTreeSet<Uuid>) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Ok(u) = Uuid::parse_str(s) {
+                out.insert(u);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| ids_in(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| ids_in(x, out)),
+        _ => {}
+    }
+}
+
+/// `blockers.unavailable`: a trial delete was refused for a reason that concerns objects the
+/// caller cannot read; nothing about them is named.
+fn blockers_unavailable() -> i3cm_core::BaseError {
+    i3cm_core::BaseError::conflict(
+        "blockers.unavailable",
+        "deleting these objects now would be refused for a reason that concerns objects you cannot read",
+    )
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -792,6 +834,143 @@ impl Session {
         res
     }
 
+    /// One page of the references in the way of what this session deleted so far (see
+    /// [`Store::blockers`]).
+    pub(crate) async fn blockers_page(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let mut out = None;
+        self.run_exec(store, ctx, ExecTask::Blockers(after, limit, None, &mut out)).await?;
+        Ok(out.unwrap_or_default())
+    }
+
+    /// Module code asks before it deletes (`blockers`): the first page of the references that
+    /// would stand in the way if `ids` were deleted now, in this order, as the caller may see
+    /// them (`{blockers, total, more_hidden}`). The deletes are tried behind a savepoint, without
+    /// hooks, and undone with the order's state; the order goes on as before, also when a delete
+    /// is refused (its error is the answer). An id this order deleted already needs no read right
+    /// (the order deleted it); any other id the caller cannot read is unknown
+    /// (`object.not_found`). A refusal of the trial that names an object the caller cannot read
+    /// answers `blockers.unavailable` instead; `room.not_empty` comes without its counts.
+    pub async fn blockers_if_deleted(&mut self, store: &Store, ctx: &Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let saved = self.save();
+        let mut c = ctx.clone();
+        let res = self.blockers_asked(store, &mut c, ids, limit).await;
+        self.restore(saved);
+        res
+    }
+
+    fn save(&self) -> Saved {
+        Saved {
+            state: self.state.clone(),
+            txn: self.txn,
+            checked: self.checked,
+            run_of: self.run_of,
+            kernel_off: self.kernel_off.clone(),
+            frozen_skipped: self.frozen_skipped.clone(),
+            guards: self.guards,
+            tx_changes: self.tx_changes.clone(),
+        }
+    }
+
+    fn restore(&mut self, s: Saved) {
+        self.state = s.state;
+        self.txn = s.txn;
+        self.checked = s.checked;
+        self.run_of = s.run_of;
+        self.kernel_off = s.kernel_off;
+        self.frozen_skipped = s.frozen_skipped;
+        self.guards = s.guards;
+        self.tx_changes = s.tx_changes;
+    }
+
+    /// Which of `ids` the caller may not read (as before its delete, if deleted).
+    async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut seen = vec![];
+        self.run_exec(store, ctx, ExecTask::Readable(ids, &mut seen)).await?;
+        Ok(ids.iter().zip(seen).filter(|(_, s)| !s).map(|(i, _)| *i).collect())
+    }
+
+    async fn blockers_asked(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let mut before = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        let live: Vec<Uuid> = ids.iter().filter(|i| !before.contains(i)).copied().collect();
+        if let Some(id) = self.unreadable(store, ctx, &live).await?.first() {
+            return Err(i3cm_core::BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        }
+        let inner = self.save();
+        self.client().batch_execute("SAVEPOINT i3cm_blockers").await.map_err(db)?;
+        let res = self.blockers_trial(store, ctx, ids, limit).await;
+        let undo = self.client().batch_execute("ROLLBACK TO SAVEPOINT i3cm_blockers; RELEASE SAVEPOINT i3cm_blockers").await.map_err(db);
+        self.restore(inner);
+        undo?;
+        let mut e = match res {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        // a refusal of rights names no objects; any other one only objects the caller may read
+        if e.error_id.starts_with("rights.") {
+            return Err(e);
+        }
+        if e.error_id == "room.not_empty" {
+            e.params.remove("objects");
+            e.params.remove("rooms");
+        }
+        let mut named = BTreeSet::new();
+        e.params.values().for_each(|v| ids_in(v, &mut named));
+        let named: Vec<Uuid> = named.into_iter().filter(|x| !ids.contains(x)).collect();
+        if named.is_empty() || self.unreadable(store, ctx, &named).await?.is_empty() {
+            return Err(e);
+        }
+        Err(blockers_unavailable())
+    }
+
+    async fn blockers_trial(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let mut before = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        // what is deleted already (earlier in the order or before it) is not deleted again: the
+        // answer lists what still points at it. The rest is deleted on trial as the guardian
+        // role: the answer is what stands in the way, the rights count when the real delete
+        // comes (blockers are still named by the caller's read rights below)
+        let mut trial = ctx.clone();
+        trial.subject.guardian = true;
+        let mut gone = BTreeSet::new();
+        for id in ids {
+            ctx.order.named_deletes.insert(*id);
+            let deleted = self
+                .client()
+                .query_opt(
+                    "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                    &[&ctx.tenant, id],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if deleted {
+                gone.insert(*id);
+            } else {
+                self.apply_op(store, &mut trial, &Op::Delete { id: id.to_string() }).await?;
+            }
+        }
+        let mut after = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut after)).await?;
+        let mut only: BTreeSet<Uuid> = after.into_iter().filter(|x| !before.contains(x)).collect();
+        only.extend(gone);
+        let mut out = None;
+        // no ids: what the order's own deletes so far leave in the way
+        let only = (!ids.is_empty()).then_some(&only);
+        self.run_exec(store, ctx, ExecTask::Blockers(None, limit, only, &mut out)).await?;
+        let mut v = out.unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("next");
+        }
+        Ok(v)
+    }
+
     /// Run `f` on an executor of this session's state (outside a single operation).
     async fn run_exec(&mut self, store: &Store, ctx: &mut Ctx, task: ExecTask<'_>) -> Result<()> {
         let st = std::mem::take(&mut self.state);
@@ -831,6 +1010,17 @@ impl Session {
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
+            ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
+            ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
+            ExecTask::Readable(ids, out) => {
+                async {
+                    for id in ids {
+                        out.push(ex.readable_as_if_live(*id).await?);
+                    }
+                    Ok(())
+                }
+                .await
+            }
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);

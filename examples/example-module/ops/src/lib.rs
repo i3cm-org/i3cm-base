@@ -164,6 +164,26 @@ impl Guest for Example {
             // 0.13: explicit transactions and failures of module code (see `tx`)
             #[cfg(feature = "v13")]
             "tx" => tx(conn, &args),
+            // 0.13: an after-delete hook asks, as the carrier `blind` (a test catalog declares it),
+            // what stands in the way of the delete it follows; it refuses with the answer when a
+            // named holder is a note whose title contains "report"
+            #[cfg(feature = "v13")]
+            "askOnDelete" => {
+                if args["op"]["op"] != "delete" {
+                    return Ok("{}".into());
+                }
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                let answer: Value = serde_json::from_str(&conn.impersonate("blind")?.blockers(&[id])?).map_err(|e| e.to_string())?;
+                let title = |x: &str| -> String {
+                    let v: Value = conn.get(x).ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null);
+                    v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("").to_string()
+                };
+                let report = answer["blockers"].as_array().into_iter().flatten().any(|b| title(b["object"].as_str().unwrap_or_default()).contains("report"));
+                if report {
+                    return Err(json!({ "error_id": "example.blockers_answer", "description": "what blockers answered", "params": { "answer": answer } }).to_string());
+                }
+                Ok("{}".into())
+            }
             // 0.12: the installed modules, passed on as the kernel answers
             #[cfg(feature = "v12")]
             "modules" => Ok(json!({ "modules": serde_json::from_str::<Value>(&conn.modules()?).map_err(|e| e.to_string())? }).to_string()),
@@ -727,7 +747,8 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
 /// (`request`), `fail` (`id`, `request`), `may` (`id`, `art`, `options`: `may` and `may-with`), `here` (a note with `title` in the open order, with
 /// `transaction` named or not), `loop` (`items` of `{id, title, expect}`: one transaction per
 /// object, each error caught and reported, the operation succeeds), `orderThenFail` (a note in
-/// the open order, then `fail` on it).
+/// the open order, then `fail` on it), `blockers` (what would stand in the way of deleting `ids`;
+/// the answer, or the error caught, then a note with `title` in the open order when given).
 #[cfg(feature = "v13")]
 fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
     let sys;
@@ -787,6 +808,17 @@ fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
                 .to_string())
         }
         "here" => write(&s("transaction"), "", &s("title")),
+        "blockers" => {
+            let ids: Vec<String> =
+                args["ids"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            let answer = match h.blockers(&ids) {
+                Ok(b) => serde_json::from_str::<Value>(&b).unwrap_or(Value::Null),
+                Err(e) => json!({ "error": serde_json::from_str::<Value>(&e).unwrap_or(Value::String(e)) }),
+            };
+            let wrote =
+                if s("title").is_empty() { Value::Null } else { serde_json::from_str(&write("", "", &s("title"))?).unwrap_or(Value::Null) };
+            Ok(json!({ "answer": answer, "wrote": wrote }).to_string())
+        }
         "loop" => {
             let mut out = vec![];
             for it in args["items"].as_array().cloned().unwrap_or_default() {

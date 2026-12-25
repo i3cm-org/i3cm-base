@@ -248,14 +248,16 @@ impl Store {
         }
         let room = self.module_tree_room(sess.client(), h.tenant, module, room).await?;
         // at most so many per sponsor and module, counted under the person's lock: switched-off
-        // accounts count (they can come back), deleted ones not (a delete ends their sponsor link)
+        // accounts count (they can come back), deleted ones not (their sponsor link stays, but
+        // their state carries the delete)
         let at = type_table(self.model.require_type(AGENT_ACCOUNT)?);
         let sr = ref_table(self.model.ref_def(SPONSOR).ok_or_else(|| BaseError::internal("no sponsor reference"))?);
         let c = sess.client();
         c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &req.account]).await.map_err(db)?;
         let n: i64 = c
             .query_one(
-                &format!("SELECT count(DISTINCT s.a_id) FROM {sr} s JOIN {at} a ON a.tenant_id=s.tenant_id AND a.object_id=s.a_id AND a.valid_to IS NULL AND a.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.b_id=$2 AND s.valid_to IS NULL AND a.\"origin\"=$3"),
+                &format!("SELECT count(DISTINCT s.a_id) FROM {sr} s JOIN {at} a ON a.tenant_id=s.tenant_id AND a.object_id=s.a_id AND a.valid_to IS NULL AND a.deleted_at IS NULL \
+                 JOIN object_state o ON o.tenant_id=s.tenant_id AND o.object_id=s.a_id AND o.valid_to IS NULL AND o.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.b_id=$2 AND s.valid_to IS NULL AND a.\"origin\"=$3"),
                 &[&h.tenant, &req.account, &format!("{ORIGIN_PREFIX}{module}")],
             )
             .await

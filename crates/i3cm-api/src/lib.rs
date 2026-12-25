@@ -510,6 +510,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/objects/{id}/move", post(move_object))
         .route("/v1/objects/{id}/freeze", post(freeze_object))
         .route("/v1/objects/{id}/versions", get(versions))
+        .route("/v1/objects/{id}/blockers", get(blockers))
         .route("/v1/objects/{id}/ends/{end}", get(ends))
         .route("/v1/objects/{id}/content", get(get_content).put(put_content))
         .route("/v1/objects/{id}/wopi-session", post(wopi::open_session))
@@ -1494,6 +1495,29 @@ async fn versions(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Qu
     let mut resp = Json(Value::Array(v)).into_response();
     if let Some(n) = next {
         resp.headers_mut().insert("i3cm-next", axum::http::HeaderValue::from(n));
+    }
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct BlockerPage {
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+/// The references that stand in the way of deleting the object (`object.referenced`), page by
+/// page: the anchor of the next page comes in `I3cm-Next` (absent at the end).
+async fn blockers(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(p): Query<BlockerPage>) -> R<Response> {
+    let r = auth(&s, &h).await?;
+    let mut ctx = r.ctx.clone();
+    let limit = p.limit.unwrap_or(i3cm_store::order::REFERENCED_NAMED_MAX).clamp(1, 1000);
+    let mut v = s.blockers(&mut ctx, id, p.after.as_deref(), limit).await?;
+    let next = v.as_object_mut().and_then(|o| o.remove("next")).and_then(|n| n.as_str().map(str::to_string));
+    let mut resp = Json(v).into_response();
+    if let Some(n) = next
+        && let Ok(hv) = axum::http::HeaderValue::from_str(&n)
+    {
+        resp.headers_mut().insert("i3cm-next", hv);
     }
     Ok(resp)
 }
