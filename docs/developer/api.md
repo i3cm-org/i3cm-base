@@ -870,7 +870,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `redact`, `solo-http`, `tenant-time`, `ui-pages`), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; every listing is paged by key (`after` = last node id of the previous page; `offset` still works for short lists) |
@@ -2299,7 +2299,8 @@ operations marked `directOnly` (or `humanOnly`). The kernel routes to them:
   in the meantime stops the input.
 * Looking needs `read` on that object, typing also `write` on the pane type the module declares
   (`pane.type`, the part of the object of that type), not on the other types the object carries:
-  a part of another type the caller may not write does not stop the input. Rights come from the object's rooms as
+  a part of another type the caller may not write does not stop the input (`GET /v1/version`
+  lists the feature `pane-typed` for a kernel that checks it so). Rights come from the object's rooms as
   always; the module gives whoever started an agent `write` on its object.
 * **Typing takes a token of the caller's own:** the device cookie, and a token made in a browser
   session, get 403 `pane.token_required` at `POST …/pane/keys`, because page code of any module

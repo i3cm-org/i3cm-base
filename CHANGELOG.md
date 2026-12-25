@@ -6,6 +6,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
+  needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
+  object carries, and `pane.keys` audit lines record the length of the input, never its text. A
+  module can check for it before it relies on that.
 - **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
   objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
   restore gives them the mark of their object. Without it a tenant whose deleted object had a
