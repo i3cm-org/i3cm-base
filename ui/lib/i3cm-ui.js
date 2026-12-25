@@ -46,6 +46,8 @@ export function registerFileAction(action) {
 }
 
 export { apiPath } from "./api-path.js";
+// the search slot of the server's lists: its query parameters and whether the server takes them
+export { slotParams, withSlot, listSearch, aborted } from "./search-slot.js";
 
 // helpers for tool pages built from the frame's <base-code-editor>, <base-diagram> and
 // <base-issue-list> (registered by the frame for every page)

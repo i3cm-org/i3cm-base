@@ -107,6 +107,9 @@ export function searchMessage(e, T = (s) => s) {
   // the API answers "not allowed" as 404 rights.denied (it does not tell whether something exists)
   if (e?.error_id === "rights.denied" || e?.status === 403) return [T("You may not search here."), null];
   if (e?.error_id === "search.unavailable" || e?.status === 503) return [T("The search is not available right now. Try again later."), null];
+  // the limits of a query (the same for the search and the search slot of lists)
+  if (e?.error_id === "search.too_many_terms") return [T("Too many words: a search takes at most 32."), null];
+  if (e?.error_id === "search.query_too_long") return [T("The search text is too long: at most 1 KiB."), null];
   // the server's own words (in the language asked for where it has them), never the status suffix
   return [e?.description || T("The search failed."), e?.hint ?? null];
 }
