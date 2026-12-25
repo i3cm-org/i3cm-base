@@ -1806,7 +1806,7 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 * **Aspects:** named aspects are shown in the order of the attribute, each once; an aspect the
   person may not read is left out. `*` shows every readable aspect in the order of
   `GET /v1/aspects`. Without an aspect to show the building block says "No entries.".
-* **Several aspects:** a selector ("Aspect") above the tree, a labelled `<select>`. Choosing an
+* **Several aspects:** a selector ("View", German "Sicht") above the tree, a labelled `<select>`. Choosing an
   aspect shows its tree as it was left, selects nothing, sets `context` to null, dispatches
   `select` with null and adds a history entry `&a=<aspect>` without `n`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the

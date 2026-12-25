@@ -48,7 +48,7 @@ const UI_DE = {
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
-  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.", "Aspect": "Sicht",
+  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.", "View": "Sicht",
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
@@ -1093,6 +1093,8 @@ class BaseAspectTree extends HTMLElement {
   get context() { return this.nav?.context; }
   /** Select a node from code (in the tree, as context); no address, no `select` event. Resolves to whether the tree shows it. */
   select(aspect, node) { return this.nav ? this.nav.select(aspect, node) : Promise.resolve(false); }
+  /** Whether this block owns the history entry shown (Back or Forward between its nodes: it selects the node itself). */
+  owns() { return !!this.nav?.owns(); }
   build() {
     const aspects = treeAspects(this.getAttribute("aspect"), aspectList);
     const detail = treeDetail(this.getAttribute("detail"));
@@ -1104,7 +1106,7 @@ class BaseAspectTree extends HTMLElement {
     const chooser = aspects.length > 1 ? el("select", { id, class: "of-input" }, aspects.map((a) => el("option", { value: a.name }, a.displayName || a.name))) : null;
     // a section with a name is a region of the page
     this.pane = detail === "pane" ? el("section", { class: "at-pane", "aria-label": T("Details") }, el("p", { class: "empty" }, T("Select an entry in the tree."))) : null;
-    this.replaceChildren(el("div", { class: "at-nav" }, chooser ? el("div", { class: "at-choose" }, el("label", { for: id }, T("Aspect")), chooser) : null, box), this.pane ?? "");
+    this.replaceChildren(el("div", { class: "at-nav" }, chooser ? el("div", { class: "at-choose" }, el("label", { for: id }, T("View")), chooser) : null, box), this.pane ?? "");
     if (!aspects.length) { box.replaceChildren(el("p", { class: "empty" }, T("No entries."))); return; }
     const treeOf = (name) => {
       if (trees.has(name)) return trees.get(name);
