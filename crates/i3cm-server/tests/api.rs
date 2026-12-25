@@ -3276,6 +3276,35 @@ async fn a_change_between_version_and_state_is_not_lost() {
     }
 }
 
+/// A lock on a whole covers its parts: writing a part without the lock names the whole (its id
+/// and `part`), every time, never the part's own lock row.
+#[tokio::test]
+async fn lock_held_names_the_whole() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d", None, json!({"t:Scan": {"label": "whole"}}));
+    for n in 0..8 {
+        o.create(&format!("p{n}"), None, json!({"t:Page": {"n": n}}));
+        o.link("t:Page.scan", format!("p{n}").as_str(), "d");
+    }
+    let made = env.admin.order(&o).await.unwrap().created;
+    let whole = made["d"];
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let req: i3cm_store::leases::LockRequest = serde_json::from_value(json!({"objects": [whole], "ttl": 60})).unwrap();
+    env.store.lock_objects(&ctx, &req).await.unwrap();
+    for n in 0..8 {
+        let page = made[format!("p{n}").as_str()];
+        let upd: i3cm_store::Order =
+            serde_json::from_value(json!({"ops": [{"op": "update", "id": page.to_string(), "types": {"t:Page": {"n": 100 + n}}}]}))
+                .unwrap();
+        let mut c = ctx.clone();
+        let e = env.store.execute(&mut c, &upd).await.unwrap_err();
+        assert_eq!(e.error_id, "lock.held", "{e:?}");
+        assert_eq!(e.params.get("id"), Some(&json!(whole.to_string())), "{e:?}");
+        assert_eq!(e.params.get("part"), Some(&json!(page.to_string())), "{e:?}");
+    }
+}
+
 /// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
 /// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
 /// expired lock no longer counts; breaking someone else's lock needs `grant`.

@@ -1510,12 +1510,16 @@ impl Exec<'_> {
             let parks = self.parks_of_objects(&own).await?;
             self.check_park_write(&parks).await?;
         }
+        // a lock on a whole covers its parts (rows with `part`): the whole is named first, so the
+        // answer is the same every time
+        let whole_ids: Vec<Uuid> = wholes.iter().copied().collect();
         if let Some(r) = self
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND id NOT LIKE 'tx\\_%' AND holder = $4 AND mode = 'write') AND id <> $5 LIMIT 1",
-                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease()],
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND id NOT LIKE 'tx\\_%' AND holder = $4 AND mode = 'write') AND id <> $5 \
+                 ORDER BY object_id = ANY($6) DESC, object_id, id LIMIT 1",
+                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease(), &whole_ids],
             )
             .await
             .map_err(db)?
