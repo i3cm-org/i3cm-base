@@ -450,9 +450,18 @@ impl Store {
     }
 
     /// `revoke-tokens(account)`: every token and every open redemption code of an agent account
-    /// of `module` ends; answers how many tokens were valid.
+    /// of `module` ends; answers how many tokens were valid. Never in an order of an agent a
+    /// person invited (`grant.reserved`): such an order ends no token, as it creates none.
     pub async fn module_revoke_agent_tokens(&self, sess: &mut Session, h: &Ctx, module: &str, account: Uuid) -> Result<u64> {
         self.check_carrier(sess.client(), h, module).await?;
+        if h.delegated.is_some() {
+            return Err(BaseError::not_found(
+                "grant.reserved",
+                "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
+            )
+            .with("type", "token")
+            .with("reason", "delegated"));
+        }
         self.own_agent(sess.client(), h.tenant, module, account).await?;
         let c = sess.client();
         c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &account]).await.map_err(db)?;

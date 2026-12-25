@@ -59,7 +59,7 @@ use std::sync::Arc;
 use tokio_postgres::NoTls;
 
 pub use context::Ctx;
-pub use drones::CreateOn;
+pub use drones::{CreateOn, May};
 pub use order::{Op, Order, OrderResult};
 
 /// Runs a generic order with the hooks of module code. Registered by the module runtime, so that
@@ -135,6 +135,15 @@ pub trait OrderRunner: Send + Sync {
 /// Seconds a request waits for a database connection before it fails.
 pub const POOL_WAIT_SECS: u64 = 30;
 
+/// Seconds module code waits for a slot of side requests before `server.busy`.
+pub const SIDE_SLOT_WAIT_SECS: u64 = 2;
+
+/// Side requests of module code that may run at once: a quarter of the database pool, at least
+/// one (each holds a connection of its own beside the one of the order it runs in).
+pub fn side_slots(pool_size: usize) -> usize {
+    (pool_size / 4).max(1)
+}
+
 /// Queue counts per (tenant, drone, filter) with the time they were taken.
 type QueueCache =
     std::collections::HashMap<(uuid::Uuid, uuid::Uuid, String), (std::time::Instant, std::result::Result<i64, (String, String)>)>;
@@ -190,6 +199,8 @@ pub struct Store {
     pub(crate) view_cache: Arc<defaultview::ViewCache>,
     /// View providers running at once in this process (see `defaultview::provider_slots`).
     pub(crate) provider_slots: Arc<tokio::sync::Semaphore>,
+    /// Side requests of module code running at once in this process (see [`Store::side_slot`]).
+    side_slots: Arc<tokio::sync::Semaphore>,
     /// The instance allows development tenants (`I3CM_ALLOW_DEVELOPMENT`; see `development`).
     pub(crate) allow_development: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -349,6 +360,7 @@ impl Store {
             upload_slots: Default::default(),
             view_cache: Default::default(),
             provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
+            side_slots: Arc::new(tokio::sync::Semaphore::new(side_slots(pool_size))),
             allow_development: Arc::new(std::sync::atomic::AtomicBool::new(development::env_on("I3CM_ALLOW_DEVELOPMENT"))),
         };
         let zone = Zone::from_env().map_err(|m| {
@@ -504,6 +516,9 @@ impl Store {
             // placements through wholes in the form of an earlier version, at every start (cheap
             // when there are none)
             c.batch_execute(&schema::whole_origin_conversion(&self.model)).await.map_err(db)?;
+            // failures attached anew by an earlier version with the resolution of the failure
+            // before them, at every start (cheap when there are none)
+            self.repair_reattached_failures(&**c).await?;
             // the extension indexes: made only when missing (`CREATE INDEX IF NOT EXISTS` locks
             // its table against writes even when the index exists)
             let have = extension_index(&**c, "pg_trgm", "text_part_trgm").await;

@@ -126,6 +126,14 @@ export function uniqueIn(_scope: "room"): FieldDeco;
  *  that carry this type, e.g. `@uniqueIn("room", "contentHash")` on a subtype of a document. */
 export function uniqueIn(_scope: "room", _attr: string): ClassDeco;
 export function uniqueIn(_scope: "room", _attr?: string): any { return _attr === undefined ? noopF : noopC; }
+/** With `@unique` or `@uniqueIn("room")`: a value by which the module recognises what it has seen
+ *  (a message id, a content hash). It stays taken while an object holding it is deleted, until
+ *  the object is removed for good; a new object with it gets `value.not_unique` with
+ *  `deleted: true`. Other unique values become free when their object is deleted. */
+export function identifying(target: any, key: string): void;
+/** On a class: attributes of its `@uniqueIn("room", attr)` that stay taken while deleted. */
+export function identifying(...attrs: string[]): ClassDeco;
+export function identifying(a?: any, _key?: any): any { return typeof a === "string" ? noopC : undefined; }
 
 /* ---------- rooms and profiles ---------- */
 export type Sign = "+" | "-" | "block";
@@ -228,8 +236,10 @@ export interface PageRequires { profiles?: string[]; may?: { art: Art; type: str
 /** A browser page of the module. `name`: `[a-z][a-z0-9-]*`, unique in the module; the body is
  *  `<template data-page="<module>" data-name="<name>">` in the module's `ui/<module>.html` (not for
  *  operator pages). `title`: the title where the module's texts have none for `titleKey`.
- *  Without `requires`, everyone who sees the module sees the page; operator pages take none. */
-export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; requires?: PageRequires }
+ *  Without `requires`, everyone who sees the module sees the page; operator pages take none.
+ *  `icon`: an SVG file of the module under `ui/icons/`; a `work` page needs one (its row in the
+ *  sidebar, `page.no_icon` otherwise). */
+export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; icon?: string; requires?: PageRequires }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
  *  `@ns:name` in `when` and `where`. */
 export interface FilterDef { type: string; where: string; first?: FirstDef }

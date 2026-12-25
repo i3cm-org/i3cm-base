@@ -7,6 +7,12 @@ export class Doc {
   title?: string;
 }
 
+/** A facet of an archived document: detaching it lifts what the document names (a hook). */
+@ns("agents")
+export class Archived {
+  reason?: string;
+}
+
 /** A note, read at the module's room. */
 @ns("agents")
 export class Note {

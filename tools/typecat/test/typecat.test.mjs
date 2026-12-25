@@ -401,8 +401,15 @@ test("mandatory: \"development\" goes into the catalog as the word, with develop
   assert.ok(!("minKernel" in plain), "no minKernel unless the module names one");
   assert.throws(() => cat(`, mandatory: "development"`), (e) => e.id === "typecat.mandatory", "needs developmentOnly");
   assert.throws(() => cat(`, mandatory: "always", developmentOnly: true`), (e) => e.id === "typecat.mandatory");
-  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-rc.1"`, `12`])
+  assert.equal(cat(`, minKernel: "0.13.0-alpha.2"`).minKernel, "0.13.0-alpha.2", "a pre-release as given");
+  assert.equal(cat(`, minKernel: "1.0.0-rc.1.x-y"`).minKernel, "1.0.0-rc.1.x-y");
+  for (const bad of [`">=0.12.1"`, `"0.12"`, `"0.12.1-"`, `"0.12.1-rc..1"`, `"0.12.1-01"`, `"0.12.1+build.5"`, `"0.12.1-rc_1"`, `12`])
     assert.throws(() => cat(`, minKernel: ${bad}`), (e) => e.id === "typecat.min_kernel", bad);
+  assert.deepEqual(cat(`, kernelFeatures: ["module-transactions", "tenant-time"]`).kernelFeatures, ["module-transactions", "tenant-time"]);
+  assert.ok(!("kernelFeatures" in plain), "no kernelFeatures unless the module names some");
+  assert.ok(!("kernelFeatures" in cat(`, kernelFeatures: [] as string[]`)), "an empty list is left out");
+  for (const bad of [`"module-transactions"`, `["Module"]`, `[1]`, `["a b"]`])
+    assert.throws(() => cat(`, kernelFeatures: ${bad}`), (e) => e.id === "typecat.kernel_features", bad);
 });
 
 test("hooks on links (with end) and in phase commit; @uniqueIn(\"room\")", () => {
@@ -487,6 +494,19 @@ test("@uniqueIn(\"room\", attr) on a class: unique among the carriers of the typ
   assert.equal(cat.types.find((t) => t.name === "m:A").uniqueInRoom, undefined);
   // a scope other than "room": the types refuse it already, typecat as well
   assert.throws(() => buildCatalog(types(`@uniqueIn("tenant" as "room", "h")`)), (e) => e.id === "typecat.bad_unique_in");
+});
+
+test("@identifying: with @unique or @uniqueIn, on an attribute or a class", () => {
+  const types = (cls, attrs) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\n`,
+    "modules/m/t.ts": `import { ns, unique, uniqueIn, identifying } from "../../lib";\n@ns("m") export class A { ${attrs} h?: string; }\n@ns("m") ${cls} export class B extends A { }\n`,
+  });
+  const cat = buildCatalog(types(`@uniqueIn("room", "h") @identifying("h")`, `@unique @identifying id?: string; @uniqueIn("room") @identifying k?: string; @unique free?: string;`));
+  const a = cat.types.find((t) => t.name === "m:A").attributes;
+  assert.deepEqual(a.map((x) => [x.name, x.identifying]), [["id", true], ["k", true], ["free", undefined], ["h", undefined]]);
+  assert.deepEqual(cat.types.find((t) => t.name === "m:B").identifying, ["h"]);
+  assert.throws(() => buildCatalog(types(``, `@identifying id?: string;`)), (e) => e.id === "typecat.bad_identifying", "without @unique");
+  assert.throws(() => buildCatalog(types(`@identifying("h")`, ``)), (e) => e.id === "typecat.bad_identifying", "the class names no @uniqueIn");
 });
 
 test("check mode runs the server's catalog check and reports its errors", () => {
@@ -909,8 +929,8 @@ test("the right kind hide: in profiles, and pages may require it", () => {
   const types = `import { ns } from "../../lib";\n@ns("x") export class Doc { t!: string; }\n`;
   const html = `<template data-page="x">main</template>\n`;
   const cat = buildCatalog(tmpTypes({
-    "modules/x/module.ts": head + `export const pages = [{ name: "main", level: "work", title: "Review", requires: { may: { art: "hide", type: "x:Doc", room: "xroom" } } }];\n`,
-    "modules/x/types.ts": types, "modules/x/ui/x.html": html,
+    "modules/x/module.ts": head + `export const pages = [{ name: "main", level: "work", title: "Review", icon: "review.svg", requires: { may: { art: "hide", type: "x:Doc", room: "xroom" } } }];\n`,
+    "modules/x/types.ts": types, "modules/x/ui/x.html": html, "modules/x/ui/icons/review.svg": SVG(),
   }));
   const m = cat.modules.find((x) => x.name === "x");
   assert.deepEqual(m.profiles[0].rights[0].art, ["read", "hide"]);
@@ -942,10 +962,10 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   const html = `<template data-page="x">main</template>\n<template data-page="x" data-name="setup">setup</template>\n<template data-page="x" data-name="prefs">prefs</template>\n`;
   const build = (pages, files = {}) => buildCatalog(tmpTypes({
     "modules/x/module.ts": head + `export const pages = ${JSON.stringify(pages)};\n`, "modules/x/types.ts": types,
-    "modules/x/ui/x.html": html, "modules/x/i18n/en.ftl": "x-page-setup = Setup\n", ...files,
+    "modules/x/ui/x.html": html, "modules/x/i18n/en.ftl": "x-page-setup = Setup\n", "modules/x/ui/icons/work.svg": SVG(), ...files,
   }));
   const ok = [
-    { name: "main", level: "work", title: "Work" },
+    { name: "main", level: "work", title: "Work", icon: "work.svg" },
     { name: "prefs", level: "self", title: "Preferences" },
     { name: "setup", level: "moduleadmin", title: "Setup", titleKey: "x-page-setup", requires: { profiles: ["reader"], may: { art: "write", type: "x:Doc", room: "xroom" } } },
     { name: "health", level: "operator", title: "Health" },
@@ -953,8 +973,11 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   const m = build(ok).modules.find((x) => x.name === "x");
   assert.deepEqual(m.pages[2], { name: "setup", level: "moduleadmin", title: "Setup", titleKey: "x-page-setup", requires: { profiles: ["x:reader"], may: { art: "write", type: "x:Doc", room: "xroom" } } });
   assert.deepEqual(m.pages[3], { name: "health", level: "operator", title: "Health" }, "an operator page needs no template");
+  assert.deepEqual(m.pages[0], { name: "main", level: "work", title: "Work", icon: "work.svg" }, "the icon is carried");
   assert.equal(buildCatalog(typesDir).modules.find((x) => x.name === "base").pages, undefined, "a module without pages carries no key");
-  const fails = (pages, id, files) => assert.throws(() => build(pages, files), (e) => e.id === id, `${id}: ${JSON.stringify(pages)}`);
+  // work pages get an icon unless the icon is what the case is about
+  const withIcon = (pages, id) => id === "page.no_icon" ? pages : pages.map((p) => p.level === "work" && !("icon" in p) ? { ...p, icon: "work.svg" } : p);
+  const fails = (pages, id, files) => assert.throws(() => build(withIcon(pages, id), files), (e) => e.id === id, `${id}: ${JSON.stringify(pages)}`);
   for (const name of ["Main", "1x", "a_b", "devices", "admin", "invite-agent"]) fails([{ name, level: "work", title: "T" }], "page.name");
   fails([{ name: "main", level: "work", title: "A" }, { name: "main", level: "self", title: "B" }], "page.name");
   fails([{ name: "main", level: "boss", title: "T" }], "page.unknown_level");
@@ -977,14 +1000,19 @@ test("pages: declared in module.ts, checked, with their templates", () => {
   fails([{ name: "main", level: "work", title: "T", requires: { may: { art: "read", type: "y:Card", room: "root" } } }], "page.not_required", other);
   for (const requires of [{}, { profiles: [] }, { tenantAdmin: false }])
     fails([{ name: "main", level: "work", title: "T", requires }], "page.requires_empty");
-  fails([{ name: "main", level: "work", title: "T", icon: "x" }], "page.unknown_field");
+  fails([{ name: "main", level: "work", title: "T", icon: "work.svg", badge: "x" }], "page.unknown_field");
+  // a work page needs an icon, and an icon is a checked file of the module's ui/icons/
+  fails([{ name: "main", level: "work", title: "T" }], "page.no_icon");
+  fails([{ name: "main", level: "work", title: "T", icon: "none.svg" }], "icon.missing");
+  fails([{ name: "prefs", level: "self", title: "T", icon: 3 }], "icon.missing");
+  assert.equal(build([{ name: "prefs", level: "self", title: "T", icon: "work.svg" }]).modules.find((x) => x.name === "x").pages[0].icon, "work.svg", "other levels may carry one");
   fails([{ name: "other", level: "work", title: "T" }], "page.no_template");
   fails([{ name: "main", level: "work", title: "T" }], "page.no_template", { "modules/x/ui/x.html": `<template data-page="y">other module</template>\n` });
   // a template the pages do not declare is a warning
-  const issues = checkUi(build([{ name: "main", level: "work", title: "Work" }, { name: "setup", level: "moduleadmin", title: "Setup" }]));
+  const issues = checkUi(build([{ name: "main", level: "work", title: "Work", icon: "work.svg" }, { name: "setup", level: "moduleadmin", title: "Setup" }]));
   assert.deepEqual(issues.map((i) => [i.error_id, i.severity, i.params.page, i.line]), [["page.undeclared_template", "warning", "prefs", 3]]);
   // work pages without main: a warning; declared pages keep their order
-  const noMain = build([{ name: "setup", level: "work", title: "Setup" }, { name: "prefs", level: "work", title: "Prefs" }]);
+  const noMain = build([{ name: "setup", level: "work", title: "Setup", icon: "work.svg" }, { name: "prefs", level: "work", title: "Prefs", icon: "work.svg" }]);
   assert.deepEqual(noMain.modules.find((x) => x.name === "x").pages.map((p) => p.name), ["setup", "prefs"]);
   assert.deepEqual(checkUi(noMain).map((i) => [i.error_id, i.severity]), [["page.no_main", "warning"]]);
 });

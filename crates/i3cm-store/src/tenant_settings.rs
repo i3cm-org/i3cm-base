@@ -127,7 +127,7 @@ async fn derive_all<C: GenericClient>(c: &C) -> Result<u64> {
         .collect();
     let mut n = 0;
     for tenant in tenants {
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT 1 FROM tenant WHERE id=$1 FOR UPDATE", &[&tenant]).await.map_err(db)?;
             derive_columns(c, tenant).await
@@ -236,7 +236,7 @@ impl crate::Store {
             .map(|r| r.get(0))
             .collect();
         for tenant in tenants {
-            c.batch_execute("BEGIN").await.map_err(db)?;
+            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
             let res = async {
                 // one mover per tenant (a start and module syncs in several containers)
                 c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-tenant-settings:' || $1::uuid::text, 0))", &[&tenant])

@@ -6,9 +6,9 @@
 //! them up and asks the right again. The two operations run only from here
 //! (`operation.pane_only`). Input takes a token that was not made in a browser session
 //! (`pane.token_required`): page code of a module must not type into an agent's pane. Every input
-//! goes word for word into the audit trail (`pane.keys`, at most 1,024 characters); a snapshot
-//! leaves a line without content (`pane.show`), at most one a minute per caller and agent,
-//! written before the snapshot is taken.
+//! leaves a line in the audit trail (`pane.keys`) with its length, never its text (at most 1,024
+//! characters); a snapshot leaves a line without content (`pane.show`), at most one a minute per
+//! caller and agent, written before the snapshot is taken.
 
 use super::{Mods, R, auth, files};
 use axum::Json;
@@ -103,7 +103,7 @@ pub(crate) async fn keys(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<
             .into());
     }
     let t = m.store.pane_target(&r.ctx, agent).await?;
-    if !m.store.pane_writable(&r.ctx, t.object).await? {
+    if !m.store.pane_writable(&r.ctx, &t).await? {
         return Err(i3cm_store::pane::no_write(t.object).into());
     }
     let params = json!({ "agent": agent, "object": t.object, "keys": b.keys, "enter": b.enter });
@@ -113,7 +113,9 @@ pub(crate) async fn keys(State(m): State<Mods>, h: HeaderMap, Path(agent): Path<
     if let files::Idem::Key(k) = &idem {
         ctx.order.idem = Some(k.clone());
     }
-    let target = json!({ "agent": agent, "keys": b.keys, "enter": b.enter }).to_string();
+    // what was typed may be a secret: the line names its length (characters), not its text; the
+    // time is the line's transaction's
+    let target = json!({ "agent": agent, "length": n, "enter": b.enter }).to_string();
     // an answer with a secret is not kept for a repeat (typecat refuses `secretResult` on a pane
     // operation; a catalog made otherwise is still kept safe here)
     let secret = rt.secret_result(&t.module, &t.keys);

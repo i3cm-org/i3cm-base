@@ -213,7 +213,8 @@ A module may bring its own web components and further code for the browser:
   text, the note stays English. With `images: "text"`, every image is shown as its alternative
   text, so no image is requested when the fragment is added to the page; an image without
   alternative text leaves nothing, and any other value of `images` is an error. Without it, images
-  on the page's own origin outside the API are shown. Example: `box.append(renderMarkdown(splitFrontMatter(md).body))`.
+  on the page's own origin outside the API are shown. Example:
+  `box.append(renderMarkdown(splitFrontMatter(md).body))`.
 * **Descriptions of default views:** `renderDescription(md)` renders the `description` of a
   [default view](api.md#default-views) in the mode "description": paragraphs, lists, emphasis and
   code; links show their label, images their alternative text, tables their source, `[[target]]`
@@ -769,9 +770,10 @@ Known limits:
   input has `step="1"`). A value that is not touched is kept as it is; an existing one that is
   edited loses its stored seconds.
 * Ordered references are not re-ranked: the form adds and removes targets, it does not move them.
-* The filter of the picker looks only at the entries already loaded; there is no search on the
-  server. A far entry is reached with "Load more". Planned: once the kernel has its full-text search
-  (0.12), the picker and a search on the main view use it.
+* The filter of the picker looks only at the entries already loaded; a far entry is reached with
+  "Load more". The kernel offers the search on the server for it: `GET /v1/types/{type}/objects`
+  takes the search slot `q` and `prefix` (see [api.md](api.md#search-slot-of-lists)); the picker
+  does not use it yet.
 * At most 2000 links of a reference are read, counted as the server counts them, targets the
   caller may not read included: the form stops when `I3cm-Next` names an offset of 2000 or
   more. Further targets are not shown and not touched, and only then the field says "Only the
@@ -999,14 +1001,15 @@ needs of a declared page only its template (next section) and its entry in the l
 ```ts
 // i3cm/module.ts (excerpt; the profile and the type are declared by the module)
 export const pages: PageDef[] = [
-  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main" },
+  { name: "main", level: "work", title: "Overview", titleKey: "example-page-main", icon: "overview.svg" },
   { name: "settings", level: "self", title: "Settings", requires: { profiles: ["user"] } },
   { name: "setup", level: "moduleadmin", title: "Setup",
     requires: { may: { art: "write", type: "example:Config", room: "example" } } },
 ];
 ```
 
-`title` is required, `titleKey` (a text of the module's `.ftl` files) optional. There is no field
+`title` is required, `titleKey` (a text of the module's `.ftl` files) optional; `icon` (a file of
+the module's `ui/icons/`) is required on `work` pages. There is no field
 for the order: within a level a module's pages are listed in the order it declares them.
 
 ### The template of a page
@@ -1063,7 +1066,7 @@ declares them:
 ```json
 [
   {"module": "example", "moduleTitle": "Example", "name": "main", "level": "work",
-   "title": "Overview", "titleKey": "example-page-main"},
+   "title": "Overview", "titleKey": "example-page-main", "icon": "/v1/ui/modules/example/icons/overview.svg"},
   {"frame": true, "name": "devices", "level": "self", "title": "Devices"},
   {"module": "example", "moduleTitle": "Example", "name": "settings", "level": "self",
    "title": "Settings"},
@@ -1078,6 +1081,9 @@ declares them:
 * `title`: the title as the server resolved it; `titleKey`: the key of that text in the module's
   texts (see the title rules above); `moduleTitle`: the module's title (the frame falls back to
   the module name).
+* `icon` (from 0.13): the address of the page's icon (`GET /v1/ui/modules/{path}` with the path
+  `<ns>/icons/<file>`, served without a token); absent when the page declares none or names a file the module does not carry.
+  Show it as a CSS mask in the colour of the text, as the icons of default views.
 * `"frame": true` marks a page whose code is in the frame, not in a module. The frame has `devices`
   (`self`, every account but drones) and `modules` and `drones` (`tenantadmin`, for tenant administrators). The
   server lists them so that one rule decides who sees a page, with their titles.
@@ -1547,7 +1553,7 @@ New fields of a page (`PageDef`):
 
 | Field | | Meaning |
 |---|---|---|
-| `icon` | optional (from 0.12.x) | The icon of a `work` page in the sidebar. `typecat` warns when a `work` page has none and refuses it from 0.13. |
+| `icon` | required on `work` pages (from 0.13), optional on others | The icon of a `work` page in the sidebar. `typecat` refuses a `work` page without one (`page.no_icon`) and an `icon` that is no checked file of the module's `ui/icons/` (`icon.missing`); the server never refuses a module for it. |
 | `instances` | optional (from 0.13) | `{ type, where? }`: one entry per readable object of the type (see [Instances](#instances)). |
 | `view` | optional (from 0.13) | `{ tree }` or `{ list }` instead of a template (see [Building blocks](#building-blocks)). |
 | `in` | optional (from 0.12.x) | On a `self` page: the frame page whose section the page becomes (see [Administration and My settings](#administration-and-my-settings)). |
@@ -1611,8 +1617,8 @@ object page and the search hits. Only app windows have none.
 
   The addition "<title> · <moduleTitle>" of today's header ends with the switch.
 * **Icon:** the `icon` of the `work` page. Without one the frame takes the module's icon.
-  `typecat` warns about a `work` page without `icon` from 0.12.x (`page.no_icon`) and refuses it
-  from 0.13; the server never refuses a module for it.
+  `typecat` refuses a `work` page without `icon` (`page.no_icon`, from 0.13); the server never
+  refuses a module for it.
 * **Collapsed:** only the icons, each with its title as tooltip and `aria-label`.
 * **What is shown:** the sidebar marks the work view shown. An object page marks the work view it
   was opened from, a direct link none.

@@ -361,12 +361,18 @@ pub(crate) async fn park(
     )
     .await
     .map_err(db)?;
-    // everything existing the transaction wrote is locked for it until it ends
+    // everything existing the transaction wrote is locked for it until it ends; what it only
+    // links to (or holds) gets a delete lock: others still write it, but it stays (no delete, no
+    // detaching the type a pending link needs) until the end. A lock it held weaker becomes a
+    // write lock once it writes the object.
     c.execute(
-        "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at) \
-         SELECT b.tenant_id, x.lease, b.object_id, 'write', x.owner, x.deadline FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
-         WHERE b.tenant_id=$1 AND b.tx=$2 AND b.flags & $3 = 0 ON CONFLICT DO NOTHING",
-        &[&tenant, &t.id, &CREATED],
+        "INSERT INTO lease AS l (tenant_id, id, object_id, mode, holder, expires_at) \
+         SELECT b.tenant_id, x.lease, b.object_id, \
+           CASE WHEN b.flags & ~$4::int = 0 AND b.flags & $5 <> 0 AND b.kinds = '{}' AND NOT b.before_set THEN 'delete' ELSE 'write' END, x.owner, x.deadline \
+         FROM tx_object b JOIN tx x ON x.tenant_id=b.tenant_id AND x.id=b.tx \
+         WHERE b.tenant_id=$1 AND b.tx=$2 AND b.flags & $3 = 0 \
+         ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = 'write' WHERE EXCLUDED.mode = 'write' AND l.mode <> 'write'",
+        &[&tenant, &t.id, &CREATED, &(END | UNNAMED), &END],
     )
     .await
     .map_err(db)?;
@@ -436,6 +442,8 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
     .await
     .map_err(db)?;
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t.id)]).await.map_err(db)?;
+    // the tickets its requests attached are used now
+    c.execute("DELETE FROM pickup WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
     c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
     c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t.id])
         .await
@@ -466,7 +474,7 @@ async fn discard_in(
     skip: bool,
 ) -> Result<bool> {
     let c = store.client().await?;
-    c.batch_execute("BEGIN").await.map_err(db)?;
+    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
     let res = async {
         let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
         let Some(r) =
@@ -493,6 +501,8 @@ async fn discard_in(
             crate::purge::purge_rows(&**c, tenant, &created).await?;
         }
         c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t)]).await.map_err(db)?;
+        // the tickets its requests attached are valid again (as far as they have not expired)
+        c.execute("UPDATE pickup SET held_tx = NULL WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t]).await.map_err(db)?;
         c.execute("DELETE FROM tx_object WHERE tenant_id=$1 AND tx=$2", &[&tenant, &t]).await.map_err(db)?;
         c.execute("UPDATE tx_call SET changes = NULL WHERE tenant_id=$1 AND tx=$2 AND changes IS NOT NULL", &[&tenant, &t])
             .await
@@ -538,11 +548,88 @@ async fn check_expected(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t:
     if expect.is_empty() {
         return Ok(());
     }
+    versions_against(store, c, ctx, t, &expect).await
+}
+
+/// Expected versions an order of transaction `t` brings while it runs (module code's `order` with
+/// `expectVersions`): in a request they join those of the transaction, checked at its end (the
+/// first one per object counts); in the end itself they are checked at once against the valid
+/// versions, and the objects stay share-locked until it commits.
+pub(crate) async fn record_expected(
+    store: &Store,
+    c: &tokio_postgres::Client,
+    ctx: &Ctx,
+    t: &TxCall,
+    expect: &BTreeMap<Uuid, i64>,
+) -> Result<()> {
+    if expect.is_empty() {
+        return Ok(());
+    }
+    if !t.end {
+        c.execute("UPDATE tx SET expect = $3::jsonb || expect WHERE tenant_id=$1 AND id=$2", &[&t.tenant, &t.id, &expect_json(expect)])
+            .await
+            .map_err(db)?;
+        return Ok(());
+    }
+    versions_against(store, c, ctx, t.id, expect).await
+}
+
+/// The objects the end of `t` locks before its checks and hooks, in id order, with whether it
+/// locks them for update (`true`: what the transaction wrote) or shares them (`false`: the ends
+/// of the links it makes or removes, what it only links to, the objects of its expected versions).
+/// Objects it created are left out: nobody else can reach them.
+pub(crate) async fn end_locks(store: &Store, c: &tokio_postgres::Client, t: &TxCall) -> Result<Vec<(Uuid, bool)>> {
+    let mut want: BTreeMap<Uuid, bool> = BTreeMap::new();
+    let mut created = BTreeSet::new();
+    // as `park` gives its locks: what it only links to (or holds) is shared, the rest written
+    for r in c
+        .query(
+            "SELECT object_id, flags & $3 <> 0, NOT (flags & ~$4::int = 0 AND flags & $5 <> 0 AND kinds = '{}' AND NOT before_set) \
+             FROM tx_object WHERE tenant_id=$1 AND tx=$2",
+            &[&t.tenant, &t.id, &CREATED, &(END | UNNAMED), &END],
+        )
+        .await
+        .map_err(db)?
+    {
+        let (id, new, write): (Uuid, bool, bool) = (r.get(0), r.get(1), r.get(2));
+        if new {
+            created.insert(id);
+        } else {
+            want.insert(id, write);
+        }
+    }
+    for r in &store.model.catalog.references {
+        let tb = crate::schema::ref_table(r);
+        let sql = format!(
+            "SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND pending_tx=$2 UNION SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND closing_tx=$2"
+        );
+        for row in c.query(&sql, &[&t.tenant, &t.id]).await.map_err(db)? {
+            for id in [row.get::<_, Uuid>(0), row.get::<_, Uuid>(1)] {
+                if !created.contains(&id) {
+                    want.entry(id).or_insert(false);
+                }
+            }
+        }
+    }
+    let v: Value = c.query_one("SELECT expect FROM tx WHERE tenant_id=$1 AND id=$2", &[&t.tenant, &t.id]).await.map_err(db)?.get(0);
+    for id in v.as_object().into_iter().flatten().filter_map(|(k, _)| Uuid::parse_str(k).ok()) {
+        if !created.contains(&id) {
+            want.entry(id).or_insert(false);
+        }
+    }
+    Ok(want.into_iter().collect())
+}
+
+/// Expected versions against the valid ones of transaction `t`'s objects (for an object it wrote,
+/// the version before it), share-locking them; any difference refuses with `version.changed`.
+async fn versions_against(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t: Uuid, expect: &BTreeMap<Uuid, i64>) -> Result<()> {
     let ids: Vec<Uuid> = expect.keys().copied().collect();
     let rows = c
         .query(
-            "SELECT id, coalesce(last_txn, created_txn) FROM object WHERE tenant_id=$1 AND id = ANY($2) ORDER BY id FOR SHARE",
-            &[&ctx.tenant, &ids],
+            "SELECT o.id, CASE WHEN b.before_set THEN coalesce(b.before, o.created_txn) ELSE coalesce(o.last_txn, o.created_txn) END \
+             FROM object o LEFT JOIN tx_object b ON b.tenant_id=o.tenant_id AND b.tx=$3 AND b.object_id=o.id \
+             WHERE o.tenant_id=$1 AND o.id = ANY($2) ORDER BY o.id FOR SHARE OF o",
+            &[&ctx.tenant, &ids, &t],
         )
         .await
         .map_err(db)?;
@@ -567,6 +654,15 @@ async fn check_expected(store: &Store, c: &tokio_postgres::Client, ctx: &Ctx, t:
         .with("objects", Value::Array(changed.iter().map(|(o, e, c)| json!({"id": o, "expected": e, "current": c})).collect())))
 }
 
+/// `order.retry` of an end: the end is repeated (it takes no `Idempotency-Key`).
+fn end_hint(e: BaseError) -> BaseError {
+    if e.error_id == "order.retry" {
+        e.hint("repeat the end of the transaction (POST /v1/transactions/{id}/end with the same body); it is still open")
+    } else {
+        e
+    }
+}
+
 /// A tenant administrator: may grant rights in the root room.
 fn is_admin(ctx: &Ctx) -> bool {
     ctx.delegated.is_none() && ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
@@ -585,7 +681,7 @@ impl Store {
         let owner = ctx.me();
         let id = Uuid::new_v4();
         // count and insert under one lock per account: parallel begins do not both pass the limit
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm.tx.open:' || $1::uuid::text || ':' || $2::uuid::text, 0))", &[&ctx.tenant, &owner])
                 .await
@@ -684,6 +780,25 @@ impl Store {
     }
 
     /// `POST /v1/transactions/{id}/rollback`: the owner throws it away.
+    /// A slot for a side request of module code (see [`crate::context::side_request`]): waits at
+    /// most [`crate::SIDE_SLOT_WAIT_SECS`], then `server.busy`. The slot is held while the side
+    /// request runs.
+    pub async fn side_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        match tokio::time::timeout(std::time::Duration::from_secs(crate::SIDE_SLOT_WAIT_SECS), self.side_slots.clone().acquire_owned())
+            .await
+        {
+            Ok(Ok(p)) => Ok(p),
+            _ => Err(BaseError::conflict("server.busy", "too many requests of module code beside their orders run at the moment")
+                .hint("repeat the request")),
+        }
+    }
+
+    /// The objects transaction `t` holds pending work of.
+    pub async fn pending_objects(&self, tenant: Uuid, t: Uuid) -> Result<Vec<Uuid>> {
+        let c = self.client().await?;
+        objects_of(&**c, &TxCall { id: t, tenant, end: false }).await
+    }
+
     pub async fn rollback_transaction(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         self.owned_open(ctx, id).await?;
         if !discard(self, ctx.tenant, id, "rolledBack", None, None).await? {
@@ -728,13 +843,13 @@ impl Store {
         let mut g = self.lock_objects(&tc, req).await?;
         let Some(lk) = g.lock.clone() else { return Ok(g) };
         let c = self.client().await?;
-        c.batch_execute("BEGIN").await.map_err(db)?;
+        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute(
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \
                  SELECT l.tenant_id, x.lease, l.object_id, l.mode, x.owner, x.deadline, l.part FROM lease l JOIN tx x ON x.tenant_id=l.tenant_id AND x.id=$3 \
                  WHERE l.tenant_id=$1 AND l.id=$2 \
-                 ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = CASE WHEN lease.mode = 'write' OR EXCLUDED.mode = 'write' THEN 'write' ELSE EXCLUDED.mode END",
+                 ON CONFLICT (tenant_id, id, object_id) DO UPDATE SET mode = CASE WHEN 'write' IN (lease.mode, EXCLUDED.mode) THEN 'write' WHEN 'read' IN (lease.mode, EXCLUDED.mode) THEN 'read' ELSE 'delete' END",
                 &[&ctx.tenant, &lk, &id],
             )
             .await
@@ -743,7 +858,10 @@ impl Store {
             // write lock when asked for; a write lock stays one)
             // a work lock (taken by filter for a processing type) stays what it is
             let work: bool = c
-                .query_one("SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND work_type IS NOT NULL)", &[&ctx.tenant, &lk])
+                .query_one(
+                    &format!("SELECT EXISTS (SELECT 1 FROM lease WHERE tenant_id=$1 AND id=$2 AND {})", crate::failures::work::ANY),
+                    &[&ctx.tenant, &lk],
+                )
                 .await
                 .map_err(db)?
                 .get(0);
@@ -834,7 +952,8 @@ impl Store {
     }
 
     /// `POST /v1/transactions/{id}/end`: make the transaction valid (see the module docs). Once
-    /// begun, the end leads only to `committed` or `aborted`: any failure aborts it.
+    /// begun, the end leads to `committed` or `aborted`, or back to `open` when it ran into a lock
+    /// (`order.retry`) before anything of it could stay.
     pub async fn end_transaction(&self, ctx: &Ctx, id: Uuid, req: &EndRequest) -> Result<OrderResult> {
         let mut c = ctx.clone();
         c.order.expect = expect_map(&req.expect)?;
@@ -845,7 +964,7 @@ impl Store {
             c.order.transaction = Some(id);
             c.order.tx_end = true;
             c.order.tx_dry = true;
-            return self.end_in(&mut c, id).await;
+            return self.end_in_locked(&mut c, id, &mut false).await.map_err(end_hint);
         }
         {
             let k = self.client().await?;
@@ -859,7 +978,31 @@ impl Store {
         }
         c.order.transaction = Some(id);
         c.order.tx_end = true;
-        let res = self.end_in(&mut c, id).await;
+        let mut reopen = false;
+        let side = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = crate::context::watch_side_requests(side.clone(), self.end_in_locked(&mut c, id, &mut reopen)).await;
+        // a lock the end ran into (a deadlock, the lock wait, an object committed meanwhile) rolled
+        // all of it back: the transaction stays open for the end to be repeated, unless a side
+        // request of module code committed something during the end
+        let reopen =
+            reopen || (res.as_ref().is_err_and(|e| e.error_id == "order.retry") && !side.load(std::sync::atomic::Ordering::SeqCst));
+        if res.is_err() && reopen {
+            let back = async {
+                let k = self.client().await?;
+                k.execute("UPDATE tx SET state='open' WHERE tenant_id=$1 AND id=$2 AND state='ending'", &[&ctx.tenant, &id])
+                    .await
+                    .map_err(db)
+            }
+            .await;
+            match back {
+                Ok(1) => return res.map_err(end_hint),
+                // ended meanwhile (committed, or aborted by the deadline): its state answers
+                Ok(_) => return res,
+                Err(x) => {
+                    tracing::warn!(error = %x, tx = %id, "reopening a transaction after its end ran into a lock failed; aborting it");
+                }
+            }
+        }
         if let Err(e) = &res {
             let (cause, error) = if e.error_id == "tx.expired" {
                 ("expired", None)
@@ -873,9 +1016,20 @@ impl Store {
         res
     }
 
-    async fn end_in(&self, c: &mut Ctx, id: Uuid) -> Result<OrderResult> {
+    /// The end in its database transaction. Before its checks and hooks it locks what the
+    /// transaction wrote for update and what it links to (or expects a version of) shared, in id
+    /// order, until it commits: two ends, or an end and an order, on the same objects run one
+    /// after the other, and the later one checks the state the earlier one left. Not getting
+    /// these locks within the lock wait (or a fault of the database meanwhile) sets `reopen`:
+    /// nothing of the end happened.
+    async fn end_in_locked(&self, c: &mut Ctx, id: Uuid, reopen: &mut bool) -> Result<OrderResult> {
         let audit = crate::session::Audit { function: Some("endTransaction".into()), ..Default::default() };
-        let sess = self.begin(c, &audit).await?;
+        let mut sess = self.begin(c, &audit).await?;
+        if let Err(e) = sess.lock_tx_end(self).await {
+            *reopen = is_transient(&e) || db_fault(&e);
+            sess.abort().await;
+            return Err(e);
+        }
         if let Err(e) = check_expected(self, sess.client(), c, id).await {
             sess.abort().await;
             return Err(e);
