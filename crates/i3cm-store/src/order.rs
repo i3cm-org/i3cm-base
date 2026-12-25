@@ -8,7 +8,7 @@ use crate::context::{Ctx, db};
 use crate::read::{anc_path, state_of, types_of};
 use crate::schema::{col, ref_table, type_table};
 use crate::sql::{Param, param, refs};
-use i3cm_core::catalog::{ANY, Art, Model, RefDef, RequireMode, Side};
+use i3cm_core::catalog::{ANY, Art, CLONED_FROM, Model, RefDef, RequireMode, Side};
 use i3cm_core::rights::{Places, one};
 use i3cm_core::values::{Col, to_val};
 use i3cm_core::{BaseError, Result};
@@ -228,7 +228,8 @@ pub enum Op {
     },
     /// A new object like object `id`: its types, values, content, texts, the links it holds and
     /// its parts, in room `room` (or the rooms of `sameRoomsAs`); a clone of a part hangs at the
-    /// same whole. `ref` names the clone in the operations after it.
+    /// same whole. `ref` names the clone in the operations after it; `types` gives values of
+    /// the clone (per type it carries) over those taken over, as `create` gives them.
     Clone {
         id: String,
         #[serde(rename = "ref")]
@@ -237,6 +238,8 @@ pub enum Op {
         room: Option<String>,
         #[serde(rename = "sameRoomsAs", default, skip_serializing_if = "Option::is_none")]
         same_rooms_as: Option<SameRooms>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        types: BTreeMap<String, Map<String, Value>>,
     },
     /// Internal: one object of a clone, as the kernel laid it out from the source.
     #[serde(skip_deserializing)]
@@ -3710,6 +3713,12 @@ impl Exec<'_> {
                 self.at_room(r, res).await?;
             }
             Op::Link { reference, from, to, rank } => {
+                // the link of a clone to its source is the kernel's to make (`unlink` ends it)
+                if self.m.ref_def(reference).is_some_and(|d| d.name == CLONED_FROM) {
+                    return Err(BaseError::invalid("reference.kernel_managed", "only a clone links an object to its source")
+                        .with("reference", CLONED_FROM)
+                        .hint("the operation `clone` makes this link; `unlink` ends it"));
+                }
                 self.link(reference, from, to, rank).await?;
             }
             Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {

@@ -1,19 +1,20 @@
 //! Cloning (`{"op": "clone"}`): a new object like an existing one, with its parts.
 //!
 //! The kernel lays the clone out first ([`Exec::clone_plan`]): it reads the source as the caller
-//! sees it, refuses a source that cannot be cloned (`object.no_clone`), walks its parts and
-//! checks the rights to create every object in the target rooms. Each object of the clone is
-//! then one internal operation (`Op::CloneOne`), so the hooks of module code see a `create` per
-//! object ([`Exec::clone_one`]). Required values and references a clone leaves empty are
-//! checked on the end state of the order ([`Exec::check_cloned`]), so a later operation of the
-//! same order (or a hook) can still set them.
+//! sees it (a frozen source as it was frozen), refuses a source that cannot be cloned
+//! (`object.no_clone`) and walks its parts; links between objects of the source become links
+//! between their clones. Each object of the clone is then one internal operation
+//! (`Op::CloneOne`), so the hooks of module code see a `create` per object and the rights to
+//! create are checked after its `before` hooks, as for `create` ([`Exec::clone_one`]). Required
+//! values and references a clone leaves empty are checked on the end state of the order
+//! ([`Exec::check_cloned`]), so a later operation of the same order (or a hook) can still set
+//! them.
 
-use super::{Exec, Op, create_art, hide_ids, not_found};
+use super::{Exec, Op, hide_ids, not_found};
 use crate::context::db;
-use crate::read::{anc_path, state_of, types_of};
+use crate::read::{state_of, types_of};
 use crate::schema::{col, ref_table, type_table};
 use i3cm_core::catalog::{ANY, CLONED_FROM, Side};
-use i3cm_core::rights::one;
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -57,9 +58,20 @@ pub struct CloneStep {
     /// The text types taken over.
     #[serde(default)]
     pub texts: Vec<String>,
-    /// The links taken over: (reference, target, rank).
+    /// The version that froze the source: its texts are taken over as they were then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_at: Option<i64>,
+    /// The links taken over: (reference, target, rank). A target inside the clone is its clone
+    /// when that is created before this object; otherwise the link is in `incoming` there.
     #[serde(default)]
     pub links: Vec<HeldEnd>,
+    /// Links taken over that end at this object, held by an object of the clone created before
+    /// it: (reference, holder, rank).
+    #[serde(default)]
+    pub incoming: Vec<HeldEnd>,
+    /// The operation named its room: a refusal for want of rights there reads as for `create`.
+    #[serde(default)]
+    pub at_room: bool,
     /// What the clone reports (the object named by the operation only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Value>,
@@ -123,9 +135,11 @@ impl Exec<'_> {
 
     /// Lay out the clone of operation `op` (`Op::Clone`): the objects to create, parents first.
     /// Checks in this order: the source is readable (`object.not_found`), it can be cloned
-    /// (`object.no_clone`), the caller may create every object of the clone in its rooms.
+    /// (`object.no_clone`), the values given are of types the clone carries
+    /// (`clone.unknown_type`). The rights to create are checked per object as for `create`, after
+    /// its `before` hooks ([`Exec::clone_one`]).
     pub(crate) async fn clone_plan(&mut self, op: &Op) -> Result<Vec<CloneStep>> {
-        let Op::Clone { id, local, room, same_rooms_as } = op else {
+        let Op::Clone { id, local, room, same_rooms_as, types: given } = op else {
             return Err(BaseError::internal("not a clone"));
         };
         let tenant = self.tenant();
@@ -180,7 +194,20 @@ impl Exec<'_> {
                     }
                 },
             };
-            let mut set = types_of(self.tx, tenant, x, None).await?;
+            // a frozen object: everything as it was frozen (a derived text may have changed since)
+            let fv = view.frozen_version;
+            let view = match fv {
+                None => view,
+                Some(v) => match self.store.view(self.tx, self.ctx, x, Some(v), "en").await {
+                    Ok(v) => v,
+                    Err(_) if root => return Err(not_found(src)),
+                    Err(_) => {
+                        omitted.unreadable += 1;
+                        continue;
+                    }
+                },
+            };
+            let mut set = types_of(self.tx, tenant, x, fv).await?;
             set.retain(|t, _| !self.ctx.inactive.contains(i3cm_core::Model::module_of(t)));
             let shown: BTreeSet<String> = view.types.iter().map(|s| s.type_name.clone()).collect();
             // a part that cannot be cloned is left out with what hangs at it
@@ -195,6 +222,9 @@ impl Exec<'_> {
             }
             let readable: BTreeMap<&str, &Map<String, Value>> = view.parts.iter().map(|p| (p.type_name.as_str(), &p.attributes)).collect();
             let all_readable = |t: &str| self.m.ancestors(t).iter().all(|d| readable.contains_key(d.name.as_str()));
+            // the explicit types the caller reads: whether a type marked `@noClone` that is no
+            // facet stays with the original depends on them
+            let seen: Vec<String> = set.iter().filter(|(t, implied)| !**implied && all_readable(t)).map(|(t, _)| t.clone()).collect();
             let mut explicit = BTreeSet::new();
             for (t, implied) in &set {
                 if !all_readable(t) {
@@ -206,7 +236,7 @@ impl Exec<'_> {
                 if *implied {
                     continue;
                 }
-                if self.m.drops_on_clone(t) {
+                if self.m.drops_on_clone_in(t, &seen) {
                     omitted.no_clone.insert(t.clone());
                     continue;
                 }
@@ -239,6 +269,17 @@ impl Exec<'_> {
                     values.insert(t.clone(), m);
                 }
             }
+            // the values the operation gives, over those taken over (the object it names only)
+            if root && !given.is_empty() {
+                if let Some(t) = given.keys().find(|t| !closure.contains(*t)) {
+                    return Err(BaseError::invalid("clone.unknown_type", "the clone does not carry this type")
+                        .with("type", t.clone())
+                        .hint("give values only for types the clone carries; attach further types in a later operation"));
+                }
+                for (t, m) in self.distribute(given, &tables)? {
+                    values.entry(t).or_default().extend(m);
+                }
+            }
             let mut hook_types: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
             for t in closure.iter().filter(|t| set.contains_key(*t)) {
                 let mut merged = Map::new();
@@ -262,7 +303,6 @@ impl Exec<'_> {
             let texts: Vec<String> =
                 view.texts.iter().filter(|tt| self.m.text_type(tt).is_some_and(|d| tables.contains(&d.owner))).cloned().collect();
             // the links the object holds: of the frozen state for a frozen object
-            let fv = view.frozen_version;
             let mut links = vec![];
             for r in &self.m.catalog.references {
                 if r.part_of || r.no_clone || r.name == CLONED_FROM || !self.m.set_is_a(closure.iter(), &r.holder.type_name) {
@@ -329,28 +369,29 @@ impl Exec<'_> {
                 wholes: at,
                 content,
                 texts,
+                frozen_at: fv,
                 links,
+                incoming: vec![],
+                at_room: room.is_some(),
                 report: None,
             });
         }
-        // the rights to create every object of the clone where it lies
-        for r in &rooms {
-            let res = self.hold_target_room(*r).await;
-            let res = if room.is_some() { self.at_room(*r, res).await } else { res };
-            hide_ids(res, &hidden)?;
-        }
-        let mut paths = vec![];
-        for r in &rooms {
-            paths.push(one(&anc_path(self.tx, tenant, *r).await?));
-        }
-        for s in &steps {
-            let need: BTreeSet<&String> = s.explicit.iter().chain(s.values.keys()).collect();
-            for t in need {
-                self.active(t)?;
-                for p in &paths {
-                    let res = self.check(create_art(t), t, p);
-                    let res = if room.is_some() { self.at_room(rooms[0], res).await } else { res };
-                    hide_ids(res, &hidden)?;
+        // links between objects of the source point between their clones: to a clone made
+        // before the holder's directly, to a later one from there (the holder exists by then)
+        let index: BTreeMap<Uuid, usize> = steps.iter().enumerate().map(|(i, s)| (s.from, i)).collect();
+        for i in 0..steps.len() {
+            let links = std::mem::take(&mut steps[i].links);
+            for (reference, b, rank) in links {
+                match index.get(&b) {
+                    Some(&j) if j > i => {
+                        let holder = steps[i].id;
+                        steps[j].incoming.push((reference, holder, rank));
+                    }
+                    Some(&j) => {
+                        let target = steps[j].id;
+                        steps[i].links.push((reference, target, rank));
+                    }
+                    None => steps[i].links.push((reference, b, rank)),
                 }
             }
         }
@@ -373,8 +414,9 @@ impl Exec<'_> {
         Ok(steps)
     }
 
-    /// Create one object of a clone: the object with its values, its wholes, content, texts, the
-    /// links taken over and `base:clonedFrom` to its source.
+    /// Create one object of a clone: the object with its values (the rights to create checked as
+    /// for `create`), its wholes, content, texts, the links taken over and, for the object the
+    /// operation names, `base:clonedFrom` to its source.
     pub(super) async fn clone_one(&mut self, step: &CloneStep) -> Result<()> {
         let tenant = self.tenant();
         let id = step.id;
@@ -384,7 +426,12 @@ impl Exec<'_> {
             return Err(BaseError::invalid("order.duplicate_ref", "local reference used twice").with("ref", l.clone()));
         }
         self.unnamed.extend(step.hidden.iter().copied());
-        let r = self.create_as(id, &step.rooms, &step.values, Some(&step.explicit)).await;
+        let mut r = self.create_as(id, &step.rooms, &step.values, Some(&step.explicit)).await;
+        if step.at_room
+            && let Some(room) = step.rooms.first()
+        {
+            r = self.at_room(*room, r).await;
+        }
         hide_ids(r, &step.hidden)?;
         for (reference, w, rank) in &step.wholes {
             let r = self.link(reference, &id.to_string(), &w.to_string(), rank).await;
@@ -394,12 +441,14 @@ impl Exec<'_> {
             self.insert_content(id, sha, mt, *size, filename, None).await?;
         }
         if !step.texts.is_empty() {
+            // of a frozen source as it was frozen (`$6` null: as it is now)
             self.tx
                 .execute(
                     "INSERT INTO text_part (tenant_id, object_id, text_type, content, media_type, valid_from) \
                      SELECT tenant_id, $3, text_type, content, media_type, $4 FROM text_part \
-                     WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND text_type = ANY($5)",
-                    &[&tenant, &step.from, &id, &self.txn, &step.texts],
+                     WHERE tenant_id=$1 AND object_id=$2 AND text_type = ANY($5) \
+                     AND CASE WHEN $6::bigint IS NULL THEN valid_to IS NULL ELSE valid_from <= $6 AND (valid_to IS NULL OR valid_to > $6) END",
+                    &[&tenant, &step.from, &id, &self.txn, &step.texts, &step.frozen_at],
                 )
                 .await
                 .map_err(db)?;
@@ -407,7 +456,12 @@ impl Exec<'_> {
         for (reference, b, rank) in &step.links {
             self.link(reference, &id.to_string(), &b.to_string(), rank).await?;
         }
-        if self.m.ref_def(CLONED_FROM).is_some() {
+        for (reference, holder, rank) in &step.incoming {
+            self.link(reference, &holder.to_string(), &id.to_string(), rank).await?;
+        }
+        // only the clone itself links to its source: a link per part would keep every part of
+        // the source alive as long as any copy of it lives
+        if step.local.is_some() && self.m.ref_def(CLONED_FROM).is_some() {
             self.link(CLONED_FROM, &id.to_string(), &step.from.to_string(), &None).await?;
         }
         self.cloned.insert(id);

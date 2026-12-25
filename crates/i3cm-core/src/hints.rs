@@ -719,6 +719,12 @@ pub const HINTS: &[(&str, &str)] = &[
         "object.no_clone",
         "the object carries a type marked @notClonable or a structural type of the base (params `type` when readable): create a new object instead; `_may.clone` tells beforehand",
     ),
+    ("clone.unknown_type", "give values in `types` only for types the clone carries; attach further types in a later operation"),
+    ("reference.kernel_managed", "the operation `clone` links a clone to its source; `unlink` ends that link"),
+    (
+        "reference.reserved_end",
+        "name the end differently: `clonedFrom` and `clones` are the ends of base:clonedFrom at every object, names starting with _ are reserved",
+    ),
     ("clone.room_at_part", "a clone of a part hangs at the same whole and lies in its rooms: leave out `room` and `sameRoomsAs`"),
     (
         "clone.too_many_parts",

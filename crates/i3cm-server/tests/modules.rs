@@ -9350,8 +9350,9 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
 /// A clone in module code and its hooks: `order()` answers the clone under its `ref` and
 /// `cloned` beside `conflicts` (and refuses the local name `cloned` only then); the create hooks
 /// of every type taken over run for the clone and its parts in every phase, with `op` in the
-/// shape of a create and `clonedFrom` naming each object's own source; transaction hooks see a
-/// `create`.
+/// shape of a create and `clonedFrom` naming each object's own source; values the clone gives in
+/// `types` are in `op.types` already; the rights to create are checked after the `before` hooks,
+/// as for a create; transaction hooks see a `create`.
 #[test]
 fn clones_run_create_hooks_and_answer_in_module_code() {
     rt().block_on(async {
@@ -9367,6 +9368,8 @@ fn clones_run_create_hooks_and_answer_in_module_code() {
                 }
             }
             hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+            let read = json!({"sign": "+", "art": ["read"], "types": ["example:Note", "example:Doc"], "room": "root"});
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:clone-reader", "rights": [read]}));
         });
         let e = Env::with_catalog(&cat, &db_named("clone_hooks")).await;
         e.activate().await;
@@ -9417,6 +9420,17 @@ fn clones_run_create_hooks_and_answer_in_module_code() {
         }
         let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part"}}}])).await;
         assert_eq!(code, 200, "{v}");
+        // values given with the clone: in `op.types` of the `before` hook already
+        let given = json!([{"op": "clone", "id": w, "ref": "c", "types": {"example:Note": {"title": "hookreport before"}}}]);
+        let (code, v) = order(given.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["types"]["example:Note"]["title"], json!("hookreport before"), "{v}");
+        // rights after the `before` hooks: a reader meets the hook first, then `rights.denied`
+        let (_, reader) = person(&e, &format!("clone-reader-{}", rand_u128()), &["example:clone-reader"]).await;
+        let (code, v) = call(&e, reqwest::Method::POST, &reader, "/v1/orders", Some(json!({"ops": given}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        let (code, v) = call(&e, reqwest::Method::POST, &reader, "/v1/orders", Some(json!({"ops": [{"op": "clone", "id": w, "ref": "c"}]}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (404, Some("rights.denied"), Some("example:Note")), "{v}");
         // the hook of the whole: `clonedFrom` the source, `ref` as named
         let (code, v) = order(json!([{"op": "update", "id": w, "types": {"example:Note": {"title": "hookreport before"}}}])).await;
         assert_eq!(code, 200, "{v}");

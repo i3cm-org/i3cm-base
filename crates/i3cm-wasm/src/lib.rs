@@ -2686,7 +2686,7 @@ impl HostState {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
                         Op::Move { id, room: named(room), from: from.map(named) }
                     }
-                    Op::Clone { id, local, room, same_rooms_as } => {
+                    Op::Clone { id, local, room, same_rooms_as, types } => {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
                         let same_rooms_as = match same_rooms_as {
                             Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback })) => {
@@ -2694,7 +2694,7 @@ impl HostState {
                             }
                             other => other,
                         };
-                        Op::Clone { id, local, room: room.map(named), same_rooms_as }
+                        Op::Clone { id, local, room: room.map(named), same_rooms_as, types }
                     }
                     Op::Place { id, room } if rooms.contains_key(&room) => Op::Place { id, room: rooms[&room].to_string() },
                     Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove { id, room: rooms[&room].to_string() },

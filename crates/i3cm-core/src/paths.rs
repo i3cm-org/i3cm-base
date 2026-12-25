@@ -4,7 +4,7 @@
 //! Names are resolved statically against the catalog; the result is a chain of steps that
 //! the store translates into joins over the reference tables.
 
-use crate::catalog::{ANY, Model};
+use crate::catalog::{ANY, CLONED_FROM, Model};
 use crate::error::{BaseError, Result};
 use crate::fhirpath::{self, Expr};
 use std::collections::BTreeSet;
@@ -61,7 +61,12 @@ pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
             all.push((Step { reference: r.name.clone(), from_holder: false, to: r.holder.type_name.clone() }, r.target.type_name.clone()));
         }
     }
-    let pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    let mut pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    // an end of a module named like an end of `base:clonedFrom` (packages built before the names
+    // were reserved) hides the kernel's end at its type
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference != CLONED_FROM) {
+        pick.retain(|(s, _)| s.reference != CLONED_FROM);
+    }
     match pick.len() {
         1 => Ok(pick[0].0.clone()),
         0 => Err(BaseError::invalid("path.unknown_step", "no reference end with this name").with("type", cur).with("name", name)),

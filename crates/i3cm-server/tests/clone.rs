@@ -50,8 +50,11 @@ fn db_url() -> String {
 /// one, a unique number and a code left out of clones; pages as their parts; facets (a job marked
 /// `@noFreeze`, a flag a named filter names, a mark kept with `@keepOnClone`, a lock part that
 /// cannot be cloned); tickets that cannot be cloned; topics a document points to; serials with a
-/// required value left out of clones; needs with a required topic. Module `c2` brings a seal
-/// that cannot be cloned, attachable to documents.
+/// required value left out of clones; needs with a required topic; pages that point to each other
+/// and a document to its first page; a configuration (a subtype of `base:ModuleConfig`); a link of
+/// topics to documents whose end is named `clones`, as packages built before the name was reserved
+/// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
+/// brings tasks marked `@noClone` that are no facet, and their steps.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -86,6 +89,9 @@ fn model() -> Model {
     c.types.push(ty("c:Serial", json!([at("title"), serial]), &[], json!({})));
     c.types.push(ty("c:Need", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c2:Seal", json!([at("by")]), &["c:Doc"], json!({"notClonable": true})));
+    c.types.push(ty("c:Config", json!([at("title")]), &[], json!({"extends": "base:ModuleConfig"})));
+    c.types.push(ty("tk:Task", json!([at("task")]), &[], json!({"noClone": true})));
+    c.types.push(ty("tk:Step", json!([at("step")]), &[], json!({})));
     for (name, derived) in [("c:txt", false), ("c:md", true)] {
         c.text_types.push(
             serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "c:Doc", "grep": true, "derived": derived}))
@@ -106,12 +112,16 @@ fn model() -> Model {
     c.references.push(r("c:Doc.topic", "c:Doc", "topic", 0, "c:Topic", "docs", false, json!({})));
     c.references.push(r("c:Doc.secret", "c:Doc", "secret", 0, "c:Topic", "secretOf", false, json!({"noClone": true})));
     c.references.push(r("c:Need.topic", "c:Need", "topic", 1, "c:Topic", "needs", false, json!({})));
+    c.references.push(r("c:Page.see", "c:Page", "see", 0, "c:Page", "seenBy", false, json!({})));
+    c.references.push(r("c:Doc.first", "c:Doc", "first", 0, "c:Page", "firstOf", false, json!({})));
+    c.references.push(r("c:Topic.clones", "c:Topic", "clones", 0, "c:Doc", "topicCopies", false, json!({})));
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     let all =
         ["c:Doc", "c:Page", "c:Note", "c:Lock", "c:Job", "c:Flag", "c:Mark", "c:Ticket", "c:Topic", "c:Receipt", "c:Serial", "c:Need"];
     c.modules.push(
         serde_json::from_value(json!({"name": "c", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
-            "filters": [{"name": "c:flagged", "type": "c:Flag", "where": "flag = 'x'"}, {"name": "c:marked", "type": "c:Mark", "where": "mark = 'x'"}],
+            "filters": [{"name": "c:flagged", "type": "c:Flag", "where": "flag = 'x'"}, {"name": "c:marked", "type": "c:Mark", "where": "mark = 'x'"},
+                {"name": "c:withOriginal", "type": "c:Topic", "where": "clones.title = 'original'"}],
             "profiles": [
                 {"name": "c:all", "rights": [plus(&["*"], &all)]},
                 {"name": "c:docs", "rights": [plus(&["read", "create"], &["c:Doc", "c:Topic", "c:Page"]),
@@ -125,6 +135,10 @@ fn model() -> Model {
             json!({"name": "c2", "requires": ["base", "c"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}),
         )
         .unwrap(),
+    );
+    c.modules.push(
+        serde_json::from_value(json!({"name": "tk", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
+            .unwrap(),
     );
     Model::new(c).unwrap()
 }
@@ -285,17 +299,15 @@ async fn a_clone_takes_over_what_the_source_holds() {
     assert_eq!(ends(d, "clones").await, vec![c]);
     let copies = ends(c, "pages").await;
     assert_eq!(copies.len(), 2, "the parts are cloned along");
-    let mut from: Vec<Uuid> = vec![];
     for p in &copies {
         assert!(!pages.contains(p), "new objects");
-        from.extend(ends(*p, "clonedFrom").await);
+        assert!(ends(*p, "clonedFrom").await.is_empty(), "only the clone itself links to its source");
         let po = env.admin.get_object(*p, None).await.unwrap();
         assert!(po.rooms.contains(&room), "a part lies where its whole lies: {:?}", po.rooms);
     }
-    from.sort();
-    let mut want = pages.clone();
-    want.sort();
-    assert_eq!(from, want, "each part links to its own source");
+    for p in &pages {
+        assert!(ends(*p, "clones").await.is_empty(), "no source part is held by a copy");
+    }
     assert_eq!(ends(d, "pages").await.len(), 2, "the source keeps its parts");
     // the source got no version and stays as it was
     let after = env.admin.get_object(d, None).await.unwrap();
@@ -402,7 +414,12 @@ async fn rights_decide_what_a_clone_takes() {
     o.clone_object("c", d, None);
     assert_eq!(err_id(&stranger.order(&o).await.unwrap_err()), "object.not_found");
     let reader = env.user(&["c:docs-reader"]).await;
-    assert_eq!(err_id(&reader.order(&o).await.unwrap_err()), "rights.denied", "read alone does not create");
+    let e = reader.order(&o).await.unwrap_err();
+    assert_eq!(
+        (err_id(&e), params(&e)["type"].clone()),
+        ("rights.denied".to_string(), json!("c:Doc")),
+        "read alone does not create: {e:?}"
+    );
     let mut o = Order::new();
     o.create("n", None, json!({"c:Note": {"title": "blocked"}}));
     o.link("c:Note.doc", "n", d);
@@ -509,4 +526,188 @@ async fn clones_in_orders_and_transactions() {
     let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
     env.admin.post_value(&format!("/transactions/{tid}/end"), &json!({})).await.unwrap();
     assert_eq!(env.admin.ends(c, "pages", 10, 0).await.unwrap().len(), 2);
+}
+
+/// Links between objects of the source point between their clones when both ends are cloned (a
+/// link to a later part as well as to an earlier one, and from the whole to a part); links out of
+/// the cloned set keep their target.
+#[tokio::test]
+async fn links_inside_the_source_point_inside_the_clone() {
+    let env = env().await;
+    let (d, topic, pages) = env.doc().await;
+    let mut o = Order::new();
+    o.link("c:Doc.first", d, pages[0]);
+    o.link("c:Page.see", pages[0], pages[1]);
+    o.link("c:Page.see", pages[1], pages[0]);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.clone_object("c", d, None);
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    let ends = |id: Uuid, end: &'static str| {
+        let admin = &env.admin;
+        async move { admin.ends(id, end, 50, 0).await.unwrap().into_iter().map(|s| s.id).collect::<Vec<Uuid>>() }
+    };
+    let mut by_title = std::collections::BTreeMap::new();
+    for p in ends(c, "pages").await {
+        let v = env.admin.get_object(p, None).await.unwrap();
+        by_title.insert(attr(&v, "c:Page", "title").as_str().unwrap().to_string(), p);
+    }
+    let (one, two) = (by_title["one"], by_title["two"]);
+    assert_eq!(ends(c, "first").await, vec![one], "from the whole to the clone of its part");
+    assert_eq!(ends(one, "see").await, vec![two], "to a part cloned after the holder");
+    assert_eq!(ends(two, "see").await, vec![one], "to a part cloned before the holder");
+    assert_eq!(ends(c, "topic").await, vec![topic], "a link out of the source keeps its target");
+    // the source keeps its own links
+    assert_eq!(ends(pages[0], "see").await, vec![pages[1]]);
+    assert_eq!(ends(pages[0], "seenBy").await, vec![pages[1]]);
+    assert_eq!(ends(d, "first").await, vec![pages[0]]);
+    // the clone of one part alone: its link to the other part keeps the original target
+    let mut o = Order::new();
+    o.clone_object("p", pages[0], None);
+    let p = env.admin.order(&o).await.unwrap().created["p"];
+    assert_eq!(ends(p, "see").await, vec![pages[1]]);
+}
+
+/// `types` of a clone sets values over those taken over, before the hooks and the checks of the
+/// end state (a unique or required value too); a type the clone does not carry is 400
+/// `clone.unknown_type`, also one the clone leaves out.
+#[tokio::test]
+async fn a_clone_takes_values_given_with_it() {
+    let env = env().await;
+    let (d, _, _) = env.doc().await;
+    let number = format!("N-{}", Uuid::new_v4().simple());
+    let op = json!({"op": "clone", "id": d, "ref": "c", "types": {"c:Doc": {"title": "given", "number": number}, "c:Mark": {"mark": "y"}}});
+    let v = env.admin.post_value("/orders", &json!({"ops": [op]})).await.unwrap();
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    let o = env.admin.get_object(c, None).await.unwrap();
+    assert_eq!(attr(&o, "c:Doc", "title"), json!("given"));
+    assert_eq!(attr(&o, "c:Doc", "number"), json!(number), "a unique value given anew");
+    assert_eq!(attr(&o, "c:Mark", "mark"), json!("y"));
+    assert_eq!(env.admin.get_text(c, "c:txt").await.unwrap(), "plain", "the rest is taken over");
+    // a required value left out of clones, given with the clone
+    let mut o = Order::new();
+    o.create("s", None, json!({"c:Serial": {"title": "s", "serial": "S-1"}}));
+    let s = env.admin.order(&o).await.unwrap().created["s"];
+    let op = json!({"op": "clone", "id": s, "ref": "c", "types": {"c:Serial": {"serial": "S-2"}}});
+    let v = env.admin.post_value("/orders", &json!({"ops": [op]})).await.unwrap();
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    assert_eq!(attr(&env.admin.get_object(c, None).await.unwrap(), "c:Serial", "serial"), json!("S-2"));
+    // only types the clone carries
+    for t in ["c:Topic", "c:Job", "no:Such"] {
+        let op = json!({"op": "clone", "id": d, "ref": "c", "types": {t: {"title": "x"}}});
+        let e = env.admin.post_value("/orders", &json!({"ops": [op]})).await.unwrap_err();
+        assert_eq!((err_id(&e), params(&e)["type"].clone()), ("clone.unknown_type".to_string(), json!(t)), "{e:?}");
+    }
+    let op = json!({"op": "clone", "id": d, "ref": "c", "types": {"c:Doc": {"nothing": "x"}}});
+    let e = env.admin.post_value("/orders", &json!({"ops": [op]})).await.unwrap_err();
+    assert_eq!(err_id(&e), "attribute.unknown", "{e:?}");
+}
+
+/// Only `clone` links an object to its source: `link` on `base:clonedFrom` is 400
+/// `reference.kernel_managed`; `unlink` ends the link.
+#[tokio::test]
+async fn the_link_to_the_source_is_made_by_the_clone_alone() {
+    let env = env().await;
+    let a = env.make("c:Topic", "a").await;
+    let b = env.make("c:Topic", "b").await;
+    let mut o = Order::new();
+    o.link("base:clonedFrom", a, b);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!((err_id(&e), params(&e)["reference"].clone()), ("reference.kernel_managed".to_string(), json!("base:clonedFrom")), "{e:?}");
+    let (d, _, _) = env.doc().await;
+    let mut o = Order::new();
+    o.clone_object("c", d, None);
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    assert_eq!(env.admin.ends(c, "clonedFrom", 10, 0).await.unwrap().len(), 1);
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "unlink", "id": c, "end": "clonedFrom"}]})).await.unwrap();
+    assert!(env.admin.ends(c, "clonedFrom", 10, 0).await.unwrap().is_empty());
+    assert!(env.admin.ends(d, "clones", 10, 0).await.unwrap().is_empty());
+}
+
+/// A module end named like an end of `base:clonedFrom` (a package built before the names were
+/// reserved) loads; at its type it keeps the name: the ends request and a path over it in a named
+/// filter read the module's end, not `path.ambiguous`. Elsewhere the kernel's end stays.
+#[tokio::test]
+async fn a_module_end_named_clones_hides_the_kernel_end_at_its_type() {
+    let env = env().await;
+    let (d, _, _) = env.doc().await;
+    let topic = env.make("c:Topic", "holder").await;
+    let mut o = Order::new();
+    o.link("c:Topic.clones", topic, d);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.clone_object("c", topic, None);
+    let copy = env.admin.order(&o).await.unwrap().created["c"];
+    let ids = |v: Vec<i3cm_client::Summary>| v.into_iter().map(|s| s.id).collect::<Vec<Uuid>>();
+    assert_eq!(ids(env.admin.ends(topic, "clones", 10, 0).await.unwrap()), vec![d], "the module's end, not the copy");
+    assert_eq!(ids(env.admin.ends(copy, "clones", 10, 0).await.unwrap()), vec![d], "taken over by the clone");
+    assert_eq!(ids(env.admin.ends(copy, "clonedFrom", 10, 0).await.unwrap()), vec![topic], "the kernel's other end");
+    let q = i3cm_client::ListQuery { where_: Some("@c:withOriginal".into()), ..Default::default() };
+    let mut found = ids(env.admin.list("c:Topic", &q).await.unwrap());
+    found.sort();
+    let mut want = vec![topic, copy];
+    want.sort();
+    assert_eq!(found, want, "a path over the module's end");
+    // the kernel's end at other types
+    let mut o = Order::new();
+    o.clone_object("c", d, None);
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    assert_eq!(ids(env.admin.ends(d, "clones", 10, 0).await.unwrap()), vec![c]);
+}
+
+/// A frozen source gives the state it was frozen in, also where it changed since (a derived text).
+#[tokio::test]
+async fn a_frozen_source_gives_its_frozen_state() {
+    let env = env().await;
+    let (d, _, _) = env.doc().await;
+    env.freeze(d).await;
+    let mut o = Order::new();
+    o.text(d, "c:md", "written after freezing");
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_text(d, "c:md").await.unwrap(), "written after freezing");
+    let mut o = Order::new();
+    o.clone_object("c", d, None);
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    assert_eq!(env.admin.get_text(c, "c:md").await.unwrap(), "derived", "the text as frozen");
+    assert_eq!(env.admin.get_text(c, "c:txt").await.unwrap(), "plain");
+    assert_eq!(attr(&env.admin.get_object(c, None).await.unwrap(), "c:Doc", "title"), json!("original"));
+}
+
+/// A type marked `@noClone` that is no facet stays with the original when the object carries a
+/// type of another module (a task attached to a document); an object of the module's types alone
+/// is cloned whole.
+#[tokio::test]
+async fn a_no_clone_type_that_is_no_facet_stays_with_a_foreign_object() {
+    let env = env().await;
+    let (d, _, _) = env.doc().await;
+    let mut o = Order::new();
+    o.attach(d, "tk:Task", json!({"task": "review"}));
+    env.admin.order(&o).await.unwrap();
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["omitted"]["noClone"], json!(["c:Flag", "c:Job", "tk:Task"]), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    assert_eq!(types(&env.admin.get_object(c, None).await.unwrap()), vec!["c:Doc".to_string(), "c:Mark".to_string()]);
+    let mut o = Order::new();
+    o.create("t", None, json!({"tk:Task": {"task": "own"}, "tk:Step": {"step": "one"}}));
+    let t = env.admin.order(&o).await.unwrap().created["t"];
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(t, "c", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["c"]["omitted"]["noClone"], json!([]), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    let o = env.admin.get_object(c, None).await.unwrap();
+    assert_eq!(types(&o), vec!["tk:Step".to_string(), "tk:Task".to_string()]);
+    assert_eq!(attr(&o, "tk:Task", "task"), json!("own"));
+}
+
+/// Subtypes of the base's types that cannot be cloned (here of `base:ModuleConfig`) cannot be
+/// cloned either.
+#[tokio::test]
+async fn a_module_subtype_of_a_structural_type_cannot_be_cloned() {
+    let env = env().await;
+    let cfg = env.make("c:Config", "settings").await;
+    let mut o = Order::new();
+    o.clone_object("c", cfg, None);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!((err_id(&e), params(&e)["type"].clone()), ("object.no_clone".to_string(), json!("c:Config")), "{e:?}");
+    let t = env.admin.get_q_value("/types/c:Config", &[]).await.unwrap();
+    assert_eq!(t["clonable"], json!(false), "{t}");
 }

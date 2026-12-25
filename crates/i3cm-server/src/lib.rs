@@ -16,7 +16,23 @@ pub use i3cm_store;
 /// Load and check catalog.json.
 pub fn load_catalog(path: &Path) -> Result<Model> {
     let json = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    Model::from_json(&json).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))
+    let m = Model::from_json(&json)
+        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    warn_reserved_ends(&m);
+    Ok(m)
+}
+
+/// Log the ends of module references named like an end of `base:clonedFrom` (`clonedFrom`,
+/// `clones`): packages built before typecat reserved the names load, and at the module's type its
+/// end keeps the name (the kernel's end is hidden there).
+pub fn warn_reserved_ends(m: &Model) {
+    for (reference, end) in m.reserved_end_clashes() {
+        tracing::warn!(
+            reference = %reference,
+            end = %end,
+            "a module reference has an end named like an end of base:clonedFrom (reserved): at its type the module's end keeps the name and hides the kernel's; rebuild the module with a new name"
+        );
+    }
 }
 
 /// Default location of catalog.json (repository root), overridable by I3CM_CATALOG.
