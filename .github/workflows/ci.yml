@@ -36,8 +36,12 @@ jobs:
       version-package: i3cm-server
       # module code runs under a 10 s order deadline; unoptimised wasm hosts on the hosted runners miss it
       build-command: cargo build --locked --workspace --release
-      # then i3cm-text as a wasm32-wasip2 component, its tests run on the kernel's wasm engine
-      test-command: cargo test --locked --workspace --release && make test-text-wasm
+      # then i3cm-text as a wasm32-wasip2 component, its tests run on the kernel's wasm engine.
+      # The tests download PostgreSQL through the GitHub API (postgresql_embedded), which refuses
+      # unauthenticated requests from the shared addresses of hosted runners now and then (403);
+      # with the job's read-only token (GITHUB_TOKEN, read by postgresql_archive) they count
+      # against the repository's limit instead
+      test-command: GITHUB_TOKEN="${{ github.token }}" cargo test --locked --workspace --release && make test-text-wasm
       image-name: ghcr.io/i3cm-org/i3cm-kernel
       image-platforms: linux/amd64,linux/arm64
       # every push builds the image (not published), so that a broken image build shows before a
