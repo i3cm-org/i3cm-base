@@ -1284,3 +1284,35 @@ async fn ends_at_the_same_time_run_one_after_the_other() {
     assert_eq!(state(&e.admin, b).await["state"], "committed");
     assert_eq!(title(&e.admin, x).await.as_deref(), Some("pending"));
 }
+
+/// Group memberships change rights like assignments: creating or deleting one inside a
+/// transaction is refused with `tx.unsupported` (and aborts the transaction); outside of one it
+/// goes through.
+#[tokio::test]
+async fn memberships_are_refused_in_a_transaction() {
+    let e = env().await;
+    let (p, _) = e.user().await;
+    let g =
+        order(&e.admin, None, vec![json!({"op": "create", "ref": "g", "types": {"base:Group": {"name": "g"}}})]).await.unwrap()["created"]
+            ["g"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let member = |g: &str| {
+        vec![
+            json!({"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}}),
+            json!({"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": g}),
+            json!({"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": p.to_string()}),
+        ]
+    };
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), member(&g)).await.unwrap_err();
+    assert_eq!((err.status(), err_id(err)), (Some(400), "tx.unsupported".to_string()));
+    assert_eq!(state(&e.admin, t).await["state"], "aborted");
+    // outside of a transaction it goes through; deleting it in one is refused as well
+    let m = order(&e.admin, None, member(&g)).await.unwrap()["created"]["m"].as_str().unwrap().to_string();
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), vec![json!({"op": "delete", "id": m})]).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.unsupported");
+    assert!(e.admin.get_object(m.parse().unwrap(), None).await.is_ok(), "the membership stays");
+}

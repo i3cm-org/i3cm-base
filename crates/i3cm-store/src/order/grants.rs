@@ -783,6 +783,25 @@ impl Exec<'_> {
         if ids.is_empty() {
             return Ok(());
         }
+        // a membership changes rights like an assignment; it cannot be held back in an explicit
+        // transaction (`i3cm.tx`) either
+        let mt = type_table(self.m.require_type(GROUP_MEMBERSHIP)?);
+        let refused = self
+            .tx
+            .query_opt(
+                &format!(
+                    "SELECT object_id FROM {mt} WHERE tenant_id=$1 AND object_id = ANY($2) \
+                     AND coalesce(current_setting('i3cm.tx', true), '') <> '' LIMIT 1"
+                ),
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        if let Some(r) = refused {
+            return Err(BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
+                .with("detail", format!("{GROUP_MEMBERSHIP} cannot be written in a transaction"))
+                .with("id", r.get::<_, Uuid>(0).to_string()));
+        }
         let at = type_table(self.m.require_type(ASSIGNMENT)?);
         let asg: Vec<Uuid> = self
             .tx
