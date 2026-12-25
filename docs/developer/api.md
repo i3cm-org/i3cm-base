@@ -189,8 +189,9 @@ fixed order (for example sorted by id).
 ### Versions and conflicts
 
 Every object carries its version: `_version` in `GET /v1/objects/{id}` (also the `ETag` header)
-and in the front matter of its index. A writer that read an object can make the write depend on
-that version: `"expectVersions": {"<id>": <version>}` in an order, or `If-Match: "<version>"` on the
+and in the front matter of its index. A read never returns a `_version` newer than the state it
+shows; a write expecting the version of a stale read is refused with `version.changed`. A writer
+that read an object can make the write depend on that version: `"expectVersions": {"<id>": <version>}` in an order, or `If-Match: "<version>"` on the
 single-object shortcuts (`PATCH`, `DELETE`, types, `move`, `PUT …/content`, `PUT`/`DELETE …/texts/…`;
 `*` asks for nothing, anything else that is not one version is refused with
 `precondition.bad_if_match`). If the object changed meanwhile, the
