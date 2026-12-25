@@ -64,8 +64,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   exists: the room would leave the blocks of its old ancestors behind; `type: base:Room`).
   Module code gets 404 `grant.reserved` (`reason: delegated`, `type` naming what), the agent's
   own request 404 `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
-  cannot read the object it deletes; the whole order is rolled back, a detach that fired the hook
-  included. The same order of the person, and the kernel's own work (an administrator deleting
+  cannot read the object it deletes; an unlink by end of an object the caller cannot read (also a
+  room, and also for module code) answers `object.not_found` before any other check; the whole
+  order is rolled back, a detach that fired the hook included. The same order of the person, and the kernel's own work (an administrator deleting
   an account, expiry, sweeps), are not affected. For module authors: an operation that ends
   assignments, memberships or tokens through a carrier now fails for an invited agent; mark it
   `humanOnly` (409 `operation.human_only` instead of a rolled-back order). An `after` hook that

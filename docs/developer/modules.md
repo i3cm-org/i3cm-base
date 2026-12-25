@@ -848,7 +848,8 @@ export const filters: Record<string, FilterDef> = {
   `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one), whatever the carrier's own `grant`, and the
   whole order is rolled back. Example: the agent detaches a facet, and an `after` hook lifts a
   block through the carrier: the agent's order answers 404 `grant.reserved` and its detach is
-  undone. The same order of the person goes through. Still allowed: `deactivate-account` (it only
+  undone. An unlink by end of an object the carrier cannot read, a room included, answers 404
+  `object.not_found` before any other check. The same order of the person goes through. Still allowed: `deactivate-account` (it only
   reduces access, and the sponsor can reverse it). Schedules, generators and workers run as the
   carrier without this mark, also when an agent's order queued their work: what they end is the
   module's responsibility, so a module must not let an agent's input decide which rights a

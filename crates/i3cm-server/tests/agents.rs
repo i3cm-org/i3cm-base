@@ -715,15 +715,32 @@ fn a_delegated_account_ends_no_rights() {
         assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("token")), "{v}");
         assert!(live(bot).await, "the account and its token stay");
 
-        // no room moves (it would leave the blocks of its old ancestors); a document moves
-        for ops in [
-            json!([{"op": "move", "id": shelf, "room": mroom}]),
-            json!([{"op": "unlink", "id": shelf, "end": "parent"}, {"op": "link", "reference": "base:Room.parent", "from": shelf, "to": mroom}]),
+        // no room moves (it would leave the blocks of its old ancestors); a document moves. The
+        // carrier cannot read `shelf`: an unlink by end of an unreadable object answers
+        // `object.not_found` before any other check
+        let parent = |room: Uuid| {
+            let e = &e;
+            async move {
+                let q = "SELECT b_id FROM r_base_room_parent WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL";
+                e.sql_one::<Uuid>(q, &[&e.tenant, &room]).await
+            }
+        };
+        let before = parent(shelf).await;
+        for (ops, want) in [
+            (json!([{"op": "move", "id": shelf, "room": mroom}]), ("grant.reserved", Some("base:Room"), None)),
+            (
+                json!([{"op": "unlink", "id": shelf, "end": "parent"}, {"op": "link", "reference": "base:Room.parent", "from": shelf, "to": mroom}]),
+                ("object.not_found", None, Some(0)),
+            ),
         ] {
-            let (_, v) = carrier(ops.clone()).await;
-            assert_eq!((v["error_id"].as_str(), v["params"]["type"].as_str()), (Some("grant.reserved"), Some("base:Room")), "{ops}: {v}");
+            let (code, v) = carrier(ops.clone()).await;
+            assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (404, Some(want.0), want.1), "{ops}: {v}");
+            if let Some(i) = want.2 {
+                assert_eq!(v["params"]["op_index"].as_u64(), Some(i), "{ops}: {v}");
+            }
             let (code, v) = e.order(&at, ops).await;
             assert_eq!(code, 404, "the agent's own request: {v}");
+            assert_eq!(parent(shelf).await, before, "the room was not moved");
         }
         let (code, v) = e.doc(&at, None, "moving").await;
         assert_eq!(code, 200, "{v}");
