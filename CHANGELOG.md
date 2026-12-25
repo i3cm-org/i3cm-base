@@ -6,6 +6,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Restore: backups that span the upgrade to free unique values.** The upgrade marks the rows of
+  objects deleted earlier in place, so a backup begun before it still holds them unmarked. The
+  restore gives them the mark of their object. Without it a tenant whose deleted object had a
+  unique value (or was a module's configuration) that is in use again was refused with
+  `restore.rows_conflict`, and a value nobody took again stayed taken after the restore.
 - **Readers get into the online office.** A person who may read a document but not write it was
   offered "Open in office", which failed with 404 `rights.denied`, and was not offered "View in
   office". `POST /v1/objects/{id}/wopi-session` with `{"mode": "edit"}` now gives such a caller a
