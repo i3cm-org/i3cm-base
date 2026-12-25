@@ -2457,9 +2457,10 @@ impl Store {
         id: Uuid,
         pick: impl Fn(&str) -> bool,
     ) -> Result<(String, Vec<Vec<Uuid>>, i64)> {
-        let st = state_of(c, ctx.tenant, id, None).await?.ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        let gone = || BaseError::not_found("object.not_found", "object not found").with("id", id.to_string());
+        let st = state_of(c, ctx.tenant, id, None).await?.ok_or_else(gone)?;
         if st.deleted.is_some() {
-            return Err(BaseError::not_found("object.not_found", "object not found"));
+            return Err(gone());
         }
         let set = types_of(c, ctx.tenant, id, None).await?;
         let tables = self.model.table_types(&set.keys().cloned().collect());
@@ -2470,10 +2471,29 @@ impl Store {
         Ok((t, st.places, 0))
     }
 
-    /// The object exists and the caller may write its type part picked by `pick`; else the
-    /// answer a caller without rights gets.
+    /// [`Store::type_with`] read first: to a caller who cannot read the object (a hidden one
+    /// included, unless the caller may hide it) it does not exist, `object.not_found` as for an
+    /// unknown id, before its parts (`type.no_such_part`) or the caller's rights are told; the
+    /// same contract as orders ([`crate::order`]). The kernel reads everything.
+    pub(crate) async fn type_seen<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        id: Uuid,
+        pick: impl Fn(&str) -> bool,
+    ) -> Result<(String, Vec<Vec<Uuid>>, i64)> {
+        // the same rule as orders ([`crate::order::check_visible`]): readable, a group,
+        // membership or assignment the caller may grant, or readable as if its modules were active
+        if !ctx.subject.kernel() && !crate::order::seen_by(self, c, ctx, id).await? {
+            return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        }
+        self.type_with(c, ctx, id, pick).await
+    }
+
+    /// The object is readable for the caller ([`Store::type_seen`]), has the type part picked by
+    /// `pick`, and the caller may write that part; else the answer a caller without rights gets.
     pub(crate) async fn may_write_part<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<()> {
-        let (t, path, _) = self.type_with(c, ctx, id, pick).await?;
+        let (t, path, _) = self.type_seen(c, ctx, id, pick).await?;
         if !self.may_obj(c, ctx, Art::Write, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", t));
         }
@@ -2512,7 +2532,7 @@ impl Store {
     /// Content of an object with where its bytes are (file store or database), for streaming.
     pub async fn content_info(&self, ctx: &Ctx, id: Uuid) -> Result<crate::uploads::ContentInfo> {
         let c = self.client().await?;
-        let (t, path, _) = self.type_with(&**c, ctx, id, |t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)).await?;
+        let (t, path, _) = self.type_seen(&**c, ctx, id, |t| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false)).await?;
         if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
@@ -2644,7 +2664,7 @@ impl Store {
     pub async fn get_text(&self, ctx: &Ctx, id: Uuid, text_type: &str) -> Result<(String, String)> {
         let def = self.model.text_type(text_type).ok_or_else(|| BaseError::invalid("text.unknown_type", "unknown text type"))?.clone();
         let c = self.client().await?;
-        let (t, path, _) = self.type_with(&**c, ctx, id, |t| t == def.owner).await?;
+        let (t, path, _) = self.type_seen(&**c, ctx, id, |t| t == def.owner).await?;
         if !self.may_obj(&**c, ctx, Art::Read, &t, &path, id).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
         }
