@@ -9,9 +9,12 @@
 # I3CM_FRAME_ORIGINS: empty, or further origins pages of the UI may frame (frame-src only),
 #   separated by spaces, each written like I3CM_OFFICE_ORIGIN.
 i3cm_frame_check() {
-    # $1 the variable's name, $2 one origin
-    if ! printf '%s' "$2" | grep -Eq '^https?://[^][:space:];,"'"'"'{}]+$'; then
-        echo "i3cm-ui: $1: '$2' is not an origin: expected an address such as https://office.example.com (no quotes, ; , or braces)" >&2
+    # $1 the variable's name, $2 one origin: scheme, host (a name, optionally behind `*.`, or an
+    # IPv6 address in brackets) and an optional port or `:*`, at most a trailing `/`. Nothing else
+    # passes: no `$` or `\` (nginx would expand or unescape them in the header), no path, no
+    # quotes, `;`, `,` or braces.
+    if ! printf '%s' "$2" | grep -Eq '^https?://(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}|\*))?/?$'; then
+        echo "i3cm-ui: $1: '$2' is not an origin: expected scheme://host[:port] such as https://office.example.com (a wildcard only as https://*.example.com, no path)" >&2
         exit 1
     fi
 }
@@ -19,14 +22,16 @@ i3cm_frame_sources=
 if [ -n "${I3CM_OFFICE_ORIGIN:-}" ]; then
     case "$I3CM_OFFICE_ORIGIN" in
         *[[:space:]]*)
-            echo "i3cm-ui: I3CM_OFFICE_ORIGIN='$I3CM_OFFICE_ORIGIN': expected one address such as https://office.example.com (no spaces; further origins go into I3CM_FRAME_ORIGINS), or nothing" >&2
+            echo "i3cm-ui: I3CM_OFFICE_ORIGIN: '$I3CM_OFFICE_ORIGIN' is more than one origin: expected one address such as https://office.example.com (no spaces; further origins go into I3CM_FRAME_ORIGINS), or nothing" >&2
             exit 1
             ;;
     esac
     i3cm_frame_check I3CM_OFFICE_ORIGIN "$I3CM_OFFICE_ORIGIN"
     i3cm_frame_sources=$I3CM_OFFICE_ORIGIN
 fi
-# word splitting on spaces, tabs and newlines; no globbing of entries such as https://*.example.com
+# word splitting on spaces, tabs and newlines; no globbing of entries such as https://*.example.org
+# (the entrypoint's own -f setting is put back afterwards)
+case $- in *f*) i3cm_frame_noglob=1 ;; *) i3cm_frame_noglob= ;; esac
 set -f
 for i3cm_frame_origin in ${I3CM_FRAME_ORIGINS:-}; do
     i3cm_frame_check I3CM_FRAME_ORIGINS "$i3cm_frame_origin"
@@ -35,7 +40,7 @@ for i3cm_frame_origin in ${I3CM_FRAME_ORIGINS:-}; do
         *) i3cm_frame_sources=${i3cm_frame_sources:+$i3cm_frame_sources }$i3cm_frame_origin ;;
     esac
 done
-set +f
+[ -n "$i3cm_frame_noglob" ] || set +f
 export I3CM_FRAME_SOURCES="$i3cm_frame_sources"
-unset i3cm_frame_sources i3cm_frame_origin
+unset i3cm_frame_sources i3cm_frame_origin i3cm_frame_noglob
 unset -f i3cm_frame_check

@@ -50,7 +50,7 @@ test("the template becomes a valid policy with and without an office", () => {
 // list or stops with a message naming the variable
 const envsh = new URL("../../deploy/ui/04-i3cm-frame.envsh", import.meta.url).pathname;
 const source = (env) =>
-  spawnSync("sh", ["-ec", '. "$0"; printf "%s|%s" "$I3CM_FRAME_SOURCES" "$(command -v i3cm_frame_check || true)"', envsh], {
+  spawnSync("sh", ["-ec", '. "$0"; printf "%s|%s%s%s%s" "$I3CM_FRAME_SOURCES" "$(command -v i3cm_frame_check || true)" "${i3cm_frame_sources-}" "${i3cm_frame_origin-}" "${i3cm_frame_noglob-}"', envsh], {
     env: { PATH: process.env.PATH, ...env },
     encoding: "utf8",
   });
@@ -58,7 +58,9 @@ const source = (env) =>
 test("the frame list joins the office origin and the frame origins", () => {
   for (const [env, want] of [
     [{}, ""],
-    [{ I3CM_OFFICE_ORIGIN: "" , I3CM_FRAME_ORIGINS: "" }, ""],
+    [{ I3CM_OFFICE_ORIGIN: "", I3CM_FRAME_ORIGINS: "" }, ""],
+    [{ I3CM_OFFICE_ORIGIN: "https://office.example.com/" }, "https://office.example.com/"],
+    [{ I3CM_FRAME_ORIGINS: "http://[2001:db8::1]:9980 https://a.example.org:* http://localhost:8080" }, "http://[2001:db8::1]:9980 https://a.example.org:* http://localhost:8080"],
     [{ I3CM_OFFICE_ORIGIN: "https://office.example.com" }, "https://office.example.com"],
     [{ I3CM_FRAME_ORIGINS: " https://a.example.org\thttp://b.example.org:8080\n" }, "https://a.example.org http://b.example.org:8080"],
     [{ I3CM_FRAME_ORIGINS: "https://*.example.org" }, "https://*.example.org"],
@@ -81,6 +83,17 @@ test("a wrong origin stops the start with a message naming its variable", () => 
     [{ I3CM_FRAME_ORIGINS: "https://a.example.org;script-src" }, "I3CM_FRAME_ORIGINS"],
     [{ I3CM_FRAME_ORIGINS: "'self'" }, "I3CM_FRAME_ORIGINS"],
     [{ I3CM_FRAME_ORIGINS: 'https://a.example.org"' }, "I3CM_FRAME_ORIGINS"],
+    // nginx expands $name and unescapes \n in the header value: neither may pass
+    [{ I3CM_FRAME_ORIGINS: "https://a.example.org$http_x_foo" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://$host" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://a.example.org\\r\\nX-Evil:1" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_OFFICE_ORIGIN: "https://office.example.com\\" }, "I3CM_OFFICE_ORIGIN"],
+    // more than an origin: every host, a path, a query
+    [{ I3CM_FRAME_ORIGINS: "https://*" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://a.*.example.org" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_FRAME_ORIGINS: "https://a.example.org/path" }, "I3CM_FRAME_ORIGINS"],
+    [{ I3CM_OFFICE_ORIGIN: "https://office.example.com/?x" }, "I3CM_OFFICE_ORIGIN"],
+    [{ I3CM_FRAME_ORIGINS: "https://a.example.org:123456" }, "I3CM_FRAME_ORIGINS"],
   ]) {
     const r = source(env);
     assert.notEqual(r.status, 0, JSON.stringify(env));

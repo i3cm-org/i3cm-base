@@ -106,13 +106,13 @@ The UI image serves the files of `ui/` and passes `/v1`, `/wopi`, `/health` and 
 self-description to the kernel at `I3CM_KERNEL_URL` (default `http://server:8480`): scheme, host
 and port only, no path and no trailing slash; the container refuses to start with any other form
 and says why. It listens on `I3CM_LISTEN_PORT` (default 8080, 1024 or above) and writes only to
-`/tmp`, so it runs with `--read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs
-/tmp`. `I3CM_OFFICE_ORIGIN` names an online office for the content security policy
+`/tmp`, so it runs with `--read-only --cap-drop=ALL --security-opt no-new-privileges --tmpfs /tmp`.
+`I3CM_OFFICE_ORIGIN` names an online office for the content security policy
 ([office.md](office.md)), `I3CM_FRAME_ORIGINS` further origins pages may frame
-([configuration.md](configuration.md)). Requests to the kernel go over HTTP/1.1 and wait up to 90 seconds for
-an answer (the kernel's long polls wait up to 60); request bodies are passed on as they arrive,
-up to 200 MiB (256 MiB for the online office), the kernel's own limits apply on top. nginx looks
-up the kernel's address once at start: after the kernel container was recreated with a new
+([configuration.md](configuration.md)). Requests to the kernel go over HTTP/1.1 and wait up to 90
+seconds for an answer (the kernel's long polls wait up to 60); request bodies are passed on as they
+arrive, up to 200 MiB (256 MiB for the online office), the kernel's own limits apply on top. nginx
+looks up the kernel's address once at start: after the kernel container was recreated with a new
 address, restart the UI container too (compose does that when both are recreated together).
 
 ```sh

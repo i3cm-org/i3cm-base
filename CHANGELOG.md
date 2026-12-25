@@ -12,9 +12,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   join `frame-src` of the page's content security policy beside the online office, so a module
   page may frame an app on another origin while an office is configured. They do not join
   `form-action`: only the office receives the session form. `I3CM_OFFICE_ORIGIN` keeps its meaning
-  and stays in `frame-src`; an origin named in both appears once. A value that is not an origin
-  (no `http://` or `https://`, quotes, `;`, `,` or braces) stops the start of the container with a
-  message naming the variable; `I3CM_OFFICE_ORIGIN` still takes exactly one origin.
+  and stays in `frame-src`; an origin named in both appears once; it still takes exactly one
+  origin.
+- **The UI image checks origins more strictly.** `I3CM_OFFICE_ORIGIN` and every entry of
+  `I3CM_FRAME_ORIGINS` must be `http://` or `https://`, a host (a name, `*.` before a name, or an
+  IPv6 address in brackets), an optional port or `:*` and at most a trailing `/`. Before, the
+  office origin could also hold `$` and `\`, which nginx expands or unescapes in the policy
+  header (a `$name` taken from the request, a line break), as well as a path. Such a value now
+  stops the start of the container with a message naming the variable; the values
+  `i3cm-server offers` writes pass unchanged.
   `compose.ui.yaml` passes the variable on (empty by default). The WOPI origin check of the server
   stays with the office origin.
 
