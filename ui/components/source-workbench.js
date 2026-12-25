@@ -4,6 +4,7 @@ import { fromCheckApi, modeOf, positionOf } from "../lib/issues.js";
 import { languageOf } from "../lib/highlight.js";
 import { locate, contentOp, moduleNameOk, moduleTs } from "../lib/sources.js";
 import { referenceSnippet } from "../lib/diagram.js";
+import { frameTexts, fill, plural } from "../lib/frame-texts.js";
 import "./code-editor.js";
 import "./diagram.js";
 import "./issue-list.js";
@@ -36,6 +37,8 @@ function idempotencyKey() {
  *   it, the installed catalog (`GET /v1/catalog`) is shown and no issues. While the sources have
  *   errors the check returns no catalog, and the last good one stays.
  * Property `api`: the frame's authenticated fetch (`(path, options) => Response`), set by the frame.
+ * Property `t`: the texts (English is the key), handed on to the three components; without it the
+ * frame's texts in the person's language. The bar takes its labels when the element is connected.
  */
 export class BaseSourceWorkbench extends HTMLElement {
   files = [];          // [{id, path, text, saved}]
@@ -47,24 +50,32 @@ export class BaseSourceWorkbench extends HTMLElement {
   checkAvailable = true;
   #seq = 0;
   #timer = 0;
+  #t = frameTexts;
+
+  set t(fn) { this.#t = fn ?? frameTexts; for (const c of [this.diagram, this.editor, this.issues]) if (c) c.t = this.#t; }
+  get t() { return this.#t; }
 
   a(name) { return this.getAttribute(name); }
 
   connectedCallback() {
     if (this.diagram) return;
-    this.select = el("select", { class: "wb-select", "aria-label": "Module", onchange: () => this.open(this.select.value) });
+    const T = this.#t;
+    this.select = el("select", { class: "wb-select", "aria-label": T("Module"), onchange: () => this.open(this.select.value) });
     this.diagram = el("base-diagram", { label: "Types" });
+    this.diagram.t = T;
     this.packagesBox = el("div", { class: "wb-packages" });
-    this.fileSelect = el("select", { class: "wb-select", "aria-label": "File", onchange: () => this.edit(this.files.find((f) => f.id === this.fileSelect.value)) });
+    this.fileSelect = el("select", { class: "wb-select", "aria-label": T("File"), onchange: () => this.edit(this.files.find((f) => f.id === this.fileSelect.value)) });
     this.modes = el("fluent-tablist", { class: "wb-modes", size: "small" },
-      el("fluent-tab", { id: "wb-type" }, "Type"), el("fluent-tab", { id: "wb-aspect" }, "Aspect"), el("fluent-tab", { id: "wb-view" }, "View"));
+      el("fluent-tab", { id: "wb-type" }, T("Type")), el("fluent-tab", { id: "wb-aspect" }, T("Aspect")), el("fluent-tab", { id: "wb-view" }, T("View")));
     this.modes.addEventListener("change", () => this.setMode(this.modes.activeid?.slice(3)));
     this.editor = el("base-code-editor", { label: "Source", mode: "type" });
+    this.editor.t = T;
     this.state = el("span", { class: "wb-state" });
     this.issues = el("base-issue-list", { label: "Issues" });
-    const button = (label, fn, title) => el("fluent-button", { size: "small", onclick: fn, title }, label);
+    this.issues.t = T;
+    const button = (label, fn, title) => el("fluent-button", { size: "small", onclick: fn, title: title && T(title) }, T(label));
     this.replaceChildren(el("div", { class: "wb" },
-      el("div", { class: "wb-bar" }, el("strong", {}, "Module"), this.select, button("New module", () => this.newModule()),
+      el("div", { class: "wb-bar" }, el("strong", {}, T("Module")), this.select, button("New module", () => this.newModule()),
         el("span", { class: "spacer" }), this.state),
       el("div", { class: "wb-top" }, this.diagram),
       el("div", { class: "wb-cols" },
@@ -117,7 +128,7 @@ export class BaseSourceWorkbench extends HTMLElement {
         (page) => `after=${encodeURIComponent(page[page.length - 1].id)}`);
       this.select.replaceChildren(...list.map((o) => el("option", { value: o.id }, o.displayName)));
       if (list.length) await this.open(list[0].id);
-      else { this.state.textContent = "No module yet: create one with New module."; await this.check(); }
+      else { this.state.textContent = this.#t("No module yet: create one with New module."); await this.check(); }
     } catch (e) { this.state.textContent = e.message; }
   }
 
@@ -125,8 +136,8 @@ export class BaseSourceWorkbench extends HTMLElement {
   attr(obj, type, name) { return obj.parts?.find((p) => p.type === type)?.attributes?.[name]; }
 
   async open(id) {
-    if (this.dirtyFiles().length && !confirm("Discard unsaved changes?")) { this.select.value = this.container?.id; return; }
-    this.state.textContent = "Loading…";
+    if (this.dirtyFiles().length && !confirm(this.#t("Discard unsaved changes?"))) { this.select.value = this.container?.id; return; }
+    this.state.textContent = this.#t("Loading…");
     const obj = await this.json(`/v1/objects/${id}`);
     this.container = { id, name: this.attr(obj, this.a("container-type"), this.a("name-attr")), room: obj.room };
     this.diagram.setAttribute("storage-key", `wb:${this.container.name}`);
@@ -189,14 +200,14 @@ export class BaseSourceWorkbench extends HTMLElement {
     let result = null;
     const url = this.a("check");
     if (url && this.checkAvailable && this.container) {
-      this.issues.note = "Checking…";
+      this.issues.note = this.#t("Checking…");
       try {
         const r = await this._api(url, { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ modules: [{ name: this.container.name, files: this.files.map((f) => ({ path: f.path, text: f.text })) }] }) });
         result = await r.json();
       } catch (e) {
         if (/\((404|405)\)$/.test(e.message)) this.checkAvailable = false;
-        else { this.issues.note = `Check failed: ${e.message}`; }
+        else { this.issues.note = fill(this.#t("Check failed: {e}"), { e: e.message }); }
       }
     }
     if (seq !== this.#seq) return;
@@ -207,7 +218,7 @@ export class BaseSourceWorkbench extends HTMLElement {
     } else {
       if (!this.catalog) this.catalog = await this.json("/v1/catalog").catch(() => ({ modules: [], types: [], references: [] }));
       this.positions = {};
-      if (!url || !this.checkAvailable) this.issues.note = "The server offers no check yet: the diagram shows the installed catalog.";
+      if (!url || !this.checkAvailable) this.issues.note = this.#t("The server offers no check yet: the diagram shows the installed catalog.");
     }
     this.diagram.catalog = this.catalog;
     if (!this.diagram.shown.length) {
@@ -227,13 +238,14 @@ export class BaseSourceWorkbench extends HTMLElement {
     const groups = [["Types", "types", "type"], ["Aspects", "aspects", "aspect"], ["Profiles", "profiles", "profile"], ["Rooms", "rooms", "room"],
       ["Operations", "operations", "operation"], ["Hooks", "hooks", "hook"], ["Schedules", "schedules", "schedule"],
       ["Filters", "filters", "filter"], ["Carriers", "carriers", "carrier"]];
+    const T = this.#t;
     const short = (name) => (name.includes(":") ? name.split(":")[1] : name);
     this.packagesBox.replaceChildren(...packages(this.catalog || {}, this.container?.name).map((p) => {
       const d = el("details", { class: "wb-pkg", open: p.editable });
-      d.append(el("summary", {}, p.name, p.editable ? el("span", { class: "count" }, "editing") : el("span", { class: "count", title: "read only" }, "🔒")));
+      d.append(el("summary", {}, p.name, p.editable ? el("span", { class: "count" }, T("editing")) : el("span", { class: "count", title: T("read only") }, "🔒")));
       for (const [label, key, kind] of groups) {
         if (!p[key]?.length) continue;
-        d.append(el("div", { class: "wb-group" }, label), el("ul", { class: "wb-items" }, p[key].map((item) => {
+        d.append(el("div", { class: "wb-group" }, T(label)), el("ul", { class: "wb-items" }, p[key].map((item) => {
           const { name, label: text, nth = 0 } = typeof item === "string" ? { name: item, label: short(item) } : item;
           return el("li", {}, el("a", { class: "link", onclick: () => this.goTo(kind, name, p.editable, p.name, nth) }, text));
         })));
@@ -248,7 +260,7 @@ export class BaseSourceWorkbench extends HTMLElement {
     const module = name.includes(":") ? name.split(":")[0] : pkg;
     if (!editable && module && module !== this.container?.name) return this.showInstalled(module, kind, name, nth);
     const pos = positionOf(this.positions, kind, name, this.container?.name) || locate(this.files, kind, name, nth);
-    if (!pos) { this.state.textContent = `${name}: not in the sources of this module`; return; }
+    if (!pos) { this.state.textContent = fill(this.#t("{name}: not in the sources of this module"), { name }); return; }
     this.reveal(pos);
   }
 
@@ -258,10 +270,10 @@ export class BaseSourceWorkbench extends HTMLElement {
     try {
       this.installed[module] ??= (await this.json(`/v1/modules/${encodeURIComponent(module)}/sources`)).files
         .map((f) => ({ path: f.path.replace(/^i3cm\//, ""), text: f.text }));
-    } catch (e) { this.state.textContent = `${module}: no sources (${e.message})`; return; }
+    } catch (e) { this.state.textContent = fill(this.#t("{module}: no sources ({e})"), { module, e: e.message }); return; }
     const pos = locate(this.installed[module], kind, name, nth);
     const f = pos && this.installed[module].find((x) => x.path === pos.file);
-    if (!f) { this.state.textContent = `${name}: not found in the sources of ${module}`; return; }
+    if (!f) { this.state.textContent = fill(this.#t("{name}: not found in the sources of {module}"), { name, module }); return; }
     this.capture();
     this.current = null;
     this.fillFiles();
@@ -269,7 +281,7 @@ export class BaseSourceWorkbench extends HTMLElement {
     this.editor.setAttribute("readonly", "");
     this.editor.value = f.text;
     this.editor.markers = [];
-    this.state.textContent = `${module}:${f.path} (read only)`;
+    this.state.textContent = fill(this.#t("{file} (read only)"), { file: `${module}:${f.path}` });
     this.editor.reveal(pos.line, pos.column);
   }
 
@@ -285,22 +297,22 @@ export class BaseSourceWorkbench extends HTMLElement {
   async save() {
     this.capture();
     const dirty = this.files.filter((f) => f.text !== f.saved);
-    if (!dirty.length) { this.state.textContent = "Nothing to save."; return; }
-    this.state.textContent = "Saving…";
+    if (!dirty.length) { this.state.textContent = this.#t("Nothing to save."); return; }
+    this.state.textContent = this.#t("Saving…");
     try {
       await this.order(dirty.map((f) => contentOp(f.id, f.path, f.text)));
       for (const f of dirty) f.saved = f.text;
-      this.state.textContent = `Saved ${dirty.length} file${dirty.length === 1 ? "" : "s"}.`;
+      this.state.textContent = plural(dirty.length, "Saved 1 file.", "Saved {n} files.", this.#t);
       this.editor.markSaved();
       this.fillFiles();
-    } catch (e) { this.state.textContent = `Save failed, nothing saved: ${e.message}`; }
+    } catch (e) { this.state.textContent = fill(this.#t("Save failed, nothing saved: {e}"), { e: e.message }); }
   }
 
   async newModule() {
-    const name = prompt("Name of the module (as in module.ts):");
+    const name = prompt(this.#t("Name of the module (as in module.ts):"));
     if (!name) return;
     if (!moduleNameOk(name)) {
-      this.state.textContent = `${name}: a module name starts with a letter, then letters, digits, _ and -, at most 64 characters`;
+      this.state.textContent = fill(this.#t("{name}: a module name starts with a letter, then letters, digits, _ and -, at most 64 characters"), { name });
       return;
     }
     try {
@@ -317,13 +329,13 @@ export class BaseSourceWorkbench extends HTMLElement {
   async newFile() {
     if (!this.container) return;
     const dir = { type: "types/", aspect: "aspects/", view: "ui/" }[this.mode];
-    const path = prompt("Path of the new file, relative to i3cm/:", this.mode === "view" ? `ui/${this.container.name}.html` : `${dir}new.ts`);
+    const path = prompt(this.#t("Path of the new file, relative to i3cm/:"), this.mode === "view" ? `ui/${this.container.name}.html` : `${dir}new.ts`);
     if (!path) return;
     // the same rule as the server and i3cm studio: relative, no "..", no hidden or empty parts
     if (path.startsWith("/") || path.includes("\\") || path.split("/").some((c) => !c || c === "." || c === ".." || c.startsWith("."))) {
-      this.state.textContent = `${path}: not a path inside the module.`; return;
+      this.state.textContent = fill(this.#t("{path}: not a path inside the module."), { path }); return;
     }
-    if (this.files.some((f) => f.path === path)) { this.state.textContent = `${path} exists.`; return; }
+    if (this.files.some((f) => f.path === path)) { this.state.textContent = fill(this.#t("{path} exists."), { path }); return; }
     try { await this.createFile(path, ""); } catch (e) { this.state.textContent = e.message; }
   }
 
@@ -341,7 +353,7 @@ export class BaseSourceWorkbench extends HTMLElement {
   }
 
   async deleteFile() {
-    if (!this.current || !confirm(`Delete ${this.current.path}?`)) return;
+    if (!this.current || !confirm(fill(this.#t("Delete {path}?"), { path: this.current.path }))) return;
     try {
       await this.order([{ op: "delete", id: this.current.id }]);
       this.files = this.files.filter((f) => f !== this.current);

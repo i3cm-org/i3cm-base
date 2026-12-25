@@ -158,7 +158,14 @@ A module may bring its own web components and further code for the browser:
   TypeScript declarations: `tools/typecat/ui-types/i3cm-ui.d.ts`. The frame's components
   (`<base-action>`, `<base-grid-view>`, `<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`,
   Fluent) are used by their tags; the declarations type the last three for
-  `document.createElement`.
+  `document.createElement`. **Texts of the building blocks:** a building block of the frame
+  (`<base-code-editor>`, `<base-diagram>`, `<base-issue-list>`, `<base-source-workbench>`,
+  `<base-search-slot>`, `<base-version-history>`, `<base-object-form>`, …) that has no `t` of its
+  own shows the frame's texts in the person's language, also where module code places it. The
+  frame registers its translation once at start (`ui/lib/frame-texts.js`); outside the frame (unit
+  tests, another host) a building block shows the English key. Module code sets `t` only to
+  override those texts; a module's own `t` from its `.ftl` files lacks the frame's texts, so the
+  block would fall back to English.
 * **Checks** (`typecat check`, the studio, `POST /v1/catalog/check`; `pack` refuses): `ui.compile_error`
   (does not parse or type-check against the DOM and `@i3cm/ui`), `ui.tag_name` (a tag outside the
   namespace: tags start with `<ns>-` and are literal), `ui.import` (any other import).
@@ -1306,8 +1313,10 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
   an aspect the caller does not read gets the notice below, a node without details the kernel
   refuses (400 `aspect.bad_node`, a malformed folder) gives `context` null without notice. A node the caller cannot
   read (403, 404, or an answer without a node) gives `context` null and the notice "This object is
-  not available to you." above the page; another failure is named in the error bar. The page is
-  shown in every case.
+  not available to you." above the page. A node that has no details (400 `aspect.bad_node`: a
+  folder or the root of an aspect) gives `context` null without a notice; the server answers a
+  malformed or unknown node the same way, so that gives no notice either. Another failure is named
+  in the error bar. The page is shown in every case.
 * **Listed, but no template:** a page the server lists whose template the frame did not find shows
   "This page of the module is missing: `<module>/<name>`" instead of a blank page.
 * **Listed frame page the frame does not have:** "This page is not available in this version of the
@@ -1340,9 +1349,14 @@ page does not read that list yet and shows none of them.
   attributes, references with both end names and cardinalities, generalisation, part-of, and
   dashed prerequisites. The context menu shows referenced or referencing types, hides a type or
   opens it (`open-type` event); `pick()` waits for the user to click a type. Boxes can be moved;
-  with `storage-key`, shown types and positions are kept in `localStorage`.
+  with `storage-key`, shown types and positions are kept in `localStorage`. `label` is the
+  accessible name (default "Type diagram"); it, the empty line, the hint of `pick()` and the menu
+  go through `t` (see "Texts of the building blocks").
 * `<base-issue-list>`: problems of a check (`issues`) sorted by severity, file and line, with a
-  summary and an optional `note`; fires `reveal` with the chosen issue.
+  summary ("No errors", "1 error" or "{n} errors", "1 warning" or "{n} warnings") and an optional
+  `note`; fires `reveal` with the chosen issue. The summary, the label (default "Issues"), the
+  severities read to screen readers and "Nothing to report." go through `t`; `note` is shown as
+  given.
 * `<base-source-workbench>`: the three components put together for source files stored as
   objects with content: a container type per module, a file type with a path attribute. Left the
   packages of the catalog (types, aspects, profiles and rooms, and the module code: operations,
@@ -1362,7 +1376,9 @@ page does not read that list yet and shows none of them.
   read in pages of 500, each object once by its id; a page without a new id ends the list, and
   after 500 pages reading stops with an error. "New module" takes a name by the rule of
   `i3cm scaffold` (a letter, then letters, digits, `_` or `-`, at most 64 characters), refuses
-  any other, and writes the first `module.ts` with the name as a string literal.
+  any other, and writes the first `module.ts` with the name as a string literal. Its texts go
+  through `t`, which it hands on to the three components; the bar takes its labels when the
+  element is connected.
 
 Module code builds its own tool page from the three components and the helpers `@i3cm/ui` exports
 for them: `packages(catalog, editable)` (the modules of a catalog for a left column: names of their
@@ -1438,8 +1454,7 @@ Known limits: the tree has no virtual scrolling (Fluent's tree renders every loa
 keeps it bounded); opening a node by link or address does not expand the tree to it; columns cannot
 be resized; there is no data grid in Fluent Web Components, so `base-grid-view` renders a plain
 table styled with the theme tokens. A few texts of the frame are English in every language: the
-tree's "Loading…", "Load more (n shown)…" and "(empty)", the tab title "Preview" of a file, the row
-count of the grid, the lock line and the notes of "Sign out".
+tab title "Preview" of a file, the lock line and the notes of "Sign out".
 
 ## Pages by level
 
@@ -2238,7 +2253,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 |---|---|
 | `search` | `(text, signal) => Promise<{items, more, total?}>`: the list's own route; `more` says there is a further page, `total` (where the route counts its rows, as a tab does) how many rows there are in all. Without it the slot only reports the text |
 | `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
-| `t` | the frame's texts |
+| `t` | the texts (English is the key); without it the frame's texts in the person's language. Set it only to override them |
 | `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
 | `value` | the text; setting it searches it at once |
 | `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
@@ -2300,8 +2315,7 @@ import { listSearch, withSlot } from "@i3cm/ui";
 
 if (await listSearch(this.api)) {
   const slot = document.createElement("base-search-slot");
-  slot.setAttribute("label", "Search the invoices");
-  slot.t = this.t;
+  slot.setAttribute("label", this.t("search-invoices"));   // the module's own text; the slot's come from the frame
   slot.search = async (text, signal) => {
     const r = await this.api(withSlot(`/v1/rooms/${room}/objects?limit=50`, text), { signal });
     const items = await r.json();
