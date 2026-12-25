@@ -258,7 +258,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       const template = templateOf(templates(), page.module, page.name);
       // the node of the address, of any aspect the caller can read: a node the caller cannot read
       // (403, 404, an answer without a node) gives no context and a notice; a node that has no
-      // details (400 aspect.bad_node: a folder, a group, the root) gives no context and no notice;
+      // details (400 aspect.bad_node: a folder, the root; also a malformed node) gives no context and no notice;
       // another failure is named
       let context = null, notice = null, failure = null;
       if (template && withNode) {
