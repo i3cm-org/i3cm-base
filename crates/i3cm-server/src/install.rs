@@ -643,7 +643,8 @@ fn min_kernel_readable(v: &str) -> bool {
         p.split('.').all(|id| {
             !id.is_empty()
                 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && (!id.bytes().all(|b| b.is_ascii_digit()) || number(id))
+                // a numeric identifier compares as a number: at most 19 digits (fits u64)
+                && (!id.bytes().all(|b| b.is_ascii_digit()) || (number(id) && id.len() <= 19))
         })
     })
 }
@@ -679,7 +680,10 @@ fn feature_missing_from(part: &Catalog, features: &[&str]) -> Option<String> {
 /// The code of a package (`module.wasm`) checked as the start loads it: compiled and linked
 /// against the kernel's interfaces ([`i3cm_wasm::CodeFit`]). Code that does not fit is refused
 /// with `module.code_mismatch` (or `module.code_invalid`) before anything is written.
-fn check_package_code(module: &str, part: &Catalog, files: &Files) -> Result<()> {
+/// Compiling takes seconds: it runs on a blocking thread, not on the server's async workers. A
+/// kernel that cannot set up its engine answers `internal` (a fault of the kernel, not of the
+/// package).
+async fn check_package_code(module: &str, part: &Catalog, files: &Files) -> Result<()> {
     let Some(wasm) = files.get("module.wasm") else {
         return Ok(());
     };
@@ -687,12 +691,20 @@ fn check_package_code(module: &str, part: &Catalog, files: &Files) -> Result<()>
     if part.modules.iter().all(|m| m.operations.is_empty()) {
         return Ok(());
     }
-    let fit = i3cm_wasm::CodeFit::new().map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))?;
-    if let Err(e) = fit.check(module, wasm) {
-        bail!("{}", code_refusal(module, &e));
-    }
-    Ok(())
+    let (module, wasm) = (module.to_string(), wasm.clone());
+    tokio::task::spawn_blocking(move || {
+        let fit = i3cm_wasm::CodeFit::new().map_err(|e| anyhow::anyhow!("{INTERNAL}: {}: {}", e.error_id, e.description))?;
+        if let Err(e) = fit.check(&module, &wasm) {
+            bail!("{}", code_refusal(&module, &e));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{INTERNAL}: the check of the module code ended: {e}"))?
 }
+
+/// The prefix of an installation error that is a fault of the kernel (`internal: ...`).
+pub const INTERNAL: &str = "internal";
 
 /// `<error id>: <text>` of module code that does not fit, naming the import and the next step.
 fn code_refusal(module: &str, e: &i3cm_core::BaseError) -> String {
@@ -900,12 +912,10 @@ pub async fn code_fit(db_url: &str, dir: &Path) -> Result<i3cm_wasm::CodeFit> {
     };
     drop(client);
     let _ = task.await;
-    let fit = match key.and_then(|k| <[u8; 32]>::try_from(k).ok()) {
-        Some(k) => i3cm_wasm::CodeFit::cached(dir, k),
-        // a database the kernel never served: compiled here and again by the runtime
-        None => i3cm_wasm::CodeFit::new(),
-    };
-    fit.map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
+    // a database the kernel never served has no key yet: the code compiled here is handed to
+    // the runtime of this process instead
+    i3cm_wasm::CodeFit::for_start(dir, key.and_then(|k| <[u8; 32]>::try_from(k).ok()))
+        .map_err(|e| anyhow::anyhow!("{}: {}", e.error_id, e.description))
 }
 
 /// Like `check`, and the code of a part it lets load (`<dir>/<module>.wasm` of a module with
@@ -925,28 +935,26 @@ pub fn fit_check<'a>(
         if !matches!(verdict, Verdict::Load | Verdict::Verified(_) | Verdict::LoadUntrusted(_)) {
             return verdict;
         }
-        let Some(m) = part.modules.first().filter(|m| !m.operations.is_empty()) else {
-            return verdict;
-        };
-        let Ok(wasm) = std::fs::read(dir.join(format!("{}.wasm", m.name))) else {
-            return verdict;
-        };
-        match fit.check(&m.name, &wasm) {
-            Ok(()) => verdict,
-            Err(e) => {
+        // every module of the part with operations, as the runtime loads them
+        for m in part.modules.iter().filter(|m| !m.operations.is_empty()) {
+            let Ok(wasm) = std::fs::read(dir.join(format!("{}.wasm", m.name))) else {
+                continue;
+            };
+            if let Err(e) = fit.check(&m.name, &wasm) {
                 let why = code_refusal(&m.name, &e);
                 if m.mandatory != i3cm_core::catalog::Mandatory::No {
                     mandatory.borrow_mut().push(format!("the mandatory module {} cannot be loaded: {why}", m.name));
                 }
                 let text = why.split_once(": ").map(|(_, t)| t).unwrap_or(&why);
-                Verdict::Drop(
+                return Verdict::Drop(
                     e.error_id.clone(),
                     format!(
                         "{text}; the kernel starts without it, its operations, hooks and pages stay off; install a fitting version, then restart"
                     ),
-                )
+                );
             }
         }
+        verdict
     }
 }
 
@@ -1385,7 +1393,7 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     let (module, part) = package_part(&files)?;
     // code that the kernel could not load at its next start is refused before anything is written
-    check_package_code(&module, &part, &files)?;
+    check_package_code(&module, &part, &files).await?;
     // the modules directory is written by one install or bundle copy at a time
     let _lock = lock_modules_dir(dir)?;
     let mut cat = merged_catalog(base, Some(dir))?;
@@ -2479,7 +2487,16 @@ mod bundle_tests {
         assert_eq!(kernel_refused_by(&with(Some("0.13.0-alpha")), "0.13.0-alpha.1"), None, "fewer identifiers come first");
         // without a pre-release the smallest version is met by the pre-releases of its release
         assert_eq!(kernel_refused_by(&with(Some("0.13.0")), "0.13.0-alpha.1"), None);
-        for bad in ["0.13.0-", "0.13.0-alpha..1", "0.13.0-01", "0.13.0-rc_1", "0.13.0+build", "0.13.0-alpha+build"] {
+        assert_eq!(kernel_refused_by(&with(Some("0.13.0-alpha.1234567890123456789")), "0.13.0"), None, "19 digits are read");
+        for bad in [
+            "0.13.0-",
+            "0.13.0-alpha..1",
+            "0.13.0-01",
+            "0.13.0-rc_1",
+            "0.13.0+build",
+            "0.13.0-alpha+build",
+            "0.13.0-alpha.12345678901234567890",
+        ] {
             assert_eq!(kernel_refused_by(&with(Some(bad)), "0.13.0"), Some((bad.into(), "module.bad_part")), "{bad}");
         }
     }

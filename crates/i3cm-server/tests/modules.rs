@@ -8999,9 +8999,20 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
         let r = http.post(format!("http://{addr}/v1/modules/example/ops/greet")).bearer_auth(&init.token).json(&json!({})).send().await.unwrap();
         assert_ne!(r.status(), 200, "no operation of a module left out runs");
         // objects of the other modules are written as before
-        let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&json!({"ops": [{"op": "create", "ref": "g", "types": {"base:Group": {"name": "still here"}}}]})).send().await.unwrap();
-        let s = r.status();
-        assert_eq!(s, 200, "{}", r.text().await.unwrap());
+        // (the module sync after the changed module set may answer `tenant.syncing` first: a
+        // client repeats after Retry-After)
+        let order = json!({"ops": [{"op": "create", "ref": "g", "types": {"base:Group": {"name": "still here"}}}]});
+        for attempt in 0.. {
+            let r = http.post(format!("http://{addr}/v1/orders")).bearer_auth(&init.token).json(&order).send().await.unwrap();
+            let s = r.status();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            if s == 503 && v["error_id"] == "tenant.syncing" && attempt < 60 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                continue;
+            }
+            assert_eq!(s, 200, "{v}");
+            break;
+        }
         drop(store);
         // a mandatory module whose code does not fit stops the start
         let mut mandatory: Value = serde_json::from_slice(&part).unwrap();

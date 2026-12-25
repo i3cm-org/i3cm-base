@@ -358,8 +358,21 @@ features it needs (`kernelFeatures`, from 0.13.0-alpha.2 on: names from `feature
 (`module.kernel_too_old`, `module.kernel_feature_missing`) and, if its files are in the modules
 directory anyway, leaves it out at the start (with every module that requires it) and starts with
 the others; the log names it, and `GET /v1/modules` lists it with `"loaded": false` and the error.
+The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
+instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
+start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A
+module that is mandatory in development tenants only (`"mandatory": "development"`) is refused by
+them on install with a parse error of `module.json` ("expected a boolean"), because they read
+`mandatory` as true or false only, and they do not start with its files in the modules directory.
+**Before going back to a kernel before 0.12.2**, remove every module with
+`"mandatory": "development"` from the modules directory, also one the image copied there
+(`<name>.json`, `<name>.wasm`, `ui/<name>.html`, `ui/<name>/`, `src/<name>/` and
+`.bundled/<name>.sha256`).
 
-**Module code that does not fit the kernel** (from 0.13.0-alpha.2 on). Every installation
+**Module code that does not fit the kernel** (from 0.13.0-alpha.2 on). Before upgrading the
+kernel, run `module check` of the new image on the kept packages (`i3cm-server module check
+<modules dir>/.packages/*.tar.gz` in the new image): it reports code the new kernel cannot load as
+`module.code_mismatch`, before the start does. Every installation of a module with operations
 (`i3cm-server module install`, from a registry, and `POST /v1/operator/modules/install`) compiles
 the package's code and links it against the kernel's interfaces before it writes anything, as
 the start does. A component that imports an interface this kernel does not offer, or offers with
@@ -376,17 +389,9 @@ off there, its data and activations stay. To recover, install a version of the m
 this kernel (or go back to a kernel that fits the code) and restart the server: as with every
 installation, the new version is in force after the next start. A module marked `mandatory`, and
 the module `base`, whose code does not fit still stop the start, with a message naming the
-module, `module.code_mismatch` and the import.
-The same holds for a module part this kernel can parse but not read (`module.bad_part`), for
-instance one written for a later kernel; a damaged file (cut short, not JSON) still stops the
-start with its name. Kernels before 0.12.2 do not know `minKernel` and would load such a module. A
-module that is mandatory in development tenants only (`"mandatory": "development"`) is refused by
-them on install with a parse error of `module.json` ("expected a boolean"), because they read
-`mandatory` as true or false only, and they do not start with its files in the modules directory.
-**Before going back to a kernel before 0.12.2**, remove every module with
-`"mandatory": "development"` from the modules directory, also one the image copied there
-(`<name>.json`, `<name>.wasm`, `ui/<name>.html`, `ui/<name>/`, `src/<name>/` and
-`.bundled/<name>.sha256`).
+module, `module.code_mismatch` and the import. The start compiles each module's code once for
+this check; the runtime takes that code (from the precompile cache, or handed over in memory when
+the cache is off) instead of compiling it again.
 
 Checks that became stricter (a module that passed before may be refused on install or at start):
 

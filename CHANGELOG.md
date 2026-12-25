@@ -11,8 +11,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   built against interfaces this kernel does not offer (for instance `i3cm:module/host@0.13.0` of
   another pre-release) was installed (exit 0, listed with the new version), and at the next start
   the kernel stopped with "module code does not fit the kernel", without any module. Every
-  installation (`i3cm-server module install`, from a registry, `POST /v1/operator/modules/install`)
-  now compiles the code and links it against the kernel's interfaces, as the start does, before it
+  installation of a module with operations (`i3cm-server module install`, from a registry,
+  `POST /v1/operator/modules/install`) now compiles the code and links it against the kernel's interfaces, as the start does, before it
   writes anything: such code is refused with `module.code_mismatch` (params `module`, `import`,
   `kernel`; `module.code_invalid` for code that does not compile), and nothing changes. At the
   start, code in the modules directory that does not fit leaves only its module out (with the
@@ -126,17 +126,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ### Upgrade notes
 
-- **A kernel that cannot load a module's code now starts without it.** Before, code that did not
-  link against the kernel stopped the start; now that module (and every module requiring it) is
-  left out with `loadError` `module.code_mismatch` and the kernel serves the rest. Watch
-  `GET /v1/modules` (or the log line `module not loaded`) after an upgrade instead of relying on
-  the start to fail; mandatory modules and `base` still stop it. Installing such code is refused
+- **A kernel that cannot load a module's code now starts without it.** Before upgrading, run
+  `module check` of the new image on the kept packages (`i3cm-server module check
+  <modules dir>/.packages/*.tar.gz`): it names code that does not fit (`module.code_mismatch`).
+  Before, code that did not link against the kernel stopped the start; now that module (and every
+  module requiring it) is left out with `loadError` `module.code_mismatch` and the kernel serves
+  the rest. Watch `GET /v1/modules` (or the log line `module not loaded`) after an upgrade instead
+  of relying on the start to fail; mandatory modules and `base` still stop it. Installing such code is refused
   now, so a package that installed before may be refused after the upgrade: build it against the
   kernel's WIT version.
-- **Modules with a pre-release `minKernel` or with `kernelFeatures`:** kernels from 0.12.2 up to
-  0.13.0-alpha.1 leave out a module with a pre-release in `minKernel` (`module.bad_part`); earlier
-  kernels ignore `kernelFeatures` and load the module unchecked: set a `minKernel` they refuse when
-  that matters.
+- **Modules with a pre-release `minKernel` or with `kernelFeatures`:** every kernel before
+  0.13.0-alpha.2 ignores `kernelFeatures`: add `minKernel: "0.13.0-alpha.2"` (a plain `"0.13.0"`
+  is met by 0.13.0-alpha.1). Kernels 0.12.2 to 0.13.0-alpha.1 refuse or leave out such a module
+  as `module.bad_part`; kernels before 0.12.2 ignore both fields.
 - **Reverse proxies:** `i3cm studio load` now needs `/upload/` beside `/v1/`. The UI image passes both
   on; check a proxy of your own.
 - **Settings on ordinary objects (report only).** Objects that already carry settings outside a

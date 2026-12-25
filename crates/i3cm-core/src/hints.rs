@@ -280,7 +280,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.code_changed", "make the modules directory writable only by the server, then restart"),
     (
         "module.code_mismatch",
-        "install a version of the module built against the WIT interfaces of this kernel (or upgrade the kernel), then restart",
+        "install a version of the module built against the WIT interfaces of this kernel (or run a kernel that offers them), then restart",
     ),
     ("module.code_invalid", "install the module again from a package built for this kernel, then restart"),
     (

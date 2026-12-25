@@ -335,6 +335,15 @@ pub fn operator_router(op: Operator) -> axum::Router {
                         .into_iter()
                         .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
                         .unwrap_or("operator.install_failed");
+                        // a fault of the kernel (its engine), not of the package
+                        if msg.starts_with(&format!("{}:", install::INTERNAL)) {
+                            tracing::error!("module install failed: {msg}");
+                            return fail(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal",
+                                "the kernel could not check the module code; see the server log".into(),
+                            );
+                        }
                         fail(StatusCode::BAD_REQUEST, id, msg)
                     }
                 }

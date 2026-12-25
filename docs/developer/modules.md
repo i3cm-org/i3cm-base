@@ -1567,8 +1567,8 @@ are ordered as SemVer: `0.13.0-alpha.1` < `0.13.0-alpha.2` < `0.13.0-beta.1` < `
 identifiers as numbers (`alpha.10` after `alpha.2`). Without one, a pre-release kernel counts as
 its release (kernel `0.12.2-rc.1` meets `minKernel: "0.12.2"`), as before: name the pre-release
 when the module needs something that came with a particular pre-release. Kernels before 0.12.2 do
-not know the field and ignore it; kernels before 0.13.0-alpha.2 refuse a pre-release in it as
-`module.bad_part`.
+not know the field and ignore it; kernels from 0.12.2 to 0.13.0-alpha.1 refuse a pre-release in
+it as `module.bad_part` (on install and at start).
 
 `kernelFeatures` (from 0.13.0-alpha.2 on) lists features the module needs, by the names the
 kernel lists under `features` in `GET /v1/version` (for instance `["module-transactions"]`;
@@ -1577,14 +1577,15 @@ every one refuses to install the package (`module.kernel_feature_missing`, namin
 leaves the module out at start if its files are there anyway (with the modules that require it).
 Prefer it to `minKernel` when the module depends on one capability rather than on a version.
 Kernels before 0.13.0-alpha.2 ignore the field: set `minKernel` as well when the module must not
-load on them.
+load on them, with a pre-release (`"0.13.0-alpha.2"`): a plain `"0.13.0"` is met by
+0.13.0-alpha.1.
 
 ```ts
 export const module = { name: "ledger", requires: ["base"], minKernel: "0.13.0-alpha.2",
   kernelFeatures: ["module-transactions"] };
 ```
 
-The installer also compiles the package's code (`module.wasm`) and links it against the
+The installer also compiles the package's code (`module.wasm`, of a module with operations) and links it against the
 interfaces of the kernel it runs in, as the start does: code that imports an interface the
 kernel does not offer, or offers with another type (a component built against a WIT version
 the kernel does not keep), is refused with `module.code_mismatch` (params `module`, `import`,
