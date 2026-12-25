@@ -6,6 +6,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Behaviour change: deleting frees unique values; frozen objects may be deleted.** A deleted
+  object no longer holds a `@unique` value or the place of the one configuration of a module, so a
+  new object or configuration can take it (`config.exists` no longer counts a deleted one).
+  Values unique per room ignored deleted objects already. The new decorator `@identifying` (with
+  `@unique` or `@uniqueIn`, or `@identifying("attr")` on a class with `@uniqueIn`) keeps such a value
+  taken while its object is deleted, until it is removed for good; `value.not_unique` then names
+  `deleted: true`. A frozen object as a whole may now be deleted, with its parts; deleting a part of
+  a frozen whole on its own is still refused with `object.frozen`. A reference from a frozen object
+  no longer stops deleting its target, and through the frozen object a deleted target stays readable
+  in its frozen state. Rows of objects an earlier version deleted are marked once when the schema is
+  updated.
+- **Fix: nested module calls keep the person's own settings.** A module called from another
+  module's code (`call`, `call-data`, a hook inside module code) lost the person's settings rights,
+  so `person-settings` and reads of its settings answered `object.not_found`. Each module now
+  narrows from the rights the request loaded.
+- **Duplicates by content hash.** `_content.sha256 = '…'` and `_content.sha256 in (…)` in filters
+  select the objects from the hashes by index instead of walking every object of the type; upper
+  case hex is read as lower case.
 - **Feature `pane-typed`** in `GET /v1/version` and the image label: typing into an agent's pane
   needs `write` on the pane type the module declares (`pane.type`) only, not on every type the
   object carries, and `pane.keys` audit lines record the length of the input, never its text. A
