@@ -709,7 +709,9 @@ client offers only what will work:
   and the office check it. For the office, the `mode` that `wopi-session` answers decides.
 - `delete`: the right to delete the whole as a delete checks it (see
   [Deleting a whole](#deleting-a-whole)), with no block on the object or one of its parts, and
-  neither of them a part of a frozen whole the delete does not take along.
+  neither of them a part of a frozen whole the delete does not take along. There is no `delete`
+  per type in `_may`: the right on one type only detaches that type (`detach`), and a client
+  that offers detaching asks with the order; the right on a type does not delete the whole.
 - `freeze`: as a freeze checks it, by the same rule as `delete`, the object's parts included.
 - `writeTypes`: per explicit type the caller can see on the object, whether it may write that
   type part (`write` on the type, as `PATCH` checks it for the types it changes). Where `write`

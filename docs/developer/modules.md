@@ -702,7 +702,9 @@ an object it cannot read at all gives `false`. With `+`, a type needing a host a
 among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
 document); `remove@` and `delete@` hold only for a type of the object itself (`delete@` answers
-for detaching that type). `may(id, "delete")` answers as a delete of the whole checks it:
+for detaching that type: it checks the right on that one type, and `true` does not mean the whole
+object may be deleted, which needs the rule below). `may(id, "delete")` answers as a delete of the
+whole checks it:
 `delete` in one of the object's rooms on `*` or on a type it has carried since its creation,
 not on a type attached later, a facet or a failure type (a transition rule, see
 [Deleting a whole](api.md#deleting-a-whole)). `may` also knows
