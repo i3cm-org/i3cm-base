@@ -852,11 +852,12 @@ pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
 
 /// The refusal of a change to who holds which rights in an order of a delegated account:
 /// `rights.denied` for the agent's own request, `grant.reserved` where module code acts for it
-/// (as a carrier after `impersonate`, also in a hook its write fired), whatever rights the
-/// carrier holds. `what` names the type or reference.
+/// (on the caller's handle or as a carrier after `impersonate`, also in a hook its write fired,
+/// and when it asks `blockers`), whatever rights the carrier holds. `what` names the type or
+/// reference.
 fn delegated_refusal(ctx: &Ctx, what: &str) -> BaseError {
     match &ctx.delegated {
-        Some(d) if d.agent == ctx.me() => denied(Art::Grant, what).with("reason", "delegated"),
+        Some(d) if d.agent == ctx.me() && ctx.order.module.is_none() => denied(Art::Grant, what).with("reason", "delegated"),
         _ => BaseError::not_found(
             "grant.reserved",
             "an order of an agent a person invited creates or ends no assignment, membership or token, also not through module code",
@@ -1810,8 +1811,8 @@ impl Exec<'_> {
     /// The guards around agents a person invited (delegated accounts):
     /// - an order of one creates no assignment, group or membership, and ends none either
     ///   (delete, detach, unlink, also through the cascade of a delete): `rights.denied` for its
-    ///   own request, `grant.reserved` where module code acts for it as a carrier
-    ///   (`impersonate`), also in a hook its write fired; an account with a valid token does
+    ///   own request, `grant.reserved` where module code acts for it (on the caller's handle or
+    ///   as a carrier after `impersonate`), also in a hook its write fired; an account with a valid token does
     ///   not end either, and no room moves (it would leave the blocks of its old ancestors);
     /// - an assignment for a delegated account is made by the kernel or a tenant administrator only
     ///   (`rights.denied` for anyone else), never of an excluded profile or at a park room or a

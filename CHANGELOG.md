@@ -63,6 +63,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   and at its parts, and lists it in `omitted.noClone`.
   Upgrade: nothing to do; clients that read `omitted.noClone` may see more types there.
 
+- **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
+  handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,
+  group, membership or token) or moving a room is refused. Module code that did so on the
+  caller's handle, and `blockers()` asked on the caller's handle before such a delete, got 404
+  `rights.denied` (`reason: delegated`), the answer meant for the agent's own request; only a
+  carrier's handle got the documented 404 `grant.reserved`. Now all module code gets
+  `grant.reserved` (`reason: delegated`, `type`; `op_index` from an order, none from
+  `blockers()`). The agent's own request still gets `rights.denied`.
+  Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
+  with `reason: delegated` instead.
+
 ## 0.13.0-beta.2 (2026-12-26)
 
 Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where

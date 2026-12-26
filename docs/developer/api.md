@@ -2448,9 +2448,13 @@ moving a room (`move`, or ending or linking the parent of a room that exists), s
 would leave the blocks of its old ancestors behind; other objects move as before. The agent's
 own request gets `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
 cannot read the object it deletes. An unlink by end of an object the caller cannot read, a room
-included, answers `object.not_found` before any other check, also for module code. Module code acting for it as a carrier (`impersonate`), also
-in a hook its write fired at any depth, gets `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one),
-whatever the carrier's own `grant`, and the whole order is rolled back: when the agent's detach
+included, answers `object.not_found` before any other check, also for module code. Module code
+acting for it, on the caller's handle or as a carrier (`impersonate`), also in a hook its write
+fired at any depth, gets `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one),
+with `op_index` where an operation of an order is refused, whatever the carrier's own `grant`,
+and the whole order is rolled back. `blockers()` asked by module code before such a delete
+answers the same `grant.reserved` (with `reason` and `type`, without `op_index`: it runs no
+operation of an order), and the order goes on. When the agent's detach
 fires an `after` hook that lifts a block through the carrier, the agent's order answers 404
 `grant.reserved` and its detach is undone. `revoke-tokens` of a module is refused the same way
 (`type: token`). The same order of the person goes through. Module code may still switch an

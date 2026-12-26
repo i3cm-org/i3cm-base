@@ -3698,11 +3698,10 @@ impl HostConnection for HostState {
             }
         }
         let store = self.order.store.clone();
-        Ok(sess
-            .blockers_if_deleted(&store, &c.ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX)
-            .await
-            .map(|v| v.to_string())
-            .map_err(err))
+        // asked by this module's code: a refusal reads as that of an order it would make
+        let mut ctx = c.ctx.clone();
+        ctx.order.module = Some(c.module.clone());
+        Ok(sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn begin_transaction(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {

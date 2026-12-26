@@ -107,6 +107,33 @@ fn setup() -> &'static (PathBuf, PathBuf) {
     })
 }
 
+/// The example component built against `i3cm:module@0.13.0` as `agents.wasm` (with `tx`), and a
+/// catalog with the module; returns (catalog, modules directory).
+fn v13_setup() -> &'static (PathBuf, PathBuf) {
+    static S: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    S.get_or_init(|| {
+        unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") };
+        let root = root();
+        let ex = root.join("examples/example-module");
+        let target = std::env::temp_dir().join(format!("i3cm-agents-v13-target-{}", std::process::id()));
+        let st = Command::new("cargo")
+            .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
+            .arg(ex.join("ops/Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .expect("cargo");
+        assert!(st.success(), "building the example component against 0.13.0 failed");
+        let out = std::env::temp_dir().join(format!("i3cm-agents-v13-test-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let cat = out.join("catalog.json");
+        typecat(&cat, &[root.join("tests/modules/agents")]);
+        std::fs::copy(target.join("wasm32-wasip2/release/i3cm_example_module.wasm"), out.join("agents.wasm")).unwrap();
+        let _ = std::fs::remove_dir_all(&target);
+        (cat, out)
+    })
+}
+
 /// The example component built against `i3cm:module@0.11.0` as `crew.wasm` and `crew2.wasm`, and
 /// a catalog with the modules `crew` and `crew2`; returns (catalog, modules directory).
 fn crew_setup() -> &'static (PathBuf, PathBuf) {
@@ -161,6 +188,13 @@ impl Env {
     async fn new() -> Env {
         let (cat, dir) = setup();
         Env::with(cat, dir, &db_url(), &["agents"]).await
+    }
+
+    /// The module `agents` with the example component built against 0.13.0, on a database of its
+    /// own.
+    async fn v13() -> Env {
+        let (cat, dir) = v13_setup();
+        Env::with(cat, dir, &db_named("agents_v13_test"), &["agents"]).await
     }
 
     /// The modules `crew` and `crew2` (the example component built against 0.11.0), on a database of
@@ -825,6 +859,47 @@ fn a_delegated_account_ends_no_rights() {
         let (code, v) = e.call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(end(m))).await;
         assert_eq!(code, 200, "{v}");
         assert!(!live(m).await, "the membership ended");
+    });
+}
+
+/// Module code acting for an invited agent gets `grant.reserved` (`reason: delegated`) for what
+/// would end rights, on the caller's handle as well as as a carrier, and so does `blockers`
+/// asked before such a delete (without `op_index`, as it runs no operation of an order); only the
+/// agent's own request gets `rights.denied`.
+#[test]
+fn module_code_for_an_agent_gets_grant_reserved_also_from_blockers() {
+    rt().block_on(async {
+        let e = Env::v13().await;
+        let (_, pt) = e.person("vera", &["base:agentInviter", "agents:groupKeeper"]).await;
+        let (_, _agent, at) = e.invited(&pt, "own").await;
+        let (other, _) = e.person("member", &[]).await;
+        let g = e.group("crew", &[other]).await;
+        let tx = |args: Value| {
+            let e = &e;
+            let at = at.clone();
+            async move { e.call("POST", &at, "/v1/modules/agents/ops/tx", Some(args)).await }
+        };
+        for carrier in [false, true] {
+            let (code, v) = tx(json!({"action": "blockers", "ids": [g], "carrier": carrier})).await;
+            assert_eq!(code, 200, "{v}");
+            let err = &v["answer"]["error"];
+            assert_eq!(err["error_id"].as_str(), Some("grant.reserved"), "carrier {carrier}: {v}");
+            assert_eq!(err["params"]["reason"].as_str(), Some("delegated"), "carrier {carrier}: {v}");
+            assert_eq!(err["params"]["type"].as_str(), Some("base:Group"), "carrier {carrier}: {v}");
+            assert!(err["params"].get("op_index").is_none(), "carrier {carrier}: {v}");
+            // the order of module code itself, on the same handle
+            let del = json!([{"op": "delete", "id": g}]);
+            let (code, v) = tx(json!({"action": "ownError", "order": del, "same": true, "carrier": carrier})).await;
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("grant.reserved")), "carrier {carrier}: {v}");
+            assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "carrier {carrier}: {v}");
+            assert_eq!(v["params"]["op_index"].as_u64(), Some(0), "carrier {carrier}: {v}");
+        }
+        // the agent's own request
+        let (code, v) = e.order(&at, json!([{"op": "delete", "id": g}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+        assert_eq!(v["params"]["reason"].as_str(), Some("delegated"), "{v}");
+        let (code, v) = e.admin("GET", &format!("/v1/objects/{g}"), None).await;
+        assert_eq!(code, 200, "the group stays: {v}");
     });
 }
 
