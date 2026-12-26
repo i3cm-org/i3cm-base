@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installDom, settle } from "../lib/testing.js";
 import { queryable, searchAsYouType, hitCount, escapeAction, SLOT_MIN, HEADER_MIN, SLOT_DELAY,
-  slotParams, withSlot, probeVerdict, listSearch, aborted, PROBE_PATH } from "../lib/search-slot.js";
+  slotParams, withSlot, probeVerdict, listSearch, aborted, PROBE_PATH, fold, matchesLoaded, loadedFilter, loadedCount } from "../lib/search-slot.js";
 import { ApiError } from "../lib/api-error.js";
 import { NetworkError } from "../lib/failure.js";
 
@@ -335,7 +335,7 @@ test("the slot: a value too short clears; label and placeholder change in place"
   s.value = "g";
   assert.deepEqual(events, ["clear"]);
   assert.equal(s.count.textContent, "");
-  assert.deepEqual(BaseSearchSlot.observedAttributes, ["label", "placeholder"]);
+  assert.deepEqual(BaseSearchSlot.observedAttributes, ["label", "placeholder", "loaded"]);
   const input = s.input, label = s.label;
   s.setAttribute("label", "Search devices");
   s.attributeChangedCallback("label");
@@ -443,4 +443,92 @@ test("the slot counts the rows of a list that knows its total", async () => {
   await wait();
   assert.equal(s.count.textContent, "37 hits");
   assert.deepEqual(got, [{ text: "ab", items: [1, 2], more: false, total: 37 }]);
+});
+
+// ---- a server without the slot: the filter of loaded entries ----
+test("fold: lower case without accents", () => {
+  assert.equal(fold("Café MÜLLER Straße"), "cafe muller straße");
+  assert.equal(fold(null), "");
+});
+
+test("matchesLoaded: every word in a shown field, ignoring case and accents; a short text matches all", () => {
+  const it = { displayName: "Rechnung Müller", secondary: "acme:Invoice · 12.05.2026", type: "acme:Invoice", id: "zz-hidden" };
+  assert.ok(matchesLoaded(it, "rechnung"));
+  assert.ok(matchesLoaded(it, "  MULLER  rech "), "words in any order, accents folded");
+  assert.ok(matchesLoaded(it, "invoice 2026"), "the secondary line and the type count");
+  assert.ok(!matchesLoaded(it, "rechnung meier"), "every word has to occur");
+  assert.ok(!matchesLoaded(it, "zz-hidden"), "fields not shown do not count");
+  assert.ok(matchesLoaded(it, "x"), "one character is the plain list, as on the server");
+  assert.ok(matchesLoaded(it, "   "));
+  assert.ok(matchesLoaded({ name: "Garten" }, "gar"));
+  const row = { displayName: "Order 7", cells: ["Order 7", 42, { amount: "12.50", currency: "EUR" }, { content: "Bemerkung über Lieferung" }, null, ["rot", "grün"]] };
+  assert.ok(matchesLoaded(row, "12.50 eur"), "an amount as shown");
+  assert.ok(matchesLoaded(row, "uber liefer"), "a text's content");
+  assert.ok(matchesLoaded(row, "42"));
+  assert.ok(matchesLoaded(row, "grun"));
+  assert.ok(!matchesLoaded(row, "null"));
+  assert.ok(matchesLoaded({ displayName: "Ab" }, "ab", { min: 3 }) && !matchesLoaded({ displayName: "Ab" }, "abc", { min: 3 }));
+});
+
+test("loadedFilter: a predicate from 2 characters, null below; loadedCount says how many of the loaded", () => {
+  assert.equal(loadedFilter("a"), null);
+  assert.equal(loadedFilter(""), null);
+  const f = loadedFilter("gar");
+  const items = [{ displayName: "Garten" }, { displayName: "Haus" }, { displayName: "Garage" }];
+  assert.deepEqual(items.filter(f).map((x) => x.displayName), ["Garten", "Garage"]);
+  assert.equal(loadedCount({ n: 2, loaded: 3 }), "2 of 3 loaded entries");
+  const de = { "{n} of {loaded} loaded entries": "{n} von {loaded} geladenen Einträgen" };
+  assert.equal(loadedCount({ n: 0, loaded: 50 }, (x) => de[x] ?? x), "0 von 50 geladenen Einträgen");
+});
+
+test("the slot with `loaded`: a note always shown, its own placeholder, the count of loaded entries", async () => {
+  const s = document.createElement("base-search-slot");
+  s.setAttribute("loaded", "");
+  document.connect(s);
+  Object.assign(s, { t: (x) => x, delay: 0 });
+  assert.equal(s.note.textContent, "only loaded entries", "before anything is typed");
+  assert.equal(s.input.getAttribute("placeholder"), "Filter loaded entries…");
+  assert.equal(s.input.getAttribute("aria-describedby"), s.note.getAttribute("id"));
+  assert.ok(s.children.includes(s.note));
+  assert.equal(s.count.getAttribute("role"), "status");
+  const items = [{ displayName: "Garten" }, { displayName: "Haus" }, { displayName: "Garage" }];
+  s.search = async (text) => { const f = loadedFilter(text); return { items: items.filter(f), loaded: items.length }; };
+  const got = [];
+  s.addEventListener("results", (ev) => got.push(ev.detail.items.length));
+  type(s, "gar");
+  await wait();
+  assert.equal(s.count.textContent, "2 of 3 loaded entries");
+  assert.deepEqual(got, [2]);
+  type(s, "zz");
+  await wait();
+  assert.equal(s.count.textContent, "0 of 3 loaded entries");
+  s.report({ n: 1, loaded: 53 });
+  assert.equal(s.count.textContent, "1 of 53 loaded entries", "a further page loaded");
+  s.input.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(s.value, "");
+  assert.equal(s.count.textContent, "");
+  assert.equal(s.note.textContent, "only loaded entries", "the note stays");
+  const plain = slot();
+  assert.equal(plain.note, null);
+  assert.equal(plain.input.getAttribute("aria-describedby"), null);
+  plain.setAttribute("loaded", "");
+  plain.attributeChangedCallback("loaded");
+  assert.equal(plain.note.textContent, "only loaded entries", "set later, the note comes");
+  assert.equal(plain.input.getAttribute("placeholder"), "Filter loaded entries…");
+  const own = document.createElement("base-search-slot");
+  own.setAttribute("loaded", ""); own.setAttribute("placeholder", "Filter invoices…");
+  document.connect(own);
+  assert.equal(own.input.getAttribute("placeholder"), "Filter invoices…");
+});
+
+test("the texts of the filter of loaded entries have German entries", () => {
+  const de = readFileSync(new URL("../lib/texts-de.js", import.meta.url), "utf8");
+  for (const k of ["only loaded entries", "Filter loaded entries…", "{n} of {loaded} loaded entries"]) assert.ok(de.includes(`"${k}": "`), k);
+  assert.ok(de.includes('"only loaded entries": "nur geladene Einträge"'));
+});
+
+test("module code gets the filter of loaded entries from the frame's library", async () => {
+  const ui = await import("../lib/i3cm-ui.js");
+  assert.equal(typeof ui.loadedFilter, "function");
+  assert.equal(typeof ui.matchesLoaded, "function");
 });

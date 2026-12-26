@@ -40,6 +40,8 @@ export const SEARCH_DE = {
   "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "More than {n} hits": "Mehr als {n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",
   "{shown} of {n} hits": "{shown} von {n} Treffern", "{shown} of more than {n} hits": "{shown} von mehr als {n} Treffern",
   "Search in {list}": "Suchen in {list}", "No hits so far; “Load more” reads on": "Noch keine Treffer; „Mehr laden“ liest weiter",
+  "only loaded entries": "nur geladene Einträge", "Filter loaded entries…": "Geladene Einträge filtern…",
+  "{n} of {loaded} loaded entries": "{n} von {loaded} geladenen Einträgen",
   "Too many words: a search takes at most 32.": "Zu viele Wörter: Eine Suche nimmt höchstens 32.",
   "The search text is too long: at most 1 KiB.": "Der Suchtext ist zu lang: höchstens 1 KiB.",
 };
