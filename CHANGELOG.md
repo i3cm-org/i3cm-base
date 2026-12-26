@@ -84,15 +84,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
   with `reason: delegated` instead.
 
-- **Blocks on `remove` stop taking out an object created in the same order.** `remove` (and the
-  leaving half of `move`) of an object the order created skipped every check in the room it
-  leaves, blocks included. It still needs no `remove` right, as documented, but a block on
-  `remove` on any type of the object, implied ones and supertypes included, now refuses it with
-  404 `rights.denied`, as for any other object. A placement rule's `leave` already stopped at
-  such a block and behaves as before.
-  Upgrade: no migration; an order that creates an object and takes it out of a room where a
-  block on `remove` covers one of its types now fails; create it only in the rooms it should
-  stay in.
+- **Blocks on `remove` and `place` stop moving an object created in the same order.** `remove`
+  (and the leaving half of `move`) of an object the order created skipped every check in the room
+  it leaves, blocks included; so did moving a room of the same order out of its parent. Hanging
+  such a room under a new parent took `create` there for `place` even where a block on `place`
+  covered rooms, and a new object attached as a part followed its whole into the whole's rooms
+  past a block on `place` on its type. These still need no `remove` or `place` right, as
+  documented, but a block on `remove` in the room left or on `place` in the room entered, on any
+  type of the object, implied ones and supertypes included, now refuses them with 404
+  `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
+  block and behaves as before.
+  Upgrade: no migration; an order that creates an object or a room and takes it out of a room
+  where a block on `remove` covers one of its types, or into one where a block on `place` does,
+  now fails; create it in the rooms it should stay in.
 
 ## 0.13.0-beta.2 (2026-12-26)
 

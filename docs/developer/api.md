@@ -1529,8 +1529,9 @@ the new parent, with its whole subtree. `from` is ignored for a room. Both ends 
 `base:Room.parent` are rooms; a link from or to anything else is `reference.wrong_type`.
 
 * It needs `remove` on `base:Room` in the old parent and `place` on `base:Room` in the new one. For
-  a room created in the same order, `create` on rooms in the new parent suffices. It also needs
-  read on the new parent.
+  a room created in the same order, `create` on rooms in the new parent suffices and no `remove`
+  is needed in the room it leaves; a block on `place` in the new parent or on `remove` in the old
+  one, on any type of the room, still refuses it. It also needs read on the new parent.
 * A refusal is `rights.denied` with `art` `remove` or `place` (`create` for a new room) and, for
   `place`, the new parent as `room`; `art` `read` when the caller cannot read the new parent.
 * The root room never gets a parent (`room.root_fixed`), and a room is not hung below itself
@@ -1554,7 +1555,8 @@ They keep their own placements in addition.
 
 * Attaching an existing object as a part needs read on it (otherwise `object.not_found`) and
   `place` in each room of the whole where the object does not lie yet. A part created in the same
-  order needs only `create`.
+  order needs only `create`; a block on `place` in such a room on any type of the part, implied
+  ones and supertypes included, still refuses it (`rights.denied`).
 * A placement that comes from the whole is not removed on its own (`placement.owned`). It ends when
   the whole leaves the room or the part is detached.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is

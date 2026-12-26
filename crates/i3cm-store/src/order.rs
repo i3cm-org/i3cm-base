@@ -1052,8 +1052,8 @@ impl Exec<'_> {
     /// included, stops it. An object created in this order is placed with create in the room as
     /// well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
-        let types = self.check_placing_blocks(x, art, path).await?;
         let places = one(path);
+        let types = self.check_placing_blocks(x, art, &places).await?;
         let new = self.new_objects.contains(&x);
         let fresh = if new { crate::drones::Fresh::Own } else { crate::drones::Fresh::No };
         if let Some(t) = self.placing_right(self.ctx, art, x, &places, &types, fresh).await? {
@@ -1062,16 +1062,15 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The blocks of [`Self::check_placing`] alone: a block of `art` in the room with ancestors
-    /// `path` on any type of object `x`, implied ones and supertypes included, refuses
+    /// The blocks of [`Self::check_placing`] alone: a block of `art` at `places` (a room with its
+    /// ancestors) on any type of object `x`, implied ones and supertypes included, refuses
     /// (`rights.denied`). Answers the object's types.
-    async fn check_placing_blocks(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<BTreeMap<String, bool>> {
+    async fn check_placing_blocks(&self, x: Uuid, art: Art, places: &Places) -> Result<BTreeMap<String, bool>> {
         let types = types_of(self.tx, self.tenant(), x, None).await?;
-        let places = one(path);
         if let Some(t) = types
             .keys()
             .flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone())))
-            .find(|t| matches!(self.ctx.subject.decide(art, t, &places), i3cm_core::rights::Decision::Blocked { .. }))
+            .find(|t| matches!(self.ctx.subject.decide(art, t, places), i3cm_core::rights::Decision::Blocked { .. }))
         {
             return Err(denied(art, &t));
         }
@@ -3174,9 +3173,14 @@ impl Exec<'_> {
             }
         }
         if follow {
-            if !self.new_objects.contains(&a) {
-                for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
-                    let path = anc_path(self.tx, tenant, *r).await?;
+            // an object of this order needs no `place` there (its `create` serves); blocks on
+            // `place` still count
+            let new = self.new_objects.contains(&a);
+            for r in rooms_b.iter().filter(|r| !rooms_a.contains(r)) {
+                let path = anc_path(self.tx, tenant, *r).await?;
+                if new {
+                    self.check_placing_blocks(a, Art::Place, &one(&path)).await?;
+                } else {
                     self.check_placing(a, Art::Place, &path).await?;
                 }
             }
@@ -4478,7 +4482,7 @@ impl Exec<'_> {
         let path = anc_path(self.tx, tenant, room).await?;
         // an object this order created needs no `remove` to be taken out again; blocks still count
         if self.new_objects.contains(&id) {
-            self.check_placing_blocks(id, Art::Remove, &path).await?;
+            self.check_placing_blocks(id, Art::Remove, &one(&path)).await?;
         } else {
             self.check_placing(id, Art::Remove, &path).await?;
         }
@@ -4517,8 +4521,9 @@ impl Exec<'_> {
     }
 
     /// Hang room `child` under `parent`: `remove` on rooms in the current parent and `place` on
-    /// rooms in the new one (for a room of this order `create` on rooms there serves), read on
-    /// both rooms; no cycle, never the root. These are reported after the rights, so they tell a
+    /// rooms in the new one (for a room of this order `create` on rooms there serves and no
+    /// `remove` is needed, but blocks on either still refuse), read on both rooms; no cycle, never
+    /// the root. These are reported after the rights, so they tell a
     /// stranger nothing.
     async fn move_room(&mut self, child: Uuid, parent: Uuid) -> Result<()> {
         let tenant = self.tenant();
@@ -4537,6 +4542,18 @@ impl Exec<'_> {
         let (_, places) = self.live(child).await?;
         let to = one(&anc_path(self.tx, tenant, parent).await?);
         let new = self.new_objects.contains(&child);
+        // a room of this order: `create` on rooms in the new parent serves as `place`, and it
+        // needs no `remove` where it lies; blocks on either, on any type of the room, still count
+        if new {
+            let here = self.placements(child).await?;
+            if !here.iter().any(|(r, _)| *r == parent) {
+                self.check_placing_blocks(child, Art::Place, &to).await?;
+            }
+            for (r, _) in here.iter().filter(|(r, _)| *r != parent) {
+                let path = anc_path(self.tx, tenant, *r).await?;
+                self.check_placing_blocks(child, Art::Remove, &one(&path)).await?;
+            }
+        }
         let placed = self.ctx.subject.may(Art::Place, ROOM, &to) || (new && self.ctx.subject.may(Art::Create, ROOM, &to));
         if !placed {
             return Err(denied(if new { Art::Create } else { Art::Place }, ROOM).with("room", parent.to_string()).hint(
