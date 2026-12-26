@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use i3cm_server::{EmbeddedDb, Operator, connect, connect_with, default_catalog, runtime, serve, serve_full, spawn_scheduler};
+use i3cm_server::{
+    EmbeddedDb, Operator, connect, connect_with, default_catalog, runtime, serve, serve_full_until, shutdown_signal, spawn_scheduler,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -989,7 +991,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let operator = op.is_some();
             let sync_store = store.clone();
-            let (addr, task) = serve_full(store, rt, op, listen).await?;
+            // SIGTERM (container stop) and SIGINT end the server: as PID 1 of a container it has no
+            // default handler, so without this a stop waits for SIGKILL
+            let (addr, task) = serve_full_until(store, rt, op, listen, shutdown_signal()).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
             // bring tenants to the installed module versions (new profiles, rights, carriers;
             // lifecycle hooks of module code) in the background, after serving began: a tenant not
@@ -1012,6 +1016,12 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             });
             task.await?;
+            tracing::info!("stopped");
+            // background work (module sync, scheduler, blocking calls) ends with the process; the
+            // runtime would otherwise wait for blocking calls still running
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(0);
         }
         Cmd::PurgeTenant { name, confirm } => {
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
@@ -1480,7 +1490,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("database: {}\nlistening: http://{addr}", redact_url_password(&url));
             tokio::select! {
                 _ = task => {}
-                _ = tokio::signal::ctrl_c() => {}
+                _ = shutdown_signal() => {}
             }
             pg.stop().await?;
         }

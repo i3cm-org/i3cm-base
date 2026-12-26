@@ -1824,6 +1824,67 @@ fn filter_events_reach_subscribers_who_may_read() {
     });
 }
 
+/// A stopping server (SIGTERM in a container) ends open event streams and long polls and stops
+/// within the grace time, instead of waiting for them.
+#[test]
+fn a_stopping_server_ends_event_streams_and_long_polls() {
+    rt().block_on(async {
+        use futures_util::StreamExt;
+        let e = Env::new().await;
+        e.activate().await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (addr, task) =
+            i3cm_server::serve_full_until(e.store.clone(), Some(e.rt.clone()), None, "127.0.0.1:0".parse().unwrap(), async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let resp = e
+            .http
+            .get(format!("{base}/v1/filters/example:open/events"))
+            .bearer_auth(&e.token)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut sse = resp.bytes_stream();
+        let (code, v) = e.get("/v1/filters/example:open/events").await;
+        assert_eq!(code, 200, "{v}");
+        let head = v["next"].as_i64().unwrap();
+        let poll = {
+            let (http, token) = (e.http.clone(), e.token.clone());
+            let url = format!("{base}/v1/filters/example:open/events?after={head}&wait=60");
+            tokio::spawn(async move {
+                let r = http.get(url).bearer_auth(token).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            })
+        };
+        // both requests are open when the stop comes
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!poll.is_finished(), "the long poll waits");
+        let t0 = std::time::Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("the server stops").unwrap();
+        // the streams ended by the server, not cut off after the grace time
+        assert!(t0.elapsed() < i3cm_server::SHUTDOWN_GRACE, "{:?}", t0.elapsed());
+        let (code, v) = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await.expect("the long poll answers").unwrap();
+        assert_eq!((code, v["events"].clone(), v["next"].is_i64()), (200, json!([]), true), "{v}");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = sse.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "the event stream ends");
+        // the server takes no new connection
+        assert!(e.http.get(format!("{base}/health")).send().await.is_err());
+    });
+}
+
 /// Drone accounts: created by an administrator with profiles and a token; they cannot grant; the
 /// control panel shows contact, locks and errors; deactivating one frees its locks.
 #[test]

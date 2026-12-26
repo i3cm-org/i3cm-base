@@ -6,6 +6,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **The server stops on SIGTERM.** `i3cm-server serve` (PID 1 of the kernel image) ignored SIGTERM,
+  so `docker stop` or `podman stop` waited for its timeout and killed it (exit code 137). It now
+  stops on SIGTERM and SIGINT: no new connections, open event streams and long polls of named
+  filters end at once (a long poll answers with no events), other open requests get at most 5
+  seconds, then the process exits with code 0. `i3cm-server dev` stops on SIGTERM too.
 - **Bundled tasks 0.8.0-alpha.3.** The image bundles tasks 0.8.0-alpha.3 from its signed release
   package (`deploy/modules.lock.json`) instead of 0.6.0; it needs kernel 0.13.0-alpha.2 or later
   (`minKernel`). The module sync at the first start moves every tenant to the new version; a tasks

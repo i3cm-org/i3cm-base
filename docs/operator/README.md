@@ -100,6 +100,12 @@ waiting and failed (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiti
 0}}`; [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)). It
 names no tenant; through the UI image it is reachable from outside like `/health` itself.
 
+Stopping: `serve` ends on SIGTERM (what `docker stop` and `podman stop` send) or SIGINT. It takes
+no new connection, ends open event streams and long polls of named filters at once (clients
+reconnect, with `Last-Event-ID`, to another container or after the restart), waits for the other
+open requests at most 5 seconds and exits with code 0. Work it cuts off this way (a module sync, a
+backup download) is safe to repeat: the next start or request takes it up again.
+
 ### Running the UI image
 
 The UI image serves the files of `ui/` and passes `/v1`, `/wopi`, `/health` and the
