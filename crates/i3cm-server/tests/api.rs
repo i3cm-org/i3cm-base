@@ -3663,6 +3663,38 @@ async fn place_remove_and_move_by_the_original_type() {
     assert_eq!(refusal(e), json!("t:Tag"));
 }
 
+/// An object created in an explicit transaction moves in a later request of the same
+/// transaction by the right on the type it was created with: every type it carries there counts
+/// as original. In the order that creates an object, `create` in the target room serves as
+/// `place`.
+#[tokio::test]
+async fn an_object_created_in_a_transaction_moves_by_its_type() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (a, mover) = env.person("case-mover", &[]).await;
+    env.admin.assign("t:case-mover", a).await.unwrap();
+    let r = rooms_under(&env, root, &["one", "two"]).await;
+    let v = mover.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "in a transaction"}}}]);
+    let v = mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let x = v["created"]["c"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "place", "id": x, "room": r[0].to_string()}, {"op": "remove", "id": x, "room": root.to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let ops = json!([{"op": "move", "id": x, "room": r[1].to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    mover.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(env.admin.get_object(x.parse().unwrap(), None).await.unwrap().rooms, vec![r[1]]);
+    // created and moved in one order with `create` and no `place`
+    let (b, maker) = env.person("case-maker", &[]).await;
+    env.admin.assign("t:case-maker", b).await.unwrap();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "moved at once"}}},
+        {"op": "move", "id": "c", "room": r[0].to_string()}]);
+    let v = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let y: Uuid = v["created"]["c"].as_str().unwrap().parse().unwrap();
+    assert_eq!(env.admin.get_object(y, None).await.unwrap().rooms, vec![r[0]]);
+}
+
 /// An object created in an explicit transaction of several requests gets its first version at
 /// the end of the transaction: the types it is created with there are its original types, and
 /// the right on one of them deletes or freezes it (also `_may`).

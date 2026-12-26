@@ -606,6 +606,33 @@ fn types_attached_later_go_with_the_object() {
     });
 }
 
+/// A placement rule fires in an explicit transaction for a note created in an earlier request
+/// of it: every type the note carries there counts as original, so the carrier's `place` on
+/// notes suffices, also with a type it has no right on.
+#[test]
+fn a_rule_files_an_object_created_earlier_in_the_transaction() {
+    rt().block_on(async {
+        let e = Env::new(&facet_catalog("tx", false), &db_named("rules_tx")).await;
+        let (root, archive) = (e.root().await, e.module_room("rules/archive").await);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let ops = json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": "n", "status": "open"}}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        let ops = json!([{"op": "attach", "id": n, "type": "example:Todo", "values": {"mark": "work"}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let ops = json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+    });
+}
+
 fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
     v.sort();
     v
