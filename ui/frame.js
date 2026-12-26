@@ -30,6 +30,7 @@ import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
+import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
@@ -80,6 +81,13 @@ const UI_DE = {
   "1 reference ends.": "1 Verweis endet.", "{n} references end.": "{n} Verweise enden.",
   "{n} further changes concern objects you cannot read.": "{n} weitere Änderungen betreffen Objekte, die du nicht lesen kannst.",
   "The server lists only the first of them.": "Der Server nennt nur die ersten davon.",
+  "1 reference stands in the way:": "1 Verweis steht im Weg:", "{n} references stand in the way:": "{n} Verweise stehen im Weg:",
+  "At least {n} references stand in the way:": "Mindestens {n} Verweise stehen im Weg:",
+  "References you cannot see stand in the way.": "Verweise, die du nicht sehen kannst, stehen im Weg.",
+  "Further references you cannot see stand in the way as well.": "Weitere Verweise, die du nicht sehen kannst, stehen ebenfalls im Weg.",
+  "People who chose this object in their settings have to choose something else first.": "Wer dieses Objekt in den eigenen Einstellungen gewählt hat, muss zuerst etwas anderes wählen.",
+  "References in the way": "Verweise im Weg", "Show all": "Alle zeigen", "object": "Objekt",
+  "field {field}": "Feld {field}", "points at {target}": "zeigt auf {target}", "pending in open transaction {tx}": "ausstehend in offener Transaktion {tx}",
   "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
   "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
   "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
@@ -1435,14 +1443,22 @@ function detailsView(detail, id) {
 async function askDelete(id, here, slot, button, editButton = null) {
   const path = `/v1/objects/${encodeURIComponent(id)}`;
   // the button takes the focus once it is enabled again (Fluent updates `disabled` after a frame)
-  const close = () => { slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
+  // `paging`: the reading of all blockers, aborted when the refusal closes or is replaced
+  let paging = null;
+  const stopPaging = () => { paging?.abort(); paging = null; };
+  const close = () => { stopPaging(); slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
   // `ran`: the delete itself was sent (a refusal of the mere check is dropped once the view is gone)
   const refused = (e, ran = false) => {
     cancel.disabled = false; if (editButton) editButton.disabled = false;
     // the view was shown again meanwhile: the refusal of a delete that was sent is not lost
     if (!slot.isConnected) { if (ran) barMessage("open", describeFailure(e, T)); return; }
-    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
+    stopPaging();
+    // references in the way of the delete: which objects, as links (all of them on request)
+    const view = referencedRefusal(e);
+    if (view) paging = new AbortController();
+    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)),
+      view ? blockersList(id, view, paging.signal) : "", el("div", { class: "of-bar" }, cancel)));
     cancel.focus();
   };
   button.disabled = true;
@@ -1482,6 +1498,58 @@ async function askDelete(id, here, slot, button, editButton = null) {
   cancel.focus();
 }
 let deleteSeq = 0;
+/**
+ * The references in the way of deleting `id` (`view` from lib/blockers.js): the count, a list of
+ * links to the referencing objects (type and id, the field beside), the hints on hidden ones and
+ * on settings, and "Show all" while the server counts more than shown: it reads the pages of
+ * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
+ */
+function blockersList(id, view, signal) {
+  const n = ++deleteSeq;
+  let items = view.items, last = view;
+  const count = el("div", { id: `blockers-h-${n}` });
+  const list = el("ul", { "aria-labelledby": count.id });
+  const hints = el("div");
+  const msg = el("div");
+  const more = el("fluent-button", { size: "small", onclick: () => showAll() }, T("Show all"));
+  const render = () => {
+    const tx = blockerTexts(last, T);
+    count.textContent = tx.count ?? T("References in the way");
+    count.hidden = !tx.count && items.length === 0;
+    list.hidden = items.length === 0;
+    list.replaceChildren(...items.map((b) => {
+      const detail = blockerDetail(b, id, T);
+      return el("li", {}, el("a", { class: "link", href: objectHref(b.object), title: b.object }, `${b.type ?? T("object")} ${b.object.slice(0, 8)}…`), detail ? ` — ${detail}` : "");
+    }));
+    hints.replaceChildren(...[tx.hidden, tx.settings].filter(Boolean).map((h) => el("div", { class: "error-hint" }, h)));
+    more.hidden = !hasMore(last, items.length);
+  };
+  const page = async (path) => {
+    const r = await api(path, { signal });
+    return { body: await r.json(), next: r.headers.get("I3cm-Next") };
+  };
+  const showAll = async () => {
+    more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
+    try {
+      await readBlockers(id, page, { onPage: (v) => {
+        if (signal.aborted) return;
+        items = mergeBlockers(items, v.items);
+        last = { ...v, total: Math.max(v.total, items.length) };
+        render();
+      } });
+      if (signal.aborted) return;
+      msg.replaceChildren();
+      // the end of the list: nothing more to show
+      more.hidden = true;
+    } catch (e) {
+      if (signal.aborted || aborted(e) || !msg.isConnected) return;
+      msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));
+      more.disabled = false;
+    }
+  };
+  render();
+  return el("div", {}, count, list, hints, el("div", { class: "of-bar" }, more), msg);
+}
 /** The JSON body of an answer, or undefined when there is none or it is not JSON. */
 async function readAnswer(r) {
   const v = await r.json().catch(() => undefined);
