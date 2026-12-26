@@ -1536,6 +1536,12 @@ function blockersList(id, view, outer, cancel = null) {
     return { body: await r.json(), next: r.headers.get("I3cm-Next") };
   };
   const showAll = async () => {
+    // whether the person started it from the button (disabling it takes the focus away)
+    const had = document.activeElement === more || more.matches(":focus-within");
+    // the focus left nothing behind meanwhile (the person did not move it elsewhere)
+    const lost = () => had && (document.activeElement === document.body || document.activeElement === more || !document.activeElement);
+    // the button is enabled again (Fluent updates `disabled` after a frame): it takes the focus back
+    const back = () => { if (lost()) requestAnimationFrame(() => more.focus()); };
     more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
     try {
       const done = await readBlockers(id, page, { onPage: (v) => {
@@ -1553,15 +1559,14 @@ function blockersList(id, view, outer, cancel = null) {
       // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
       if (done.complete) {
         // the button goes away: the focus moves to the list's count, else to Cancel
-        const had = document.activeElement === more;
         more.hidden = true;
-        if (had) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
+        if (lost()) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
       }
-      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); }
+      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); back(); }
     } catch (e) {
       if (signal.aborted || aborted(e) || !msg.isConnected) return;
       msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));
-      more.disabled = false;
+      more.disabled = false; back();
     }
   };
   render();
