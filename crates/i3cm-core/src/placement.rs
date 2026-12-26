@@ -218,10 +218,13 @@ fn other_type(m: &Model, e: &EndRef) -> String {
     }
 }
 
-/// A data end named `name` of an object of type `t` (`Err` with a reason otherwise).
-fn datum_end(m: &Model, t: &str, name: &str) -> std::result::Result<EndRef, &'static str> {
+/// A data end named `name` of an object of type `t`, as module `md` names it: an end several
+/// references have there is the module's own, else the base's ([`Model::read_end`]); `Err` with
+/// a reason otherwise.
+fn datum_end(m: &Model, md: &str, t: &str, name: &str) -> std::result::Result<EndRef, &'static str> {
     let set: BTreeSet<String> = [t.to_string()].into();
-    let Some((r, side)) = m.end_by_name(&set, name) else {
+    let Some((r, side)) = m.read_end(&set, name, Some(md)).map_err(|_| "path.ambiguous: several references have an end with this name")?
+    else {
         return Err("unknown end");
     };
     if !r.is_datum(side) {
@@ -231,8 +234,8 @@ fn datum_end(m: &Model, t: &str, name: &str) -> std::result::Result<EndRef, &'st
 }
 
 /// A data end named `name` of type `t` on a room.
-fn room_end(m: &Model, t: &str, name: &str) -> std::result::Result<EndRef, &'static str> {
-    let e = datum_end(m, t, name)?;
+fn room_end(m: &Model, md: &str, t: &str, name: &str) -> std::result::Result<EndRef, &'static str> {
+    let e = datum_end(m, md, t, name)?;
     if other_type(m, &e) != ROOM {
         return Err("the end does not point at base:Room");
     }
@@ -249,14 +252,14 @@ fn room_expr(m: &Model, md: &Module, t: &str, expr: &str) -> std::result::Result
     }
     let parts: Vec<&str> = expr.split('.').collect();
     match parts.as_slice() {
-        [one] => Ok(RoomExpr::End(room_end(m, t, one)?)),
+        [one] => Ok(RoomExpr::End(room_end(m, &md.name, t, one)?)),
         [first, second] => {
-            let a = datum_end(m, t, first)?;
+            let a = datum_end(m, &md.name, t, first)?;
             let via = other_type(m, &a);
             if via == crate::catalog::ANY || m.type_def(&via).is_none() {
                 return Err("the first end reaches no type");
             }
-            let b = room_end(m, &via, second)?;
+            let b = room_end(m, &md.name, &via, second)?;
             Ok(RoomExpr::Step(a, via, b))
         }
         _ => Err("more than one step"),
@@ -294,7 +297,7 @@ impl RuleIndex {
                 let trigger = if let Some(def) = m.defining_type(&d.type_name, &d.on) {
                     Trigger::Attr { table_type: def.name.clone(), attr: d.on.clone() }
                 } else {
-                    match datum_end(m, &d.type_name, &d.on) {
+                    match datum_end(m, &md.name, &d.type_name, &d.on) {
                         Ok(e) => Trigger::End(e),
                         Err(why) => {
                             return Err(BaseError::invalid(
@@ -321,7 +324,7 @@ impl RuleIndex {
                 };
                 let target = room_expr(m, md, &d.type_name, &d.target).map_err(|why| bad_target(&q, "target", &d.target, why))?;
                 let room = match (&d.room, reparent) {
-                    (Some(r), true) => Some(room_end(m, &d.type_name, r).map_err(|why| bad_target(&q, "room", r, why))?),
+                    (Some(r), true) => Some(room_end(m, &md.name, &d.type_name, r).map_err(|why| bad_target(&q, "room", r, why))?),
                     (None, true) => {
                         return Err(bad_target(&q, "room", "", "reparent needs the end on the room to hang"));
                     }
@@ -394,13 +397,13 @@ impl RuleIndex {
                 if m.type_def(&d.per).is_none() {
                     return Err(bad_reference(&q, "per", &d.per, "unknown type"));
                 }
-                let room = room_end(m, &d.per, &d.room).map_err(|why| bad_reference(&q, "room", &d.room, why))?;
+                let room = room_end(m, &md.name, &d.per, &d.room).map_err(|why| bad_reference(&q, "room", &d.room, why))?;
                 let requires = match &d.requires {
-                    Some(r) => Some(room_end(m, &d.per, r).map_err(|why| bad_reference(&q, "requires", r, why))?),
+                    Some(r) => Some(room_end(m, &md.name, &d.per, r).map_err(|why| bad_reference(&q, "requires", r, why))?),
                     None => None,
                 };
                 let excludes = match &d.excludes {
-                    Some(r) => Some(room_end(m, &d.per, r).map_err(|why| bad_reference(&q, "excludes", r, why))?),
+                    Some(r) => Some(room_end(m, &md.name, &d.per, r).map_err(|why| bad_reference(&q, "excludes", r, why))?),
                     None => None,
                 };
                 let profile = d.profile.as_ref().map(|p| if p.contains(':') { p.clone() } else { format!("{}:{p}", md.name) });

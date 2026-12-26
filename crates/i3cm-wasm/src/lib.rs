@@ -1664,7 +1664,7 @@ async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IRes
         Op::Unlink { reference, id, end: Some(end), target } => {
             let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
-            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt).await?)
+            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt, ctx.module_code.as_deref()).await?)
         }
         _ => return Ok(vec![]),
     };

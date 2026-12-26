@@ -507,7 +507,7 @@ impl Store {
             if types.is_empty() {
                 return Err(BaseError::not_found("object.not_found", "object not found").with("id", object.to_string()));
             }
-            let st = crate::read::end_step(&self.model, types.keys(), end, None)?;
+            let st = crate::read::end_step(&self.model, types.keys(), end, None, None)?;
             if !self.model.rules().reserved.contains_key(&st.reference) {
                 return Err(BaseError::invalid("repair.not_a_room_end", "the end is not a room end of a placement rule or assurance")
                     .with("end", end));

@@ -3937,7 +3937,7 @@ impl Exec<'_> {
                 if set.is_empty() {
                     return Err(not_found(obj));
                 }
-                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
+                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref(), self.ctx.module_code.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };

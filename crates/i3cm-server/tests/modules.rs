@@ -1639,9 +1639,13 @@ fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
         let (model, _) = example();
         let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
         cat["modules"].as_array_mut().unwrap().push(json!({"name": "clash", "requires": ["base", "example"], "rooms": [],
-            "profiles": [], "i18n": {}, "mandatory": true}));
+            "profiles": [{"name": "clash:labelReader", "rights": [{"sign": "+", "art": ["read"], "types": ["clash:Label"], "room": "root"}]}],
+            "i18n": {}, "mandatory": true}));
         cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Tag", "ns": "clash", "local": "Tag", "abstract": false,
             "extends": null, "attributes": [], "requires": {"mode": "any", "types": ["example:Note"]}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Label", "ns": "clash", "local": "Label", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [],
             "brings": [], "content": null, "textTypes": []}));
         cat["references"].as_array_mut().unwrap().push(json!({"name": "clash:Tag.children",
             "holder": {"type": "clash:Tag", "end": "children", "min": 0, "max": null},
@@ -1664,6 +1668,7 @@ fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
             .await;
         assert_eq!(code, 200, "{v}");
         let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let f = v["created"]["f"].as_str().unwrap().to_string();
         // module code: its own end, from get and from ends
         let (code, v) = e.op("refs", json!({"id": p})).await;
         assert_eq!(code, 200, "{v}");
@@ -1683,6 +1688,42 @@ fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
         // where the name is not ambiguous, nothing changes
         let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
         assert_eq!(code, 200, "{v}");
+        // module code writes the end it reads by that name: its own; the foreign link stays
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(0)), "{v}");
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["references"].get("children").is_none(), "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{f}/ends/clashTags")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // a reader of neither type that declares the end learns nothing of them: no name listed
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "q"}, "clash:Tag": {}, "clash:Label": {}}},
+                    {"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "U"}, "base:PersonAccount": {"login": "u"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (q, u) = (v["created"]["q"].as_str().unwrap().to_string(), v["created"]["u"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "clash:labelReader", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, t) = e.post("/v1/tokens", json!({"account": u, "label": "test", "ttl": 1})).await;
+        assert_eq!(code, 200, "{t}");
+        let batch = |token: String| {
+            let r = e.http.post(format!("{}/v1/objects/batch", e.base)).bearer_auth(token).json(&json!({"ids": [q], "references": true}));
+            async move { r.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let v = batch(t["token"].as_str().unwrap().to_string()).await;
+        let o = &v["objects"][0];
+        assert_eq!(o["id"], json!(q), "{v}");
+        assert!(o.get("referencesAmbiguous").is_none(), "{o}");
+        let v = batch(e.token.clone()).await;
+        assert_eq!(v["objects"][0]["referencesAmbiguous"], json!(["children"]), "{v}");
     });
 }
 

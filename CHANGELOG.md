@@ -13,11 +13,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   attaches a type with an attribute of that name; nor does a link hook on an end another module
   also declares, and such a hook no longer fires for the other module's reference. Module code
   (`get`, `ends`, queries) reads the end of its module's own types: before, a foreign type attached
-  to an object could hide it silently, and the first end was used. Over HTTP the name is no longer
-  picked silently either: `GET /v1/objects/{id}/ends/{end}` answers 400 `path.ambiguous` (params
-  `end`, `references`), and the references of `POST /v1/objects/batch` leave such an end out and
-  list it in `referencesAmbiguous`. A bare end in a write where the object carries several ends of
-  the name answers `path.ambiguous` instead of `reference.unknown_end`. Upgrade: a client that read
+  to an object could hide it silently, and the first end was used; an `unlink` by `end` from
+  module code means that end too. Placement rules, assurances, aspect columns and rights paths
+  resolve their ends for their module the same way. A filter of a query over HTTP resolves a bare
+  name for the module of its entry type, then the base. Reads of an object's ends over HTTP name no
+  module, so there the name is no longer picked silently: `GET /v1/objects/{id}/ends/{end}` answers
+  400 `path.ambiguous` (params `end`, `references`), and the references of
+  `POST /v1/objects/batch` leave such an end out and list it in `referencesAmbiguous` (only where
+  the caller reads one of the types declaring it). A bare end in a write over HTTP where the object
+  carries several ends of the name answers `path.ambiguous` instead of `reference.unknown_end`.
+  Upgrade: a client that read
   such an end over HTTP gets the error now; the module that owns the end reads it in its code.
   See [modules.md](docs/developer/modules.md#names-shared-with-other-modules).
 - **The server stops on SIGTERM.** `i3cm-server serve` (PID 1 of the kernel image) ignored SIGTERM,

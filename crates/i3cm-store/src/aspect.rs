@@ -1046,8 +1046,10 @@ impl Store {
 
     /// Is a column numeric by its catalog type? Walks a plain dotted path from `start` over
     /// reference ends; the last step must be an integer or decimal attribute. Computed steps
-    /// (`count()` and the like) and system attributes are not: their JSON type decides.
-    fn column_numeric(&self, start: &str, path: &str) -> bool {
+    /// (`count()` and the like) and system attributes are not: their JSON type decides. An end
+    /// several references have is the one of the aspect's module `ns`, else the base's
+    /// ([`i3cm_core::Model::read_end`]); still ambiguous, the column is not numeric.
+    fn column_numeric(&self, ns: &str, start: &str, path: &str) -> bool {
         let steps: Vec<&str> = path.split('.').collect();
         if steps.is_empty() || steps.iter().any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
             return false;
@@ -1055,10 +1057,10 @@ impl Store {
         let mut cur = start.to_string();
         for s in &steps[..steps.len() - 1] {
             let set: BTreeSet<String> = [cur.clone()].into_iter().collect();
-            match self.model.end_by_name(&set, s) {
-                Some((r, i3cm_core::catalog::Side::Holder)) => cur = r.target.type_name.clone(),
-                Some((r, i3cm_core::catalog::Side::Target)) => cur = r.holder.type_name.clone(),
-                None => return false,
+            match self.model.read_end(&set, s, Some(ns)) {
+                Ok(Some((r, i3cm_core::catalog::Side::Holder))) => cur = r.target.type_name.clone(),
+                Ok(Some((r, i3cm_core::catalog::Side::Target))) => cur = r.holder.type_name.clone(),
+                _ => return false,
             }
         }
         let last = steps[steps.len() - 1];
@@ -1692,7 +1694,7 @@ impl Store {
             if col >= t.columns.len() {
                 return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
             }
-            let numeric = self.column_numeric(&nt, &format!("{}.{}", t.path, t.columns[col].path));
+            let numeric = self.column_numeric(i3cm_core::Model::module_of(&a.name), &nt, &format!("{}.{}", t.path, t.columns[col].path));
             let mut keyed: Vec<(Option<SortKey>, TabRow)> = rows.into_iter().map(|r| (sort_key(&r.cells[col], numeric), r)).collect();
             keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
             rows = keyed.into_iter().map(|(_, r)| r).collect();
@@ -1874,7 +1876,7 @@ impl Store {
                 // only the sort column for every row, a few objects at a time
                 let e = expr(&t.columns[col].path)?;
                 let e = &e;
-                let numeric = self.column_numeric(&a.entry.type_name, &t.columns[col].path);
+                let numeric = self.column_numeric(i3cm_core::Model::module_of(&a.name), &a.entry.type_name, &t.columns[col].path);
                 let mut keyed: Vec<(Option<SortKey>, Uuid)> = stream::iter(all)
                     .map(|id| async move {
                         let vals = eval(nav, e, &[Item::Obj(id)]).await?;

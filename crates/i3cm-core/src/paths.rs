@@ -140,6 +140,12 @@ pub struct RightsPath {
 /// steps over any references. The references a path uses become rights-relevant (see
 /// `Model::is_rights_relevant`).
 pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
+    rights_path_in(m, t, src, None)
+}
+
+/// [`rights_path`] as written in module `prefer`: an end several types name is the module's own,
+/// else the base's (see [`step_for`]).
+pub fn rights_path_in(m: &Model, t: &str, src: &str, prefer: Option<&str>) -> Result<RightsPath> {
     let e = fhirpath::parse(src)?;
     let path = match &e {
         Expr::Bin("=", a, b) if is_me(b) => chain(a),
@@ -157,7 +163,7 @@ pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
     let mut cur = t.to_string();
     let mut steps = vec![];
     for n in &path {
-        let s = path_step(m, &cur, n).map_err(|e| e.with("expr", src))?;
+        let s = path_step_for(m, &cur, n, prefer).map_err(|e| e.with("expr", src))?;
         cur = s.to.clone();
         steps.push(s);
     }
@@ -485,7 +491,7 @@ pub fn rights_cond(m: &Model, t: &str, src: &str) -> Result<RightsCond> {
 
 /// Parse and check the condition `when` of a right on type `t`, written in module `ns`.
 pub fn rights_cond_in(m: &Model, t: &str, src: &str, ns: &str, inactive: &BTreeSet<String>) -> Result<RightsCond> {
-    if let Ok(rp) = rights_path(m, t, src) {
+    if let Ok(rp) = rights_path_in(m, t, src, Some(ns)) {
         return Ok(RightsCond::Path(rp));
     }
     Ok(RightsCond::Filter(filter_in(m, t, src, Origin::Catalog, ns, inactive)?))

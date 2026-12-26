@@ -372,20 +372,25 @@ name means the one of the module that writes it:
 2. the types of the base, else
 3. it is ambiguous: `path.ambiguous` (400).
 
-Who writes it: for a named filter, an aspect `where`, a rights condition or a link hook of the
-catalog the module that declares it; for module code (`get`, `ends`, `query` and its paths) the
-module whose code runs; for a query over HTTP the module of its entry type. So a module loads and
+Who writes it: for a named filter, an aspect `where` or column, a placement rule or assurance,
+a rights condition or a link hook of the catalog the module that declares it; for module code
+(`get`, `ends`, `query` and its paths, and an `unlink` by `end` in `order`) the module whose code
+runs; for a query over HTTP (a list's `where`, `query`) the module of its entry type. So a module
+loads and
 its names keep their meaning when another module, installed later, brings a type with the same
 name. A module's own types that clash among themselves stay ambiguous (`path.ambiguous` at
 load). A link hook fires only for the reference its end resolves to, not for another module's end
 of the same name.
 
-Reads over HTTP name no module: where several references of an object have an end of the name,
-`GET /v1/objects/{id}/ends/{end}` answers 400 `path.ambiguous` (params `end`, `references`), and
-the references of the object (`POST /v1/objects/batch` with `references`) leave that end out and
-list it in `referencesAmbiguous`. Writing names the reference (`"reference":
-"<module>:<Type>.<end>"`); a bare end there is `path.ambiguous` as before. A module end named like
-an end of `base:clonedFrom` still hides the kernel's at its own type.
+Reads of an object's ends over HTTP name no module (unlike a query, they have no entry type):
+where several references of an object have an end of the name, `GET /v1/objects/{id}/ends/{end}`
+answers 400 `path.ambiguous` (params `end`, `references`), and the references of the object
+(`POST /v1/objects/batch` with `references`) leave that end out and list it in
+`referencesAmbiguous`, only where the caller reads one of the types that declare such an end at
+the object. Writing over HTTP names the reference (`"reference": "<module>:<Type>.<end>"`); a bare
+end there is `path.ambiguous` as before. Module code writes the end it reads: an `unlink` with a
+bare `end` means the module's own end. A module end named like an end of `base:clonedFrom` still
+hides the kernel's at its own type.
 
 ## Pages
 

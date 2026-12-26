@@ -1105,8 +1105,9 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
   attached the attribute is absent (`empty()` is true, comparisons are false); a name several
-  attachable types declare is the one of the filter's module, then of the base, else
-  `path.ambiguous` ([modules](modules.md#names-shared-with-other-modules)); attributes of the hosts
+  attachable types declare is the one of the filter's module (for a query over HTTP: the module
+  of its entry type), then of the base, else `path.ambiguous`
+  ([modules](modules.md#names-shared-with-other-modules)); attributes of the hosts
   a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
   names of the type itself, in filters as in name rules (display names); on an object that does
   not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
