@@ -320,6 +320,44 @@ async fn rollback_throws_away() {
     assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.not_open");
 }
 
+/// The failed attempts of work a request of a transaction detaches (or of an object it deletes)
+/// stay until the end: a rollback keeps the count, the end drops it.
+#[tokio::test]
+async fn attempts_of_detached_work_go_at_the_end() {
+    let e = env().await;
+    let db = sql().await;
+    let attempts = async |id: Uuid| -> i64 {
+        db.query_one("SELECT count(*) FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &id]).await.unwrap().get(0)
+    };
+    let mut ids = vec![];
+    for _ in 0..4 {
+        let mut o = Order::new();
+        o.create("i", None, json!({"x:Item": {"title": "work"}, "x:Tag": {"title": "t"}}));
+        let id = e.admin.order(&o).await.unwrap().created["i"];
+        db.execute(
+            "INSERT INTO failure_attempt (tenant_id, object_id, type_name, attempts, message) VALUES ($1,$2,'x:Tag',2,'failed')",
+            &[&e.tenant, &id],
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let detach = |id: Uuid| json!({"op": "detach", "id": id, "type": "x:Tag"});
+    let delete = |id: Uuid| json!({"op": "delete", "id": id});
+    for (id, op, end, left) in [
+        (ids[0], detach(ids[0]), "rollback", 1),
+        (ids[1], detach(ids[1]), "end", 0),
+        (ids[2], delete(ids[2]), "rollback", 1),
+        (ids[3], delete(ids[3]), "end", 0),
+    ] {
+        let t = begin(&e.admin, json!({})).await;
+        order(&e.admin, Some(t), vec![op]).await.unwrap();
+        assert_eq!(attempts(id).await, 1, "kept while the transaction is open");
+        e.admin.post_value(&format!("/transactions/{t}/{end}"), &json!({})).await.unwrap();
+        assert_eq!(attempts(id).await, left, "{end}");
+    }
+}
+
 /// Past its deadline a transaction is rolled back: by the next request (`tx.expired`) or by the
 /// sweep.
 #[tokio::test]

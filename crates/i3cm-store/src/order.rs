@@ -2508,8 +2508,9 @@ impl Exec<'_> {
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
         let fz = if freeze { "true" } else { "frozen" };
-        // a deleted object's work is not tried again: its attempts go
-        if delete {
+        // a deleted object's work is not tried again: its attempts go (in an explicit transaction
+        // at its end, `transactions::switch`: a rollback keeps them)
+        if delete && self.ctx.order.transaction.is_none() {
             self.tx.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&t, &id]).await.map_err(db)?;
         }
         if cur == self.txn {
@@ -3439,15 +3440,18 @@ impl Exec<'_> {
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
-                // the attempts of work that is no longer attached go with it
+                // the attempts of work that is no longer attached go with it (in an explicit
+                // transaction at its end, `transactions::switch`: a rollback keeps them)
                 let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
-                self.tx
-                    .execute(
-                        "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
-                        &[&tenant, &id, &dropped],
-                    )
-                    .await
-                    .map_err(db)?;
+                if self.ctx.order.transaction.is_none() {
+                    self.tx
+                        .execute(
+                            "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
+                            &[&tenant, &id, &dropped],
+                        )
+                        .await
+                        .map_err(db)?;
+                }
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }

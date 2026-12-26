@@ -126,6 +126,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   can see, whether the caller may write that type part, so a client offers writing where a type
   of another module hangs that the caller may not write (`_may.write` stays `false` there). The
   Rust client gains `May::write_types`; `May` is no longer `Copy`.
+- **Fix: failed attempts in a transaction.** Detaching a processing type (or deleting its object)
+  in a request of an explicit transaction dropped the failed attempts of that work at once, and a
+  rollback did not bring them back: work that failed inside transactions never reached its limit
+  of attempts. The attempts now go at the end of the transaction; a rollback keeps them.
 - **Fix: group memberships in a transaction.** Creating, linking or deleting a
   `base:GroupMembership` inside an explicit transaction is now refused with 400 `tx.unsupported`
   (and aborts the transaction), as documented and as for rooms and assignments: a membership
