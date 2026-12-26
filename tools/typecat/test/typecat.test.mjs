@@ -821,6 +821,26 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
 });
 
+test("@weak: into the catalog, not on a part or a required end", () => {
+  const head = `import { ns, weak, mutual, partOf, min, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const build = (src) => {
+    const issues = [];
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return { cat, issues, errs: issues.filter((i) => i.severity === "error").map((i) => i.error_id) };
+  };
+  const ok = build(`@ns("x") export class Note { @weak about?: Ref<Doc, "notes">; @weak seen!: Ref<Doc, "seenBy">[]; plain?: Ref<Doc, "plain">; @weak @mutual pair?: Ref<Doc, "pairs", "0..n">; }\n`);
+  assert.deepEqual(ok.errs, [], JSON.stringify(ok.issues));
+  const ref = (n) => ok.cat.references.find((r) => r.name === n);
+  assert.equal(ref("x:Note.about").weak, true);
+  assert.equal(ref("x:Note.seen").weak, true);
+  assert.equal(ref("x:Note.pair").weak, true);
+  assert.ok(!("weak" in ref("x:Note.plain")), "left out when not set");
+  assert.deepEqual(build(`@ns("x") export class Page { @weak @partOf doc!: Ref<Doc, "pages">; }\n`).errs, ["weak.part_of"]);
+  assert.deepEqual(build(`@ns("x") export class Must { @weak doc!: Ref<Doc, "musts">; }\n`).errs, ["weak.required"]);
+  assert.deepEqual(build(`@ns("x") export class Many { @weak @min(1) docs!: Ref<Doc, "manys">[]; }\n`).errs, ["weak.required"]);
+  assert.deepEqual(build(`@ns("x") export class Both { @weak @mutual doc?: Ref<Doc, "boths", "1">; }\n`).errs, ["weak.required"], "the other end of a mutual one");
+});
+
 test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
   const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, unique, uniqueIn, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
   const build = (src) => {

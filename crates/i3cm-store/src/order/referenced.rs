@@ -5,8 +5,8 @@
 //! parts, and the groups, memberships, assignments and settings that end with them).
 //!
 //! What does not count: references between objects of the deleted set, references held by
-//! deleted or frozen objects, placements (they are no references) and the references of the
-//! kernel listed in [`NOT_PROTECTING`]. References of hidden objects count. A pending reference of
+//! deleted or frozen objects, placements (they are no references), references marked `@weak`
+//! (the delete ends their links) and the references of the kernel listed in [`NOT_PROTECTING`]. References of hidden objects count. A pending reference of
 //! another open transaction counts as live and is reported with its transaction.
 
 use super::Exec;
@@ -174,7 +174,7 @@ async fn blocker_rows<C: GenericClient>(
         return Ok((out, more));
     }
     let rows_max: Option<i64> = limit.map(|l| l as i64 + 1);
-    for r in m.catalog.references.iter().filter(|r| !NOT_PROTECTING.contains(&r.name.as_str())) {
+    for r in m.catalog.references.iter().filter(|r| !r.weak && !NOT_PROTECTING.contains(&r.name.as_str())) {
         let mut dirs = vec![("a_id", "b_id", &r.holder.end, &r.holder.type_name)];
         if r.mutual {
             dirs.push(("b_id", "a_id", &r.target.end, &r.target.type_name));
@@ -217,7 +217,7 @@ impl crate::Store {
         let others = other_open(&**c, tenant, None).await?;
         let rows_max = Some(COUNT_MAX as i64 + 1);
         let mut plans = vec![];
-        for r in self.model.catalog.references.iter().filter(|r| !NOT_PROTECTING.contains(&r.name.as_str())) {
+        for r in self.model.catalog.references.iter().filter(|r| !r.weak && !NOT_PROTECTING.contains(&r.name.as_str())) {
             let sql = format!("EXPLAIN {}", direction_sql(&ref_table(r), "a_id", "b_id", true, !others.is_empty()));
             let rows = if others.is_empty() {
                 c.query(&sql, &[&tenant, &set, &set, &rows_max]).await

@@ -920,7 +920,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1656,13 +1656,27 @@ ends are data.
     the transaction, instead of the transaction failing at its end.
   * **Does not count:** references inside the set; references held by deleted objects; references
     held by frozen objects (they show the target as it was when they were frozen, see
-    [Freezing](#freezing)); placements (lying in a room is no reference, see `room.not_empty`);
-    the kernel's own references: the room tree (`base:Room.parent`), the records of rights that
-    end with their account or group (`base:Assignment.holder`, `base:GroupMembership.group` and
-    `.member`, `base:PersonSettings.person`), the person who invited an agent
-    (`base:AgentAccount.sponsor`) and the person and agent of a delegation
-    (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
-    references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
+    [Freezing](#freezing)); references marked `@weak` (below); placements (lying in a room is no
+    reference, see `room.not_empty`); the kernel's own references: the room tree
+    (`base:Room.parent`), the records of rights that end with their account or group
+    (`base:Assignment.holder`, `base:GroupMembership.group` and `.member`,
+    `base:PersonSettings.person`), the person who invited an agent (`base:AgentAccount.sponsor`) and
+    the person and agent of a delegation (`base:Delegation.person`, `.agent`), which the kernel
+    settles in the same order, and the references to modules (`base:Profile.module`,
+    `base:Registered.module`, `base:Module.park`).
+  * **Weak references** (`@weak` in the types, `"weak": true` in the catalog; feature
+    `weak-references`) protect no target: they are not counted, `GET /v1/objects/{id}/blockers`
+    and `blockers` in module code do not list them, and the delete ends their links in the same
+    order: each link pointing at a deleted object (with `@mutual`, at either end) whose other
+    object is live and not frozen. That object gets a version (kind `reference`, in its history
+    like an `unlink`) without the caller's right to write it, also in a park room: the module
+    declared the reference so. A write lock someone else holds on it refuses the delete with
+    `lock.held`, as for any object the order changes along. No `link` or
+    `unlink` hook runs for a link the kernel ends this way, and `_written.unlinked` lists it for
+    a caller who may read one of its ends. A link held by a frozen object stays, as do the links
+    between two deleted objects. `@weak` is refused on `@partOf` and on a reference whose end
+    needs a link (`weak.part_of`, `weak.required`; `reference.weak_not_allowed` for a catalog
+    built otherwise). A clone takes a weak link over like any other.
   * **Order of the end steps:** after the operations and their hooks come the filter hooks and
     placement rules, the `commit` hooks, then the freezing of what the order freezes (`freeze` and
     `@autoFreeze`), then the transaction hooks, and last the check of references: a holder the same

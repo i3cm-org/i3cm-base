@@ -696,6 +696,7 @@ impl Session {
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
             seen: st.seen,
+            kernel_ends: false,
             pre_checked,
             cloned: st.cloned,
             clones: st.clones,
@@ -1036,6 +1037,7 @@ impl Session {
             // placement rules move objects: what was visible is asked again
             seen: Default::default(),
             pre_checked: false,
+            kernel_ends: false,
             cloned: st.cloned,
             clones: st.clones,
         };
@@ -1160,6 +1162,7 @@ impl Session {
                 unnamed: st.unnamed,
                 seen: Default::default(),
                 pre_checked: false,
+                kernel_ends: false,
                 cloned: st.cloned,
                 clones: st.clones,
             };

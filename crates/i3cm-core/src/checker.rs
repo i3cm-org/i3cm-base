@@ -262,6 +262,16 @@ pub fn check(m: &Model) -> Result<()> {
                     .with("end", e.clone()));
             }
         }
+        // a weak link ends when its target goes (with `@mutual`, either object): never on a part,
+        // never at an end that needs a link at the object that stays
+        if r.weak {
+            let required = r.holder.min >= 1 || (r.mutual && r.target.min >= 1);
+            if r.part_of || required {
+                return Err(err("reference.weak_not_allowed", "@weak needs a reference that is no part-of and whose ends need no link")
+                    .with("reference", r.name.clone())
+                    .with("reason", if r.part_of { "partOf" } else { "required" }));
+            }
+        }
         // inherited rights come from the whole of a part: only on a "part of" reference to a named type
         if r.inherit_rights && !r.part_of {
             return Err(err("reference.inherits_without_part", "inheritRights needs a part-of reference").with("reference", r.name.clone()));

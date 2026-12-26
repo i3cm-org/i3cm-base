@@ -99,6 +99,13 @@ fn model() -> Model {
     c.references.push(r("p:Mail.concerns", "p:Mail", "concerns", "p:Topic", "mails", false, false));
     c.references.push(r("p:Archive.of", "p:Archive", "of", "p:Mail", "archives", false, false));
     c.references.push(r("p:Topic.lead", "p:Topic", "lead", "p:Task", "leads", false, false));
+    // weak: a task's topic it is about, and a mutual twin mail (neither protects)
+    let weak = |mut x: i3cm_core::catalog::RefDef| {
+        x.weak = true;
+        x
+    };
+    c.references.push(weak(r("p:Task.about", "p:Task", "about", "p:Topic", "tasks", false, false)));
+    c.references.push(weak(r("p:Task.twin", "p:Task", "twin", "p:Mail", "twins", false, true)));
     for n in 1..=5 {
         c.references.push(r(&format!("p:L{n}.up"), &format!("p:L{n}"), "up", &format!("p:L{}", n - 1), "downs", true, false));
     }
@@ -130,7 +137,8 @@ fn model() -> Model {
             {"name": "p:freezer-mail", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), plus(&["read", "write"], &["p:Att"])]},
             {"name": "p:freezer-blind", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), block(&["read"], &["p:Att"])]},
             {"name": "p:freezer-both", "rights": [plus(&["read", "write", "freeze"], &["p:Mail", "p:Att"])]},
-            {"name": "p:placer", "rights": [plus(&["read", "write"], &["p:Mail"]), plus(&["place"], &["p:Att"])]}
+            {"name": "p:placer", "rights": [plus(&["read", "write"], &["p:Mail"]), plus(&["place"], &["p:Att"])]},
+            {"name": "p:topic-deleter", "rights": [plus(&["read", "delete"], &["p:Topic"]), plus(&["read"], &["p:Task"])]}
         ]}))
         .unwrap(),
     );
@@ -139,6 +147,7 @@ fn model() -> Model {
 
 struct Env {
     admin: Client,
+    token: String,
     admin_id: Uuid,
     base: String,
     store: Store,
@@ -154,7 +163,14 @@ async fn env() -> Env {
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
     let base = format!("http://{addr}");
-    Env { admin: Client::new(&base, &init.token), admin_id: init.admin_account, base, store, tenant: init.tenant }
+    Env {
+        admin: Client::new(&base, &init.token),
+        token: init.token.clone(),
+        admin_id: init.admin_account,
+        base,
+        store,
+        tenant: init.tenant,
+    }
 }
 
 impl Env {
@@ -1661,4 +1677,95 @@ async fn reading_a_deleted_target_through_a_frozen_object() {
         .await
         .unwrap();
     assert_eq!(err_id(r.get_object_via(t, fv, m, "concerns").await.unwrap_err()), "object.not_found");
+}
+
+/// A `@weak` reference protects no target: the blockers do not list it, a caller who may delete
+/// the target but not write the holder deletes it, and the link ends in the same order with a
+/// version of the holder in its history; with `@mutual` it ends at either end. `@weak` on an end
+/// that needs a link is refused when the catalog is loaded.
+#[tokio::test]
+async fn weak_references_end_with_their_target() {
+    let env = env().await;
+    let topic = env.make("p:Topic", None, "t").await;
+    let task = env.make("p:Task", None, "k").await;
+    env.link("p:Task.about", task, topic).await;
+    let before = env.admin.versions(task).await.unwrap().iter().map(|v| v.version).max().unwrap();
+    let r = reqwest::Client::new().get(format!("{}/v1/objects/{topic}/blockers", env.base)).bearer_auth(&env.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!((b["blockers"].clone(), b["total"].clone()), (json!([]), json!(0)), "{b}");
+
+    let (did, d) = env.user("p:topic-deleter").await;
+    d.order(&one(|o| {
+        o.delete(topic);
+    }))
+    .await
+    .unwrap();
+    assert!(env.admin.ends(task, "about", 10, 0).await.unwrap().is_empty(), "the link ended");
+    let vs = env.admin.versions(task).await.unwrap();
+    let last = vs.iter().max_by_key(|v| v.version).unwrap();
+    let linked = vs.iter().find(|v| v.version == before).unwrap();
+    assert!(last.version > before, "{vs:?}");
+    // a version of the holder like the one of linking (kind `reference`, or `hidden` where the
+    // caller may not see the change in detail)
+    assert_eq!(last.kinds, linked.kinds, "{vs:?}");
+    let txn_account: Option<Uuid> = env
+        .store
+        .client()
+        .await
+        .unwrap()
+        .query_one("SELECT account FROM txn WHERE tenant_id=$1 AND id=$2", &[&env.tenant, &last.version])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(txn_account, Some(did), "the deleter's order wrote it");
+
+    // mutual: deleting the task, the holder, ends the twin link, and the mail gets a version
+    let mail = env.mail(None, "m").await;
+    let twin = env.make("p:Task", None, "twin").await;
+    env.link("p:Task.twin", twin, mail).await;
+    let mv = env.admin.versions(mail).await.unwrap().iter().map(|v| v.version).max().unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(twin);
+        }))
+        .await
+        .unwrap();
+    assert!(env.admin.ends(mail, "twins", 10, 0).await.unwrap().is_empty());
+    let last = env.admin.versions(mail).await.unwrap().into_iter().max_by_key(|v| v.version).unwrap();
+    assert!(last.version > mv, "{last:?}");
+
+    // a frozen holder keeps its link; the target goes all the same
+    let topic2 = env.make("p:Topic", None, "t2").await;
+    let held = env.make("p:Task", None, "held").await;
+    env.link("p:Task.about", held, topic2).await;
+    let c = env.store.client().await.unwrap();
+    c.execute("UPDATE object_state SET frozen=true WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&env.tenant, &held])
+        .await
+        .unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(topic2);
+        }))
+        .await
+        .unwrap();
+    let n: i64 = c
+        .query_one("SELECT count(*) FROM r_p_task_about WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", &[&env.tenant, &held])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1, "a frozen holder keeps its link");
+
+    // refused on an end that needs a link
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).unwrap();
+    let mut cat: Catalog = serde_json::from_str(&json).unwrap();
+    cat.references.push(
+        serde_json::from_value(
+            json!({"name": "base:Room.weakOwner", "holder": {"type": "base:Room", "end": "weakOwner", "min": 1, "max": 1},
+            "target": {"type": "base:Room", "end": "weakOwned", "min": 0, "max": null}, "partOf": false, "ordered": false, "weak": true}),
+        )
+        .unwrap(),
+    );
+    let e = Model::new(cat).err().expect("refused");
+    assert_eq!((e.error_id.as_str(), e.params.get("reason")), ("reference.weak_not_allowed", Some(&json!("required"))), "{e:?}");
 }

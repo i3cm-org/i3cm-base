@@ -527,6 +527,9 @@ pub(crate) struct Exec<'a> {
     /// The read check of the operation [`Exec::apply`] starts with ran already (before the
     /// hooks of module code): it is not asked again.
     pub(crate) pre_checked: bool,
+    /// The kernel ends `@weak` links of a deleted object ([`Exec::end_weak_links`]): the objects
+    /// it locks for that are no write of the caller's (no park-room check).
+    pub(crate) kernel_ends: bool,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
     pub(crate) unlinked: Vec<Uuid>,
@@ -1505,7 +1508,7 @@ impl Exec<'_> {
                 .with("current", version.to_string())
                 .with("objects", Value::Array(objects)));
         }
-        if !self.ctx.subject.kernel() {
+        if !self.ctx.subject.kernel() && !self.kernel_ends {
             let own: Vec<Uuid> = want.iter().copied().filter(|i| !wholes.contains(i)).collect();
             let parks = self.parks_of_objects(&own).await?;
             self.check_park_write(&parks).await?;
@@ -2588,6 +2591,50 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The `@weak` links that end with deleted `x`: those pointing at it (with `@mutual`, at either
+    /// end) held by a live object that is not frozen. That object gets a version, as for an
+    /// `unlink`, but without the caller's right to write it: its module declared the reference
+    /// so. No `link` or `unlink` hook runs for it. Links to an object deleted as well stay, as all
+    /// links of deleted objects do; a frozen object keeps its link (it protects nothing either).
+    async fn end_weak_links(&mut self, x: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        let weak: Vec<(String, bool)> = self.m.catalog.references.iter().filter(|r| r.weak).map(|r| (ref_table(r), r.mutual)).collect();
+        for (tb, mutual) in weak {
+            let at = if mutual { "(x.a_id=$2 OR x.b_id=$2)" } else { "x.b_id=$2" };
+            let rows = self
+                .tx
+                .query(
+                    &format!(
+                        "SELECT x.id, s.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id \
+                         AND s.object_id = CASE WHEN x.b_id=$2 THEN x.a_id ELSE x.b_id END AND s.valid_to IS NULL AND s.deleted_at IS NULL AND NOT s.frozen \
+                         WHERE x.tenant_id=$1 AND {at} AND x.valid_to IS NULL"
+                    ),
+                    &[&tenant, &x],
+                )
+                .await
+                .map_err(db)?;
+            if rows.is_empty() {
+                continue;
+            }
+            let links: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+            let others: Vec<Uuid> = rows.iter().map(|r| r.get(1)).collect();
+            self.kernel_ends = true;
+            let locked = self.lock(&others).await;
+            self.kernel_ends = false;
+            locked?;
+            self.tx
+                .execute(
+                    &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id = ANY($2) AND valid_to IS NULL"),
+                    &[&tenant, &links, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+            self.unlinked.extend(links);
+            self.touched.extend(others);
+        }
+        Ok(())
+    }
+
     /// The objects at the other end of every current link of `id`, split by the kind of their
     /// end: (datum ends, whose objects get a version when the link ends; lookup ends, which get
     /// none).
@@ -3638,6 +3685,7 @@ impl Exec<'_> {
                     self.ends.extend(others);
                     todo.extend(self.parts_of(x).await?);
                     self.end_kernel_references(x).await?;
+                    self.end_weak_links(x).await?;
                 }
                 // the row of the room stays: purging the account finds the room and its settings
                 // through it

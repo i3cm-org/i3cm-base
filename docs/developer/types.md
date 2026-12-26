@@ -117,7 +117,11 @@ export class JournalLine {
   reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
   redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`,
   `@noClone` (a clone of the holder does not take the link over; it sits at the end the type
-  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`).
+  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`), `@weak` (the
+  reference protects no target from being deleted: the delete ends its links, and the holder gets
+  a version, see [References, rights and deletion](api.md#references-rights-and-deletion); not on
+  `@partOf`, `weak.part_of`, nor where an end needs a link, `weak.required`: a required single
+  reference, `@min(1)` or more, or with `@mutual` a target cardinality of `1` or `1..n`).
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
   or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of

@@ -28,6 +28,7 @@ fn cloned_from_ref() -> RefDef {
         mutual: false,
         rights_relevant: false,
         no_clone: true,
+        weak: false,
     }
 }
 /// The fields every failure type carries (generated per processing type, `@retries`).
@@ -798,6 +799,12 @@ pub struct RefDef {
     /// The link the holder holds is not taken over by a clone of the holder (`@noClone`).
     #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_clone: bool,
+    /// The reference protects neither end from being deleted (`@weak`): when its target is
+    /// deleted (with `@mutual`, either object), the kernel ends the link in the same order, and
+    /// the live object at the other end gets a version. Never on `@partOf` or on an end that needs
+    /// a link (min 1) at an object that keeps living (`reference.weak_not_allowed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
 }
 
 impl RefDef {

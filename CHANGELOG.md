@@ -17,6 +17,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   code that tells a module's accounts by `base:Registered` now finds its drone accounts too; the
   first module sync after the upgrade registers the existing ones, nothing else to do.
 
+- **Weak references.** A reference marked `@weak` (`"weak": true` in the catalog; feature
+  `weak-references` in `GET /v1/version`) protects no target: a delete of the target is not
+  refused with `object.referenced` for it, `GET /v1/objects/{id}/blockers` and `blockers` in
+  module code do not list it, and the delete ends its links in the same order (with `@mutual`, a
+  delete of either object). The live object at the other end gets a version, without the caller's
+  right to write it; a frozen object keeps its link. No `link` or `unlink` hook runs for a link
+  ended so. `typecat` refuses `@weak` on `@partOf` (`weak.part_of`) and where an end needs a link
+  (`weak.required`); the kernel refuses such a catalog with `reference.weak_not_allowed`. Upgrade:
+  nothing changes for existing references; a module may mark references `@weak` with the
+  `@i3cm/lib` of this release, and needs a kernel with `weak-references` for it (an older kernel
+  ignores the mark: the reference protects its target there).
 - **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
   deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
   an object created by an earlier request of the transaction and deleted by a later one did not

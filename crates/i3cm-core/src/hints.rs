@@ -680,6 +680,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("reference.bad_id", "pass the link's id (a UUID)"),
     ("reference.inherits_any", "inherit rights only from a named type: give the reference a target type instead of *"),
     ("reference.inherits_without_part", "mark the reference as part of (@partOf) or drop @inheritsRights"),
+    (
+        "reference.weak_not_allowed",
+        "drop @weak, or make the reference no part-of and its ends optional (`reason`: `partOf` or `required`): a weak link ends when its target is deleted",
+    ),
     ("reference.not_found", "list the object's links and use one of their ids"),
     ("reference.unknown", "use a reference the catalog defines"),
     ("reference.unknown_end", "use one of the reference's two ends"),
