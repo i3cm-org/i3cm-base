@@ -63,6 +63,10 @@ pub const OPERATOR: &[&str] = &[
 pub const HINTS: &[(&str, &str)] = &[
     ("account.drone_fixed", "a drone account stays a drone; create a new account for a person or agent instead"),
     ("account.not_found", "check the account id; list accounts with GET /v1/types/base:Account/objects"),
+    (
+        "account.open_save_conflicts",
+        "the person ends the open save conflicts first (GET /v1/save-conflicts), or repeat the delete with \"confirm\": [\"save-conflicts\"] (header I3cm-Confirm: save-conflicts) to delete them with the account",
+    ),
     ("agent.bad_label", "give the agent a label of 1 to 100 characters"),
     ("agent.bad_mode", "invite the agent with mode \"own\" or \"read\""),
     ("agent.inactive", "reactivate the agent (POST /v1/agent-invitations/{id}/reactivate) or invite a new one"),
@@ -611,7 +615,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("settings.multiple", "declare one subtype of base:PersonSettings in the module and put every setting there"),
     ("type.settings_implied", "drop the @brings or @imprintsOn that joins settings of a person to another type"),
     ("settings.not_personal", "settings of a person lie only in the person's own room: write them with PUT /v1/settings/{module}"),
-    ("personal.type_not_allowed", "a person's own room holds only the person's settings (subtypes of base:PersonSettings)"),
+    (
+        "personal.type_not_allowed",
+        "a person's own room holds only the person's settings (subtypes of base:PersonSettings) and the save conflicts the kernel keeps there; create the object in another room",
+    ),
     ("config.no_type", "name an active module that declares a subtype of base:ModuleConfig"),
     ("config.exists", "update the existing configuration object of the module (GET /v1/modules/{module}/config)"),
     ("config.multiple", "declare one subtype of base:ModuleConfig in the module and put every setting there"),
@@ -758,6 +765,20 @@ pub const HINTS: &[(&str, &str)] = &[
     ("room.not_empty", "move or delete the room's objects first"),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),
+    ("saveconflict.bad_after", "pass as after the next marker of the previous page of GET /v1/save-conflicts, or leave it out"),
+    ("saveconflict.bad_limit", "ask for 1 to 500 save conflicts per page"),
+    ("saveconflict.bad_since", "give since as a point in time with its offset, e.g. 2026-01-31T09:00:00Z"),
+    (
+        "saveconflict.expect_version_required",
+        "read the original (its _version) and pass it as expectVersion: accept writes over exactly the version you saw",
+    ),
+    (
+        "saveconflict.kernel_only",
+        "only the kernel keeps refused saves; end a save conflict with POST /v1/save-conflicts/{id}/accept, /keep or /discard",
+    ),
+    ("saveconflict.no_content_type", "name at least one type with content in types (the bytes of the save conflict become its content)"),
+    ("saveconflict.not_found", "list your open save conflicts with GET /v1/save-conflicts; a save conflict belongs to one person"),
+    ("saveconflict.use_discard", "end a save conflict with POST /v1/save-conflicts/{id}/accept, /keep or /discard"),
     ("search.bad_configs", "send between one and four configuration names, for example [\"simple\", \"german_compound\"]"),
     ("search.bad_request", "send the request as a JSON object with the words in q"),
     ("search.bad_cursor", "start again without after, or repeat the search with the parameters that gave the marker"),

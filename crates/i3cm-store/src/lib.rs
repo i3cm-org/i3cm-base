@@ -36,6 +36,7 @@ pub mod registry;
 pub mod restore;
 pub mod rights;
 pub mod rules_run;
+pub mod save_conflicts;
 pub mod schema;
 pub mod schema_ensure;
 pub mod search;

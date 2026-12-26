@@ -479,6 +479,7 @@ impl Store {
             release: false,
             expect: BTreeMap::new(),
             transaction: None,
+            confirm: vec![],
         };
         self.execute_in_session(sess, &mut k, &order).await?;
         Ok(Some(answer))
@@ -790,7 +791,7 @@ impl Store {
             .execute_in_session(
                 sess,
                 &mut k,
-                &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new(), transaction: None },
+                &Order { dry_run: false, ops, locks: vec![], release: false, expect: BTreeMap::new(), transaction: None, confirm: vec![] },
             )
             .await?;
         Ok(json!({"id": id, "type": def.name, "resolution": resolution, "txn": res.txn}))

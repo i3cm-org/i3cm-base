@@ -50,6 +50,10 @@ pub struct Order {
     /// is a transaction of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<String>,
+    /// What the caller confirms in advance: `save-conflicts` lets the delete of an account end
+    /// its open save conflicts (otherwise `account.open_save_conflicts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm: Vec<String>,
 }
 
 /// The model object of `sameRoomsAs`: its id, or `{"of": id, "fallback": room}` with the room
@@ -949,6 +953,7 @@ impl Store {
                 .map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
             ctx.order.expect.insert(id, *v);
         }
+        ctx.order.confirm.extend(order.confirm.iter().cloned());
         // a request of an explicit transaction: an error that is not a temporary conflict aborts it
         if let Some(t) = &order.transaction {
             ctx.order.transaction = Some(crate::transactions::parse_id(t)?);
@@ -2120,6 +2125,19 @@ impl Exec<'_> {
         }
     }
 
+    /// The types of a save conflict (`base:SavedDocument`, `base:SaveConflict`) are created,
+    /// attached, changed and detached by the kernel alone, whatever a profile grants: anyone else
+    /// gets `saveconflict.kernel_only`.
+    fn check_case_types<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        match types.into_iter().find(|t| crate::save_conflicts::is_case_type(t)) {
+            Some(t) => Err(crate::save_conflicts::kernel_only(t)),
+            None => Ok(()),
+        }
+    }
+
     /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
     /// it registered): placing, removing or moving it is the module sync's too. A drone account
     /// the kernel registered for a module's drone form is the exception: the tenant places and
@@ -3242,6 +3260,7 @@ impl Exec<'_> {
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
         self.check_failure_types(&brought)?;
+        self.check_case_types(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
             return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
@@ -3416,6 +3435,9 @@ impl Exec<'_> {
                         self.hidden(id, r).await?;
                     }
                 }
+                // after the rights: the person, who reads a case and writes nothing of it, is
+                // refused for the right
+                self.check_case_types(values.keys())?;
                 // not even in the order that created it: its values were checked as created
                 if !values.is_empty() && self.m.set_is_a(set.keys(), ASSIGNMENT) {
                     return Err(assignment_fixed());
@@ -3444,6 +3466,7 @@ impl Exec<'_> {
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
+                self.check_case_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 if !self.ctx.subject.kernel() {
@@ -3473,6 +3496,7 @@ impl Exec<'_> {
                 }
                 self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 self.check_failure_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
+                self.check_case_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -3545,6 +3569,7 @@ impl Exec<'_> {
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
+                self.check_case_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -3580,6 +3605,7 @@ impl Exec<'_> {
                 self.check_pending_targets(id, &cur.keys().cloned().collect(), &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
+                self.check_case_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
@@ -3635,6 +3661,13 @@ impl Exec<'_> {
                     }
                     return Err(e);
                 }
+                // an open save conflict ends through `discard` (or the kernel), never by an order
+                if !self.ctx.subject.kernel() && first_types.contains_key(i3cm_core::catalog::SAVE_CONFLICT) {
+                    if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(not_found(id));
+                    }
+                    return Err(crate::save_conflicts::use_discard(id));
+                }
                 // a drone account with an approved or running deployment stays until an operator
                 // stops the deployment
                 if self.m.set_is_a(first_types.keys(), "base:Account") && !self.new_objects.contains(&id) {
@@ -3675,6 +3708,10 @@ impl Exec<'_> {
                 self.lock(&own_rooms).await?;
                 let own = self.personal_cascade(&own_rooms).await?;
                 self.lock(&own).await?;
+                // open save conflicts end with the account only when the order confirms it
+                if !self.ctx.subject.kernel() && !self.ctx.order.confirm.contains(crate::save_conflicts::CONFIRM) {
+                    self.store.refuse_open_cases(self.tx, self.ctx, &own).await?;
+                }
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;

@@ -3823,6 +3823,20 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         assert_eq!(count(&e.notes().await), base, "an autosave runs no hook");
         assert_eq!(call("PUT", b"saved", false).await.unwrap().status().as_u16(), 200);
         assert_eq!(count(&e.notes().await), base + 1, "a save runs the content hook once");
+        // decision 0049, test 3: a hook refuses a regular save: the case keeps it with reason
+        // `hook` and the hook's message; the office gets 500 with `X-WOPI-ServerError`
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusesave now"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        assert!(r.headers().get("x-wopi-servererror").is_some(), "{:?}", r.headers());
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/save-conflicts").await;
+        assert_eq!(code, 200, "{v}");
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
+        assert!(c["text"].as_str().is_some_and(|t| t.contains("no new content")), "{c}");
     });
 }
 

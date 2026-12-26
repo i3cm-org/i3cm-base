@@ -554,6 +554,14 @@ impl Guest for Example {
                 let what = match op.as_str() { "onEnter" => "enter", "onLeave" => "leave", "onContent" => "content", _ => "summary" };
                 // hooks write into the order of their trigger: local names must be unique there
                 let id = args["id"].as_str().unwrap_or_default();
+                // a document named "refusesave …" refuses every new content
+                if what == "content" {
+                    let v: Value = serde_json::from_str(&conn.get(id)?).map_err(|e| e.to_string())?;
+                    let name = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Doc")).and_then(|p| p["attributes"]["name"].as_str()).unwrap_or("");
+                    if name.starts_with("refusesave") {
+                        return Err(json!({ "error_id": "example.save_refused", "description": "this document takes no new content", "params": {} }).to_string());
+                    }
+                }
                 let mut ops = vec![json!({ "op": "create", "ref": format!("{what}-{id}"), "types": { "example:Note": { "title": format!("{what} {id}"), "author": conn.me() } } })];
                 // a leave caused by a delete carries the state before it
                 if args["deleted"] == true {

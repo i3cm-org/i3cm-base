@@ -649,6 +649,30 @@ async fn restore_round_trip() {
     t.admin.order(&o).await.unwrap();
     let (st, sv) = call(&base, "PUT", "/v1/settings/f", Some(json!({"values": {"theme": "dark"}})), t.admin.token()).await;
     assert_eq!(st, 200, "{sv}");
+    // an open save conflict of the administrator (in the same own room): restored as it was
+    let ctx = src.ctx(t.id, t.admin_account).await.unwrap();
+    let kept = src
+        .keep_refused_save(
+            &ctx,
+            &i3cm_store::save_conflicts::SaveSource {
+                source: "wopi",
+                session: Uuid::new_v4(),
+                original: f,
+                version_at_open: Some(1),
+                name: Some("first".into()),
+                filename: Some("a.txt".into()),
+                media_type: Some("text/plain".into()),
+            },
+            &i3cm_store::save_conflicts::Refusal {
+                reason: i3cm_store::save_conflicts::Reason::Outdated,
+                text: "outdated".into(),
+                version_at_save: Some(2),
+            },
+            b"kept apart",
+        )
+        .await
+        .unwrap();
+    let i3cm_store::save_conflicts::Kept::Case(case) = kept else { panic!("{kept:?}") };
     let (_d, token) = reader(&src, &base, &[t.id, u.id, v.id, w.id]).await;
     let dir = tmp("dir");
     fetch(&base, &token, &dir, 7).await;
@@ -683,6 +707,11 @@ async fn restore_round_trip() {
         derived(&dst, t.id, "token_hash", "hash, kind, object_id, account").await
     );
     assert_eq!(Client::new(&dbase, t.admin.token()).get_content(f).await.unwrap(), b"version two, longer");
+    assert_eq!(Client::new(&dbase, t.admin.token()).get_content(case).await.unwrap(), b"kept apart");
+    let (st, open) = call(&dbase, "GET", "/v1/save-conflicts", None, t.admin.token()).await;
+    assert_eq!(st, 200, "{open}");
+    assert_eq!(open["cases"][0]["id"], json!(case), "{open}");
+    assert_eq!(open["cases"][0]["reason"], "outdated", "{open}");
     // the derived tables: grants, own rooms, hidden objects (without the reason, which is not
     // in the backup)
     assert_eq!(

@@ -784,7 +784,11 @@ async fn ui_pages_follow_level_requires_and_language() {
     // asking for a profile it does not hold
     let (st, tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people", "t/setup", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/setup", "_/modules", "_/drones", "t/tenant"],
+        "{v}"
+    );
     assert!(!v.to_string().contains("health"), "never an operator page: {v}");
     let prefs = v.as_array().unwrap().iter().find(|p| p["name"] == "prefs").unwrap();
     assert_eq!(
@@ -810,17 +814,17 @@ async fn ui_pages_follow_level_requires_and_language() {
     let (_, nobody) = env.person("nobody", &[]).await;
     let (st, _, v) = ui_pages(&env, nobody.token(), "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["_/devices"], "{v}");
+    assert_eq!(page_names(&v), ["_/devices", "_/save-conflicts"], "{v}");
     // a profile of the module shows its pages without requires and those asking for that profile
     let (rid, reader) = env.person("leavereader", &[]).await;
     env.admin.assign("t:read-leave", rid).await.unwrap();
     let (_, _, v) = ui_pages(&env, reader.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people"], "{v}");
     // a right at the root reaches the room the page names; tenant administration stays closed
     let (wid, writer) = env.person("teamwriter", &[]).await;
     env.admin.assign("t:team-writer", wid).await.unwrap();
     let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/setup"], "{v}");
     // without sign-in: 401
     let r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
@@ -887,6 +891,7 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
             "t/main",
             "zzpages/main",
             "_/devices",
+            "_/save-conflicts",
             "t/prefs",
             "t/people",
             "t/both",
@@ -908,13 +913,13 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     // without any profile: the frame's page for everyone and the tool page (listed as before)
     let (_, nobody) = env.person("nobody", &[]).await;
     let (_, nobody_tag, v) = ui_pages(&env, nobody.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["zzpages/main", "_/devices"], "{v}");
+    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "_/save-conflicts"], "{v}");
 
     // a profile reached only through includes counts as held
     let (lid, lead) = env.person("lead", &[]).await;
     env.admin.assign("t:leave-lead", lid).await.unwrap();
     let (_, lead_tag, v) = ui_pages(&env, lead.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/sub"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/sub"], "{v}");
     // two callers with different lists: different tags, and the other's tag is no match
     assert_ne!(lead_tag, nobody_tag);
     let (st, _, _) = ui_pages(&env, lead.token(), "en", Some(&nobody_tag)).await;
@@ -924,7 +929,7 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     let (eid, elsewhere) = env.person("elsewhere", &[]).await;
     env.admin.assign_in("t:read-leave", eid, env.rooms["fibu"]).await.unwrap();
     let (_, _, v) = ui_pages(&env, elsewhere.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people"], "{v}");
 
     // profiles and may together: both must hold
     let (wid, writer) = env.person("writer", &[]).await;
@@ -933,7 +938,11 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     assert!(!page_names(&v).contains(&"t/both".to_string()), "the right alone: {v}");
     env.admin.assign("t:read-leave", wid).await.unwrap();
     let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"],
+        "{v}"
+    );
 
     // a tenant administrator who is no guardian and does not use the module: the frame's and
     // the module's tenant administration pages and the page asking only for a profile it does not
@@ -942,7 +951,11 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     let (aid, admin) = env.person("plainadmin", &[]).await;
     env.admin.assign("zzpages:tenant-granter", aid).await.unwrap();
     let (_, _, v) = ui_pages(&env, admin.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "t/people", "t/admins", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["zzpages/main", "_/devices", "_/save-conflicts", "t/people", "t/admins", "_/modules", "_/drones", "t/tenant"],
+        "{v}"
+    );
 
     // a guardian who is a person of its own, without the module's profiles: the pages asking for a
     // profile; an agent it invites gets none of them (no guardian role, no administration)
@@ -4517,6 +4530,512 @@ async fn wopi_pass_carries_no_rights() {
     let r = office.call(reqwest::Method::GET, other, "", &t2, &[], vec![], None).await;
     assert_eq!(r.status().as_u16(), 401);
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
+}
+
+// ---- save conflicts (refused saves of the office kept apart) -------------------------------
+
+/// A request of `c` on the API with an optional JSON body and extra headers: status and body.
+async fn sc_call(c: &Client, method: reqwest::Method, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut r = reqwest::Client::new().request(method, format!("{}/v1{path}", c.base_url())).bearer_auth(c.token());
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let resp = r.send().await.unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap_or_default())
+}
+
+/// The caller's open save conflicts (`query`: `?original=…` and so on).
+async fn open_cases(c: &Client, query: &str) -> Vec<Value> {
+    let (code, v) = sc_call(c, reqwest::Method::GET, &format!("/save-conflicts{query}"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    v["cases"].as_array().cloned().unwrap_or_default()
+}
+
+/// The case the office's answer names (`X-I3cm-Save-Conflict`).
+fn case_of(r: &reqwest::Response) -> Option<Uuid> {
+    r.headers().get("x-i3cm-save-conflict").map(|v| Uuid::parse_str(v.to_str().unwrap()).unwrap())
+}
+
+/// The one open case of `c` with id `id`.
+async fn case_by_id(c: &Client, id: Uuid) -> Value {
+    open_cases(c, "").await.into_iter().find(|x| x["id"] == json!(id)).unwrap_or_else(|| panic!("case {id} is open"))
+}
+
+/// The person's own room, if the kernel made it.
+async fn own_room(env: &Env, account: Uuid) -> Option<Uuid> {
+    let c = env.store.client().await.unwrap();
+    c.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&env.init.tenant, &account])
+        .await
+        .unwrap()
+        .map(|r| r.get(0))
+}
+
+/// A person who may read and write scans (and, with `reader`, read them through a second
+/// assignment): (id, client, the assignments).
+async fn scan_editor(env: &Env, login: &str, reader: bool) -> (Uuid, Client, Vec<Uuid>) {
+    let (pid, person) = env.person(login, &[]).await;
+    let mut asg = vec![env.admin.assign("t:scan-editor", pid).await.unwrap()];
+    if reader {
+        asg.push(env.admin.assign("t:scan-not-pages", pid).await.unwrap());
+    }
+    (pid, person, asg)
+}
+
+/// Decision 0049, tests 1 to 3: a regular save the kernel refuses becomes an open case in the
+/// person's own room (made for it), with the answer the office knows and `X-I3cm-Save-Conflict`:
+/// frozen, another lock id, an API lock, the right withdrawn (the body is read), outdated (with the
+/// version the pass's earlier saves moved to), deleted and unreadable (the name and file name the
+/// person saw, no version).
+#[tokio::test]
+async fn refused_office_saves_are_kept_as_save_conflicts() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, asg) = scan_editor(&env, "sc-keep", true).await;
+    // frozen: the pass was issued before the freeze; the person has no own room yet
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    assert_eq!(own_room(&env, pid).await, None);
+    let r = office.put(doc, &t, "", b"frozen edit", &[]).await;
+    assert_eq!(r.status().as_u16(), 401);
+    let frozen = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.view_only");
+    assert!(own_room(&env, pid).await.is_some(), "the kernel made the person's own room");
+    let c = case_by_id(&person, frozen).await;
+    assert_eq!(
+        (c["reason"].as_str(), c["original"].as_str(), c["source"].as_str()),
+        (Some("frozen"), Some(doc.to_string().as_str()), Some("wopi"))
+    );
+    assert_eq!(c["filename"], "brief.docx");
+    assert!(c["versionAtOpen"].is_i64() && c["versionAtSave"].is_i64(), "{c}");
+    assert_eq!(person.get_content(frozen).await.unwrap(), b"frozen edit");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // lock lost: another lock id answers 409 with the current lock
+    let doc2 = scan(&env, b"v1").await;
+    let t2 = token(&person, doc2, "edit").await;
+    assert_eq!(office.post(doc2, &t2, "LOCK", "L1", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc2, &t2, "L2", b"other lock", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "L1");
+    let lost = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, lost).await["reason"], "lock_lost");
+    // an API lock of someone else: lock lost too
+    let doc3 = scan(&env, b"v1").await;
+    let t3 = token(&person, doc3, "edit").await;
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::POST, "/locks", Some(json!({"objects": [doc3.to_string()], "ttl": 60})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    let r = office.put(doc3, &t3, "", b"api lock", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let api = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, api).await["reason"], "lock_lost");
+    // the right to write withdrawn (the person still reads): 404, the body is read and kept
+    let doc4 = scan(&env, b"v1").await;
+    let t4 = token(&person, doc4, "edit").await;
+    assert_eq!(office.post(doc4, &t4, "LOCK", "D", &[]).await.status().as_u16(), 200);
+    env.admin.unassign(asg[0]).await.unwrap();
+    let r = office.put(doc4, &t4, "D", b"no right", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let denied = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, denied).await["reason"], "denied");
+    assert_eq!(person.get_content(denied).await.unwrap(), b"no right");
+    assert_eq!(env.admin.get_content(doc4).await.unwrap(), b"v1");
+    let editor = env.admin.assign("t:scan-editor", pid).await.unwrap();
+    // outdated: the pass's earlier saves moved its version; then the office saw an old state
+    let doc5 = scan(&env, b"v1").await;
+    let t5 = token(&person, doc5, "edit").await;
+    assert_eq!(office.post(doc5, &t5, "LOCK", "O", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc5, &t5, "O", b"s1", &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    let saved: i64 = r.headers()["x-wopi-itemversion"].to_str().unwrap().parse().unwrap();
+    let r = office.put(doc5, &t5, "O", b"s2", &[("X-COOL-WOPI-Timestamp", "2001-01-01T00:00:00.000000Z")]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let out = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["COOLStatusCode"], 1010);
+    let c = case_by_id(&person, out).await;
+    assert_eq!(
+        (c["reason"].as_str(), c["versionAtOpen"].as_i64(), c["versionAtSave"].as_i64()),
+        (Some("outdated"), Some(saved), Some(saved))
+    );
+    // deleted, after a rename and a save by someone else: 404, unreadable, the old file name, no
+    // version of the original
+    let doc6 = scan(&env, b"v1").await;
+    let t6 = token(&person, doc6, "edit").await;
+    let mut o = Order::new();
+    o.update(doc6, json!({"t:Scan": {"label": "renamed"}}));
+    o.content(doc6, b"theirs", "text/plain", Some("renamed.txt"));
+    env.admin.order(&o).await.unwrap();
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "delete", "id": doc6}]})).await.unwrap();
+    let r = office.put(doc6, &t6, "", b"mine", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let gone = case_of(&r).expect("kept apart");
+    let c = case_by_id(&person, gone).await;
+    assert_eq!((c["reason"].as_str(), c["filename"].as_str()), (Some("unreadable"), Some("brief.docx")));
+    assert!(c["versionAtSave"].is_null(), "{c}");
+    assert!(c["originalName"].as_str().is_some_and(|n| !n.is_empty() && !n.contains("renamed")), "the name the person saw: {c}");
+    assert_eq!(c["mediaType"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    // the read right withdrawn: indistinguishable from deleted
+    let doc7 = scan(&env, b"v1").await;
+    let t7 = token(&person, doc7, "edit").await;
+    env.admin.unassign(editor).await.unwrap();
+    env.admin.unassign(asg[1]).await.unwrap();
+    let r = office.put(doc7, &t7, "", b"mine too", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let hidden = case_of(&r).expect("kept apart");
+    let c = case_by_id(&person, hidden).await;
+    assert_eq!(c["reason"], "unreadable");
+    assert!(c["versionAtSave"].is_null(), "{c}");
+    // the list: newest first, one original, paging
+    assert_eq!(open_cases(&person, "").await.len(), 7);
+    assert_eq!(open_cases(&person, &format!("?original={doc2}")).await.len(), 1);
+    let first = open_cases(&person, "?limit=2").await;
+    assert_eq!(first[0]["id"], json!(hidden), "newest first");
+    let (_, page) = sc_call(&person, reqwest::Method::GET, "/save-conflicts?limit=2", None, &[]).await;
+    let next = page["next"].as_str().unwrap().to_string();
+    let rest = open_cases(&person, &format!("?limit=10&after={next}")).await;
+    assert_eq!(rest.len(), 5);
+    let far = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(open_cases(&person, &format!("?since={far}")).await.is_empty());
+    // nobody else sees them
+    assert!(open_cases(&env.admin, "").await.is_empty());
+}
+
+/// Decision 0049, tests 4 to 7: an expired pass still keeps a regular save apart (401, lock lost,
+/// nothing written); a pass long gone, an unknown token, a deactivated account, a bad proof, a
+/// refused autosave and a view pass keep nothing. The same save again is the same case without a
+/// new version (also twice at once); new bytes in the same pass are versions of it; a new pass
+/// makes a second case. A later save of the pass with exactly the case's bytes ends the case.
+#[tokio::test]
+async fn one_case_per_pass_and_what_keeps_nothing() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-pass", false).await;
+    let c = env.store.client().await.unwrap();
+    let expire = async |t: &str, ago: &str| {
+        let h = i3cm_store::wopi::token_hash(t);
+        c.execute(&format!("UPDATE wopi_session SET expires_at = now() - interval '{ago}' WHERE hash=$1"), &[&h]).await.unwrap();
+    };
+    // expired an hour ago: 401 as before, lock lost, the original untouched
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    expire(&t, "1 hour").await;
+    let r = office.put(doc, &t, "", b"late", &[]).await;
+    assert_eq!(r.status().as_u16(), 401);
+    let late = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
+    assert_eq!(case_by_id(&person, late).await["reason"], "lock_lost");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // ended more than a day ago, an unknown token: nothing
+    let t = token(&person, doc, "edit").await;
+    expire(&t, "2 days").await;
+    let r = office.put(doc, &t, "", b"too late", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    let r = office.put(doc, "0000", "", b"who", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    // a bad proof: nothing
+    let t = token(&person, doc, "edit").await;
+    let r = office
+        .call(
+            reqwest::Method::POST,
+            doc,
+            "/contents",
+            &t,
+            &[("X-WOPI-Override", "PUT")],
+            b"forged".to_vec(),
+            Some(("AAAA".into(), ticks_now(0))),
+        )
+        .await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (500, None));
+    // a refused autosave: nothing; a view pass: nothing
+    assert_eq!(office.post(doc, &t, "LOCK", "A", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc, &t, "B", b"auto", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    let v = token(&person, doc, "view").await;
+    let r = office.put(doc, &v, "A", b"viewer", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    // the same refused save three times, and twice at once: one case, one version
+    let r = office.put(doc, &t, "B", b"same", &[]).await;
+    let one = case_of(&r).expect("kept apart");
+    let versions = async |id: Uuid| person.versions(id).await.unwrap().len();
+    let n = versions(one).await;
+    for _ in 0..2 {
+        assert_eq!(case_of(&office.put(doc, &t, "B", b"same", &[]).await), Some(one));
+    }
+    let (a, b) = tokio::join!(office.put(doc, &t, "B", b"same", &[]), office.put(doc, &t, "B", b"same", &[]));
+    assert_eq!((case_of(&a), case_of(&b)), (Some(one), Some(one)));
+    assert_eq!(versions(one).await, n, "the same bytes write nothing");
+    // new bytes in the same pass: versions of the case, the earlier ones in its history
+    assert_eq!(case_of(&office.put(doc, &t, "B", b"second", &[]).await), Some(one));
+    assert_eq!(case_of(&office.put(doc, &t, "B", b"third", &[]).await), Some(one));
+    assert_eq!(versions(one).await, n + 2);
+    assert_eq!(person.get_content(one).await.unwrap(), b"third");
+    let first_version = person.versions(one).await.unwrap()[0].version;
+    assert_eq!(person.get_content_at(one, first_version).await.unwrap(), b"same", "the person reads earlier versions");
+    // twice at once with new bytes: still one case
+    let (a, b) = tokio::join!(office.put(doc, &t, "B", b"fourth", &[]), office.put(doc, &t, "B", b"fifth", &[]));
+    assert_eq!((case_of(&a), case_of(&b)), (Some(one), Some(one)));
+    // a new pass: a second case
+    let t2 = token(&person, doc, "edit").await;
+    let two = case_of(&office.put(doc, &t2, "B", b"other pass", &[]).await).expect("kept apart");
+    assert_ne!(one, two);
+    // overwrite with earlier bytes of the case, or with other bytes: the case stays
+    let r = office.put(doc, &t, "A", b"second", &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(open_cases(&person, "").await.iter().filter(|x| x["id"] == json!(one)).count(), 1);
+    // overwrite with exactly the case's bytes: the case ends without a second write
+    let current = person.get_content(one).await.unwrap();
+    let before = env.admin.versions(doc).await.unwrap().len();
+    let r = office.put(doc, &t, "A", &current, &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(env.admin.versions(doc).await.unwrap().len(), before + 1);
+    let left: Vec<Value> = open_cases(&person, "").await;
+    assert!(left.iter().all(|x| x["id"] != json!(one)), "the case ended: {left:?}");
+    assert!(left.iter().any(|x| x["id"] == json!(two)), "the other pass's case stays");
+    let ended: Option<String> = c
+        .query_one(
+            "SELECT t.function FROM object o JOIN txn t ON t.tenant_id=o.tenant_id AND t.id=o.last_txn WHERE o.tenant_id=$1 AND o.id=$2",
+            &[&env.init.tenant, &one],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ended.as_deref(), Some("accept"));
+    // a deactivated account: nothing
+    let t3 = token(&person, doc, "edit").await;
+    let mut o = Order::new();
+    o.update(pid, json!({"base:PersonAccount": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    let r = office.put(doc, &t3, "A", b"inactive", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+}
+
+/// Decision 0049, tests 10 to 13: `accept` writes the case as the original's new version and
+/// ends it (refused while an office lock runs or with another version, `expectVersion` required);
+/// `keep` makes a new object with the case's bytes by their hash under the person's `create`
+/// right (refused into a personal room, without a content type, with a kernel type); `discard`
+/// ends it. The person reads the case and its versions and changes nothing of it; nobody else
+/// reads it. A redaction leaves the case alone; after the original is purged `accept` finds
+/// nothing, `keep` still works.
+#[tokio::test]
+async fn cases_end_by_accept_keep_or_discard_and_stay_read_only() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-end", false).await;
+    // a case by a lost lock
+    let make = async |bytes: &[u8]| {
+        let doc = scan(&env, b"v1").await;
+        let t = token(&person, doc, "edit").await;
+        assert_eq!(office.post(doc, &t, "LOCK", "K1", &[]).await.status().as_u16(), 200);
+        let r = office.put(doc, &t, "K2", bytes, &[]).await;
+        (doc, t, case_of(&r).expect("kept apart"))
+    };
+    let (doc, t, case) = make(b"accept me").await;
+    // accept: expectVersion is required; refused while the office lock runs; then it writes
+    let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.expect_version_required")), "{v}");
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver - 1})), &[])
+            .await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1, "a refusal leaves the case open");
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"accept me");
+    let last = env.admin.versions(doc).await.unwrap().last().cloned().unwrap();
+    assert_eq!(last.account, Some(pid), "the person's version: {last:?}");
+    assert!(open_cases(&person, "").await.is_empty());
+    // keep: into a room with create; refused into the personal room, without content, with a kernel type
+    let (_, _, case) = make(b"keep me").await;
+    let keep = async |case: Uuid, body: Value| {
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/keep"), Some(body), &[]).await
+    };
+    let room = own_room(&env, pid).await.unwrap();
+    let (code, v) = keep(case, json!({"room": room, "types": ["t:Scan"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("personal.type_not_allowed")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": ["t:Page"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.no_content_type")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": ["t:Scan", "base:SaveConflict"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("saveconflict.kernel_only")), "{v}");
+    let (_, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "kept"}}})).await;
+    assert_eq!(v["error_id"], "rights.denied", "no create: {v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    env.admin.assign("t:page-place-blocked-tsub", pid).await.unwrap();
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "kept"}}})).await;
+    assert_eq!(code, 200, "{v}");
+    let kept = Uuid::parse_str(v["created"].as_str().unwrap()).unwrap();
+    assert_eq!(person.get_content(kept).await.unwrap(), b"keep me");
+    assert!(open_cases(&person, "").await.is_empty());
+    // discard
+    let (_, _, case) = make(b"drop me").await;
+    let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(open_cases(&person, "").await.is_empty());
+    let (code, _) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!(code, 404);
+    // read-only: the person reads, writes nothing; a pass for edit is a view pass
+    let (_, t, case) = make(b"read only").await;
+    let _ = t;
+    assert_eq!(person.get_content(case).await.unwrap(), b"read only");
+    let mut o = Order::new();
+    o.update(case, json!({"base:SaveConflict": {"text": "mine"}}));
+    assert_eq!(person.order(&o).await.unwrap_err().error_id(), Some("rights.denied"));
+    let (code, v) = content_call(&person, reqwest::Method::PUT, &format!("/v1/objects/{case}/content"), None).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    assert_eq!(session(&person, case, "edit").await.1["mode"], "view");
+    let (code, v) = sc_call(&person, reqwest::Method::DELETE, &format!("/objects/{case}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("saveconflict.use_discard")), "{v}");
+    // nobody else reads it, the administrator neither
+    let (_, other) = env.person("sc-other", &[]).await;
+    assert_eq!(other.get_object(case, None).await.unwrap_err().status(), Some(404));
+    assert_eq!(env.admin.get_object(case, None).await.unwrap_err().status(), Some(404));
+    let (code, v) = sc_call(&env.admin, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("saveconflict.not_found")), "{v}");
+    // only the kernel attaches the types of a case, whatever a profile grants
+    let mut o = Order::new();
+    o.create("x", None, json!({"base:SavedDocument": {}}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("saveconflict.kernel_only"));
+    let plain = scan(&env, b"plain").await;
+    let mut o = Order::new();
+    o.attach(plain, "base:SaveConflict", json!({}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("saveconflict.kernel_only"));
+    // a redaction of the original (it freezes it) leaves the case as it is
+    let (doc, t, case) = make(b"after redaction").await;
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let r = i3cm_store::redact::Redaction::parse(&json!({"object": doc, "reason": "test", "attributes": {"t:Scan.label": "redacted"}}))
+        .unwrap();
+    env.store.redact(env.init.tenant, &r, false, "test").await.unwrap();
+    assert_eq!(person.get_content(case).await.unwrap(), b"after redaction");
+    assert_eq!(case_by_id(&person, case).await["reason"], "lock_lost");
+    // after a purge of the original accept finds nothing, keep still works
+    let (doc, t, case) = make(b"after purge").await;
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, doc, Some(&name), "test").await.unwrap();
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": 1})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "rescued"}}})).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// Decision 0049, tests 15 and 18: deleting an account with open cases is refused once and goes
+/// through confirmed (order and header); the limits of open cases and their bytes keep nothing
+/// more (the office gets its answer without the header, the body unread before the count).
+#[tokio::test]
+async fn account_delete_and_limits_of_save_conflicts() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-limit", false).await;
+    let doc = scan(&env, b"v1").await;
+    let lost = async |t: &str, bytes: &[u8]| office.put(doc, t, "nolock", bytes, &[]).await;
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "Z", &[]).await.status().as_u16(), 200);
+    let first = case_of(&lost(&t, b"one").await).expect("kept apart");
+    // more bytes than allowed in all versions: nothing more kept
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "UPDATE content SET size = $2 WHERE tenant_id=$1 AND object_id=$3",
+        &[&env.init.tenant, &(i3cm_store::save_conflicts::MAX_SAVE_CONFLICT_BYTES - 2), &first],
+    )
+    .await
+    .unwrap();
+    let r = lost(&t, b"too big").await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    c.execute("UPDATE content SET size = 3 WHERE tenant_id=$1 AND object_id=$2", &[&env.init.tenant, &first]).await.unwrap();
+    // up to the number of open cases (each pass its own)
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    for i in 1..i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS {
+        let src = i3cm_store::save_conflicts::SaveSource {
+            source: "wopi",
+            session: Uuid::new_v4(),
+            original: doc,
+            version_at_open: None,
+            name: None,
+            filename: None,
+            media_type: None,
+        };
+        let refusal = i3cm_store::save_conflicts::Refusal {
+            reason: i3cm_store::save_conflicts::Reason::Denied,
+            text: "test".into(),
+            version_at_save: None,
+        };
+        let k = env.store.keep_refused_save(&ctx, &src, &refusal, format!("case {i}").as_bytes()).await.unwrap();
+        assert!(matches!(k, i3cm_store::save_conflicts::Kept::Case(_)), "{i}: {k:?}");
+    }
+    assert_eq!(open_cases(&person, "?limit=500").await.len() as i64, i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS);
+    // the 101st: the usual answer without the header (after the body, and before it when the
+    // save is refused before)
+    let t2 = token(&person, doc, "edit").await;
+    let r = lost(&t2, b"one more").await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    let frozen = scan(&env, b"v1").await;
+    let tf = token(&person, frozen, "edit").await;
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": frozen}]})).await.unwrap();
+    let r = office.put(frozen, &tf, "", b"frozen", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    // a new version of an existing case still goes
+    assert_eq!(case_of(&lost(&t, b"two").await), Some(first));
+    // account delete: refused once, listing the cases; a dry run says the same
+    let (code, v) = sc_call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("account.open_save_conflicts")), "{v}");
+    assert_eq!(v["params"]["total"], json!(i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS));
+    assert_eq!(v["params"]["cases"].as_array().unwrap().len(), 100);
+    let one = &v["params"]["cases"][0];
+    assert_eq!(one["account"], json!(pid), "{one}");
+    assert!(one.get("text").is_none() && one.get("originalName").is_none(), "{one}");
+    // confirmed by the header
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[("I3cm-Confirm", "save-conflicts")]).await;
+    assert!(matches!(code, 200 | 204), "{code} {v}");
+    let n: i64 = c
+        .query_one(
+            &format!(
+                "SELECT count(*) FROM {} WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL",
+                i3cm_store::schema::type_table(env.store.model.require_type(i3cm_core::catalog::SAVE_CONFLICT).unwrap())
+            ),
+            &[&env.init.tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0, "the cases ended with the account");
+    // confirmed in the order, and purging the account removes them with its room
+    let (qid, q, _) = scan_editor(&env, "sc-limit-2", false).await;
+    let doc2 = scan(&env, b"v1").await;
+    let tq = token(&q, doc2, "edit").await;
+    assert_eq!(office.post(doc2, &tq, "LOCK", "Q", &[]).await.status().as_u16(), 200);
+    assert!(case_of(&office.put(doc2, &tq, "R", b"q", &[]).await).is_some());
+    let (code, v) = sc_call(
+        &env.admin,
+        reqwest::Method::POST,
+        "/orders",
+        Some(json!({"ops": [{"op": "delete", "id": qid}], "confirm": ["save-conflicts"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let (rid, r_person, _) = scan_editor(&env, "sc-limit-3", false).await;
+    let tr = token(&r_person, doc2, "edit").await;
+    let case = case_of(&office.put(doc2, &tr, "R", b"r", &[]).await).expect("kept apart");
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, rid, Some(&name), "test").await.unwrap();
+    let left: i64 =
+        c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&env.init.tenant, &case]).await.unwrap().get(0);
+    assert_eq!(left, 0, "purged with the account's room");
 }
 
 /// A request on a content route of the API: status and error body.
