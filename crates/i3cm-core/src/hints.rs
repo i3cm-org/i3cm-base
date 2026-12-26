@@ -433,7 +433,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("report.secret", "remove tokens and other secrets from the report; it is kept and read by the operator"),
     ("deployment.bad_request", "send the fields the deployment request expects: tenant, drone, module, form and optionally host"),
     ("deployment.bad_value", "send state, host, egress and recoverAllowed with the types the API documentation names"),
-    ("deployment.bad_drone", "name an active drone account of the tenant that runs in no other deployment"),
+    (
+        "deployment.bad_drone",
+        "name an active drone account of the tenant that runs in no other deployment, or, when the login of a drone form is taken by an account the kernel did not make, delete that account",
+    ),
     ("deployment.bad_egress", "give outbound targets as host:port with port 443, 465 or 993, at most 30"),
     ("deployment.exists", "the drone account runs in a deployment already; change that one instead"),
     (

@@ -968,6 +968,52 @@ async fn form_drones_are_registered() {
     assert_eq!(registered(&e, plain.tenant, renewed).await, (Some("dronemod:drone:worker".into()), Some(module)));
 }
 
+/// The registered drone account of a drone form is placed, moved and removed from a room by the
+/// tenant's administrator like any other account.
+#[tokio::test]
+async fn form_drones_are_placed_and_moved() {
+    let e = env("hosts_placed").await;
+    let _ = e.host("h1").await;
+    let (plain, dep) = e.tenant_with_drone("plain").await;
+    let drone = id_of(&dep["drone"]);
+    assert!(registered(&e, plain.tenant, drone).await.0.is_some());
+    let pc = i3cm_client::Client::new(&e.base, &plain.token);
+    let room = |name: &str| {
+        let mut o = Order::new();
+        o.create("r", None, json!({"base:Room": {"name": name}}));
+        o
+    };
+    let a = pc.order(&room("a")).await.unwrap().created["r"];
+    let b = pc.order(&room("b")).await.unwrap().created["r"];
+    let rooms = || async {
+        let c = e.store.client().await.unwrap();
+        let mut v: Vec<Uuid> = c
+            .query("SELECT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&plain.tenant, &drone])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = rooms().await;
+    assert!(!before.contains(&a) && !before.contains(&b), "{before:?}");
+
+    pc.order(Order::new().place(drone, a)).await.unwrap();
+    assert!(rooms().await.contains(&a));
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "move", "id": drone, "room": b, "from": a}));
+    pc.order(&o).await.unwrap();
+    let now = rooms().await;
+    assert!(now.contains(&b) && !now.contains(&a), "{now:?}");
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "remove", "id": drone, "room": b}));
+    pc.order(&o).await.unwrap();
+    assert_eq!(rooms().await, before);
+    assert_eq!(registered(&e, plain.tenant, drone).await.0.as_deref(), Some("dronemod:drone:worker"));
+}
+
 /// Give the drone account `id` the login `login` in every version, as a tenant could before drone
 /// names with a colon were refused.
 async fn forge_login(e: &Env, tenant: Uuid, id: Uuid, login: &str) {

@@ -1776,9 +1776,9 @@ forms (key `<module>:drone:<form>`); the park room carries none, `base:Module.pa
 module code tells the accounts that act for a module by this mark: a drone account the tenant made
 itself (`POST /v1/drones`, login `drone:<name>`) carries none, even when it is deployed, nor does
 one a tenant gave a form's login (the kernel registers only an account it created for the form); a
-registered drone account is no carrier (it acts with the profiles the administrator gave it). Like
-a carrier it is not placed, removed or moved by the tenant (`base.managed`), but it stays the
-tenant's to delete while no approved or running deployment holds it.
+registered drone account is no carrier (it acts with the profiles the administrator gave it). The
+tenant places, removes and moves it like any other account, and may delete it while no approved or
+running deployment holds it.
 Carriers and room paths share these keys: a carrier named like a declared room path is refused when
 the package is loaded (`carrier.name_taken`). A room path two modules declare is one room,
 registered by the module that created it. Every module sync brings the objects to the installed

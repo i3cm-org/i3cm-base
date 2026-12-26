@@ -1437,9 +1437,9 @@ updating, attaching, detaching, deleting, linking or unlinking them in an order 
 `409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
 placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
 carries `base:Registered`; the room or account itself can still be changed otherwise. The drone
-account the kernel made for a module's drone form carries it too: placing, removing or moving it
-is `409 base.managed` as well, but the tenant may still delete it while no approved or running
-deployment holds it (the deployment gets a new account, registered again).
+account the kernel made for a module's drone form carries it too, but the tenant places, removes
+and moves it like any other account, and may delete it while no approved or running deployment
+holds it (the deployment gets a new account, registered again).
 `base:admin` reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an
 object across the boundary of a park room is `room.park_boundary`; writing in someone else's park
 room is `park.write_reserved` (`object.not_found` for an existing object there the caller cannot
@@ -3188,7 +3188,7 @@ Errors of these routes, besides those named above:
 | `host.active` | 409 | deleting a host's controller account |
 | `report.too_large`, `report.secret`, `report.bad_request` | 400 | a report over 256 KiB, holding a token, or no JSON object |
 | `deployment.exists` | 409 | the drone account, or the module's form, has a deployment in the tenant |
-| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant |
+| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant; as an activation warning: the login of a drone form is taken by an account the kernel did not make |
 | `deployment.no_drone` | 409 | the deployment's drone account is deleted or deactivated (also at the bridge) |
 | `deployment.bad_egress`, `deployment.bad_value`, `deployment.bad_request` | 400 | a malformed field |
 | `bridge.bad_reason` | 400 | a reason other than `start`, `due`, `replace`, `recover` |

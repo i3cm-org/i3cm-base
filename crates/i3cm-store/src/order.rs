@@ -2080,14 +2080,16 @@ impl Exec<'_> {
     }
 
     /// Object `id` carries a type only the module sync writes (a module record, a room or carrier
-    /// it registered): placing, removing or moving it is the module sync's too. To a caller who
-    /// cannot read the object it does not exist.
+    /// it registered): placing, removing or moving it is the module sync's too. A drone account
+    /// the kernel registered for a module's drone form is the exception: the tenant places and
+    /// moves it like any other account. To a caller who cannot read the object it does not exist.
     async fn check_managed_object(&self, id: Uuid) -> Result<()> {
         if self.ctx.subject.kernel() || self.new_objects.contains(&id) {
             return Ok(());
         }
         let types = types_of(self.tx, self.tenant(), id, None).await?;
-        if let Err(e) = self.check_managed(types.keys()) {
+        let drone = self.m.set_is_a(types.keys(), "base:DroneAccount");
+        if let Err(e) = self.check_managed(types.keys().filter(|t| !(drone && t.as_str() == crate::registry::REGISTERED))) {
             if !self.store.readable_on(self.tx, self.ctx, id).await? {
                 return Err(not_found(id));
             }

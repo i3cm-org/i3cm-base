@@ -29,10 +29,10 @@ versions also those of the releases since.
   is deployed, nor does one a tenant gave a form's login; the kernel no longer takes such an
   account for the form's deployment: the activation answers the warning `deployment.bad_drone` and
   requests no deployment for the form. `POST /v1/drones` now refuses a name with a colon (400
-  `drone.bad_name`), so that no new name looks like a form's login. Like a carrier, a registered
-  drone account is no longer placed, removed or moved by the tenant (409 `base.managed`); unlike
-  a carrier, it stays the tenant's to delete while no approved or running deployment holds it, and
-  its deployment then gets a new account, registered again.
+  `drone.bad_name`), so that no new name looks like a form's login. Unlike a carrier, a registered
+  drone account is placed, removed and moved by the tenant like any other account, and stays the
+  tenant's to delete while no approved or running deployment holds it; its deployment then gets a
+  new account, registered again.
   Upgrade: module code that tells a module's accounts by `base:Registered` now finds its drone
   accounts too; the first module sync after the upgrade registers the existing ones the kernel
   made. Scripts that create drones choose names without a colon; existing accounts keep theirs.
