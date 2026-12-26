@@ -9104,12 +9104,15 @@ fn after_delete_hooks_do_not_read_what_the_transaction_created() {
     });
 }
 
-/// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
+/// The example component built against WIT `i3cm:module@0.13.0` (once per test run), copied out
+/// of the target directory.
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v13-target-{}", std::process::id()));
+        // the same target directory as the 0.13.0 build of tests/agents.rs: one build serves
+        // both test binaries (cargo locks the directory while one of them builds)
+        let target = ex.join("ops/target/v13");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -9121,7 +9124,9 @@ fn v13_component() -> &'static PathBuf {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
         assert!(bytes.windows(b"i3cm:module/host@0.13.0".len()).any(|w| w == b"i3cm:module/host@0.13.0"), "built against 0.13.0");
-        wasm
+        let copy = std::env::temp_dir().join(format!("i3cm-v13-{}.wasm", std::process::id()));
+        std::fs::write(&copy, &bytes).unwrap();
+        copy
     })
 }
 

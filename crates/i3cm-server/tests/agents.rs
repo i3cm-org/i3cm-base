@@ -115,7 +115,9 @@ fn v13_setup() -> &'static (PathBuf, PathBuf) {
         unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") };
         let root = root();
         let ex = root.join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-agents-v13-target-{}", std::process::id()));
+        // the same target directory as the 0.13.0 build of tests/modules.rs: one build serves
+        // both test binaries (cargo locks the directory while one of them builds)
+        let target = ex.join("ops/target/v13");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -129,7 +131,6 @@ fn v13_setup() -> &'static (PathBuf, PathBuf) {
         let cat = out.join("catalog.json");
         typecat(&cat, &[root.join("tests/modules/agents")]);
         std::fs::copy(target.join("wasm32-wasip2/release/i3cm_example_module.wasm"), out.join("agents.wasm")).unwrap();
-        let _ = std::fs::remove_dir_all(&target);
         (cat, out)
     })
 }
