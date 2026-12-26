@@ -633,6 +633,68 @@ fn a_rule_files_an_object_created_earlier_in_the_transaction() {
     });
 }
 
+/// The catalog of [`facet_catalog`] whose rule takes a done note out of `rules/active` once it
+/// filed it (`leave`); `block` adds a block on `remove` of stamps to the carrier.
+fn leave_catalog(tag: &str, block: bool) -> PathBuf {
+    let p = facet_catalog(tag, false);
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let m = v["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
+    let r = m["placements"].as_array_mut().unwrap().iter_mut().find(|r| r["name"] == "doneNotes").unwrap();
+    r["leave"] = json!("@rules/active");
+    if block {
+        for p in m["profiles"].as_array_mut().unwrap() {
+            if p["name"] == "rules:worker" {
+                p["rights"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"sign": "block", "art": ["remove"], "types": ["example:Stamp"], "room": "root"}));
+            }
+        }
+    }
+    std::fs::write(&p, v.to_string()).unwrap();
+    p
+}
+
+/// A rule that takes an object out of a room (`leave`) needs `remove` there on `*` or on one
+/// original type: a facet goes along without a right of its own, a block on any type of the
+/// object stops it.
+#[test]
+fn a_rule_leaves_a_room_by_the_original_type_and_stops_at_a_block() {
+    rt().block_on(async {
+        let note = |stamp: bool| {
+            let mut types = json!({"example:Note": {"title": "n", "status": "open"}});
+            if stamp {
+                types["example:Stamp"] = json!({"mark": "s"});
+            }
+            types
+        };
+        let e = Env::new(&leave_catalog("leave", false), &db_named("rules_leave")).await;
+        let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note(true)}])).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+
+        let e = Env::new(&leave_catalog("leave-block", true), &db_named("rules_leave_block")).await;
+        let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        for stamp in [false, true] {
+            let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note(stamp)}])).await;
+            assert_eq!(code, 200, "{v}");
+            let n = id(&v["created"]["n"]);
+            let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}])).await;
+            if stamp {
+                refused(code, &v, "placement.denied");
+                assert_eq!(e.rooms(n).await, vec![(active, String::new())]);
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(n).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+            }
+        }
+    });
+}
+
 fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
     v.sort();
     v

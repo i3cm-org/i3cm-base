@@ -16,8 +16,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   accounting draft) made a placement rule fail with `placement.denied`. Attaching a type gives
   nobody the right to move the object. A refusal (`rights.denied`) names in `params.type` only a
   type the caller reads, else `*`. Blocks on any type, park rooms, managed objects and locks
-  count as before; `may(id, "remove")` in module code answers by the same rule. The section
-  "Deleting a whole" of the API reference is now "Deleting, freezing and moving a whole".
+  count as before; `may(id, "remove")` in module code answers by the same rule. A placement rule
+  that takes an object out of a room (`leave`) now checks blocks on every type of the object,
+  implied ones and supertypes included, as `remove` does; before it did so only on an object
+  with a facet marked `@movesWithHost`. `may(id, "remove")` answers as the order decides: it no
+  longer asks `remove` on each explicit type of the object and of its parts, only on `*` or one
+  original type of the object (blocks on the object and its parts still give `false`). The section "Deleting a whole" of the API reference is now "Deleting,
+  freezing and moving a whole".
   Upgrade: nothing to do. Profiles that give `place` or `remove` on a type attached later (or on
   a facet) move no objects by it any more; give the right on an original type or on `*`. A
   module that relied on its own type stopping a move protects the object with a lock. Links to
