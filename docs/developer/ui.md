@@ -335,7 +335,10 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   a new `source` is dropped; before a `source` is set the list shows nothing. While a page loads
   the list is `aria-busy`; after "Load more" the focus moves to the first row added, else to the
   new "Load more", unless it was moved elsewhere meanwhile. `pageSize` (50) is read for each page;
-  the attribute `label` is the accessible name.
+  the attribute `label` is the accessible name. `filter` (a predicate over the loaded items, null
+  for all) hides the rows it rejects without asking the server, also those "Load more" adds;
+  `loaded` is every item loaded so far; a page added under a filter fires `filtered` (detail:
+  `{n, loaded}`).
 * `<base-action>`: a button that runs an operation of a module (see Actions).
 * `<base-grid-view>`: columns, server-side paging (25 rows, "Previous" and "Next") and sorting by
   clicking a column header (ascending, descending), fires `open` for a row. It **always** offers
@@ -343,7 +346,10 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   server (`GET /v1/aspects/{aspect}/tab?…&format=xlsx|csv`), so agents get the same through the
   API. Set `columns` (the header texts), `exporter = async (format) => void` and, last,
   `source = async ({offset, limit, sort, desc}) => ({rows, total})` (a row has `cells`, else its
-  `displayName` is shown).
+  `displayName` is shown). `filter` (a predicate over the rows of the page shown, null for all)
+  shows only the rows it keeps, without asking the server; paging and the download still cover
+  every row. `loaded` is the rows of the page shown; a page shown under a filter fires `filtered`
+  (detail: `{n, loaded}`).
 
 ### Module console
 
@@ -2291,14 +2297,16 @@ when the answer has a further page, "No hits for “…”") or why the search f
 | Property, method or attribute | Meaning |
 |---|---|
 | `search` | `(text, signal) => Promise<{items, more, total?}>`: the list's own route; `more` says there is a further page, `total` (where the route counts its rows, as a tab does) how many rows there are in all. Without it the slot only reports the text |
-| `report({n, more})` | sets the line with the number for a holder that loads the hits itself |
+| `report({n, more, loaded?})` | sets the line with the number for a holder that loads the hits itself; with `loaded` "{n} of {loaded} loaded entries" |
 | `t` | the texts (English is the key); without it the frame's texts in the person's language. Set it only to override them |
 | `min`, `delay` | characters before it asks (default 2), milliseconds after the last key press (default 150) |
 | `value` | the text; setting it searches it at once |
-| `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
+| `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…", with `loaded` "Filter loaded entries…"), through `t` |
+| `loaded` (attribute, no value) | the slot filters only the entries already loaded (a server whose lists take no `q`): it always shows the note "only loaded entries" below the field (also the field's description), and a result with `loaded` (the number of entries looked at) is counted as "{n} of {loaded} loaded entries" |
 
 Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
-`{text, items, more, total}`, `total` when the route says how many rows it holds), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
+`{text, items, more, total}`, `total` when the route says how many rows it holds; a result may
+also carry `loaded`, see the attribute), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
 too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
 Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
 the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
@@ -2342,30 +2350,79 @@ feature `list-search` in `GET /v1/version` takes the slot, and nothing more is a
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
 decides by the error id, never by the status alone: the older server answers 400 too, for the
 probe's type it does not know (`type.unknown`), and a 400 without an id comes from something in
-between (a proxy), not from the server; both count as no slot. Without that answer the frame
-shows no slot above its lists, and the picker filters only what it loaded. No answer at all (no
-network, a server error) counts as no slot this time and is asked again next time.
+between (a proxy), not from the server; both count as no search on the server. Without that
+answer the slot is shown all the same, but filters only the rows already loaded in the browser and
+never sends `q`: it carries the attribute `loaded`, so its placeholder reads "Filter loaded
+entries…" and the note "only loaded entries" stands below it from the start. From 2 characters
+on, every word of the text (split at white space) must occur as a substring of what is shown of
+a row, ignoring case and accents: in a list the display name, the badge and the secondary line;
+in a grid the cells of the row. This is a plain text match in the browser, not the server's
+search. The slot's line says "{n} of {m} loaded entries", and the list's own line below it
+"{n} of {m} shown"; "Load more" of a list loads further pages as before, and the filter applies
+to them (both lines count anew). A grid filters the page it shows; a page without a match keeps
+its header (sorting stays possible) and says "No match among the loaded rows."; "Previous" and
+"Next" page through the whole tab, and the download exports all rows, unfiltered. A first page
+or a grid page that failed shows its error and no count. Clearing the slot shows every loaded
+row again. The picker keeps its own filter of
+what it loaded. No answer at all (no network, a server error) counts as no search on the server
+this time and is asked again next time.
 
 **In module code.** A module's own list passes the slot's text to its route with
 `slotParams(text)` (`{ q, prefix: "true" }` for 2 characters or more, `{}` otherwise) or
 `withSlot(path, text)` (from `@i3cm/ui`, logic in `ui/lib/search-slot.js`), and asks
-`listSearch(api)` before it shows a slot:
+`listSearch(api)` how the slot works. Where it is false, the module does as the frame: it sets
+the attribute `loaded` and filters what it loaded with `loadedFilter(text)` (a predicate, null
+for a text too short; `matchesLoaded(item, text)` for a single entry), instead of hiding the
+slot:
 
 ```js
-import { listSearch, withSlot } from "@i3cm/ui";
+import { listSearch, withSlot, loadedFilter } from "@i3cm/ui";
 
-if (await listSearch(this.api)) {
-  const slot = document.createElement("base-search-slot");
-  slot.setAttribute("label", this.t("search-invoices"));   // the module's own text; the slot's come from the frame
+const onServer = await listSearch(this.api);
+const slot = document.createElement("base-search-slot");
+slot.setAttribute("label", this.t("search-invoices"));   // the module's own text; the slot's come from the frame
+if (onServer) {
   slot.search = async (text, signal) => {
     const r = await this.api(withSlot(`/v1/rooms/${room}/objects?limit=50`, text), { signal });
     const items = await r.json();
     this.show(items);                                   // the module shows the hits itself
     return { items, more: r.headers.get("I3cm-Next") != null };
   };
-  slot.addEventListener("clear", () => this.showAll());
-  this.prepend(slot);
+} else {
+  slot.setAttribute("loaded", "");                      // "only loaded entries", no `q` is sent
+  slot.search = async (text) => {
+    const f = loadedFilter(text);
+    const items = f ? this.loadedItems.filter(f) : this.loadedItems;
+    this.show(items);
+    return { items, loaded: this.loadedItems.length };  // "{n} of {loaded} loaded entries"
+  };
 }
+slot.addEventListener("clear", () => this.showAll());
+this.prepend(slot);
+```
+
+In the filtering case `search` returns `{ items, loaded }`: the entries kept and how many were
+looked at; the slot counts them as "{n} of {loaded} loaded entries" (a `results` event follows
+as usual).
+
+A module whose list is a `<base-list-view>` or `<base-grid-view>` sets the view's `filter`
+instead. Setting `filter` fires no `filtered` event: the view only fires it when a page arrives
+under a filter ("Load more", another page of a grid), so `search` still returns the count of
+what is loaded now, and the `filtered` events are passed on to the slot:
+
+```js
+slot.setAttribute("loaded", "");
+slot.search = async (text) => {
+  const f = (view.filter = loadedFilter(text));        // null: show every loaded row
+  await view.ready;                                     // the first page
+  const all = view.loaded;
+  return { items: f ? all.filter(f) : all, loaded: all.length };
+};
+view.addEventListener("filtered", (ev) => {
+  if (ev.detail.error) slot.say("");                    // a page failed: the view shows the error
+  else slot.report(ev.detail);                          // { n, loaded } of the page that came
+});
+slot.addEventListener("clear", () => { view.filter = null; });
 ```
 
 `aborted(error)` tells an aborted request (also one the frame's `api` wraps as a network error)

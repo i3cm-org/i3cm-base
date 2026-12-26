@@ -9,6 +9,9 @@
 //   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
 //   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
 //   aborted(error)                    whether an error is only the abort of a stale request
+//   matchesLoaded(item, text)         whether an entry already loaded shows every word of a text
+//   loadedFilter(text)                that as a predicate for a list's `filter` (null: show all)
+//   loadedCount({ n, loaded }, T)     the line of a slot that filters loaded entries only
 
 /** Characters a slot needs before it asks (a list, a tree, a picker). */
 export const SLOT_MIN = 2;
@@ -159,7 +162,8 @@ const support = new WeakMap();
  * when `GET /v1/version` names the feature `list-search`; otherwise it sends the probe, once per
  * `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
  * one (no answer, a server error) is false this time and asked again next time. An older server
- * ignores `q`, so a list "searched" there would show everything: without support no slot is shown.
+ * ignores `q`, so a list "searched" there would show everything: without support the slot filters
+ * only the entries already loaded (`loadedFilter`) and asks the server nothing.
  */
 export function listSearch(api) {
   if (typeof api !== "function") return Promise.resolve(false);
@@ -188,4 +192,53 @@ export function listSearch(api) {
 /** Whether `e` is only the abort of a request a newer one replaced (also wrapped as a network error). */
 export function aborted(e) {
   return e?.name === "AbortError" || e?.cause?.name === "AbortError";
+}
+
+// ---- a server without the slot: filter what is loaded -----------------------------------------
+// An older server ignores `q`, so its lists are not asked with it at all: the slot filters the
+// entries the browser has loaded already, with the same minimum length as on the server, and says
+// that it does ("only loaded entries").
+
+/** A text folded for comparison: lower case, without accents ("Café" and "cafe" are the same). */
+export function fold(text) {
+  return String(text ?? "").normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
+/** A cell of a grid row as it is shown (an amount with its currency, a text's content). */
+function cellText(v) {
+  if (v == null) return "";
+  if (Array.isArray(v)) return v.map(cellText).join(", ");
+  if (typeof v === "object") return v.amount != null && v.currency ? `${v.amount} ${v.currency}` : v.content ?? JSON.stringify(v);
+  return String(v);
+}
+
+/** The texts of an entry the filter looks at: only what a list or grid shows of it. A grid row
+ *  with cells shows only its cells; any other entry its display name, badge and secondary line. */
+function shownTexts(item) {
+  if (item == null || typeof item !== "object") return [cellText(item)];
+  if (Array.isArray(item.cells) && item.cells.length) return item.cells.map(cellText);
+  return ["displayName", "badge", "secondary"].map((k) => item[k]).filter((v) => typeof v === "string" || typeof v === "number").map(String);
+}
+
+/**
+ * Whether an entry already loaded matches `text`: every word of it (split at white space) occurs
+ * as a substring of what is shown of the entry, ignoring case and accents. What is shown: the
+ * `cells` of a grid row that has any, else `displayName`, `badge` and `secondary` (as a list shows
+ * them). A text shorter than `min` (trimmed) matches everything, as the plain list.
+ */
+export function matchesLoaded(item, text, { min = SLOT_MIN } = {}) {
+  const q = String(text ?? "").trim();
+  if (!queryable(q, min)) return true;
+  const hay = fold(shownTexts(item).join("\n"));
+  return fold(q).split(/\s+/).filter(Boolean).every((w) => hay.includes(w));
+}
+
+/** The predicate of `matchesLoaded` for `text`, or null when the text is too short (show all). */
+export function loadedFilter(text, { min = SLOT_MIN } = {}) {
+  return queryable(text, min) ? (item) => matchesLoaded(item, text, { min }) : null;
+}
+
+/** The line of a slot that filters loaded entries only: "{n} of {loaded} loaded entries". */
+export function loadedCount({ n = 0, loaded = 0 } = {}, T = (s) => s) {
+  return fill(T("{n} of {loaded} loaded entries"), { n, loaded });
 }

@@ -33,7 +33,7 @@ import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 
@@ -55,7 +55,7 @@ const UI_DE = {
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
-  "{n} shown": "{n} angezeigt", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
+  "{n} shown": "{n} angezeigt", "{n} of {m} shown": "{n} von {m} angezeigt", "No match among the loaded rows.": "Kein Treffer unter den geladenen Zeilen.", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
   "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
@@ -520,9 +520,34 @@ const ICONS = {
  * (lib/paging.js, listPager). `ready` is the promise of the first page of the current source:
  * `{ items, more }`, `{ error }`, or null when another source came meanwhile (the search slot
  * above a list waits for it, see searchableList).
+ * `filter` (a predicate over the loaded items, null: all) hides the rows it rejects without asking
+ * the server, also those "Load more" adds; `loaded` is every item loaded. A page added under a
+ * filter fires `filtered` (detail: { n, loaded }), so that a slot can count anew.
  */
 class BaseListView extends HTMLElement {
   pageSize = 50;
+  _filter = null;
+  get loaded() { return this.items ?? []; }
+  get filter() { return this._filter; }
+  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; this.applyFilter(); }
+  /** Hide the rows the filter rejects; the row that takes the focus (tabindex 0) is a shown one,
+   *  and the line below the list counts the rows shown. */
+  applyFilter() {
+    if (!this.ul) return;
+    const lis = [...this.ul.children];
+    for (const li of lis) { li.hidden = !!this._filter && !this._filter(li._item); if (li.hidden) li.tabIndex = -1; }
+    const shown = lis.filter((li) => !li.hidden);
+    if (shown.length && !shown.some((li) => li.tabIndex === 0)) shown[0].tabIndex = 0;
+    // while a page loads the line is a spinner, after an error the error: the next page counts
+    this.foot?.querySelector(".lv-count")?.replaceWith(this.countLine());
+  }
+  /** The line below the list: "{n} shown", under a filter "{n} of {m} shown", or "No entries.". */
+  countLine() {
+    const m = this.items?.length ?? 0;
+    if (!m) return el("span", { class: "lv-count empty" }, T("No entries."));
+    if (!this._filter) return el("span", { class: "lv-count gv-info" }, T("{n} shown").replace("{n}", m));
+    return el("span", { class: "lv-count gv-info" }, fill(T("{n} of {m} shown"), { n: this.items.filter(this._filter).length, m }));
+  }
   set source(fn) {
     // the old source's answers still on their way are dropped
     this.pager?.reset();
@@ -561,14 +586,21 @@ class BaseListView extends HTMLElement {
       li._item = it;
       this.items.push(it); this.ul.append(li);
     }
-    this.foot.replaceChildren(
-      this.items.length ? el("span", { class: "gv-info" }, T("{n} shown").replace("{n}", this.items.length)) : el("span", { class: "empty" }, T("No entries.")),
+    if (this._filter) {
+      this.applyFilter();
+      this.dispatchEvent(new CustomEvent("filtered", { detail: { n: this.items.filter(this._filter).length, loaded: this.items.length } }));
+    }
+    this.foot.replaceChildren(this.countLine(),
       r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
-    // after "Load more" the focus goes to the first row added, else to the new "Load more"
+    // after "Load more" the focus goes to the first row added that is shown, else to the new
+    // "Load more", else (the last page, all its rows filtered out) to the last row shown, else
+    // to the list itself: never to nothing
     if (focused && focusFree(this.foot)) {
-      const li = this.ul.children[before];
-      if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
-      else this.foot.querySelector("fluent-button")?.focus();
+      const lis = [...this.ul.children], btn = this.foot.querySelector("fluent-button");
+      const li = lis.slice(before).find((x) => !x.hidden) ?? (btn ? null : lis.filter((x) => !x.hidden).pop());
+      if (li) { for (const x of lis) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
+      else if (btn) btn.focus();
+      else { this.ul.tabIndex = -1; this.ul.focus(); }
     }
     return r;
   }
@@ -578,7 +610,7 @@ class BaseListView extends HTMLElement {
     if (open) this.dispatchEvent(new CustomEvent("open", { detail: it }));
   }
   key(ev) {
-    const lis = [...this.ul.children], i = lis.indexOf(document.activeElement);
+    const lis = [...this.ul.children].filter((li) => !li.hidden), i = lis.indexOf(document.activeElement);
     const go = (j) => { ev.preventDefault(); if (lis[j]) this.choose(lis[j], lis[j]._item, false); };
     if (ev.key === "ArrowDown") go(i + 1); else if (ev.key === "ArrowUp") go(i - 1);
     else if (ev.key === "Home") go(0); else if (ev.key === "End") go(lis.length - 1);
@@ -592,10 +624,19 @@ customElements.define("base-list-view", BaseListView);
  * Always offers "Download as XLSX / CSV" for all rows (exported by the server, not the client).
  * Set `columns`, then `source = async ({offset, limit, sort, desc}) => ({rows, total})` and
  * `exporter = async (format) => void`.
+ * `filter` (a predicate over the rows of the page shown, null: all) shows only the rows it keeps,
+ * without asking the server; paging and the download still cover every row. `loaded` is the rows
+ * of the page (none after a page failed); `loading`: a page is on its way (a filter set meanwhile
+ * applies when it arrives). A page shown under a filter fires `filtered` (detail: { n, loaded }),
+ * a page that failed under a filter `filtered` with { error } (setting `filter` fires nothing).
  */
 class BaseGridView extends HTMLElement {
-  pageSize = 25; offset = 0; sort = null; desc = false;
-  set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
+  pageSize = 25; offset = 0; sort = null; desc = false; _filter = null; last = null; loading = false;
+  get loaded() { return this.last?.rows ?? []; }
+  get filter() { return this._filter; }
+  /** The old page is not drawn anew while the next one loads: that one comes with the filter. */
+  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; if (this.last && !this.loading) this.render(this.last); }
+  set source(fn) { this._source = fn; this.offset = 0; this.last = null; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
       this.info = el("span", { class: "gv-info" }, T("Loading…")), el("span", { class: "spacer" }),
@@ -612,20 +653,35 @@ class BaseGridView extends HTMLElement {
   async fill() {
     let r;
     const src = this._source, seq = this.seq = (this.seq ?? 0) + 1;
+    this.loading = true;
     try { r = await src({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
     catch (e) {
+      if (seq === this.seq) this.loading = false;
       if (aborted(e) || seq !== this.seq) return null;
-      this.tableBox.replaceChildren(errorView(e)); return { error: e };
+      this.last = null; this.tableBox.replaceChildren(errorView(e));
+      if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { error: e } }));
+      return { error: e };
     }
     if (seq !== this.seq) return null;
+    this.loading = false;
+    this.last = r;
+    this.render(r);
+    if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { n: r.rows.filter(this._filter).length, loaded: r.rows.length } }));
+    return r;
+  }
+  /** The table of the answer `r`, only the rows the filter keeps; the line and paging count all.
+   *  A filter that keeps none leaves the header (sorting stays) and says so. */
+  render(r) {
+    const rows = this._filter ? r.rows.filter(this._filter) : r.rows;
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
-    const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
+    const body = rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
       (row.cells.length ? row.cells : [row.displayName]).map((c) => el("td", {}, fmt(c)))));
-    this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
+    if (!r.rows.length) this.tableBox.replaceChildren(el("p", { class: "empty" }, T("No entries.")));
+    else this.tableBox.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, body)),
+      rows.length ? "" : el("p", { class: "empty" }, T("No match among the loaded rows.")));
     this.info.textContent = r.total ? fill(T("{from}–{to} of {total}"), { from: this.offset + 1, to: this.offset + r.rows.length, total: r.total }) : T("0 rows");
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
-    return r;
   }
   sortBy(i) { if (this.sort === i) this.desc = !this.desc; else { this.sort = i; this.desc = false; } this.offset = 0; this.fill(); }
   async export(format) {
@@ -1669,30 +1725,46 @@ function contentsView(aspect, entry) {
 /**
  * A list of the frame with the search slot above it. `show(text, signal)` gives the list the
  * source for `text` ("" for the whole list; `signal` aborts its first request); it is called with
- * "" at once. The slot is added only when the server's lists take `q` (listSearch): an older
- * server ignores it, and a list it did not filter must not look searched. The count line says how
- * many rows the first page has (a tab: how many there are), or why the search failed; clearing
- * the slot shows the whole list again.
+ * "" at once. Where the server's lists take `q` (listSearch) the slot searches on the server: the
+ * count line says how many rows the first page has (a tab: how many there are), or why the search
+ * failed; clearing the slot shows the whole list again. An older server ignores `q`, and a list it
+ * did not filter must not look searched: there the slot (attribute `loaded`) sets the list's
+ * `filter` to the rows already loaded, says so, and asks the server nothing.
  */
 function searchableList(list, name, show) {
   const box = el("div", { class: "searchable" }, list);
   let shown = "";
   show("", null);
   listSearch(api).then((ok) => {
-    if (!ok) return;
-    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name) });
+    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name), loaded: !ok });
     slot.t = T;
-    slot.search = async (text, signal) => {
-      shown = text;
-      show(text, signal);
-      const r = await list.ready;
-      // a failed search is told once, in the slot's line, not also under the list
-      if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
-      if (!r) return null;
-      // a tab knows its total, a list only whether there is a further page
-      return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
-    };
-    slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    if (ok) {
+      slot.search = async (text, signal) => {
+        shown = text;
+        show(text, signal);
+        const r = await list.ready;
+        // a failed search is told once, in the slot's line, not also under the list
+        if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
+        if (!r) return null;
+        // a tab knows its total, a list only whether there is a further page
+        return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
+      };
+      slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    } else {
+      slot.search = async (text) => {
+        const f = list.filter = loadedFilter(text);
+        const r = await list.ready;
+        // nothing loaded (the first page failed, its error stands below), or a page of a grid on
+        // its way (it counts when it arrives, `filtered`): no count
+        if (!r || r.error || list.loading || (list.localName === "base-grid-view" && !list.last)) return null;
+        const all = list.loaded;
+        return { items: f ? all.filter(f) : all, loaded: all.length };
+      };
+      // "Load more" or another page of a grid: the line counts the rows loaded now (none after
+      // a page failed: its error stands in the grid)
+      list.addEventListener("filtered", (ev) => { if (ev.detail?.error) slot.say(""); else slot.report(ev.detail); });
+      slot.addEventListener("clear", () => { list.filter = null; });
+    }
     box.prepend(slot);
   });
   return box;
