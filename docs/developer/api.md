@@ -238,7 +238,10 @@ changes nothing; `end` takes `dry_run` as well. Routes, states, locks and limits
 
 `mode` is `write` (exclusive, default), `read` (several readers may hold one; nobody else writes
 while any is held) or `delete` (see [Delete locks](#delete-locks)). A lock takes all objects or none and covers their parts; with `filter` it takes
-up to `limit` objects of a named filter that the caller may lock and nobody else holds; the
+up to `limit` objects of a named filter that the caller may lock and nobody else holds (`limit`
+1 by default; a larger one is capped at 100, `MAX_LOCK_OBJECTS` in [Limits](#limits), without an
+error, so a lock by filter holds at most 100 objects and a drone that wants more takes further
+locks one after another); the
 filter and the right are checked again once the objects are held, so an object another order
 changed meanwhile is left out. With a filter with `first` (see [Filters](#filters)) the lock takes
 members of the window only. `n` bounds the objects held only while their order keys stay as they
