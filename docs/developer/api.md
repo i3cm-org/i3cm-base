@@ -253,7 +253,8 @@ names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. A filter that does not exist, whose module is not active, or whose type the
-caller may read nowhere is `404 filter.unknown`, as for its events. `GET /v1/locks` lists the caller's locks that have not expired
+caller may read nowhere is `404 filter.unknown`, as for its events. `GET /v1/locks` lists the
+caller's locks that have not expired
 (`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
 appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
 object.
@@ -2160,8 +2161,12 @@ is a transition rule until profiles name no types for it (a later release):
   (its type from the object's first version on, never detached) and that the caller may read.
   An object created in an [explicit transaction](transactions.md) has its first version at the
   end of the transaction, also in its later requests: the types it carries then are original.
+  All its types date from that one version, so a type detached and attached again inside that
+  transaction is not told apart: every explicit type the object carries when the transaction
+  ends is original.
   A type brought along at creation (`@brings`) and attached explicitly later counts, as it was
-  never gone; one that went with the type that brought it and came back is a later type.
+  never gone; one that went with the type that brought it and came back is a later type
+  (outside the transaction that created the object, see above).
   A refusal (`rights.denied`) names in `params.type` only a type the caller reads at the object
   (its part or a supertype's part is readable), also for an object created in the same order,
   and never a type of a module inactive in the tenant; else `*`.

@@ -372,15 +372,26 @@ name means the one of the module that writes it:
 2. the types of the base, else
 3. it is ambiguous: `path.ambiguous` (400).
 
-Who writes it: for a named filter, an aspect `where` or column, a placement rule or assurance,
-a rights condition or a link hook of the catalog the module that declares it; for module code
+Who writes it: for a named filter, an aspect `where`, a placement rule or assurance, a rights
+path or condition or a link hook of the catalog the module that declares it; for module code
 (`get`, `ends`, `query` and its paths, and an `unlink` by `end` in `order`) the module whose code
 runs; for a query over HTTP (a list's `where`, `query`) the module of its entry type. So a module
-loads and
-its names keep their meaning when another module, installed later, brings a type with the same
-name. A module's own types that clash among themselves stay ambiguous (`path.ambiguous` at
-load). A link hook fires only for the reference its end resolves to, not for another module's end
-of the same name.
+loads and its names keep their meaning when another module, installed later, brings a type with
+the same name. A module's own types that clash among themselves stay ambiguous
+(`path.ambiguous` at load). A link hook fires only for the reference its end resolves to, not
+for another module's end of the same name.
+
+A placement rule or assurance whose end stays ambiguous (neither its module nor the base
+declares the end, and two references of other modules do on the rule's type) is refused with the
+rule's own error (`placement.trigger_not_datum`, `placement.bad_target`,
+`assurance.bad_reference`), its `reason` starting with `path.ambiguous`: the module is refused
+when installed and not loaded at a start. Earlier versions took the first end silently.
+
+The paths of an aspect (its levels and columns) are not resolved for the aspect's module: they
+are read as the caller reads the object. A view over an object where several references have an
+end of the name answers 400 `path.ambiguous`, as the read of that end over HTTP does. Only
+whether a sort column is numeric is decided for the aspect's module (a column whose end stays
+ambiguous sorts as text).
 
 Reads of an object's ends over HTTP name no module (unlike a query, they have no entry type):
 where several references of an object have an end of the name, `GET /v1/objects/{id}/ends/{end}`
@@ -388,7 +399,7 @@ answers 400 `path.ambiguous` (params `end`, `references`), and the references of
 (`POST /v1/objects/batch` with `references`) leave that end out and list it in
 `referencesAmbiguous`, only where the caller reads one of the types that declare such an end at
 the object. Writing over HTTP names the reference (`"reference": "<module>:<Type>.<end>"`); a bare
-end there is `path.ambiguous` as before. Module code writes the end it reads: an `unlink` with a
+end there is `path.ambiguous` (400). Module code writes the end it reads: an `unlink` with a
 bare `end` means the module's own end. A module end named like an end of `base:clonedFrom` still
 hides the kernel's at its own type.
 
@@ -626,8 +637,9 @@ operation or hook, they keep it (`lock.held` stays 409, `rights.denied` 404). An
 module writes itself with an id of the kernel gets that id's status when the id is one of those
 that answer 409 or 404 (`lock.held`, `version.changed`, `rights.denied`, `object.not_found` and
 the like, whatever `status` says); 401 only for a kernel id `auth.…` with `status` 401; any other
-status of a kernel id (403, 429, 500, 503) follows the rule above and answers 400. Plain text instead of a JSON object becomes `module.error` (400). A handle of a
-carrier writes with the locks and expected versions of the order that called it.
+status of a kernel id (403, 429, 500, 503) follows the rule above and answers 400. Plain text
+instead of a JSON object becomes `module.error` (400). A handle of a carrier writes with the
+locks and expected versions of the order that called it.
 
 When an `order` or `call` of module code fails, the whole order is discarded at its end, whatever
 the module does next (see `order` above). The module may still go on: it may read (`get`, `query`,

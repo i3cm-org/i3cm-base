@@ -217,11 +217,11 @@ headers); that needs a right on mails.
   rights reach the facet's data, not the data of the object's other types. Those need rights on
   their types; a right in a room of the whole reaches them, since parts lie in every room of
   their whole.
-- Deleting or freezing a whole object needs `delete` (`freeze`) in one of its own rooms on `*`
-  or on one type it has carried since its creation and that the holder may read (a transition
-  rule until profiles name no types for it). Types attached later, facets and failure types do
-  not count: a right on them only detaches them, and they need no right of their own to go with
-  the whole. A profile that gives `delete` on such a type at `root` (to clear marks or work)
+- Deleting or freezing a whole object needs `delete` (`freeze`) in one of its rooms (also one
+  it lies in through its whole or a placement rule) on `*` or on one type it has carried since
+  its creation and that the holder may read (a transition rule until profiles name no types
+  for it). Types attached later, facets and failure types do not count: a right on them only
+  detaches them, and they need no right of their own to go with the whole. A profile that gives `delete` on such a type at `root` (to clear marks or work)
   therefore deletes no objects. Blocks, `@noFreeze` and the modules' `delete` hooks still stop
   it. See [Deleting a whole](../developer/api.md#deleting-a-whole).
 
