@@ -307,6 +307,13 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 
 `clone` makes a new object like an existing one, with its parts (see [Cloning](#cloning)).
 
+`update` writes the attributes it names, per type: `"attr": null` empties the attribute (a list
+too), and an attribute the operation does not name keeps its value. Emptying a required
+attribute is refused when the operation runs, not at the end of the order: 400 `value.required`
+(`params.attribute`, `params.type`), the whole order is refused, also when a later operation of
+it would fill the attribute again (also for a clone, whose empty required values are otherwise
+checked at the end). `PATCH /v1/objects/{id}` and the settings take values the same way.
+
 `attach` writes the values given and leaves every other attribute of the type empty, also when
 the object carried the type before and it was detached: a detach removes the type's values, and
 attaching it again never brings back those of the earlier attachment (they stay in the object's
