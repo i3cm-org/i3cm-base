@@ -237,10 +237,12 @@ fn test_cat() -> Catalog {
                 {"name": "t:room-place-only", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
                     {"sign": "+", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-remover-only", "rights": [{"sign": "+", "art": ["read", "remove"], "types": ["base:Room"], "room": "root"}]},
-                {"name": "t:room-remove-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                {"name": "t:room-remove-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "create", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
-                {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "create", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:page-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Page", "t:Scan"], "room": "root"},
+                    {"sign": "block", "art": ["place"], "types": ["t:Page"], "room": "tsub"}]},
                 {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
                 // granting: a person who assigns in `tsub`, a carrier that does, everything but grant
                 {"name": "t:tsub-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
@@ -5693,6 +5695,61 @@ async fn rooms_without_parent_and_the_root() {
     let mut o = Order::new();
     o.link("base:Room.parent", root, tsub);
     assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.root_fixed"));
+}
+
+/// Refused for a block: `rights.denied` for `art` on `type`.
+fn blocked(r: Result<i3cm_store::OrderResult, i3cm_core::BaseError>, art: &str, t: &str, what: &str) {
+    let e = r.err().unwrap_or_else(|| panic!("{what}: refused"));
+    assert_eq!(e.error_id, "rights.denied", "{what}: {e:?}");
+    assert_eq!(
+        (e.params.get("art").and_then(Value::as_str), e.params.get("type").and_then(Value::as_str)),
+        (Some(art), Some(t)),
+        "{what}: {e:?}"
+    );
+}
+
+/// A room of the same order needs no `remove` where it lies, and `create` on rooms in the new
+/// parent serves as `place`, but blocks on either still count: moving it out of a room where a
+/// block on `remove` covers rooms, or into one where a block on `place` does, is refused. A new
+/// object attached as a part follows its whole into its rooms without `place`, but not past a
+/// block on `place` on its type there.
+#[tokio::test]
+async fn blocks_stop_moving_what_the_same_order_created() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let room = |o: &mut Order, at: Uuid| {
+        o.create("n", Some(at), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    };
+    let mv = |o: &mut Order, to: Uuid| o.ops.push(json!({"op": "move", "id": "n", "room": to}));
+    // a block on `remove` in tsub: created there, the room does not leave
+    let who = holder(&env, "t:room-remove-blocked-tsub").await;
+    let mut o = Order::new();
+    room(&mut o, tsub);
+    mv(&mut o, root);
+    blocked(order_as(&env, who, &o).await, "remove", "base:Room", "out of tsub");
+    let mut o = Order::new();
+    room(&mut o, root);
+    mv(&mut o, tsub);
+    order_as(&env, who, &o).await.expect("out of the root into tsub");
+    // a block on `place` in tsub: `create` there does not serve
+    let who = holder(&env, "t:room-place-blocked-tsub").await;
+    let mut o = Order::new();
+    room(&mut o, root);
+    mv(&mut o, tsub);
+    blocked(order_as(&env, who, &o).await, "place", "base:Room", "into tsub");
+    let mut o = Order::new();
+    room(&mut o, tsub);
+    mv(&mut o, root);
+    order_as(&env, who, &o).await.expect("out of tsub into the root");
+    // a new page attached to a scan in tsub, where a block on `place` covers pages
+    let mut o = Order::new();
+    o.create("s", Some(tsub), json!({"t:Scan": {"label": "scan"}}));
+    let scan = env.admin.order(&o).await.unwrap().created["s"];
+    let who = holder(&env, "t:page-place-blocked-tsub").await;
+    let mut o = Order::new();
+    o.create("p", None, json!({"t:Page": {"n": 1}}));
+    o.link("t:Page.scan", "p", scan);
+    blocked(order_as(&env, who, &o).await, "place", "t:Page", "a new part into tsub");
 }
 
 /// The parent link names rooms at both ends: linking it from or to anything else is refused (it

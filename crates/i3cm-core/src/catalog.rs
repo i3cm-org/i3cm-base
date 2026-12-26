@@ -1603,6 +1603,17 @@ impl Model {
         self.ancestors(t).iter().any(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty())
     }
 
+    /// Whether what type `t` requires (`@requires`, `@requiresAll`) is met by the type set `set`,
+    /// as the end of an order checks it (`type.precondition`). A type without such a mark always
+    /// meets it.
+    pub fn requires_met(&self, t: &str, set: &BTreeSet<String>) -> bool {
+        let Some(req) = self.type_def(t).map(|d| &d.requires) else { return true };
+        match req.mode {
+            RequireMode::Any => req.types.is_empty() || req.types.iter().any(|x| self.set_is_a(set, x)),
+            RequireMode::All => req.types.iter().all(|x| self.set_is_a(set, x)),
+        }
+    }
+
     /// Whether facet `t` is left out of a clone: marked `@noClone` (or a supertype), or by
     /// default when it is marked `@noFreeze` (work still to do) or a named filter names it (or a
     /// supertype) as its `type`, unless `@keepOnClone` lifts that (never at `@noFreeze`). Types that

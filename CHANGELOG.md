@@ -44,6 +44,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
   filter that carries none answer 404 instead of 400 to a caller who may not read its type or
   whose tenant has its module inactive.
+- **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
+  deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
+  with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That
+  broke modules written for that answer, such as a `commit` hook that took `object.not_found` as
+  "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
+  (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
+  and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
+  Upgrade: a module whose code reads an object its order deleted (written for 0.13.0-beta.2,
+  for example an `after` hook on `delete` that releases references with `get` or `ends`) sets
+  `minKernel: "0.13.0-beta.2"` or later in its `module.ts` and is built again; without it that
+  code gets `object.not_found` again. Such a module no longer installs on older kernels
+  (`module.kernel_too_old`). A module that names such a `minKernel` already, for another reason,
+  keeps the answer of 0.13.0-beta.2: where it takes `object.not_found` as "gone", it checks for
+  `"deleted": true` as well. Other modules need nothing.
 
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
@@ -93,6 +107,55 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `false` once another module attaches a part the identity may not write.
   Upgrade: module code that checks before it changes its own part asks
   `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
+
+- **A clone leaves out types whose prerequisite it leaves out.** When a clone left out a type
+  (`@noClone`, a facet marked `@noFreeze`, a type the caller cannot read, ...) that another type
+  of the object requires (`@requires`, `@requiresAll`), the clone failed on its end state with
+  409 `integrity.violated` (`type.precondition`), for example a deadline facet of a task that
+  stays with the original. The clone now leaves such a type out as well, and so on, at the source
+  and at its parts, and lists it in the new `omitted.prerequisite` (type names, as `noClone`). A
+  type whose prerequisite the source itself already misses (an object older than a `@requires`
+  of a new module version) still fails as before.
+  Parts and links now follow the types of the clone, not those of the source: a part that hangs
+  at a type the clone leaves out (a `@noClone` facet, or a type left out for its prerequisite) is
+  left out with it, and a link between objects of the clone whose target lost the type the
+  reference targets is left out; before, the clone failed with `reference.wrong_type`. Both are
+  reported by the type that went (`noClone`, `prerequisite`, or counted in `unreadable` for a
+  type the caller cannot read). A part all of whose types are left out no longer counts in
+  `omitted.unreadable` when the caller reads one of them: its types are listed instead. When the
+  source is itself a part and its clone loses the type that holds the link to its whole, the
+  clone is made without a whole, in the rooms of the whole, and the type is reported the same
+  way.
+  Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
+  see a lower `unreadable` count.
+
+- **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
+  handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,
+  group, membership or token) or moving a room is refused. Module code that did so on the
+  caller's handle, and `blockers()` asked on the caller's handle before such a delete, got 404
+  `rights.denied` (`reason: delegated`), the answer meant for the agent's own request; only a
+  carrier's handle got the documented 404 `grant.reserved`. Now all module code gets
+  `grant.reserved` (`reason: delegated`, `type`; `op_index` from an order, none from
+  `blockers()`). The agent's own request still gets `rights.denied`.
+  Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
+  with `reason: delegated` instead.
+
+- **Blocks on `remove` and `place` stop moving an object created in the same order.** `remove`
+  (and the leaving half of `move`) of an object the order created skipped every check in the room
+  it leaves, blocks included; so did moving a room of the same order out of its parent. Hanging
+  such a room under a new parent took `create` there for `place` even where a block on `place`
+  covered rooms, and a new object attached as a part followed its whole into the whole's rooms
+  past a block on `place` on its type. These still need no `remove` or `place` right, as
+  documented, but a block on `remove` in the room left or on `place` in the room entered, on any
+  type of the object, implied ones and supertypes included, now refuses them with 404
+  `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
+  block and behaves as before. As for any object, the block is checked on the object that is
+  placed, taken out or attached, not on the parts that follow it: a new part linked to a new
+  whole follows the whole into a room it is placed in later, whatever blocks `place` on the
+  part's type there.
+  Upgrade: no migration; an order that creates an object or a room and takes it out of a room
+  where a block on `remove` covers one of its types, or into one where a block on `place` does,
+  now fails; create it in the rooms it should stay in.
 
 ## 0.13.0-beta.2 (2026-12-26)
 

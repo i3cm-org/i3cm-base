@@ -1541,8 +1541,9 @@ the new parent, with its whole subtree. `from` is ignored for a room. Both ends 
 `base:Room.parent` are rooms; a link from or to anything else is `reference.wrong_type`.
 
 * It needs `remove` on `base:Room` in the old parent and `place` on `base:Room` in the new one. For
-  a room created in the same order, `create` on rooms in the new parent suffices. It also needs
-  read on the new parent.
+  a room created in the same order, `create` on rooms in the new parent suffices and no `remove`
+  is needed in the room it leaves; a block on `place` in the new parent or on `remove` in the old
+  one, on any type of the room, still refuses it. It also needs read on the new parent.
 * A refusal is `rights.denied` with `art` `remove` or `place` (`create` for a new room) and, for
   `place`, the new parent as `room`; `art` `read` when the caller cannot read the new parent.
 * The root room never gets a parent (`room.root_fixed`), and a room is not hung below itself
@@ -1566,7 +1567,14 @@ They keep their own placements in addition.
 
 * Attaching an existing object as a part needs read on it (otherwise `object.not_found`) and
   `place` in each room of the whole where the object does not lie yet. A part created in the same
-  order needs only `create`.
+  order needs only `create`; a block on `place` in such a room on any type of the part, implied
+  ones and supertypes included, still refuses it (`rights.denied`).
+* `place`, `remove` and their blocks are checked on the object that is placed, taken out or
+  attached, not on its parts: when a whole is placed in a further room or leaves one, its parts
+  follow without a check of their own, also where a block on `place` or `remove` covers a type
+  of the part there. So a part attached to its whole first (a new part linked to a new whole,
+  say) follows the whole into a room it is placed in afterwards; the block stops only attaching
+  the part to a whole that lies there already.
 * A placement that comes from the whole is not removed on its own (`placement.owned`). It ends when
   the whole leaves the room or the part is detached.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
@@ -1892,6 +1900,21 @@ object a later order changed first answers 409 `order.retry` (repeat it with the
   module) when the object carries a type of another module, readable to the caller, that is not
   marked so: the task belongs to the original. An object of the module's own types alone (a task
   of its own) is cloned whole. Listed in `omitted.noClone` as well.
+- A type whose prerequisite the clone leaves out by one of the rules here (`@requires` with no
+  host left, `@requiresAll` with one of them gone), and so on, such as the deadline facet of a
+  task left with the original: listed in `omitted.prerequisite`, also at parts. Without this the
+  clone would fail on its end state (`type.precondition`). A type whose prerequisite the source
+  itself already misses (an object older than a `@requires` a new module version added) is not
+  left out: the clone fails on its end state with 409 `integrity.violated` (`type.precondition`).
+- Parts and links that need a type the clone left out: a part that hangs at a type of the source
+  the clone does not carry (a facet marked `@noClone`, or one left out for its prerequisite) is
+  left out with what hangs at it, and a link between two objects of the clone whose target's
+  clone lost the type the reference targets is left out too; so is a part's link to its whole
+  when the part's clone lost the type that holds it. They are reported by the type that went (in
+  `omitted.noClone` or `omitted.prerequisite`; a type the caller cannot read counts one per part
+  or link in `omitted.unreadable`). A part all of whose types are left out is left out as well,
+  reported by its types the same way, and counted once more in `omitted.unreadable` only when
+  the caller reads none of them.
 - Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
   `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
   whole still fails on the end state.
@@ -1913,7 +1936,12 @@ count on the end state as well, as for `link`.
 **A clone of a part** hangs at the same whole and lies in its rooms: `room` and `sameRoomsAs` are
 400 `clone.room_at_part`. Hanging at the whole needs write on the whole, as linking any `@partOf`
 reference does (see [References, rights and deletion](#references-rights-and-deletion)); a frozen
-whole is 409 `object.frozen`.
+whole is 409 `object.frozen`. When the clone leaves out the type that holds the link to the whole
+(see above: a `@noClone` facet, a type left out for its prerequisite, a type the caller cannot
+read), the clone stands on its own: it hangs at no whole and lies in the rooms of the source's
+whole with placements of its own. `room` and `sameRoomsAs` are refused all the same. The type is
+reported in `omitted.noClone` or `omitted.prerequisite`, or counted in `omitted.unreadable`. A
+source with several wholes loses only the links whose type went.
 
 **Checks, in this order.** First everything the kernel checks while it reads the source, before
 any hook runs:
@@ -1949,14 +1977,15 @@ counts.
 
 ```json
 {"created": {"c": "<new id>"},
- "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"]}}},
+ "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"], "prerequisite": []}}},
  "_written": {"created": ["<new id>", "<part>", "<part>"], ...}}
 ```
 
 `from` is the source, `parts` the number of parts cloned along, at all levels (parts left out do not
 count). `omitted` says what was left out: `unreadable` the number of types, parts and link targets
 the caller cannot read (never named), `deletedLinks` the names of the ends whose links to deleted
-objects were left out, `noClone` the names of the types left out, also those of left-out parts.
+objects were left out, `noClone` the names of the types left out, also those of left-out parts,
+`prerequisite` the names of the types left out because a type they require was left out.
 `_written.created` names the cloned parts as well. **Hooks:** the create hooks of every type taken
 over run for each object of the clone, as for `create`: `before`, `after` and `commit`, with `op.op`
 `"create"` and `op.types` the values taken over (`commit` gets no `op`), and `clonedFrom` (the id of
@@ -2255,8 +2284,9 @@ leaves. This is a transition rule until profiles name no types for it (a later r
   In the order that creates an object, every explicit type it carries is original (facets and
   failure types still never count). For the caller of that order the type also counts as
   readable, `create` on it in the target room serves as `place` on it, and taking the object
-  out of a room needs no `remove`. A rule's carrier has none of these three: it must read the
-  type and needs `place` or `remove` on it.
+  out of a room needs no `remove`; a block on `remove` there on any type of the object, implied
+  ones and supertypes included, still stops it (`rights.denied`). A rule's carrier has none of
+  these three: it must read the type and needs `place` or `remove` on it; blocks stop it too.
   An object created in an [explicit transaction](transactions.md) has its first version at the
   end of the transaction, also in its later requests: the types it carries then are original.
   All its types date from that one version, so a type detached and attached again inside that
@@ -2459,9 +2489,16 @@ moving a room (`move`, or ending or linking the parent of a room that exists), s
 would leave the blocks of its old ancestors behind; other objects move as before. The agent's
 own request gets `rights.denied` (`reason: delegated`), or `object.not_found` when the agent
 cannot read the object it deletes. An unlink by end of an object the caller cannot read, a room
-included, answers `object.not_found` before any other check, also for module code. Module code acting for it as a carrier (`impersonate`), also
-in a hook its write fired at any depth, gets `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one),
-whatever the carrier's own `grant`, and the whole order is rolled back: when the agent's detach
+included, answers `object.not_found` before any other check, also for module code. Module code
+acting for it, on the caller's handle or as a carrier (`impersonate`), also in a hook its write
+fired at any depth, gets `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`,
+`base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference
+(`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as
+well when a detach would take the type away as an implied one),
+with `op_index` where an operation of an order is refused, whatever the carrier's own `grant`,
+and the whole order is rolled back. `blockers()` asked by module code before such a delete
+answers the same `grant.reserved` (with `reason` and `type`, without `op_index`: it runs no
+operation of an order), and the order goes on. When the agent's detach
 fires an `after` hook that lifts a block through the carrier, the agent's order answers 404
 `grant.reserved` and its detach is undone. `revoke-tokens` of a module is refused the same way
 (`type: token`). The same order of the person goes through. Module code may still switch an
