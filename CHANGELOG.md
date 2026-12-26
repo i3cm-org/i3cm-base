@@ -4,7 +4,13 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.3 (2026-12-26)
+
+Pre-release of milestone 0.13, the third beta: the interfaces of 0.13 should now change only where
+a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.3 is 0.13.0-beta.2 with the
+changes below; for an upgrade from 0.13.0-beta.2 only the upgrade notes below apply, from earlier
+versions also those of the releases since. Moving, placing and removing now need the room right on
+one original type of the object; read that entry before the upgrade.
 
 - **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
   instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
