@@ -119,6 +119,10 @@ export const rightsRelevant: FieldDeco = noopF;
  *  Without it only the declaring end is a datum; the other end is a lookup (read suffices to link
  *  to it, and it gets no version). */
 export const mutual: FieldDeco = noopF;
+/** The reference does not protect its target from being deleted: when the target is deleted
+ *  (with `@mutual`, either object), the kernel ends the link in the same order and the object at
+ *  the other end gets a version. Not on `@partOf` and not where an end needs a link (min 1). */
+export const weak: FieldDeco = noopF;
 /** Ordered reference (rank per target). */
 export const ordered: FieldDeco = noopF;
 /** Index the attribute for listing and range queries. */

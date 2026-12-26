@@ -166,6 +166,20 @@ no new token for the drone (`deployment.active`). If the tenant deleted the dron
 you approved it, approving gives the deployment a new one. A module activated before the operator
 tenant exists requests its deployments at the next start of the server.
 
+From 0.13.0-beta.2 on the kernel marks the drone account it made for a form as the module's
+(`base:Registered`, key `<module>:drone:<form>`), and takes only an account it made itself. An
+account a tenant made under a form's login (possible before 0.13.0-beta.2, when
+`POST /v1/drones` took names with a colon) is a stray:
+
+* If a deployment already holds it, the deployment keeps it and the account stays unmarked. Stop
+  the deployment (`"state": "stopped"`), have the tenant's administrator delete the account, and
+  approve the deployment again: it gets an account the kernel makes.
+* If no deployment exists yet, activating the module answers the warning `deployment.bad_drone`
+  and requests nothing for the form. Once the tenant's administrator has deleted the account, the
+  module sync at the next start, or the next activation, requests the deployment.
+
+The new account has no profiles: the tenant's administrator gives it what it needs again.
+
 **The bridge.** A drone's token lives in its own tenant, where the controller has no right. The
 controller asks the kernel for it with a reason the kernel checks against what it records itself:
 `start` (no token acknowledged yet), `due` (the running token expires within 14 days), `replace`

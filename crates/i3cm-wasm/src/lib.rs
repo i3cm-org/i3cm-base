@@ -1152,6 +1152,8 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
                     let m = membership(inner, &shared, ctx, *id).await?;
                     shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
                 }
+                // what a request deleted leaves the filters it was in before that request
+                transaction::take_gone(inner, &shared).await?;
             }
             {
                 let mut g = shared.session.lock().await;
@@ -1918,11 +1920,29 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
             }
         }
     }
+    for id in &ids {
+        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+            continue;
+        }
+        let m = membership(rt, shared, ctx, *id).await?;
+        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(m);
+    }
     if matches!(op, Op::Delete { .. }) {
         // `leave` hooks fired by the delete learn the state before it (what the caller may read)
         let g = shared.session.lock().await;
         if let Some(s) = g.as_ref() {
+            // the states kept so far: at most OLD_MAX per order (the rest leave with `old: null`)
+            let mut kept = shared.old.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|v| !v.is_null()).count();
             for id in &ids {
+                if shared.old.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                    continue;
+                }
+                // only an object in a bound filter can leave one: no state for the others
+                let member = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|m| !m.is_empty());
+                if !member || kept >= OLD_MAX {
+                    shared.old.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, Value::Null);
+                    continue;
+                }
                 // the state as `get` shows it, references included; null if the caller cannot
                 // read it (the hook still learns that the object was deleted)
                 let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
@@ -1937,19 +1957,18 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
                     }
                     Err(_) => Value::Null,
                 };
+                kept += usize::from(!old.is_null());
                 shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(old);
             }
         }
     }
-    for id in ids {
-        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
-            continue;
-        }
-        let m = membership(rt, shared, ctx, id).await?;
-        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(m);
-    }
     Ok(())
 }
+
+/// The most states before a delete (`old` of a `leave` hook) one order or request keeps, as many
+/// as `_written` names one by one; the hooks of further deleted objects get `deleted` without
+/// `old`.
+pub(crate) const OLD_MAX: usize = i3cm_store::order::WRITTEN_MAX;
 
 /// At the end of an order: run the filter hooks of every object written in it that entered or
 /// left a bound filter (state at first touch against now); what they write is evaluated again,
@@ -3057,18 +3076,40 @@ impl HostState {
     }
 }
 
+/// Whether module code reads object `id` that its own order deleted (and could read just
+/// before): then `ctx` reads its ends with the types of the version before the delete, which is
+/// returned.
+async fn deleted_here(store: &Store, sess: &Session, ctx: &mut Ctx, id: Uuid) -> IResult<Option<i64>> {
+    let at = store.deleted_in_order(sess.client(), ctx, id, sess.txn).await?;
+    if let Some(at) = at {
+        ctx.order.read_deleted = Some((id, at));
+    }
+    Ok(at)
+}
+
 impl HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         Ok(self.conn(&s)?.ctx.me().to_string())
     }
 
     async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let mut ctx = self.conn(&s)?.ctx.clone();
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
         let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
             Ok(v) => v,
+            // an object this order deleted: as it was before the order, marked `deleted`, with its
+            // links as they are now
+            Err(e) if e.error_id == "object.not_found" => match deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+                Ok(Some(at)) => match self.order.store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
+                    // marked: the state is from before the order, the object is gone
+                    Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
+                    Err(e) => return Ok(Err(err(e))),
+                },
+                Ok(None) => return Ok(Err(err(e))),
+                Err(e) => return Ok(Err(err(e))),
+            },
             Err(e) => return Ok(Err(err(e))),
         };
         let refs = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
@@ -3090,10 +3131,14 @@ impl HostConnection for HostState {
         offset: u32,
         limit: u32,
     ) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let mut ctx = self.conn(&s)?.ctx.clone();
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        // an object this order deleted: its links as they are now, with the rights from before
+        if let Err(e) = deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+            return Ok(Err(err(e)));
+        }
         Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
             Ok(ids) => Ok(json!(ids).to_string()),
             Err(e) => Err(err(e)),

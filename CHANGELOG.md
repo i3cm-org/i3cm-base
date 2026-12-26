@@ -4,6 +4,98 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.13.0-beta.2 (2026-12-26)
+
+Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where
+a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.2 is 0.13.0-beta.1 with the
+changes below; for an upgrade from 0.13.0-beta.1 only the upgrade notes below apply, from earlier
+versions also those of the releases since.
+
+- **Bundled tasks 0.8.0-alpha.5.** The image bundles tasks 0.8.0-alpha.5 from its signed release
+  instead of 0.8.0-alpha.3: clone marks on its task types (a task stays with the original), a
+  default view with icons, and subject, description and waiting reason searchable. It needs kernel
+  0.13.0-beta.1 with the features `clone` and `blockers`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version; the search index is rebuilt by
+  itself after the upgrade.
+
+- **Drone accounts of drone forms act for their module.** The drone account the kernel makes for a
+  module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
+  `<module>:drone:<form>`, linked to the module's `base:Module`, as carriers and declared rooms do:
+  from its creation on, and every module sync registers such an account that lacks it (also one made
+  by an earlier version; a second sync writes nothing). Only an account the kernel created for the
+  form counts: the kernel is its creator and its first version carries the form's login. A drone
+  account a tenant made itself (`POST /v1/drones`, login `drone:<name>`) carries none, also when it
+  is deployed, nor does one a tenant gave a form's login; the kernel no longer takes such an
+  account for the form's deployment: the activation answers the warning `deployment.bad_drone` and
+  requests no deployment for the form. `POST /v1/drones` now refuses a name with a colon (400
+  `drone.bad_name`), so that no new name looks like a form's login. Unlike a carrier, a registered
+  drone account is placed, removed and moved by the tenant like any other account, and stays the
+  tenant's to delete while no approved or running deployment holds it; its deployment then gets a
+  new account, registered again.
+  Upgrade: module code that tells a module's accounts by `base:Registered` now finds its drone
+  accounts too; the first module sync after the upgrade registers the existing ones the kernel
+  made. Scripts that create drones choose names without a colon; existing accounts keep theirs.
+  An account a tenant made under a form's login is no longer taken for the form. Where a
+  deployment already holds such an account, it keeps it, unregistered: stop the deployment, have
+  the tenant's administrator delete the account, and the deployment gets an account of the
+  kernel's when it is approved again. Where an activation warns `deployment.bad_drone`, the
+  administrator deletes the account that holds the login; the module sync at the next start, or
+  the next activation, requests the deployment.
+
+- **Weak references.** A reference marked `@weak` (`"weak": true` in the catalog; feature
+  `weak-references` in `GET /v1/version`) protects no target: a delete of the target is not
+  refused with `object.referenced` for it, `GET /v1/objects/{id}/blockers` and `blockers` in
+  module code do not list it, and the delete ends its links in the same order (with `@mutual`, a
+  delete of either object). The live object at the other end gets a version, without the caller's
+  right to write it; a frozen object keeps its link. The delete ends weak links to everything it
+  removes (parts, and groups and memberships that end with a room or account), once all of it is
+  marked: links between objects it removes stay. A write lock someone else holds on the holder
+  (or an open transaction that wrote it) refuses the delete with `lock.held` until it ends. A
+  caller who may not read the holder learns nothing of it (`_written` counts the link in `hidden`;
+  `lock.held` and `order.retry` name no `id`, `mode`, `holder` or `expires`). No `link` or
+  `unlink` hook runs for a link ended so. `typecat` refuses `@weak` on `@partOf` (`weak.part_of`)
+  and where an end needs a link (`weak.required`); the kernel refuses such a catalog with
+  `reference.weak_not_allowed`. See
+  [References, rights and deletion](docs/developer/api.md#references-rights-and-deletion).
+  Upgrade: nothing changes for existing references. A module may mark references `@weak` with the
+  `@i3cm/lib` of this release; it then names `weak-references` in its `kernelFeatures`, since an
+  older kernel ignores the mark (the reference protects its target there).
+- **Module code reads an object its order deleted.** In the order that deleted an object (that
+  existed before the order), module code's `get` answers the object as it was before the order
+  (not as the order changed it before the delete), marked `"deleted": true` at the top level,
+  with its `references` as its links are now, and `ends` lists those links, with the rights the
+  caller had before the order; before, both answered `object.not_found`. So an `after` hook on
+  `delete` finds the references of its own module that point at the object and unlinks them.
+  Over HTTP, in other orders and for an object the same order (or its transaction) created, the
+  object stays not found. Upgrade: hooks that took `object.not_found` as "deleted" (a `commit`
+  hook of an order that updated and then deleted the object, say) now check `deleted` in the
+  answer of `get`.
+- **Fix: the blocker of a clone's link names the clone's type.** An entry for `base:clonedFrom`
+  in `object.referenced`, `GET /v1/objects/{id}/blockers` and `blockers` in module code named
+  `type: "*"`, since any object may hold that link; it now names the clone's own type (the first
+  type of it the caller reads that is not implied). Upgrade: a client that matched `"*"` there
+  matches the field `clonedFrom` instead.
+- **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
+  deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
+  an object created by an earlier request of the transaction and deleted by a later one did not
+  leave its filters at all. So a module that releases what points at a deleted object in its
+  `leave` hook (records of a document, say) could not, and the end (also with `dry_run`) answered
+  409 `object.referenced`, or 409 `integrity.violated` with `reference.target_deleted` for a link
+  the transaction made whose holder the hook deleted. Now an object a request deletes leaves the
+  filters it was in just before that request, with `deleted` and `old` as at the end of an order,
+  before the reference check; within one request, as within an order, out and back is still
+  nothing. A link the transaction made is no longer checked when its holder is deleted as well.
+  `old` is kept for at most 1,000 deleted objects per order or request and 10,000 per
+  transaction; further `leave` hooks get `deleted` without `old` (before, an order kept the state
+  of every deleted object). Upgrade: nothing to do; a module's `leave` hook may now run at the
+  end of a transaction for an object an earlier request of it created (so it removes what it
+  recorded for that object), and gets no `old` beyond those limits.
+- **Fix: `blockers` for a whole the order deleted names what points at its parts.** In module
+  code, `blockers([id])` for an object the order deleted already listed only references to that
+  object, not to the parts deleted with it; it now lists those too, as for a live id. Upgrade:
+  nothing to do; the answer may now name more blockers.
+
 ## 0.13.0-beta.1 (2026-12-26)
 
 Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a

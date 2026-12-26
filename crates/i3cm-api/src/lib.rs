@@ -285,7 +285,8 @@ struct Mods {
 /// length, never the text), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
-/// for module code).
+/// for module code), `weak-references` (`@weak` references protect no target; deleting it ends
+/// their links).
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
@@ -313,6 +314,7 @@ pub const FEATURES: &[&str] = &[
     "solo-http",
     "tenant-time",
     "ui-pages",
+    "weak-references",
 ];
 
 /// The API with the WebAssembly runtime for module operations and hooks.

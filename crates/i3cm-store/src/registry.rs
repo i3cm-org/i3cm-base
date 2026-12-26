@@ -31,6 +31,11 @@ const MODULE_PARK: &str = "base:Module.park";
 const PROFILE_MODULE: &str = "base:Profile.module";
 const REGISTERED_MODULE: &str = "base:Registered.module";
 
+/// The key of `base:Registered` on the drone account of module `module`'s drone form `form`.
+pub(crate) fn drone_key(module: &str, form: &str) -> String {
+    format!("{module}:drone:{form}")
+}
+
 /// The values of `base:Profile` for a profile as the package declares it.
 fn profile_values(p: &ProfileDef) -> Map<String, Value> {
     let mut includes = p.includes.clone();
@@ -280,6 +285,10 @@ impl Store {
         {
             wanted.push((r.get(0), r.get(1)));
         }
+        // the drone accounts the kernel made for the module's drone forms act for the module too
+        for (form, acc) in self.form_drones(sess.client(), tenant, m).await? {
+            wanted.push((drone_key(name, &form), acc));
+        }
         let have = self.live_by(sess.client(), tenant, REGISTERED, "key", &format!("{name}:"), true).await?;
         let objects: Vec<Uuid> = wanted.iter().map(|(_, id)| *id).collect();
         let rt = type_table(self.model.require_type(REGISTERED)?);
@@ -316,5 +325,63 @@ impl Store {
             changed |= self.link_alone(sess, kctx, REGISTERED_MODULE, "module", id, module, now.get(&id)).await?;
         }
         Ok((changed, warnings))
+    }
+    /// Register the drone accounts of the drone forms of `modules` in `tenant` at once, as the
+    /// module sync does (`base:Registered`, key `<module>:drone:<form>`, linked to the module's
+    /// record): an order of the kernel's that writes only what is missing. Returns warnings (a key
+    /// another object carries).
+    pub(crate) async fn register_form_drones(&self, tenant: Uuid, root: Uuid, is_op: bool, modules: &[String]) -> Result<Vec<String>> {
+        let mut warnings = vec![];
+        let mut ops = vec![];
+        {
+            let c = self.client().await?;
+            let rt = type_table(self.model.require_type(REGISTERED)?);
+            for name in modules {
+                let Some(m) = self.model.catalog.modules.iter().find(|x| &x.name == name) else { continue };
+                let drones = self.form_drones(&**c, tenant, m).await?;
+                if drones.is_empty() {
+                    continue;
+                }
+                let module = self.live_by(&**c, tenant, MODULE, "name", name, false).await?.get(name.as_str()).map(|(id, _)| *id);
+                let have = self.live_by(&**c, tenant, REGISTERED, "key", &format!("{name}:drone:"), true).await?;
+                for (form, acc) in drones {
+                    let key = drone_key(name, &form);
+                    let carries: Option<String> = c
+                        .query_opt(
+                            &format!(
+                                "SELECT \"key\" FROM {rt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL"
+                            ),
+                            &[&tenant, &acc],
+                        )
+                        .await
+                        .map_err(db)?
+                        .map(|r| r.get(0));
+                    match carries {
+                        Some(_) => continue,
+                        None if have.get(&key).is_some_and(|(other, _)| *other != acc) => {
+                            warnings.push(format!("{name}: {key} is registered on another object"));
+                            continue;
+                        }
+                        None => {}
+                    }
+                    let mut values = Map::new();
+                    values.insert("key".into(), json!(key));
+                    ops.push(Op::Attach { id: acc.to_string(), type_name: REGISTERED.into(), values });
+                    if let Some(module) = module {
+                        ops.push(Op::Link {
+                            reference: REGISTERED_MODULE.into(),
+                            from: acc.to_string(),
+                            to: module.to_string(),
+                            rank: None,
+                        });
+                    }
+                }
+            }
+        }
+        if !ops.is_empty() {
+            let mut kctx = crate::operator::kernel_ctx(tenant, root, is_op);
+            self.execute(&mut kctx, &crate::order::Order { ops, ..Default::default() }).await?;
+        }
+        Ok(warnings)
     }
 }

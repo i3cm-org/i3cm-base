@@ -230,6 +230,12 @@ pub(crate) async fn anc_path<C: GenericClient>(c: &C, tenant: Uuid, room: Uuid) 
 }
 
 /// Attached types (type -> implied) of an object.
+/// The version whose types an end read of `id` uses: the one before its delete when module code
+/// reads an object its order deleted ([`crate::context::OrderCtx::read_deleted`]), else now.
+fn types_at(ctx: &Ctx, id: Uuid) -> Option<i64> {
+    ctx.order.read_deleted.filter(|(d, _)| *d == id).map(|(_, at)| at)
+}
+
 pub(crate) async fn types_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at: Option<i64>) -> Result<BTreeMap<String, bool>> {
     let sql = format!(
         "SELECT type_name, implied FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND deleted_at IS NULL AND {}",
@@ -1017,6 +1023,12 @@ impl Store {
         self.view(c, ctx, id, None, lang).await
     }
 
+    /// The object at version `at` inside an open order, without asking for `history` (module code
+    /// reading an object its order deleted, see [`Store::deleted_in_order`]).
+    pub async fn view_at_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, at: i64, lang: &str) -> Result<ObjectView> {
+        self.view(c, ctx, id, Some(at), lang).await
+    }
+
     /// The statement of [`Store::find_in`] with its parameters; none when the caller may read no
     /// object of the type. For tests and diagnosis (`EXPLAIN`).
     #[doc(hidden)]
@@ -1257,7 +1269,7 @@ impl Store {
         after: Option<LinkPos>,
         pinned: bool,
     ) -> Result<Option<Vec<(Uuid, Uuid, LinkPos)>>> {
-        let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
+        let set: BTreeSet<String> = types_of(c, ctx.tenant, id, types_at(ctx, id)).await?.into_keys().collect();
         let Some((def, side)) = self.model.read_end(&set, end, ctx.module_code.as_deref())? else { return Ok(None) };
         let (this, other) = match side {
             Side::Holder => ("a_id", "b_id"),
@@ -1305,6 +1317,24 @@ impl Store {
         Ok(Some(rows.iter().map(|r| (r.get(0), r.get(1), (r.get(2), r.get(3)))).collect()))
     }
 
+    /// Whether object `id` was deleted by order `txn` (the open order of module code) and the
+    /// caller could read it before the order: the version before the order. Module code reads such
+    /// an object as it was then, marked `deleted` (`get`), and its ends as its links are now
+    /// (`ends`, `references`), with the rights it had before the order, so an `after` hook of the delete finds the
+    /// references of its own module and unlinks them. Never over HTTP, never for other orders.
+    pub async fn deleted_in_order(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, txn: i64) -> Result<Option<i64>> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(None) };
+        let row = c
+            .query_opt("SELECT valid_from FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&ctx.tenant, &id])
+            .await
+            .map_err(db)?;
+        let Some(from) = row.map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
+        if st.deleted.is_none() || from != txn {
+            return Ok(None);
+        }
+        Ok(self.view(c, ctx, id, Some(txn - 1), "en").await.is_ok().then_some(txn - 1))
+    }
+
     /// Readable objects at the named end of an object inside an open order (module code).
     pub async fn end_ids_in(
         &self,
@@ -1315,7 +1345,7 @@ impl Store {
         offset: i64,
         limit: i64,
     ) -> Result<Vec<Uuid>> {
-        self.view(c, ctx, id, None, "en").await?;
+        self.view(c, ctx, id, types_at(ctx, id), "en").await?;
         let rows = self
             .end_rows(c, ctx, id, end, None, limit, offset, false)
             .await?
@@ -1336,7 +1366,7 @@ impl Store {
     pub async fn references_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, per_end: i64) -> Result<References> {
         // at least one per end: with none, every filled end would only be reported as cut
         let per_end = per_end.max(1);
-        let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
+        let set: BTreeSet<String> = types_of(c, ctx.tenant, id, types_at(ctx, id)).await?.into_keys().collect();
         let mut names: Vec<String> = self
             .model
             .ends_for(&set)

@@ -416,7 +416,7 @@ export function buildCatalog(typesDir, opts = {}) {
               const [target, end, back] = tn.typeArguments ?? [];
               if (!target || !end) throw new CatError("typecat.ref_args", "Ref<T, End> needs two arguments", { type: full, attribute: name });
               for (const d of decos) {
-                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min", "noClone"].includes(d.name))
+                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min", "noClone", "weak"].includes(d.name))
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
               // a part is cloned with its whole or not at all: its link to the whole always comes along
@@ -449,11 +449,17 @@ export function buildCatalog(typesDir, opts = {}) {
               const minDeco = decos.find((d) => d.name === "min");
               const targetCard = back ? cardOf(literalStrings(back)[0]) : { min: 0, max: null };
               const holderMin = list ? (minDeco ? Number(minDeco.args[0].text) : 0) : (optional ? 0 : 1);
+              // a weak link ends when its target is deleted (with @mutual, either object): never
+              // a part's link to its whole, never at an end that needs a link
+              if (has("weak") && has("partOf"))
+                throw new CatError("weak.part_of", "@weak on a @partOf reference: a part goes with its whole", { type: full, attribute: name });
+              if (has("weak") && (holderMin >= 1 || (has("mutual") && targetCard.min >= 1)))
+                throw new CatError("weak.required", "@weak on a reference whose end needs a link: a weak link ends when its target is deleted", { type: full, attribute: name });
               return ownRefs.push({
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...(has("noClone") ? { noClone: true } : {}), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...(has("noClone") ? { noClone: true } : {}), ...(has("weak") ? { weak: true } : {}), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);

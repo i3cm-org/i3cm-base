@@ -139,6 +139,10 @@ pub struct OrderCtx {
     /// The objects the order's `delete` operations named: a blocker names them as its target
     /// although the caller may not read them (the caller gave their ids).
     pub named_deletes: std::collections::BTreeSet<Uuid>,
+    /// Module code reads the ends of an object this order deleted: (object, the version before
+    /// the delete). Its types are taken from that version, its links as they are now (see
+    /// [`crate::Store::deleted_in_order`]).
+    pub read_deleted: Option<(Uuid, i64)>,
     /// The request is the end of [`Self::transaction`] (`endTransaction`).
     pub tx_end: bool,
     /// The end is a dry run: everything runs and is checked, then rolled back; the transaction

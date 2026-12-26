@@ -68,6 +68,8 @@ struct State {
     cloned: BTreeSet<Uuid>,
     /// What each clone reports, by the id of the clone.
     clones: BTreeMap<Uuid, serde_json::Value>,
+    /// What the kernel's ends of weak links left (holders, for `_written` and the park check).
+    weak: crate::order::WeakEnded,
 }
 
 /// Work on the order's state outside a single operation.
@@ -696,11 +698,14 @@ impl Session {
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
             seen: st.seen,
+            kernel_ends: false,
             pre_checked,
             cloned: st.cloned,
             clones: st.clones,
+            weak: st.weak,
         };
-        let mut res = ex.apply(op).await;
+        // boxed: the operation's future is large, and module code runs on a stack of its own
+        let mut res = Box::pin(ex.apply(op)).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
         // later in it, a carrier set up by an activation)
         let assigning = match op {
@@ -747,6 +752,7 @@ impl Session {
             movements,
             cloned: ex.cloned,
             clones: ex.clones,
+            weak: ex.weak,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -983,7 +989,9 @@ impl Session {
                 .map_err(db)?
                 .is_some();
             if deleted {
+                // with the parts this order deleted with it, as a live id would have them
                 gone.insert(*id);
+                gone.extend(self.parts_deleted_with(store, ctx.tenant, *id, &before).await?);
             } else {
                 self.apply_op(store, &mut trial, &Op::Delete { id: id.to_string() }).await?;
             }
@@ -1001,6 +1009,29 @@ impl Session {
             o.remove("next");
         }
         Ok(v)
+    }
+
+    /// The parts (all levels) of the deleted whole `id` that this order deleted (`deleted`): the
+    /// part links stay as they were when the whole goes, and those ended by this order count too.
+    async fn parts_deleted_with(&self, store: &Store, tenant: Uuid, id: Uuid, deleted: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut out: Vec<Uuid> = vec![];
+        let mut todo = vec![id];
+        while let Some(w) = todo.pop() {
+            for r in store.model.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!(
+                    "SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND (valid_to IS NULL OR valid_to=$3)",
+                    crate::schema::ref_table(r)
+                );
+                for row in self.client().query(&sql, &[&tenant, &w, &self.txn]).await.map_err(db)? {
+                    let p: Uuid = row.get(0);
+                    if p != id && deleted.contains(&p) && !out.contains(&p) && out.len() < 10_000 {
+                        out.push(p);
+                        todo.push(p);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run `f` on an executor of this session's state (outside a single operation).
@@ -1036,8 +1067,10 @@ impl Session {
             // placement rules move objects: what was visible is asked again
             seen: Default::default(),
             pre_checked: false,
+            kernel_ends: false,
             cloned: st.cloned,
             clones: st.clones,
+            weak: st.weak,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1087,6 +1120,7 @@ impl Session {
             movements,
             cloned: ex.cloned,
             clones: ex.clones,
+            weak: ex.weak,
         };
         res
     }
@@ -1160,8 +1194,10 @@ impl Session {
                 unnamed: st.unnamed,
                 seen: Default::default(),
                 pre_checked: false,
+                kernel_ends: false,
                 cloned: st.cloned,
                 clones: st.clones,
+                weak: st.weak,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -1197,16 +1233,24 @@ impl Session {
             // what each clone of the order reports, under its `ref`
             let cloned: BTreeMap<String, serde_json::Value> =
                 ex.local.iter().filter_map(|(name, id)| ex.clones.get(id).map(|r| (name.clone(), r.clone()))).collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned))
+            let weak = ex.weak.holders.clone();
+            (
+                res,
+                ex.local.clone().into_iter().collect(),
+                ex.links.clone(),
+                (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned, weak),
+            )
         };
-        let (written, new_objects, unlinked, cloned) = written;
+        let (written, new_objects, unlinked, cloned, weak) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
         let (res, report) = match res {
-            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
-                Ok(w) => (Ok(()), Some(w)),
-                // a failed report ends the order like any other error: rolled back, uploads discarded
-                Err(e) => (Err(e), None),
-            },
+            Ok(()) => {
+                match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked, &weak).await {
+                    Ok(w) => (Ok(()), Some(w)),
+                    // a failed report ends the order like any other error: rolled back, uploads discarded
+                    Err(e) => (Err(e), None),
+                }
+            }
             Err(e) => (Err(e), None),
         };
         match res {

@@ -8925,6 +8925,185 @@ fn transaction_hooks_run_once_at_the_end_of_a_long_transaction() {
     });
 }
 
+/// A leave filter hook that deletes what points at a deleted object works at the end of a long
+/// transaction as at the end of an order: the hook gets `deleted` and `old` (with the references),
+/// its deletes run before the reference check, for an object that existed before the transaction
+/// and for one an earlier request of it created; a dry run of the end answers the same.
+#[test]
+fn leave_hooks_release_references_at_the_end_of_a_long_transaction() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title, "status": "done"}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} child"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]})
+        };
+
+        // an order: the leave hook deletes the child that points at the note
+        let (code, v) = e.post("/v1/orders", family("cascade order")).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+
+        // a note from before the transaction, deleted in its second request
+        let (_, v) = e.post("/v1/orders", family("cascade tx")).await;
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "a dry run ends as the end does: {v}");
+        assert_eq!(e.get(&format!("/v1/objects/{c}")).await.0, 200, "a dry run keeps nothing");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        let notes = e.notes().await;
+        assert!(notes.iter().any(|n| n.starts_with(&format!("old {p} cascade tx"))), "the hook got the state before: {notes:?}");
+
+        // created by the first request, deleted by the second
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let mut created = family("cascade new");
+        created["transaction"] = json!(t);
+        let (code, v) = e.post("/v1/orders", created).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade new"))));
+    });
+}
+
+/// An `after` hook of a delete reads the deleted object in the same order (`get` with its
+/// `references`, `ends`), as the caller could read it just before, and unlinks the references
+/// that point at it: the delete goes through. Over HTTP, and in a later order, the object is gone.
+#[test]
+fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release me"}}},
+                    {"op": "create", "ref": "c1", "types": {"example:Note": {"title": "kid one"}}},
+                    {"op": "create", "ref": "c2", "types": {"example:Note": {"title": "kid two"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c1", "to": "p"},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c2", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c1) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c1"].as_str().unwrap().to_string());
+        // a note without the hook's title keeps its children: they protect it
+        let (_, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "keep me"}}},
+                    {"op": "create", "ref": "k", "types": {"example:Note": {"title": "kid"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "q"}]}),
+            )
+            .await;
+        let q = v["created"]["q"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": q}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "the hook read the note and unlinked its children: {v}");
+        let (code, kid) = e.op("refs", json!({"id": c1})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+        // not over HTTP, and not in another order
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_ne!(code, 200, "{v}");
+        // updated and deleted in one order: the hook reads the state before the order, marked
+        // `deleted` (it refuses otherwise)
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release two"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "kid three"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": p, "types": {"example:Note": {"title": "release two, changed"}}},
+                    {"op": "delete", "id": p}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
+    });
+}
+
+/// In a long transaction, module code's `get` answers an object an earlier request of the
+/// transaction created and a later one deleted with `object.not_found`, as for an object the same
+/// order created: the after hook of the delete does not read it, so its children keep pointing at
+/// it and the end is refused. A note from before the transaction is read and released.
+#[test]
+fn after_delete_hooks_do_not_read_what_the_transaction_created() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!([
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} kid")}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}])
+        };
+        // created by the first request, deleted by the second: not read, so not released
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": family("release new")})).await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 409, "the child still points at the note: {v}");
+
+        // from before the transaction: read in the request that deletes it, and released
+        let (code, v) = e.post("/v1/orders", json!({"ops": family("release old")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, kid) = e.op("refs", json!({"id": c})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+    });
+}
+
 /// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
@@ -9807,6 +9986,68 @@ fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
         assert_eq!(code, 200, "{v}");
         let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
         assert_eq!(code, 404);
+    });
+}
+
+/// Parts deleted with their whole: `blockers` for the whole this order deleted already names
+/// what points at its parts too (as for a live id), and at the end of an explicit transaction a
+/// part deleted with its whole in an earlier request leaves its filters with `deleted` and `old`.
+#[test]
+fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("wholeparts", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-parts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let family = |title: &str, status: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "w", "types": {"example:Note": {"title": format!("{title} whole"), "status": "open"}}},
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": format!("{title} part"), "status": status}}},
+                {"op": "create", "ref": "k", "types": {"example:Note": {"title": format!("{title} kid"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.whole", "from": "p", "to": "w"},
+                {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "p"}]})
+        };
+        let ids = |v: &Value| ["w", "p", "k"].map(|k| v["created"][k].as_str().unwrap().to_string());
+
+        // blockers of a whole deleted earlier in the order: what points at its part
+        let (code, v) = e.post("/v1/orders", family("ask", "open")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": w}]}}});
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [w]}});
+        let unlink = json!({"order": {"ops": [{"op": "unlink", "id": k, "end": "parent", "target": p}]}});
+        let (code, v) = e.op("steps", json!({"steps": [del, ask, unlink]})).await;
+        assert_eq!(code, 200, "{v}");
+        let want = json!([{"object": k, "type": "example:Note", "field": "parent", "target": p}]);
+        assert_eq!(v["results"][1]["answer"]["blockers"], want, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404, "the part went with its whole");
+
+        // a part (in `@done`, titled "cascade …") deleted with its whole in the second request of
+        // a transaction: its leave hook at the end gets `deleted` and `old` and deletes the kid
+        let (code, v) = e.post("/v1/orders", family("cascade", "done")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_ne!(e.get(&format!("/v1/objects/{k}")).await.0, 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade part"))));
     });
 }
 

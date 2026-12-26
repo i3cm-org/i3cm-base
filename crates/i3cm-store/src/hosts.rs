@@ -225,6 +225,20 @@ pub(crate) async fn is_host_account<C: GenericClient>(c: &C, m: &Model, tenant: 
     .is_some())
 }
 
+/// Whether `login` is the kernel's login for the drone form `module:form`: `drone:<module>:<form>`,
+/// or that with the 8-character suffix a renewed account gets while the old login is still held.
+fn form_login(login: &str, module: &str, form: &str) -> bool {
+    let Some(rest) = login
+        .strip_prefix("drone:")
+        .and_then(|l| l.strip_prefix(module))
+        .and_then(|l| l.strip_prefix(':'))
+        .and_then(|l| l.strip_prefix(form))
+    else {
+        return false;
+    };
+    rest.is_empty() || rest.strip_prefix(':').is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// A deployment as stored (the object's attributes).
 #[derive(Debug, Clone)]
 struct Dep {
@@ -1120,6 +1134,8 @@ impl Store {
         let host = if hosts.len() == 1 { Some(hosts[0].0) } else { None };
         let root = self.tenant_root(tenant).await?.ok_or_else(|| BaseError::internal("tenant without root room"))?;
         let is_op = tenant == op;
+        let mut modules: Vec<String> = wanted.iter().map(|(m, _, _)| m.clone()).collect();
+        modules.dedup();
         for (module, form, def) in wanted {
             let have = self
                 .deployments_where(op, "x.\"tenant\"=$2 AND x.\"module\"=$3 AND x.\"form\"=$4", &[&tenant.to_string(), &module, &form])
@@ -1149,6 +1165,9 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
+        // the drone accounts act for their module: registered as soon as they exist (also
+        // accounts made before the kernel registered them), as every module sync does
+        warnings.extend(self.register_form_drones(tenant, root, is_op, &modules).await?);
         Ok(warnings)
     }
 
@@ -1161,6 +1180,79 @@ impl Store {
         .await
         .map_err(db)?
         .is_some())
+    }
+
+    /// The drone accounts the kernel made in `tenant` for the drone forms of module `m`: form and
+    /// account, for each deployment of the module whose drone is live and carries the kernel's
+    /// login for the form (`drone:<module>:<form>`, after a renewal with a suffix) and that the
+    /// kernel created for it ([`Self::kernel_made_drone`]). A drone a tenant made itself
+    /// (`POST /v1/drones`, login `drone:<name>`) and deployed is none of them, nor is one a tenant
+    /// gave a form's login.
+    pub(crate) async fn form_drones<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        m: &i3cm_core::catalog::Module,
+    ) -> Result<Vec<(String, Uuid)>> {
+        let forms: Vec<String> =
+            m.drones.as_ref().map(|d| i3cm_core::drones::forms(d).into_iter().map(|(f, _)| f).collect()).unwrap_or_default();
+        if forms.is_empty() || self.model.type_def(DEPLOYMENT).is_none() {
+            return Ok(vec![]);
+        }
+        let Some(op) = c.query_opt("SELECT id FROM tenant WHERE operator", &[]).await.map_err(db)?.map(|r| r.get::<_, Uuid>(0)) else {
+            return Ok(vec![]);
+        };
+        let deps = self.live_rows(c, op, DEPLOYMENT, "x.\"tenant\"=$2 AND x.\"module\"=$3", &[&tenant.to_string(), &m.name]).await?;
+        let at = type_table(self.model.require_type("base:Account")?);
+        let mut out = vec![];
+        for (id, v) in deps {
+            let d = Dep::from_row(id, &v);
+            let Some(acc) = d.drone.filter(|_| forms.contains(&d.form)) else { continue };
+            let login: Option<String> = c
+                .query_opt(
+                    &format!(
+                        "SELECT x.\"login\" FROM {at} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL AND x.deleted_at IS NULL"
+                    ),
+                    &[&tenant, &acc],
+                )
+                .await
+                .map_err(db)?
+                .and_then(|r| r.get(0));
+            if !login.is_some_and(|l| form_login(&l, &d.module, &d.form))
+                || !self.kernel_made_drone(c, tenant, acc, &d.module, &d.form).await?
+            {
+                continue;
+            }
+            let set = crate::read::types_of(c, tenant, acc, None).await?;
+            if self.model.set_is_a(set.keys(), "base:DroneAccount") {
+                out.push((d.form, acc));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the kernel created `acc` as the drone account of the form `module:form`: the
+    /// account's first version carries the form's login (`drone:<module>:<form>`, after a renewal
+    /// with a suffix) and the object was created by the kernel's own context (`created_by` nil).
+    /// Only the kernel writes that: every order of a tenant records its writer as the creator, and
+    /// a later change of the login does not touch the first version. So a drone account a tenant
+    /// made, or renamed, to look like a form's is never taken for one; accounts the kernel made
+    /// before this check existed pass it as they are.
+    async fn kernel_made_drone<C: GenericClient>(&self, c: &C, tenant: Uuid, acc: Uuid, module: &str, form: &str) -> Result<bool> {
+        let at = type_table(self.model.require_type("base:Account")?);
+        let first: Option<String> = c
+            .query_opt(
+                &format!(
+                    "SELECT x.\"login\" FROM {at} x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id AND x.valid_from=o.created_txn \
+                     WHERE x.tenant_id=$1 AND x.object_id=$2 AND o.created_by=$3"
+                ),
+                &[&tenant, &acc, &Uuid::nil()],
+            )
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get(0));
+        Ok(first.is_some_and(|l| form_login(&l, module, form)))
     }
 
     /// Whether `drone` is a live drone account of `tenant` (deactivated or not).
@@ -1191,6 +1283,13 @@ impl Store {
                 if !self.drone_exists(tenant, Some(id)).await? {
                     return Ok(Err(format!(
                         "deployment.bad_drone: the login {login} is taken by an account that is not a drone; no deployment requested for {module}:{form}"
+                    )));
+                }
+                // only an account the kernel made for this form is taken again
+                let c = self.client().await?;
+                if !self.kernel_made_drone(&**c, tenant, id, module, form).await? {
+                    return Ok(Err(format!(
+                        "deployment.bad_drone: the login {login} is taken by a drone account the kernel did not make; no deployment requested for {module}:{form}"
                     )));
                 }
                 return Ok(Ok(id));

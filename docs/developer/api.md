@@ -276,7 +276,13 @@ present the lock, its holder included, is refused with 409 `lock.held` (`params.
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
 404 `object.not_found` from the operation that names it instead of `lock.held` or
 `version.changed` (`rights.denied` for an object the order changes without naming it, and from
-`POST /v1/locks`). `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
+`POST /v1/locks`). An order also meets locks on objects it changes along without naming them. For
+a part of an object it deletes that the caller may not read, 409 `lock.held` carries `mode` only:
+no `id`, `holder` or `expires`, since when a lock ends tells how someone works on an object the
+caller does not see. For the holder of a weak link the kernel ends with its target (see
+[References, rights and deletion](#references-rights-and-deletion)) that the caller may not read,
+it carries not even `mode`.
+`POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
 10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded as a transaction of its own with `function`
@@ -306,6 +312,14 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 ```
 
 `clone` makes a new object like an existing one, with its parts (see [Cloning](#cloning)).
+
+`update` writes the attributes it names, per type: `"attr": null` empties the attribute (a list
+too), and an attribute the operation does not name keeps its value. Emptying a required
+attribute is refused when the operation runs, not at the end of the order: 400 `value.required`
+(`params.attribute`, `params.type`), the whole order is refused, also when a later operation of
+it would fill the attribute again. This also holds for an `update` of a clone made in the same
+order, although the required values a clone itself leaves empty are checked only at the end.
+`PATCH /v1/objects/{id}` and the settings take values the same way.
 
 `attach` writes the values given and leaves every other attribute of the type empty, also when
 the object carried the type before and it was detached: a detach removes the type's values, and
@@ -350,7 +364,8 @@ Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links"
 see [Cloning](#cloning)). `_written` names what the order wrote, in a dry run what it
 would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `linkEnds`, `txn`,
 and `hidden`, the number of written objects and links the caller cannot read (they are left out of
-the lists; a link counts as readable when one of its ends is; an object created and deleted in the
+the lists; a link counts as readable when one of its ends is, a weak link the kernel ended with
+its target only when its holder is; an object created and deleted in the
 same order is in none). The lists stop at 1000 objects and 1000 links; links beyond are
 neither listed nor counted (`"truncated": true`). `linkEnds` names the links of `linked` and
 `unlinked` with their ends: `{"id", "reference", "from", "to"}` per link, `from` the end that
@@ -424,8 +439,9 @@ module runtime (the normal server).
 A drone is a program that works for a tenant without a person: it waits for events, locks
 objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-1", "profiles":
 ["dms:renderer"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
-`drone:<name>` (type `base:DroneAccount`) with the given profiles and answers its id and a token
-(`token.token`, shown once). The profiles are those of the active modules (`GET /v1/profiles`
+`drone:<name>` (type `base:DroneAccount`; a name has no colon, `drone.bad_name`, so that no name
+looks like the login of a module's drone form) with the given profiles and answers its id and a
+token (`token.token`, shown once). The profiles are those of the active modules (`GET /v1/profiles`
 lists them; `dms:renderer` is the one for text recognition and conversion). A drone account never grants rights or issues tokens for others, even
 with an administrator profile; it has no password and no interactive login. Deactivating a drone
 or deleting it releases its locks at once.
@@ -920,7 +936,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1420,10 +1436,14 @@ linking or unlinking them later). The module records `base:Module`, `base:Profil
 updating, attaching, detaching, deleting, linking or unlinking them in an order is
 `409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
 placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
-carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
-reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
-the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
-`park.write_reserved` (`object.not_found` for an existing object there the caller cannot read).
+carries `base:Registered`; the room or account itself can still be changed otherwise. The drone
+account the kernel made for a module's drone form carries it too, but the tenant places, removes
+and moves it like any other account, and may delete it while no approved or running deployment
+holds it (the deployment gets a new account, registered again).
+`base:admin` reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an
+object across the boundary of a park room is `room.park_boundary`; writing in someone else's park
+room is `park.write_reserved` (`object.not_found` for an existing object there the caller cannot
+read).
 
 `mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
 rights acts. `origin` says where an assignment comes from: empty (made by a person),
@@ -1643,7 +1663,8 @@ ends are data.
   objects that point at each other). A clone's link `clonedFrom` (`base:clonedFrom`, see
   [Cloning](#cloning)) protects its source like any reference: unlink it at the clone (`{"op":
   "unlink", "id": "<clone>", "end": "clonedFrom"}`) or delete the clone first; the refusal names it
-  with `field` `clonedFrom` and `type` `*` (any object may hold it). A clone the caller cannot read
+  with `field` `clonedFrom` and as `type` the clone's own type (the first type of it the caller
+  reads that is not implied; any object may hold the link). A clone the caller cannot read
   protects the source too: the refusal counts it in `more_hidden` without naming it, and a tenant
   administrator sees it. A frozen clone does not protect its source (references held by frozen
   objects do not count, below), and its link cannot be unlinked (409 `object.frozen`).
@@ -1653,16 +1674,48 @@ ends are data.
     the transaction, instead of the transaction failing at its end.
   * **Does not count:** references inside the set; references held by deleted objects; references
     held by frozen objects (they show the target as it was when they were frozen, see
-    [Freezing](#freezing)); placements (lying in a room is no reference, see `room.not_empty`);
-    the kernel's own references: the room tree (`base:Room.parent`), the records of rights that
-    end with their account or group (`base:Assignment.holder`, `base:GroupMembership.group` and
-    `.member`, `base:PersonSettings.person`), the person who invited an agent
-    (`base:AgentAccount.sponsor`) and the person and agent of a delegation
-    (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
-    references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
-  * **Order of the end steps:** after the operations and their hooks come the `commit` hooks, then
-    the freezing of what the order freezes (`freeze` and `@autoFreeze`), then the transaction
-    hooks, and last the check of references: a holder the same order freezes no longer protects.
+    [Freezing](#freezing)); references marked `@weak` (below); placements (lying in a room is no
+    reference, see `room.not_empty`); the kernel's own references: the room tree
+    (`base:Room.parent`), the records of rights that end with their account or group
+    (`base:Assignment.holder`, `base:GroupMembership.group` and `.member`,
+    `base:PersonSettings.person`), the person who invited an agent (`base:AgentAccount.sponsor`) and
+    the person and agent of a delegation (`base:Delegation.person`, `.agent`), which the kernel
+    settles in the same order, and the references to modules (`base:Profile.module`,
+    `base:Registered.module`, `base:Module.park`).
+  * **Weak references** (`@weak` in the types, `"weak": true` in the catalog; feature
+    `weak-references`) protect no target: they are not counted, `GET /v1/objects/{id}/blockers`
+    and `blockers` in module code do not list them, and the delete ends their links in the same
+    order. A module that marks a reference `@weak` accepts that whoever may delete the target
+    ends the link and gives its holder a new version. Once a delete has marked everything it
+    removes (the object, its parts, and the groups, memberships, assignments and personal rooms
+    that end with it), it ends each weak link pointing at one of them (with `@mutual`, at either
+    end) whose other object is live and not frozen: a channel elsewhere loses its weak link to a
+    group that ends with its room. That object gets a version (kind `reference`, in its history
+    like an `unlink`) without the caller's right to write it, also in a park room: this end is
+    the kernel's write, not the caller's, and a later operation of the same order that writes
+    the holder needs the rights and the park room's carrier as any write does. A write lock
+    someone else holds on the holder (or an open transaction that wrote it) refuses the delete
+    with `lock.held` until it ends, as for any object the order changes along. A caller who may
+    not read the holder learns nothing of it: `lock.held` then names no `id`, `mode`, `holder`
+    or `expires`, `order.retry` no `id`, and `_written` counts the link in `hidden` only
+    (`unlinked` and `linkEnds` list it only for a caller who may read the holder). No `link` or
+    `unlink` hook runs for a link the kernel ends this way. A link held by a frozen object stays,
+    as do the links between objects the same delete removes (a part's weak link to its whole).
+    Across the operations of one order the earlier delete decides: deleting the target first ends
+    the link and gives the holder a version before it is deleted too; deleting the holder first
+    leaves the link between two deleted objects. A link another open transaction makes is still
+    pending and is not ended: that transaction holds the target with a lock, so the delete is
+    refused with `lock.held` until the transaction ends, and then ends the link like any other.
+    `@weak` is refused on `@partOf` and on a reference whose end needs a link (`weak.part_of`,
+    `weak.required`; `reference.weak_not_allowed` for a catalog built otherwise). A clone takes a
+    weak link over like any other.
+  * **Order of the end steps:** after the operations and their hooks come the filter hooks and
+    placement rules, the `commit` hooks, then the freezing of what the order freezes (`freeze` and
+    `@autoFreeze`), then the transaction hooks, and last the check of references: a holder the same
+    order freezes no longer protects. The end of an explicit transaction (also with `dry_run`) runs
+    the same steps in the same order on its end state; a `leave` hook there learns of an object a
+    request deleted as at the end of an order (`deleted`, `old`), see
+    [transactions](transactions.md).
   * **The refusal** names up to 100 references in `params.blockers`, sorted by field and object:
     each `{"object", "type", "field", "target"}`, the referencing object, the type that declares its
     referencing end, that end's name, and the object of the set it points at, plus `transaction` for
@@ -3001,11 +3054,20 @@ and may rise without any change for a given host. Without an operator tenant eve
 tenant, mandatory modules at the tenant's setup and at the module sync: state `requested`, the
 form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
 drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
-administrator gives it what it needs). Without an operator tenant the activation answers with a
-warning instead. Only a person with `base:operator` approves. A deployment that does not run and
-whose drone account was deleted gets a new account when it is approved, at the module sync or at
-the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
-`deployment.drone_renewed` in both tenants).
+administrator gives it what it needs). The account acts for its module: it carries `base:Registered`
+with key `<module>:drone:<form>`, linked to the module's record, from its creation on; every module
+sync registers such an account that lacks it. Only an account the kernel created for the form is
+taken and registered (the kernel is its creator, its first version carries the form's login): when
+an account of the tenant's holds the login, the activation answers the warning
+`deployment.bad_drone` and requests nothing for the form, until the tenant's administrator deletes
+that account; the module sync at the next start, or the next activation, then requests the
+deployment with an account of the kernel's. A deployment that already holds an account the kernel
+did not make (an earlier version took one that carried the form's login) keeps it, unregistered,
+until the deployment is stopped and the account deleted. Without an operator tenant the
+activation answers with a warning instead. Only a person with `base:operator` approves. A
+deployment that does not run and whose drone account was deleted gets a new account when it is
+approved, at the module sync or at the next activation (`drone:<module>:<form>:<suffix>` when the
+old login is still held; audited as `deployment.drone_renewed` in both tenants).
 
 Routes for people (as above: a person holding `base:operator` with an operator session or their own
 token, or the operator secret):
@@ -3126,7 +3188,7 @@ Errors of these routes, besides those named above:
 | `host.active` | 409 | deleting a host's controller account |
 | `report.too_large`, `report.secret`, `report.bad_request` | 400 | a report over 256 KiB, holding a token, or no JSON object |
 | `deployment.exists` | 409 | the drone account, or the module's form, has a deployment in the tenant |
-| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant |
+| `deployment.bad_drone` | 400 | the drone is no active drone account of the tenant; as an activation warning: the login of a drone form is taken by an account the kernel did not make |
 | `deployment.no_drone` | 409 | the deployment's drone account is deleted or deactivated (also at the bridge) |
 | `deployment.bad_egress`, `deployment.bad_value`, `deployment.bad_request` | 400 | a malformed field |
 | `bridge.bad_reason` | 400 | a reason other than `start`, `due`, `replace`, `recover` |

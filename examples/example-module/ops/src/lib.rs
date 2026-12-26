@@ -561,6 +561,12 @@ impl Guest for Example {
                     // the references it had (here: its parent), as `get` showed them
                     let parents = args["old"]["references"]["parent"].as_array().map(|a| a.len()).unwrap_or(0);
                     ops.push(json!({ "op": "create", "ref": format!("old-{id}"), "types": { "example:Note": { "title": format!("old {id} {} parents {parents}", old.as_str().unwrap_or("?")), "author": conn.me() } } }));
+                    // a note titled "cascade …" takes its children with it: they point at it
+                    if old.as_str().is_some_and(|t| t.starts_with("cascade")) {
+                        for c in args["old"]["references"]["children"].as_array().into_iter().flatten() {
+                            ops.push(json!({ "op": "delete", "id": c }));
+                        }
+                    }
                 }
                 conn.order(&Value::Array(ops).to_string())?;
                 Ok("{}".into())
@@ -574,6 +580,38 @@ impl Guest for Example {
                     let t = format!("attached {} {}", args["id"].as_str().unwrap_or(""), args["op"]["id"].as_str().unwrap_or(""));
                     let ops = json!([{ "op": "create", "types": { "example:Note": { "title": t, "author": conn.me() } } }]);
                     conn.order(&ops.to_string())?;
+                }
+                Ok("{}".into())
+            }
+            // after the delete of a note titled "release …": the note is read as it was, and its
+            // children let go of it (they point at it, so the delete would be refused otherwise)
+            "releaseChildren" => {
+                // a detach of the note type runs delete hooks too: the object stays
+                if args["op"]["op"] == "detach" {
+                    return Ok("{}".into());
+                }
+                let id = args["id"].as_str().unwrap_or_default();
+                // a note the same order created is not read after its delete
+                let v: Value = match conn.get(id) {
+                    Ok(v) => serde_json::from_str(&v).map_err(|e| e.to_string())?,
+                    Err(e) if e.contains("object.not_found") => return Ok("{}".into()),
+                    Err(e) => return Err(e),
+                };
+                if v["deleted"] != true {
+                    return Err(format!("a deleted note read without `deleted`: {v}"));
+                }
+                let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("");
+                if !title.starts_with("release") {
+                    return Ok("{}".into());
+                }
+                let children: Value = serde_json::from_str(&conn.ends(id, "children", 0, 500)?).map_err(|e| e.to_string())?;
+                let n = |x: &Value| x.as_array().map(|a| a.len()).unwrap_or(0);
+                if n(&children) != n(&v["references"]["children"]) {
+                    return Err(format!("ends and get disagree: {children} {}", v["references"]));
+                }
+                let ops: Vec<Value> = children.as_array().into_iter().flatten().map(|c| json!({ "op": "unlink", "id": c, "end": "parent", "target": id })).collect();
+                if !ops.is_empty() {
+                    conn.order(&Value::Array(ops).to_string())?;
                 }
                 Ok("{}".into())
             }

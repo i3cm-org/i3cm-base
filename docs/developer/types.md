@@ -117,7 +117,11 @@ export class JournalLine {
   reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
   redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`,
   `@noClone` (a clone of the holder does not take the link over; it sits at the end the type
-  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`).
+  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`), `@weak` (the
+  reference protects no target from being deleted: the delete ends its links, and the holder gets
+  a version, see [References, rights and deletion](api.md#references-rights-and-deletion); not on
+  `@partOf`, `weak.part_of`, nor where an end needs a link, `weak.required`: a required single
+  reference, `@min(1)` or more, or with `@mutual` a target cardinality of `1` or `1..n`).
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
   or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of
@@ -387,7 +391,7 @@ and by anyone, is `409 base.managed`; modules cannot derive types from them
 |---|---|---|
 | `base:Module` | `name` (`@unique`), `version` (the version whose lifecycle hooks ran in the tenant), `packageSha256` (of the installed package; none for a module of the server's own catalog), `mandatory`, `rulesHash`; `park: Ref<Room, "parkOf", "0..1">` (the module's park room) | park room of `base` |
 | `base:Profile` | `name` (`@unique`), `guardian`, `includes: string[]`, `rights: Struct<{sign, arts, types, room?}>[]` (arts and types comma-separated, `room` as the module declares it); `module: Ref<Module, "profiles">` | park room of `base` |
-| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier; `module: Ref<Module, "registered">` | attached to the room or the carrier account (not to the park room: `base:Module.park` names it) |
+| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier, `<module>:drone:<form>` for the drone account the kernel made for a drone form; `module: Ref<Module, "registered">` | attached to the room, the carrier account or the drone account (not to the park room: `base:Module.park` names it) |
 
 There is one `base:Module` per active module, `base` and the mandatory modules included. Profiles a
 module no longer defines keep their `base:Profile`, as they keep their rights, and stay linked to
