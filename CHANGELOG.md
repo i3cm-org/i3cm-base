@@ -126,6 +126,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   can see, whether the caller may write that type part, so a client offers writing where a type
   of another module hangs that the caller may not write (`_may.write` stays `false` there). The
   Rust client gains `May::write_types`; `May` is no longer `Copy`.
+- **Fix: deleted targets below a frozen object in views.** A target deleted after its frozen
+  object was frozen showed in `ends` and through `via`, but views left it out below the frozen
+  object and its pinned node `p:<frozen>:<target>` answered 404. It shows there pinned, as the
+  other targets, until it is removed for good; pinned entries carry no `changedAt`.
 - **Fix: a locked part the caller cannot read.** Deleting (or otherwise changing) an object
   whose part someone else holds (an open transaction that wrote it, a lock) answered 404
   `rights.denied` without parameters when the caller could not read the part, as if the object

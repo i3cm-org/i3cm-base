@@ -562,7 +562,7 @@ impl Store {
 
     /// The datum end of the frozen object `f` that object `x` hangs at now (nothing at a datum
     /// end of a frozen object changes), if any.
-    async fn datum_end_to(&self, ctx: &Ctx, f: Uuid, x: Uuid) -> Result<Option<String>> {
+    async fn datum_end_to(&self, ctx: &Ctx, f: Uuid, frozen_version: i64, x: Uuid) -> Result<Option<String>> {
         let c = self.client().await?;
         let set: BTreeSet<String> = crate::read::types_of(&**c, ctx.tenant, f, None).await?.into_keys().collect();
         let ends: Vec<(String, String)> = self
@@ -578,7 +578,8 @@ impl Store {
                 (
                     end,
                     format!(
-                        "SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 AND valid_to IS NULL",
+                        "SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 \
+                         AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)",
                         crate::schema::ref_table(r)
                     ),
                 )
@@ -586,7 +587,7 @@ impl Store {
             .filter(|(end, _)| !end.is_empty())
             .collect();
         for (end, sql) in ends {
-            if c.query_opt(&format!("{sql} LIMIT 1"), &[&ctx.tenant, &f, &x]).await.map_err(db)?.is_some() {
+            if c.query_opt(&format!("{sql} LIMIT 1"), &[&ctx.tenant, &f, &x, &frozen_version]).await.map_err(db)?.is_some() {
                 return Ok(Some(end));
             }
         }
@@ -607,7 +608,7 @@ impl Store {
         x: Uuid,
         lang: &str,
     ) -> Result<Option<Option<NodeOut>>> {
-        let Some(end) = self.datum_end_to(ctx, f, x).await? else { return Ok(None) };
+        let Some(end) = self.datum_end_to(ctx, f, frozen_version, x).await? else { return Ok(None) };
         let c = self.client().await?;
         let v = match self.read_at(&**c, ctx, x, Some(frozen_version), Some((f, &end)), lang).await {
             Ok((v, _)) => v,
@@ -2234,7 +2235,9 @@ impl Store {
     /// that relative links in an index start from).
     async fn decorate(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, lang: &str, out: &mut [NodeOut]) -> Result<()> {
         for n in out.iter_mut() {
-            if let Some(id) = n.id {
+            // a pinned entry shows a state of the past: its last change now is left out (the
+            // object may be deleted since)
+            if let Some(id) = n.id.filter(|_| !n.pinned) {
                 n.changed_at = nav.changed(id).await?.map(|c| c.0);
             }
             if n.file {
