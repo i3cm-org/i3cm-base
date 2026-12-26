@@ -3,7 +3,7 @@
 // components get. `ui/frame.js` keeps the trees (the frame's own tree code) and renders what this
 // decides. Everything that reaches the network, the history or the page is injected, so that it
 // runs under node --test.
-import { readAddress, pageAddress, placeContext, readNodeContext } from "./pagenav.js";
+import { readAddress, pageAddress, placeContext, placeNode, readNodeContext } from "./pagenav.js";
 import { parsePageKey, pageKey } from "./pages.js";
 
 /** Parameters of a page that belong to the node shown: a new node drops them, the same node keeps them. */
@@ -12,6 +12,21 @@ export const DROPPED = Object.freeze(["v", "q", "filter", "all"]);
 export const STATE_KEY = "i3cmTree";
 /** The values of `detail`; anything else is `pane`. */
 export const DETAILS = Object.freeze(["pane", "page", "none"]);
+/** The aspect of the stable object address `a=_id&n=o:<id>`: every object under its root. */
+export const ID_ASPECT = "_id";
+
+/**
+ * Whether the tree is opened to `target`: not for an object in the aspect `_id` (an object opened
+ * at its stable address), whose root lists every object; any other node is searched for.
+ */
+export const searched = (target) => !(target?.aspect === ID_ASPECT && String(target?.node ?? "").startsWith("o:"));
+
+/**
+ * Where the focus goes once a page with the building block is built: on the entry selected
+ * ("entry"), else on the tree ("tree"); nowhere (null) when the page was not built by a navigation
+ * (a typed address, Back or Forward) or the focus is elsewhere than on the body.
+ */
+export const buildFocus = ({ navigated = false, idle = false, selected = false } = {}) => (!navigated || !idle ? null : selected ? "entry" : "tree");
 
 /**
  * The aspects a building block shows, in order: `*` (alone or among other names) every aspect the
@@ -68,10 +83,17 @@ export function nodeAddress(hash, target) {
 /**
  * How a selection is written: `{method, hash}` with `pushState` for the person's choice (Back
  * returns to the node before) and `replaceState` for completing the address without one; null when
- * the address names that selection already.
+ * the address names that selection already. The person's choice of the node of the address drops
+ * `q` by `replaceState` (no second entry for the same node), else writes nothing.
  */
 export function addressStep(hash, target, { person = false } = {}) {
-  if (sameNode(addressTarget(hash), target)) return null;
+  if (sameNode(addressTarget(hash), target)) {
+    // the person chose the node selected again: the search (`q`) closes, in the same entry
+    const cur = readAddress(hash);
+    if (!person || cur.q == null) return null;
+    delete cur.q;
+    return { method: "replaceState", hash: pageAddress(cur) };
+  }
   return { method: person ? "pushState" : "replaceState", hash: nodeAddress(hash, target) };
 }
 
@@ -103,9 +125,16 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
   const mark = () => ({ ...(history.state && typeof history.state === "object" ? history.state : {}), [STATE_KEY]: key() });
   const pageOf = (hash) => { const k = parsePageKey(readAddress(hash).p); return k ? pageKey(k) : null; };
   const showAspect = (aspect) => { if (aspect !== shown || !drawn) { shown = aspect; drawn = true; tree.show(aspect); } };
-  /** Select `target` in its tree; an expansion that fails or is overtaken selects nothing (false). */
-  const markTo = (target) => { const g = ++gen; return Promise.resolve().then(() => tree.mark(target, () => g === gen)).then((x) => !!x && g === gen, () => false); };
+  /**
+   * Select `target` in its tree; an expansion that fails or is overtaken selects nothing (false).
+   * An object of `_id` is not searched for: nothing is selected (false).
+   */
+  const markTo = (target) => {
+    if (!searched(target)) { clearTree(); return Promise.resolve(false); }
+    const g = ++gen; return Promise.resolve().then(() => tree.mark(target, () => g === gen)).then((x) => !!x && g === gen, () => false); };
   const clearTree = () => { ++gen; tree.clear(); };
+  /** The root of an aspect, marked when the address names the aspect and no node (context null). */
+  const rootOf = (aspect) => ({ aspect, node: "" });
   const write = (target) => {
     if (!drives()) return;
     const step = addressStep(location.hash, target, { person: true });
@@ -122,13 +151,15 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     const n = ++seq;
     let r = { context: null, detail: null, notice: null, failure: null };
     const read = !!target && (setContext || event || detail === "pane" || !own());
+    const quick = target ? quickContext(target) : null;
+    // detail none: `select` at once (the address is written), the context of a node read follows
+    if (event && detail === "none") { selected(quick ?? null); event = false; }
     if (read) {
-      try {
-        // a file, and a folder the kernel listed (whatever the shape of its id), are places
-        const place = target.file || (target.entry && String(target.node).startsWith("f:"));
-        r = place ? { ...r, context: placeContext(target.aspect, target.entry ?? { node: target.node, file: true, name: target.file }) }
-          : await readNodeContext(api, target.aspect, target.node, target.entry ?? null, { readable: names });
-      } catch { return undefined; } // the session ended
+      if (quick !== undefined) r = { ...r, context: quick };
+      else {
+        try { r = await readNodeContext(api, target.aspect, target.node, target.entry ?? null, { readable: names }); }
+        catch { return undefined; } // the session ended
+      }
     }
     if (n !== seq) return undefined;
     // not read: the node of the address, whose context the frame gave the page
@@ -138,6 +169,13 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     return r.context;
   }
   const own = () => drives();
+  /** The context of a node that is not read (a place), else undefined. */
+  function quickContext(target) {
+    // a file, and a folder the kernel listed (whatever the shape of its id), are places
+    if (target.file || (target.entry && String(target.node).startsWith("f:"))) return placeContext(target.aspect, target.entry ?? { node: target.node, file: true, name: target.file });
+    if (placeNode(target.aspect, target.node, names)) return placeContext(target.aspect, target.entry ?? { node: target.node });
+    return undefined;
+  }
 
   return {
     get aspect() { return shown; },
@@ -148,10 +186,10 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
     owns: () => own() && !!key() && history.state?.[STATE_KEY] === key() && pageOf(location.hash) === key(),
     /**
      * The start, reading the address as it is now: the entry is marked; without `a` the first
-     * aspect is shown, nothing selected, and `a` completes the address (replaceState). `a` of an
-     * aspect shown: its tree, the node of `n` selected. `a` of another aspect: the first aspect,
-     * nothing selected, the page's context as it is. A block that does not drive the page shows
-     * its first aspect and reads no address.
+     * aspect is shown with its root marked, and `a` completes the address (replaceState). `a` of an
+     * aspect shown: its tree, the node of `n` selected, without `n` its root marked. `a` of another
+     * aspect: the first aspect, nothing selected, the page's context as it is. A block that does
+     * not drive the page shows its first aspect and reads no address.
      */
     async start() {
       if (!names.length) return;
@@ -160,12 +198,14 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       if (at.aspect == null) {
         showAspect(names[0]);
         history.replaceState(mark(), "", nodeAddress(location.hash, { aspect: names[0], node: null }));
+        await markTo(rootOf(names[0]));
         return;
       }
       history.replaceState(mark(), "", location.hash);
       if (!names.includes(at.aspect)) { showAspect(names[0]); return; }
       showAspect(at.aspect);
-      if (at.node == null) return;
+      // an aspect without a node: its root marked, as after a switch in the selector
+      if (at.node == null) { await markTo(rootOf(at.aspect)); return; }
       current = at;
       // the frame read the node for the page already; the pane draws it
       await Promise.all([markTo(at), take(at, { setContext: false })]);
@@ -180,18 +220,23 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       current = target;
       return take(target, { setContext: own(), event: true });
     },
-    /** The person chose another aspect in the selector: its tree, nothing selected, context null. */
+    /**
+     * The person chose another aspect in the selector: its tree with its root marked (the address
+     * names no node), context null.
+     */
     async switchTo(aspect) {
       if (!names.includes(aspect) || aspect === shown) return undefined;
       showAspect(aspect);
       clearTree();
       current = null;
       write({ aspect, node: null });
-      return take(null, { setContext: own(), event: true });
+      const [, c] = await Promise.all([markTo(rootOf(aspect)), take(null, { setContext: own(), event: true })]);
+      return c;
     },
     /**
      * Back or Forward: an entry this block owns selects the node of its address and sets the
      * context anew, without writing the address; true then (the frame does not rebuild the page).
+     * An address with `a` of an aspect shown and no `n` marks its root, context null.
      */
     async popstate() {
       if (!this.owns()) return false;
@@ -199,7 +244,8 @@ export function aspectTreeNav({ api, history, location, key, aspects, detail = "
       current = at.aspect != null && at.node != null ? at : null;
       let marked = null;
       if (current && names.includes(at.aspect)) { showAspect(at.aspect); marked = markTo(current); }
-      else { if (at.aspect != null && names.includes(at.aspect)) showAspect(at.aspect); clearTree(); }
+      else if (at.aspect != null && names.includes(at.aspect)) { showAspect(at.aspect); clearTree(); marked = markTo(rootOf(at.aspect)); }
+      else clearTree();
       // a node of an aspect not shown is still the node the page is about
       await Promise.all([marked, take(current, { event: true })]);
       return true;

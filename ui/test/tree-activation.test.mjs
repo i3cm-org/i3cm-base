@@ -2,7 +2,7 @@
 // phases: one gesture opens a page once, whatever the component derives from Enter, and when.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeActivation } from "../lib/tree-activation.js";
+import { treeActivation, fromExpander } from "../lib/tree-activation.js";
 
 /** A node with listeners per phase; events go tree (capture) → item (target) → tree (bubble). */
 function node(name, parent = null) {
@@ -126,4 +126,40 @@ test("activated(): true for the entry of a click or Enter until the task ends; f
   endTask();
   assert.deepEqual(seen, [["click", true], ["Enter", true], [" ", false]]);
   assert.equal(activation.activated(null), false);
+});
+
+/** An element of a composed path: its local name and attributes. */
+const elem = (localName, attrs = {}) => ({ localName, getAttribute: (k) => attrs[k] ?? null });
+const at = (...path) => ({ composedPath: () => path });
+
+test("fromExpander: the chevron part of the entry or content in its slot chevron; not the label, not a nested entry", () => {
+  const item = elem("fluent-tree-item"), tree = elem("fluent-tree");
+  const chevron = elem("span", { class: "chevron", part: "chevron" }), svg = elem("svg"), slot = elem("slot", { name: "chevron" });
+  const content = elem("div", { part: "content" }), region = elem("div", { part: "positioning-region" });
+  assert.equal(fromExpander(at(svg, slot, chevron, content, region, item, tree)), true, "the chevron of the shadow root");
+  assert.equal(fromExpander(at(elem("span", { slot: "chevron" }), item, tree)), true, "a chevron of its own, slotted");
+  assert.equal(fromExpander(at(elem("span", { part: "x chevron" }), item)), true, "one of several parts");
+  assert.equal(fromExpander(at(elem("span"), content, region, item, tree)), false, "the label");
+  const outer = elem("fluent-tree-item");
+  assert.equal(fromExpander(at(elem("span"), item, chevron, outer, tree)), false, "an entry nested: its label, whatever lies above it");
+  assert.equal(fromExpander({}), false, "no composed path");
+  assert.equal(fromExpander(null), false);
+});
+
+test("ignore: a click it names activates nothing but is still a gesture; Enter is not affected", () => {
+  const tree = node("fluent-tree");
+  const item = node("fluent-tree-item", tree);
+  const entries = [], acted = [];
+  let expander = false;
+  treeActivation(tree, { pageOf: () => null, open: () => {}, entry: (i) => entries.push(i), acting: (i) => acted.push(i), ignore: () => expander, defer: () => {} });
+  expander = true;
+  item.click();
+  assert.deepEqual(entries, []);
+  assert.deepEqual(acted, [item], "the frame's selection is forgotten all the same");
+  dispatch(item, { type: "keydown", key: "Enter" });
+  assert.deepEqual(entries, [item], "Enter activates");
+  expander = false;
+  const other = node("fluent-tree-item", tree);
+  other.click();
+  assert.deepEqual(entries, [item, other]);
 });

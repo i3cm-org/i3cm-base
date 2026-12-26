@@ -1330,6 +1330,11 @@ class TestPicker extends I3cmElement {
     void listSearch(api).then((yes: boolean) => { slot.hidden = !yes; }, (e: unknown) => { if (!aborted(e)) throw e; });
     slot.value = params.q ?? "";
     slot.focus();
+    const texts = (k: string) => k;
+    document.createElement("base-diagram").t = texts;
+    document.createElement("base-issue-list").t = null;
+    document.createElement("base-code-editor").t = texts;
+    document.createElement("base-source-workbench").t = texts;
     this.replaceChildren(el("div", {}, slot));
   }
 }
