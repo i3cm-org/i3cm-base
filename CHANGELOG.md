@@ -132,6 +132,14 @@ of a filter changed some status codes, and module code acting for an invited age
   Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
   see a lower `unreadable` count.
 
+- **Bundled colors 0.16.0.** The image also bundles colors 0.16.0 from its signed release
+  (published from the repository `i3cm-farben`, so its entry in `deploy/modules.lock.json` names
+  the `url`). colors is not mandatory: bundling installs it on the server, and a tenant
+  administrator activates it per tenant as before. Some of its pages are still empty in this
+  version.
+  Upgrade: nothing to do. A colors the operator installed in the same or a higher version is kept;
+  an older one is replaced by 0.16.0 at the next start (the log names both versions).
+
 - **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
   instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
   editor, so a task no longer keeps what it points at from being deleted (the link ends);
