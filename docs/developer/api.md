@@ -276,10 +276,12 @@ present the lock, its holder included, is refused with 409 `lock.held` (`params.
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
 404 `object.not_found` from the operation that names it instead of `lock.held` or
 `version.changed` (`rights.denied` for an object the order changes without naming it, and from
-`POST /v1/locks`). A lock on an object the order changes along without naming it (a part of an
-object it deletes) that the caller may not read answers 409 `lock.held` with `mode` only, for the
-holder of a weak link the kernel ends without even that: no `id`, `holder` or `expires`, since
-when a lock ends tells how someone works on an object the caller does not see.
+`POST /v1/locks`). An order also meets locks on objects it changes along without naming them. For
+a part of an object it deletes that the caller may not read, 409 `lock.held` carries `mode` only:
+no `id`, `holder` or `expires`, since when a lock ends tells how someone works on an object the
+caller does not see. For the holder of a weak link the kernel ends with its target (see
+[References, rights and deletion](#references-rights-and-deletion)) that the caller may not read,
+it carries not even `mode`.
 `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
 10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
@@ -315,8 +317,9 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 too), and an attribute the operation does not name keeps its value. Emptying a required
 attribute is refused when the operation runs, not at the end of the order: 400 `value.required`
 (`params.attribute`, `params.type`), the whole order is refused, also when a later operation of
-it would fill the attribute again (also for a clone, whose empty required values are otherwise
-checked at the end). `PATCH /v1/objects/{id}` and the settings take values the same way.
+it would fill the attribute again. This also holds for an `update` of a clone made in the same
+order, although the required values a clone itself leaves empty are checked only at the end.
+`PATCH /v1/objects/{id}` and the settings take values the same way.
 
 `attach` writes the values given and leaves every other attribute of the type empty, also when
 the object carried the type before and it was detached: a detach removes the type's values, and
@@ -361,7 +364,8 @@ Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links"
 see [Cloning](#cloning)). `_written` names what the order wrote, in a dry run what it
 would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `linkEnds`, `txn`,
 and `hidden`, the number of written objects and links the caller cannot read (they are left out of
-the lists; a link counts as readable when one of its ends is; an object created and deleted in the
+the lists; a link counts as readable when one of its ends is, a weak link the kernel ended with
+its target only when its holder is; an object created and deleted in the
 same order is in none). The lists stop at 1000 objects and 1000 links; links beyond are
 neither listed nor counted (`"truncated": true`). `linkEnds` names the links of `linked` and
 `unlinked` with their ends: `{"id", "reference", "from", "to"}` per link, `from` the end that
@@ -1433,8 +1437,9 @@ updating, attaching, detaching, deleting, linking or unlinking them in an order 
 `409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
 placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
 carries `base:Registered`; the room or account itself can still be changed otherwise. The drone
-account of a module's drone form carries it too, but the tenant may still delete it while no
-approved or running deployment holds it (the deployment gets a new account, registered again).
+account the kernel made for a module's drone form carries it too: placing, removing or moving it
+is `409 base.managed` as well, but the tenant may still delete it while no approved or running
+deployment holds it (the deployment gets a new account, registered again).
 `base:admin` reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an
 object across the boundary of a park room is `room.park_boundary`; writing in someone else's park
 room is `park.write_reserved` (`object.not_found` for an existing object there the caller cannot
@@ -1691,16 +1696,16 @@ ends are data.
     the holder needs the rights and the park room's carrier as any write does. A write lock
     someone else holds on the holder (or an open transaction that wrote it) refuses the delete
     with `lock.held` until it ends, as for any object the order changes along. A caller who may
-    not read the holder learns nothing of it: `lock.held` and `order.retry` then name no `id`,
-    `mode` or `holder`, and `_written` counts the link in `hidden` only (`unlinked` and
-    `linkEnds` list it only for a caller who may read the holder). No `link` or `unlink` hook
-    runs for a link the kernel ends this way. A link held by a frozen object stays, as do the
-    links between objects the same delete removes (a part's weak link to its whole). Across the
-    operations of one order the earlier delete decides: deleting the target first ends the link
-    and gives the holder a version before it is deleted too; deleting the holder first leaves the
-    link between two deleted objects. A link another open transaction makes is pending and not
-    ended: that transaction holds the target with a lock, so the delete waits for its end
-    (`lock.held`); had the target gone, the end would refuse with `reference.target_deleted`.
+    not read the holder learns nothing of it: `lock.held` then names no `id`, `mode`, `holder`
+    or `expires`, `order.retry` no `id`, and `_written` counts the link in `hidden` only
+    (`unlinked` and `linkEnds` list it only for a caller who may read the holder). No `link` or
+    `unlink` hook runs for a link the kernel ends this way. A link held by a frozen object stays,
+    as do the links between objects the same delete removes (a part's weak link to its whole).
+    Across the operations of one order the earlier delete decides: deleting the target first ends
+    the link and gives the holder a version before it is deleted too; deleting the holder first
+    leaves the link between two deleted objects. A link another open transaction makes is still
+    pending and is not ended: that transaction holds the target with a lock, so the delete is
+    refused with `lock.held` until the transaction ends, and then ends the link like any other.
     `@weak` is refused on `@partOf` and on a reference whose end needs a link (`weak.part_of`,
     `weak.required`; `reference.weak_not_allowed` for a catalog built otherwise). A clone takes a
     weak link over like any other.
@@ -3054,11 +3059,15 @@ with key `<module>:drone:<form>`, linked to the module's record, from its creati
 sync registers such an account that lacks it. Only an account the kernel created for the form is
 taken and registered (the kernel is its creator, its first version carries the form's login): when
 an account of the tenant's holds the login, the activation answers the warning
-`deployment.bad_drone` and requests nothing for the form. Without an operator tenant the activation
-answers with a warning instead. Only a person with `base:operator` approves. A deployment that does
-not run and whose drone account was deleted gets a new account when it is approved, at the module
-sync or at the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held;
-audited as `deployment.drone_renewed` in both tenants).
+`deployment.bad_drone` and requests nothing for the form, until the tenant's administrator deletes
+that account; the module sync at the next start, or the next activation, then requests the
+deployment with an account of the kernel's. A deployment that already holds an account the kernel
+did not make (an earlier version took one that carried the form's login) keeps it, unregistered,
+until the deployment is stopped and the account deleted. Without an operator tenant the
+activation answers with a warning instead. Only a person with `base:operator` approves. A
+deployment that does not run and whose drone account was deleted gets a new account when it is
+approved, at the module sync or at the next activation (`drone:<module>:<form>:<suffix>` when the
+old login is still held; audited as `deployment.drone_renewed` in both tenants).
 
 Routes for people (as above: a person holding `base:operator` with an operator session or their own
 token, or the operator secret):

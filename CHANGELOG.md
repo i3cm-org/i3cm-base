@@ -26,15 +26,22 @@ versions also those of the releases since.
   by an earlier version; a second sync writes nothing). Only an account the kernel created for the
   form counts: the kernel is its creator and its first version carries the form's login. A drone
   account a tenant made itself (`POST /v1/drones`, login `drone:<name>`) carries none, also when it
-  is deployed, and so does one a tenant gave a form's login; the kernel does not take such an
-  account for the form's deployment (`deployment.bad_drone` among the warnings of the activation).
-  `POST /v1/drones` refuses a name with a colon (`drone.bad_name`). Unlike a carrier, a registered
-  drone account stays the tenant's to delete while no approved or running deployment holds it; its
-  deployment then gets a new account, registered again. Upgrade: module code that tells a module's
-  accounts by `base:Registered` now finds its drone accounts too; the first module sync after the
-  upgrade registers the existing ones the kernel made, nothing else to do. A deployment that holds
-  an account the kernel did not make keeps it unregistered; delete the account while the
-  deployment is not running and the kernel makes its own at the next approval.
+  is deployed, nor does one a tenant gave a form's login; the kernel no longer takes such an
+  account for the form's deployment: the activation answers the warning `deployment.bad_drone` and
+  requests no deployment for the form. `POST /v1/drones` now refuses a name with a colon (400
+  `drone.bad_name`), so that no new name looks like a form's login. Like a carrier, a registered
+  drone account is no longer placed, removed or moved by the tenant (409 `base.managed`); unlike
+  a carrier, it stays the tenant's to delete while no approved or running deployment holds it, and
+  its deployment then gets a new account, registered again.
+  Upgrade: module code that tells a module's accounts by `base:Registered` now finds its drone
+  accounts too; the first module sync after the upgrade registers the existing ones the kernel
+  made. Scripts that create drones choose names without a colon; existing accounts keep theirs.
+  An account a tenant made under a form's login is no longer taken for the form. Where a
+  deployment already holds such an account, it keeps it, unregistered: stop the deployment, have
+  the tenant's administrator delete the account, and the deployment gets an account of the
+  kernel's when it is approved again. Where an activation warns `deployment.bad_drone`, the
+  administrator deletes the account that holds the login; the module sync at the next start, or
+  the next activation, requests the deployment.
 
 - **Weak references.** A reference marked `@weak` (`"weak": true` in the catalog; feature
   `weak-references` in `GET /v1/version`) protects no target: a delete of the target is not
@@ -43,17 +50,20 @@ versions also those of the releases since.
   delete of either object). The live object at the other end gets a version, without the caller's
   right to write it; a frozen object keeps its link. The delete ends weak links to everything it
   removes (parts, and groups and memberships that end with a room or account), once all of it is
-  marked: links between objects it removes stay. A caller who may not read the holder learns
-  nothing of it (`_written` counts the link in `hidden`; `lock.held` and `order.retry` name no
-  id). No `link` or `unlink` hook runs for a link ended so. `typecat` refuses `@weak` on
-  `@partOf` (`weak.part_of`) and where an end needs a link (`weak.required`); the kernel refuses
-  such a catalog with `reference.weak_not_allowed`. Upgrade:
-  nothing changes for existing references; a module may mark references `@weak` with the
-  `@i3cm/lib` of this release, and needs a kernel with `weak-references` for it (an older kernel
-  ignores the mark: the reference protects its target there).
+  marked: links between objects it removes stay. A write lock someone else holds on the holder
+  (or an open transaction that wrote it) refuses the delete with `lock.held` until it ends. A
+  caller who may not read the holder learns nothing of it (`_written` counts the link in `hidden`;
+  `lock.held` and `order.retry` name no `id`, `mode`, `holder` or `expires`). No `link` or
+  `unlink` hook runs for a link ended so. `typecat` refuses `@weak` on `@partOf` (`weak.part_of`)
+  and where an end needs a link (`weak.required`); the kernel refuses such a catalog with
+  `reference.weak_not_allowed`. See
+  [References, rights and deletion](docs/developer/api.md#references-rights-and-deletion).
+  Upgrade: nothing changes for existing references. A module may mark references `@weak` with the
+  `@i3cm/lib` of this release; it then names `weak-references` in its `kernelFeatures`, since an
+  older kernel ignores the mark (the reference protects its target there).
 - **Module code reads an object its order deleted.** In the order that deleted an object (that
-  existed before the order), module code's `get` answers the object as it was before the order,
-  marked `"deleted": true` at the top level (also when the order changed it before the delete),
+  existed before the order), module code's `get` answers the object as it was before the order
+  (not as the order changed it before the delete), marked `"deleted": true` at the top level,
   with its `references` as its links are now, and `ends` lists those links, with the rights the
   caller had before the order; before, both answered `object.not_found`. So an `after` hook on
   `delete` finds the references of its own module that point at the object and unlinks them.
