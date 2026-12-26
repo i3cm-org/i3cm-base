@@ -796,13 +796,14 @@ In the frame (`ui/frame.js`):
   still holds the object says so there, e.g. with 409). A refusal `object.referenced` (live
   references point at the object, see [api](api.md)) also shows what stands in the way
   (`ui/lib/blockers.js`): the count from `params.total` ("At least …" with `total_capped`), a
-  list of links to the referencing objects (type and id, with the field, the target when it is a
+  list of links to the referencing objects (type and short id, with the field, the target when it is a
   part, and an open transaction), a hint when references the caller cannot see stand in the way
   as well (`more_hidden`, without number) and one when people chose the object in their settings
   (`hidden_settings`: they have to choose something else). The objects are not read for the
   list. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
-  by page (`I3cm-Next`) into it; closing the refusal aborts that, and a failure is shown below
-  the list. After the delete the frame reads the tree
+  by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
+  stay. Closing the refusal, or leaving the view, aborts that, and a failure is shown below the
+  list. After the delete the frame reads the tree
   again; while the object is still shown, it shows the entry above it in the tree with the note
   "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
   that has no entry in the tree keeps only its title, the name of the object, with the note

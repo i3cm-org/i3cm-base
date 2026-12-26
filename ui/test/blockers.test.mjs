@@ -70,7 +70,9 @@ test("more than shown offers all of them; pages merge without duplicates", () =>
   assert.equal(hasMore(v), true);
   const merged = mergeBlockers(v.items, [blockerItem({ object: A, field: "f", target: ID }), blockerItem({ object: A, field: "g", target: ID }), blockerItem({ object: B, field: "f", target: ID })]);
   assert.deepEqual(merged.map((b) => `${b.object.slice(-1)}${b.field}`), ["1f", "1g", "2f"]);
-  assert.equal(hasMore(v, merged.length), false);
+  assert.equal(hasMore(v, merged.length), false);  // a pending reference of an open transaction is an entry of its own beside the live one
+  const tx = mergeBlockers(merged, [blockerItem({ object: A, field: "f", target: ID, transaction: "tx-1" })]);
+  assert.equal(tx.length, 4);
 });
 
 test("the detail of a reference: field, another target, the transaction; translated", () => {

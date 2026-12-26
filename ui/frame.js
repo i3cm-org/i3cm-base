@@ -1505,7 +1505,10 @@ let deleteSeq = 0;
  * on settings, and "Show all" while the server counts more than shown: it reads the pages of
  * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
  */
-function blockersList(id, view, signal) {
+function blockersList(id, view, outer) {
+  // its own controller: the caller's, or the box being gone from the page, stops the reading
+  const reading = new AbortController(), signal = reading.signal;
+  if (outer.aborted) reading.abort(); else outer.addEventListener("abort", () => reading.abort(), { once: true });
   const n = ++deleteSeq;
   let items = view.items, last = view;
   const count = el("div", { id: `blockers-h-${n}` });
@@ -1532,16 +1535,21 @@ function blockersList(id, view, signal) {
   const showAll = async () => {
     more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
     try {
-      await readBlockers(id, page, { onPage: (v) => {
+      const done = await readBlockers(id, page, { onPage: (v) => {
+        // the box was replaced from outside (the view changed): stop reading
+        if (!list.isConnected) reading.abort();
         if (signal.aborted) return;
         items = mergeBlockers(items, v.items);
-        last = { ...v, total: Math.max(v.total, items.length) };
+        // a hint once shown stays: the flags of all pages and the refusal together
+        last = { ...v, total: Math.max(v.total, items.length), moreHidden: last.moreHidden || v.moreHidden,
+          hiddenSettings: last.hiddenSettings || v.hiddenSettings, capped: last.capped || v.capped };
         render();
       } });
       if (signal.aborted) return;
       msg.replaceChildren();
-      // the end of the list: nothing more to show
-      more.hidden = true;
+      // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
+      if (done.complete) more.hidden = true;
+      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); }
     } catch (e) {
       if (signal.aborted || aborted(e) || !msg.isConnected) return;
       msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));

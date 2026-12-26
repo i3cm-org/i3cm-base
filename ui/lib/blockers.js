@@ -25,8 +25,8 @@ export function blockerItem(b) {
   };
 }
 
-/** The key of a reference: the same holder, field and target is the same entry. */
-export const blockerKey = (b) => `${b.object}|${b.field ?? ""}|${b.target ?? ""}`;
+/** The key of a reference: the same holder, field, target and transaction is the same entry. */
+export const blockerKey = (b) => `${b.object}|${b.field ?? ""}|${b.target ?? ""}|${b.transaction ?? ""}`;
 
 /**
  * The view of a list of blockers, from the `params` of a refusal or the body of a page of the
