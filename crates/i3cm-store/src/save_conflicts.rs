@@ -43,6 +43,8 @@ const MAX_TEXT: usize = 500;
 const MAX_LISTED: usize = 100;
 /// Largest page of `GET /v1/save-conflicts`.
 const MAX_PAGE: i64 = 500;
+/// The media type of a case whose pass did not know the original's (made before the upgrade).
+const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// Why a save did not reach its object. When several hold, the first in this order is recorded
 /// ([`Reason::first`]): a case tells nothing about an object the person may not read.
@@ -375,7 +377,7 @@ impl Store {
             fields.insert("versionAtOpen".into(), json!(src.version_at_open));
             fields.insert("versionAtSave".into(), json!(refusal.version_at_save));
             fields.insert("savedAt".into(), json!(now));
-            let media = src.media_type.clone().unwrap_or_else(|| "application/octet-stream".into());
+            let media = src.media_type.clone().unwrap_or_else(|| UNKNOWN_MEDIA_TYPE.into());
             match case {
                 Some(case) => {
                     if case.sha256 == sha {
@@ -565,7 +567,9 @@ impl Store {
     /// `POST /v1/save-conflicts/{id}/accept`: one order of the person writes the case's content
     /// as the original's new version (by its hash: rights, locks, freezing and hooks as for any
     /// save; `expectVersion` the version of the original the person saw), and the kernel deletes
-    /// the case in the same transaction (function `accept`). A refusal leaves the case open.
+    /// the case in the same transaction (function `accept`). A refusal leaves the case open. A
+    /// case without media type or file name (kept from a pass made before the upgrade) leaves
+    /// the original's.
     pub async fn save_conflict_accept(&self, ctx: &Ctx, id: Uuid, expect: Option<i64>) -> Result<Value> {
         let case = {
             let c = self.client().await?;
@@ -575,13 +579,34 @@ impl Store {
             BaseError::invalid("saveconflict.expect_version_required", "accept needs expectVersion: the version of the original you saw")
         })?;
         let original = case.original().ok_or_else(|| BaseError::not_found("object.not_found", "object not found"))?;
+        // a case kept from a pass made before the upgrade knows neither media type nor file
+        // name: the original keeps its own (written only when the person may write it)
+        let (mut media_type, mut filename) = (case.media_type.clone(), case.filename.clone());
+        if media_type == UNKNOWN_MEDIA_TYPE || filename.is_none() {
+            let c = self.client().await?;
+            let current = c
+                .query_opt(
+                    "SELECT media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                    &[&ctx.tenant, &original],
+                )
+                .await
+                .map_err(db)?;
+            if let Some(r) = current {
+                if media_type == UNKNOWN_MEDIA_TYPE {
+                    media_type = r.get(0);
+                }
+                if filename.is_none() {
+                    filename = r.get(1);
+                }
+            }
+        }
         let order = Order {
             ops: vec![Op::SetContent {
                 id: original.to_string(),
                 sha256: case.sha256.clone(),
-                media_type: case.media_type.clone(),
+                media_type,
                 size: case.size,
-                filename: case.filename.clone(),
+                filename,
                 staged: None,
             }],
             expect: BTreeMap::from([(original.to_string(), expect)]),

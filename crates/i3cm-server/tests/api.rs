@@ -5059,6 +5059,36 @@ async fn keep_case(env: &Env, pid: Uuid, original: Uuid, bytes: &[u8]) -> Uuid {
     }
 }
 
+/// A case kept from a pass made before the upgrade knows no media type and file name: accept
+/// writes its bytes and leaves the original's media type and file name.
+#[tokio::test]
+async fn accept_keeps_the_media_type_and_file_name_a_case_lacks() {
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-old-pass", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"from an old pass").await;
+    let c = env.store.client().await.unwrap();
+    let meta = async |id: Uuid| -> (String, Option<String>) {
+        let r = c
+            .query_one(
+                "SELECT media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&env.init.tenant, &id],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    let before = meta(doc).await;
+    assert_eq!(before.1.as_deref(), Some("brief.docx"));
+    assert_eq!(meta(case).await, ("application/octet-stream".to_string(), None));
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"from an old pass");
+    assert_eq!(meta(doc).await, before);
+}
+
 /// The limits of a person hold for refused saves of several passes at once: with room for one
 /// more save, two at the same time keep one case and nothing of the other.
 #[tokio::test]
