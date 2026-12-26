@@ -6,6 +6,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Bundled tasks 0.8.0-alpha.3.** The image bundles tasks 0.8.0-alpha.3 from its signed release
+  package (`deploy/modules.lock.json`) instead of 0.6.0; it needs kernel 0.13.0-alpha.2 or later
+  (`minKernel`). The module sync at the first start moves every tenant to the new version; a tasks
+  the operator installed with a lower version is replaced by the image's copy, one with a higher
+  version is kept. Upgrade: read the release notes of tasks 0.7 and 0.8 before deploying.
 - **Cloning as an order operation.** `{"op": "clone", "id": "<source>", "ref": "c", "room": "<room
   id>"}` (or `sameRoomsAs` instead of `room`) makes a new object like the source, in orders,
   explicit transactions and `order()` of module code. It takes over the types, values, content (by
