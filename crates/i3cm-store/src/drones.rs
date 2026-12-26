@@ -1602,18 +1602,22 @@ impl Store {
     }
 
     /// A named filter whose events the caller may follow: its module is active in the tenant and
-    /// the caller may read its entry type somewhere (otherwise it is unknown to them).
+    /// the caller may read its entry type somewhere (otherwise it is unknown to them). Whether it
+    /// may carry events is asked only then: who may not know the filter learns nothing of it.
     pub fn event_filter_for(&self, ctx: &Ctx, name: &str) -> Result<(String, String)> {
-        let (n, t) = self.event_filter(name)?;
-        let unknown = || unknown_filter(&n);
-        if ctx.inactive.contains(i3cm_core::Model::module_of(&n)) || ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
+        let unknown = || unknown_filter(&def.name);
+        if ctx.inactive.contains(i3cm_core::Model::module_of(&def.name))
+            || ctx.inactive.contains(i3cm_core::Model::module_of(&def.type_name))
+        {
             return Err(unknown());
         }
-        let a = self.access(ctx, Art::Read, &t)?;
+        let a = self.access(ctx, Art::Read, &def.type_name)?;
         if a.is_empty() {
             return Err(unknown());
         }
-        Ok((n, t))
+        self.event_filter(name)
     }
 
     /// The named filters of the catalog the caller can use: module active, type readable. Each with

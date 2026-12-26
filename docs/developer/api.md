@@ -423,7 +423,8 @@ event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers gro
 order in which orders committed; they are not contiguous and need not start small. A filter that
 does not exist, whose type the caller cannot read anywhere, or whose module is not active, is
 `404 filter.unknown`; the three answer alike, so a caller does not learn whether the filter
-exists. A name without its module (`open` instead of `example:open`) is `400 filter.unknown`
+exists. These checks come first: `filter.not_bindable` answers only a caller who may know the
+filter. A name without its module (`open` instead of `example:open`) is `400 filter.unknown`
 with a hint on spelling. Both errors, here and for a lock by filter, name the filter in
 `params.filter` as `GET /v1/filters` lists it (`ns:name`, without `@`) and carry the same hint
 for the same case. A subscriber gets only events of

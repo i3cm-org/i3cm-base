@@ -6460,6 +6460,17 @@ async fn first_n_per_group() {
     let e = env.store.event_filter("t:window").unwrap_err();
     assert_eq!((e.error_id.as_str(), e.params["reason"].as_str()), ("filter.not_bindable", Some("first")));
     assert!(env.store.event_filter("t:pending").is_ok(), "its base condition carries events");
+    // the events of the window: who may read its type learns that it carries none, who may
+    // not learns nothing of the filter, as of one that does not exist
+    use i3cm_core::error::ErrorKind;
+    let e = env.store.event_filter_for(&uctx, "t:window").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str()), (ErrorKind::Invalid, "filter.not_bindable"));
+    let (blind, _) = env.person("windowblind", &[]).await;
+    let bctx = env.store.ctx(env.init.tenant, blind).await.unwrap();
+    let e = env.store.event_filter_for(&bctx, "t:window").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str(), e.params.get("reason")), (ErrorKind::NotFound, "filter.unknown", None));
+    let e = env.store.event_filter_for(&bctx, "t:nope").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str()), (ErrorKind::NotFound, "filter.unknown"));
     let listed = env.store.named_filters_for(&ctx);
     let w = listed.iter().find(|f| f["name"] == "t:window").unwrap();
     assert_eq!((w["events"].clone(), w["first"]["n"].clone()), (json!(false), json!(2)), "{w}");
