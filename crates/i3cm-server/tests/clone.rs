@@ -56,7 +56,8 @@ fn db_url() -> String {
 /// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
 /// brings tasks marked `@noClone` that are no facet, their steps and deadlines (a facet of tasks).
 /// Pages take pins (a facet marked `@noClone`), facets that require a pin, one after the other,
-/// one that requires a page and a pin, and one that requires a pin or a page. A page can also be a part of a
+/// one that requires a page and a pin, and one that requires a pin or a page; tacks hang at pins
+/// and at the facet that requires a pin, and a document can point to a pin. A page can also be a part of a
 /// note, and so can a twig, a part of documents declared after notes (pages before). Module `c3`
 /// imprints a posting with an account (a topic) on every fee of `c`.
 fn model() -> Model {
@@ -103,6 +104,7 @@ fn model() -> Model {
     c.types.push(ty("c:PinMore", json!([at("more")]), &["c:PinNote"], json!({})));
     c.types.push(ty("c:Both", json!([at("both")]), &[], json!({"requires": {"mode": "all", "types": ["c:Page", "c:Pin"]}})));
     c.types.push(ty("c:Either", json!([at("either")]), &["c:Pin", "c:Page"], json!({})));
+    c.types.push(ty("c:Tack", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c:Fee", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c3:Posting", json!([at("code")]), &["c:Fee"], json!({"imprintsOn": ["c:Fee"]})));
     for (name, derived) in [("c:txt", false), ("c:md", true)] {
@@ -131,6 +133,9 @@ fn model() -> Model {
     c.references.push(r("c:Page.note", "c:Page", "note", 0, "c:Note", "notePages", true, json!({})));
     c.references.push(r("c:Twig.doc", "c:Twig", "doc", 0, "c:Doc", "twigs", true, json!({})));
     c.references.push(r("c:Twig.note", "c:Twig", "note", 0, "c:Note", "noteTwigs", true, json!({})));
+    c.references.push(r("c:Tack.pin", "c:Tack", "pin", 0, "c:Pin", "tacks", true, json!({})));
+    c.references.push(r("c:Tack.pinNote", "c:Tack", "pinNote", 0, "c:PinNote", "noteTacks", true, json!({})));
+    c.references.push(r("c:Doc.pinned", "c:Doc", "pinned", 0, "c:Pin", "pinnedBy", false, json!({})));
     c.references.push(r("c3:Posting.account", "c3:Posting", "account", 0, "c:Topic", "postings", false, json!({})));
     let plus = |art: &[&str], types: &[&str]| json!({"sign": "+", "art": art, "types": types, "room": "root"});
     let all = [
@@ -148,6 +153,7 @@ fn model() -> Model {
         "c:Serial",
         "c:Need",
         "c:Fee",
+        "c:Tack",
     ];
     c.modules.push(
         serde_json::from_value(json!({"name": "c", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
@@ -309,7 +315,7 @@ async fn a_clone_takes_over_what_the_source_holds() {
     let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
     assert_eq!(
         v["cloned"]["c"],
-        json!({"from": d, "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": [], "noClone": ["c:Flag", "c:Job"]}}),
+        json!({"from": d, "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": [], "noClone": ["c:Flag", "c:Job"], "prerequisite": []}}),
         "{v}"
     );
     let created: Vec<String> = v["_written"]["created"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
@@ -466,7 +472,11 @@ async fn rights_decide_what_a_clone_takes() {
     let v = docs.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
     // the pages come with the rights on the document; the blocked note and the facets (c:Job,
     // c:Flag, c:Mark) are not readable: counted only
-    assert_eq!(v["cloned"]["c"], json!({"from": d, "parts": 2, "omitted": {"unreadable": 4, "deletedLinks": [], "noClone": []}}), "{v}");
+    assert_eq!(
+        v["cloned"]["c"],
+        json!({"from": d, "parts": 2, "omitted": {"unreadable": 4, "deletedLinks": [], "noClone": [], "prerequisite": []}}),
+        "{v}"
+    );
     // a deleted source does not exist
     let gone = env.make("c:Topic", "gone").await;
     let mut o = Order::new();
@@ -761,11 +771,9 @@ async fn a_type_whose_prerequisite_is_left_out_is_left_out_too() {
     o.attach(pages[0], "c:Either", json!({"either": "x"}));
     env.admin.order(&o).await.unwrap();
     let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
-    assert_eq!(
-        v["cloned"]["c"]["omitted"]["noClone"],
-        json!(["c:Both", "c:Flag", "c:Job", "c:Pin", "c:PinMore", "c:PinNote", "tk:Deadline", "tk:Task"]),
-        "{v}"
-    );
+    assert_eq!(v["cloned"]["c"]["omitted"]["noClone"], json!(["c:Flag", "c:Job", "c:Pin", "tk:Task"]), "{v}");
+    assert_eq!(v["cloned"]["c"]["omitted"]["prerequisite"], json!(["c:Both", "c:PinMore", "c:PinNote", "tk:Deadline"]), "{v}");
+    assert_eq!(v["cloned"]["c"]["omitted"]["unreadable"], json!(0), "{v}");
     assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
     let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
     assert_eq!(types(&env.admin.get_object(c, None).await.unwrap()), vec!["c:Doc".to_string(), "c:Mark".to_string()]);
@@ -777,7 +785,62 @@ async fn a_type_whose_prerequisite_is_left_out_is_left_out_too() {
     assert_eq!(seen, vec![vec!["c:Either".to_string(), "c:Page".to_string()], vec!["c:Page".to_string()]]);
     // the page alone: what it leaves out is reported the same way
     let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(pages[0], "p", None)]})).await.unwrap();
-    assert_eq!(v["cloned"]["p"]["omitted"]["noClone"], json!(["c:Both", "c:Pin", "c:PinMore", "c:PinNote"]), "{v}");
+    assert_eq!(v["cloned"]["p"]["omitted"]["noClone"], json!(["c:Pin"]), "{v}");
+    assert_eq!(v["cloned"]["p"]["omitted"]["prerequisite"], json!(["c:Both", "c:PinMore", "c:PinNote"]), "{v}");
+}
+
+/// A type whose prerequisite the source itself already misses (as after a new version of a
+/// module added `@requires`) is not left out: the clone fails on its end state as before.
+#[tokio::test]
+async fn a_type_whose_prerequisite_the_source_misses_still_fails() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("x", None, json!({"c:Topic": {"title": "t"}, "c:Page": {"title": "p"}, "c:Either": {"either": "x"}}));
+    let x = env.admin.order(&o).await.unwrap().created["x"];
+    // the page goes behind the kernel's back: the facet misses its host at the source
+    let c = env.store.client().await.unwrap();
+    let n = c.execute("DELETE FROM object_type WHERE object_id=$1 AND type_name='c:Page'", &[&x]).await.unwrap();
+    assert_eq!(n, 1);
+    let e = env.admin.post_value("/orders", &json!({"ops": [clone_op(x, "c", None)]})).await.unwrap_err();
+    assert_eq!(err_id(&e), "integrity.violated", "{e:?}");
+    assert!(format!("{e:?}").contains("type.precondition"), "{e:?}");
+}
+
+/// Parts and links follow the types of the clone: parts that hang at a type the clone leaves
+/// out (`@noClone`, or for want of its prerequisite) are left out with it, reported by that
+/// type, and so is a link to an object of the clone whose clone lost the type the reference
+/// targets.
+#[tokio::test]
+async fn parts_and_links_follow_the_types_of_the_clone() {
+    let env = env().await;
+    let (d, _, pages) = env.doc().await;
+    let mut o = Order::new();
+    o.attach(pages[0], "c:Pin", json!({"pin": "x"}));
+    o.attach(pages[0], "c:PinNote", json!({"note": "x"}));
+    o.create("t1", None, json!({"c:Tack": {"title": "at the pin"}}));
+    o.link("c:Tack.pin", "t1", pages[0]);
+    o.create("t2", None, json!({"c:Tack": {"title": "at the note"}}));
+    o.link("c:Tack.pinNote", "t2", pages[0]);
+    o.link("c:Doc.pinned", d, pages[0]);
+    env.admin.order(&o).await.unwrap();
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(
+        v["cloned"]["c"],
+        json!({"from": d, "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": [], "noClone": ["c:Flag", "c:Job", "c:Pin"],
+            "prerequisite": ["c:PinNote"]}}),
+        "{v}"
+    );
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    assert!(env.admin.ends(c, "pinned", 50, 0).await.unwrap().is_empty());
+    let cloned = env.admin.ends(c, "pages", 50, 0).await.unwrap();
+    assert_eq!(cloned.len(), 2);
+    for p in cloned {
+        assert_eq!(types(&env.admin.get_object(p.id, None).await.unwrap()), vec!["c:Page".to_string()]);
+    }
+    // the page alone: its tacks stay with the original as well
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(pages[0], "p", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["p"]["parts"], json!(0), "{v}");
+    assert_eq!(v["cloned"]["p"]["omitted"]["prerequisite"], json!(["c:PinNote"]), "{v}");
 }
 
 /// Subtypes of the base's types that cannot be cloned (here of `base:ModuleConfig`) cannot be
@@ -893,7 +956,11 @@ async fn an_imprinted_type_the_caller_cannot_read_comes_along_empty_and_counts()
     let f = env.admin.order(&o).await.unwrap().created["f"];
     let fees = env.user(&["c:fees"]).await;
     let v = fees.post_value("/orders", &json!({"ops": [clone_op(f, "c", None)]})).await.unwrap();
-    assert_eq!(v["cloned"]["c"], json!({"from": f, "parts": 0, "omitted": {"unreadable": 1, "deletedLinks": [], "noClone": []}}), "{v}");
+    assert_eq!(
+        v["cloned"]["c"],
+        json!({"from": f, "parts": 0, "omitted": {"unreadable": 1, "deletedLinks": [], "noClone": [], "prerequisite": []}}),
+        "{v}"
+    );
     let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
     let o = env.admin.get_object(c, None).await.unwrap();
     assert_eq!(types(&o), vec!["c3:Posting".to_string(), "c:Fee".to_string()], "the model puts the posting on every fee");

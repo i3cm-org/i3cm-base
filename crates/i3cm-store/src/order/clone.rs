@@ -14,7 +14,7 @@ use super::{Exec, Op, hide_ids, not_found};
 use crate::context::db;
 use crate::read::{state_of, states_of, types_of};
 use crate::schema::{col, ref_table, type_table};
-use i3cm_core::catalog::{ANY, CLONED_FROM, Side};
+use i3cm_core::catalog::{ANY, CLONED_FROM, Model, Side};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -108,6 +108,64 @@ struct Omitted {
     unreadable: u64,
     deleted_links: BTreeSet<String>,
     no_clone: BTreeSet<String>,
+    prerequisite: BTreeSet<String>,
+}
+
+/// Why a clone left out an explicit type of an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// The caller cannot read it.
+    Unreadable,
+    /// `@noClone` or a default that leaves it out.
+    NoClone,
+    /// A type it requires was left out.
+    Prerequisite,
+}
+
+/// The types of a source object a clone left out: each type of the source the clone does not
+/// carry, with the explicit type that took it away and why.
+type Lost = BTreeMap<String, (String, Gone)>;
+
+/// The types of the source set `set` that the clone with types `closure` does not carry, each with
+/// the explicit type of `gone` that took it away.
+fn lost_types(
+    m: &Model,
+    inactive: &BTreeSet<String>,
+    set: &BTreeMap<String, bool>,
+    closure: &BTreeSet<String>,
+    gone: &BTreeMap<String, Gone>,
+) -> Lost {
+    let mut lost = Lost::new();
+    for (e, why) in gone {
+        for t in m.implied_closure_in(&BTreeSet::from([e.clone()]), inactive) {
+            if set.contains_key(&t) && !closure.contains(&t) {
+                lost.entry(t).or_insert((e.clone(), *why));
+            }
+        }
+    }
+    lost
+}
+
+/// Why the clone no longer counts as type `of`: the explicit type it left out that did, and why.
+/// `None` when the source did not count as `of` either.
+fn why_lost(m: &Model, lost: &Lost, of: &str) -> Option<(String, Gone)> {
+    lost.iter().find(|(t, _)| m.is_a(t, of)).map(|(_, v)| v.clone())
+}
+
+impl Omitted {
+    /// Report what went with type `t`, left out for `why`: by the name of `t` in its bucket, or
+    /// `n` more in `unreadable`.
+    fn report(&mut self, t: &str, why: Gone, n: u64) {
+        match why {
+            Gone::Unreadable => self.unreadable += n,
+            Gone::NoClone => {
+                self.no_clone.insert(t.to_string());
+            }
+            Gone::Prerequisite => {
+                self.prerequisite.insert(t.to_string());
+            }
+        }
+    }
 }
 
 impl Exec<'_> {
@@ -243,12 +301,22 @@ impl Exec<'_> {
         let mut read: BTreeSet<Uuid> = wholes.iter().map(|(_, w, _)| *w).collect();
         let mut placed: BTreeMap<Uuid, Option<usize>> = BTreeMap::new();
         let mut step_of: BTreeMap<Uuid, usize> = BTreeMap::new();
+        // per step: the types of its clone, and the types of its source it does not carry
+        let mut kept: Vec<(BTreeSet<String>, Lost)> = vec![];
         while let Some((x, at)) = queue.pop_front() {
             // a part reached again over another whole of the source: cloned once, its clone hangs
             // at the clone of that whole too (the link made with the later of the two)
             if let Some(done) = placed.get(&x) {
                 if let Some(j) = *done {
                     for (reference, w, rank) in at {
+                        // only over a reference the part's clone may hold
+                        if let Some(r) = self.m.ref_def(&reference)
+                            && !self.m.set_is_a(kept[j].0.iter(), &r.holder.type_name)
+                            && let Some((t, why)) = why_lost(self.m, &kept[j].1, &r.holder.type_name)
+                        {
+                            omitted.report(&t, why, 1);
+                            continue;
+                        }
                         match step_of.get(&w) {
                             Some(&k) if k > j => {
                                 let part = steps[j].id;
@@ -305,10 +373,13 @@ impl Exec<'_> {
             // facet stays with the original depends on them
             let seen: Vec<String> = set.iter().filter(|(t, implied)| !**implied && all_readable(t)).map(|(t, _)| t.clone()).collect();
             let mut explicit = BTreeSet::new();
+            // the explicit types left out, and why
+            let mut gone: BTreeMap<String, Gone> = BTreeMap::new();
             for (t, implied) in &set {
                 if !all_readable(t) {
                     if !*implied {
                         omitted.unreadable += 1;
+                        gone.insert(t.clone(), Gone::Unreadable);
                     }
                     continue;
                 }
@@ -317,19 +388,23 @@ impl Exec<'_> {
                 }
                 if self.m.drops_on_clone_in(t, &seen) {
                     omitted.no_clone.insert(t.clone());
+                    gone.insert(t.clone(), Gone::NoClone);
                     continue;
                 }
                 explicit.insert(t.clone());
             }
             // a type whose prerequisite the clone leaves out goes as well, and so on (a facet left
-            // without its host too): the clone would fail on `type.precondition` otherwise
+            // without its host too): the clone would fail on `type.precondition` otherwise. A type
+            // whose prerequisite the source already misses stays and fails as before.
+            let source: BTreeSet<String> = set.keys().cloned().collect();
             loop {
                 let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
-                let unmet: Vec<&String> = closure.iter().filter(|t| !self.m.requires_met(t, &closure)).collect();
+                let unmet: Vec<&String> =
+                    closure.iter().filter(|t| self.m.requires_met(t, &source) && !self.m.requires_met(t, &closure)).collect();
                 if unmet.is_empty() {
                     break;
                 }
-                let gone: Vec<String> = explicit
+                let left: Vec<String> = explicit
                     .iter()
                     .filter(|e| {
                         let one = self.m.implied_closure_in(&BTreeSet::from([(*e).clone()]), &self.ctx.inactive);
@@ -337,22 +412,46 @@ impl Exec<'_> {
                     })
                     .cloned()
                     .collect();
-                if gone.is_empty() {
+                if left.is_empty() {
                     break;
                 }
-                for t in gone {
+                for t in left {
                     explicit.remove(&t);
-                    omitted.no_clone.insert(t);
+                    omitted.prerequisite.insert(t.clone());
+                    gone.insert(t, Gone::Prerequisite);
                 }
             }
             if explicit.is_empty() {
                 if root {
                     return Err(no_clone_error(src, None).with("reason", "nothing of the object is left to clone"));
                 }
-                omitted.unreadable += 1;
+                // a part with nothing left: reported by the types that went (counted once more
+                // when the caller reads none of them)
+                if gone.values().all(|g| *g == Gone::Unreadable) {
+                    omitted.unreadable += 1;
+                }
                 continue;
             }
             let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+            let lost = lost_types(self.m, &self.ctx.inactive, &set, &closure, &gone);
+            // the wholes a part's clone hangs at: only over references its clone may still hold
+            let mut at = at;
+            at.retain(|(reference, _, _)| match self.m.ref_def(reference) {
+                Some(r) if !self.m.set_is_a(closure.iter(), &r.holder.type_name) => match why_lost(self.m, &lost, &r.holder.type_name) {
+                    Some((t, why)) => {
+                        omitted.report(&t, why, 1);
+                        false
+                    }
+                    None => true,
+                },
+                _ => true,
+            });
+            if !root && at.is_empty() {
+                // a part that cannot hang at its whole any more: left out with what hangs at it
+                // (reached over another whole of the source, it is tried again)
+                placed.remove(&x);
+                continue;
+            }
             // an implied type the caller cannot read (`@imprintsOn`, `brings`) comes along with
             // the types that imply it, without its values and the links it holds: counted as
             // left out in part
@@ -463,12 +562,19 @@ impl Exec<'_> {
                 if r.target.type_name != ANY && !self.m.set_is_a(set.keys(), &r.target.type_name) {
                     continue;
                 }
+                // the clone left out the type the parts hang at: they are left out with it
+                let away =
+                    if self.m.set_is_a(closure.iter(), &r.target.type_name) { None } else { why_lost(self.m, &lost, &r.target.type_name) };
                 let sql = format!(
                     "SELECT x.a_id, x.rank FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
                      WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
                     ref_table(r)
                 );
                 for row in self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)? {
+                    if let Some((t, why)) = &away {
+                        omitted.report(t, *why, 1);
+                        continue;
+                    }
                     parts_seen += 1;
                     if parts_seen > max_parts {
                         return Err(BaseError::conflict("clone.too_many_parts", "the object has more parts than one clone takes along")
@@ -480,6 +586,7 @@ impl Exec<'_> {
             }
             placed.insert(x, Some(steps.len()));
             step_of.insert(id, steps.len());
+            kept.push((closure, lost));
             steps.push(CloneStep {
                 id,
                 from: x,
@@ -506,6 +613,16 @@ impl Exec<'_> {
         for i in 0..steps.len() {
             let links = std::mem::take(&mut steps[i].links);
             for (reference, b, rank) in links {
+                // a link to an object of the clone whose clone left out the type the reference
+                // targets: left out with that type
+                if let Some(&j) = index.get(&b)
+                    && let Some(r) = self.m.ref_def(&reference)
+                    && !self.m.set_is_a(kept[j].0.iter(), &r.target.type_name)
+                    && let Some((t, why)) = why_lost(self.m, &kept[j].1, &r.target.type_name)
+                {
+                    omitted.report(&t, why, 1);
+                    continue;
+                }
                 match index.get(&b) {
                     Some(&j) if j > i => {
                         let holder = steps[i].id;
@@ -530,6 +647,7 @@ impl Exec<'_> {
                 "unreadable": omitted.unreadable,
                 "deletedLinks": omitted.deleted_links,
                 "noClone": omitted.no_clone,
+                "prerequisite": omitted.prerequisite,
             },
         });
         if let Some(s) = steps.first_mut() {

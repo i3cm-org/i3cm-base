@@ -60,8 +60,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   of the object requires (`@requires`, `@requiresAll`), the clone failed on its end state with
   409 `integrity.violated` (`type.precondition`), for example a deadline facet of a task that
   stays with the original. The clone now leaves such a type out as well, and so on, at the source
-  and at its parts, and lists it in `omitted.noClone`.
-  Upgrade: nothing to do; clients that read `omitted.noClone` may see more types there.
+  and at its parts, and lists it in the new `omitted.prerequisite` (type names, as `noClone`). A
+  type whose prerequisite the source itself already misses (an object older than a `@requires`
+  of a new module version) still fails as before.
+  Parts and links now follow the types of the clone, not those of the source: a part that hangs
+  at a type the clone leaves out (a `@noClone` facet, or a type left out for its prerequisite) is
+  left out with it, and a link between objects of the clone whose target lost the type the
+  reference targets is left out; before, the clone failed with `reference.wrong_type`. Both are
+  reported by the type that went (`noClone`, `prerequisite`, or counted in `unreadable` for a
+  type the caller cannot read). A part all of whose types are left out no longer counts in
+  `omitted.unreadable` when the caller reads one of them: its types are listed instead.
+  Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
+  see a lower `unreadable` count.
 
 - **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
   handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,

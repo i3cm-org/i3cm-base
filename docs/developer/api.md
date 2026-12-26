@@ -1879,8 +1879,19 @@ object a later order changed first answers 409 `order.retry` (repeat it with the
   of its own) is cloned whole. Listed in `omitted.noClone` as well.
 - A type whose prerequisite the clone leaves out by one of the rules here (`@requires` with no
   host left, `@requiresAll` with one of them gone), and so on, such as the deadline facet of a
-  task left with the original: listed in `omitted.noClone` too, also at parts. Without this the
-  clone would fail on its end state (`type.precondition`).
+  task left with the original: listed in `omitted.prerequisite`, also at parts. Without this the
+  clone would fail on its end state (`type.precondition`). A type whose prerequisite the source
+  itself already misses (an object older than a `@requires` a new module version added) is not
+  left out: the clone fails on its end state with 409 `integrity.violated` (`type.precondition`).
+- Parts and links that need a type the clone left out: a part that hangs at a type of the source
+  the clone does not carry (a facet marked `@noClone`, or one left out for its prerequisite) is
+  left out with what hangs at it, and a link between two objects of the clone whose target's
+  clone lost the type the reference targets is left out too; so is a part's link to its whole
+  when the part's clone lost the type that holds it. They are reported by the type that went (in
+  `omitted.noClone` or `omitted.prerequisite`; a type the caller cannot read counts one per part
+  or link in `omitted.unreadable`). A part all of whose types are left out is left out as well,
+  reported by its types the same way, and counted once more in `omitted.unreadable` only when
+  the caller reads none of them.
 - Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
   `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
   whole still fails on the end state.
@@ -1938,14 +1949,15 @@ counts.
 
 ```json
 {"created": {"c": "<new id>"},
- "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"]}}},
+ "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"], "prerequisite": []}}},
  "_written": {"created": ["<new id>", "<part>", "<part>"], ...}}
 ```
 
 `from` is the source, `parts` the number of parts cloned along, at all levels (parts left out do not
 count). `omitted` says what was left out: `unreadable` the number of types, parts and link targets
 the caller cannot read (never named), `deletedLinks` the names of the ends whose links to deleted
-objects were left out, `noClone` the names of the types left out, also those of left-out parts.
+objects were left out, `noClone` the names of the types left out, also those of left-out parts,
+`prerequisite` the names of the types left out because a type they require was left out.
 `_written.created` names the cloned parts as well. **Hooks:** the create hooks of every type taken
 over run for each object of the clone, as for `create`: `before`, `after` and `commit`, with `op.op`
 `"create"` and `op.types` the values taken over (`commit` gets no `op`), and `clonedFrom` (the id of
