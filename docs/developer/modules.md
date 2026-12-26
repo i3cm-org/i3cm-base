@@ -929,10 +929,14 @@ export const filters: Record<string, FilterDef> = {
   included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
   cascade would end one; nothing ends tokens: `revoke-tokens`, or a delete of an account with a
   valid token (`type: token`); and no room moves (`type: base:Room`). Each is refused, on the
-  caller's handle as well as on a carrier's, with 404 `grant.reserved` (`reason: delegated`; `type`: the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`, `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied one; `op_index` of the
-  operation), whatever the carrier's own `grant`, and the whole order is rolled back. `blockers`
-  asked before such a delete answers the same error without `op_index` and leaves the order
-  going. Only the agent's own request gets `rights.denied` (`reason: delegated`). Example: the agent detaches a facet, and an `after` hook lifts a
+  caller's handle as well as on a carrier's, with 404 `grant.reserved` (`reason: delegated`; `type`:
+  the type (`base:Assignment`, `base:Group`, `base:GroupMembership`, `token`, `base:Room`), or for
+  `unlink` the reference (`base:Assignment.holder`, `base:GroupMembership.group`,
+  `base:GroupMembership.member`); `id` as well when a detach would take the type away as an implied
+  one; `op_index` of the operation), whatever the carrier's own `grant`, and the whole order is
+  rolled back. `blockers` asked before such a delete answers the same error without `op_index`
+  and leaves the order going. Only the agent's own request gets `rights.denied`
+  (`reason: delegated`). Example: the agent detaches a facet, and an `after` hook lifts a
   block through the carrier: the agent's order answers 404 `grant.reserved` and its detach is
   undone. An unlink by end of an object the carrier cannot read, a room included, answers 404
   `object.not_found` before any other check. The same order of the person goes through. Still allowed: `deactivate-account` (it only
