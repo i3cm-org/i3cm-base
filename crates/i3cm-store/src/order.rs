@@ -1455,8 +1455,11 @@ impl Exec<'_> {
         if !self.ctx.subject.kernel() && !self.kernel_ends && !self.weak.locked.is_empty() {
             let again: Vec<Uuid> = ids.iter().copied().filter(|i| self.weak.locked.contains(i) && !wholes.contains(i)).collect();
             if !again.is_empty() {
-                let parks = self.parks_of_objects(&again).await?;
-                self.check_park_write(&parks).await?;
+                Box::pin(async {
+                    let parks = self.parks_of_objects(&again).await?;
+                    self.check_park_write(&parks).await
+                })
+                .await?;
                 self.weak.locked.retain(|i| !again.contains(i));
             }
         }
@@ -1511,7 +1514,7 @@ impl Exec<'_> {
             if version > self.txn && !wholes.contains(&id) {
                 let e = BaseError::conflict("order.retry", "a later order changed this object first");
                 // the holder of a weak link the kernel ends: named only to who may read it
-                let e = if self.kernel_ends && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                let e = if self.kernel_ends && !Box::pin(self.store.readable_on(self.tx, self.ctx, id)).await? {
                     e
                 } else {
                     e.with("id", id.to_string())
@@ -3754,7 +3757,9 @@ impl Exec<'_> {
                     self.end_kernel_references(x).await?;
                     gone.push(x);
                 }
-                self.end_weak_links(&gone).await?;
+                // boxed: the future of a delete is part of every operation's (debug builds run
+                // tight on the stack of module code)
+                Box::pin(self.end_weak_links(&gone)).await?;
             }
             Op::Freeze { id } => {
                 let id = self.resolve(id)?;

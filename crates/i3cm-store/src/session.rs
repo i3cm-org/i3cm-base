@@ -704,7 +704,8 @@ impl Session {
             clones: st.clones,
             weak: st.weak,
         };
-        let mut res = ex.apply(op).await;
+        // boxed: the operation's future is large, and module code runs on a stack of its own
+        let mut res = Box::pin(ex.apply(op)).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
         // later in it, a carrier set up by an activation)
         let assigning = match op {

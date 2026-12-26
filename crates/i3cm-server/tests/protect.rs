@@ -1770,7 +1770,7 @@ async fn weak_references_end_with_their_target() {
         )
         .unwrap(),
     );
-    let e = Model::new(cat).err().expect("refused");
+    let Err(e) = Model::new(cat) else { panic!("refused") };
     assert_eq!((e.error_id.as_str(), e.params.get("reason")), ("reference.weak_not_allowed", Some(&json!("required"))), "{e:?}");
 }
 
