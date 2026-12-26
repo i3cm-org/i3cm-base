@@ -3332,17 +3332,43 @@ async fn lock_held_names_the_whole() {
 }
 
 /// A lock by filter on a filter whose type the caller may read nowhere answers like an unknown
-/// filter: 404 `filter.unknown`, as its events do.
+/// filter: 404 `filter.unknown`, as its events do. Both routes name the filter `ns:name` (as
+/// `GET /v1/filters` lists it) and give the same hint; a name without its module is 400 with a
+/// hint on spelling on both.
 #[tokio::test]
 async fn lock_by_filter_without_read_is_unknown() {
     let env = env().await;
     let (_, nobody) = env.person("nora", &[]).await;
-    for f in ["@t:big", "@t:nope"] {
-        let e = nobody.post_value("/locks", &json!({"filter": f})).await.unwrap_err();
-        assert_eq!((e.status(), e.error_id()), (Some(404), Some("filter.unknown")), "{f}: {e:?}");
-        let e = nobody.get_q_value(&format!("/filters/{}/events", &f[1..]), &[]).await.unwrap_err();
-        assert_eq!((e.status(), e.error_id()), (Some(404), Some("filter.unknown")), "{f}: {e:?}");
+    let base = env.admin.base_url().to_string();
+    let token = nobody.token().to_string();
+    let answer = |r: reqwest::RequestBuilder| {
+        let token = token.clone();
+        async move {
+            let r = r.bearer_auth(token).send().await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap())
+        }
+    };
+    let lock = |f: &str| answer(reqwest::Client::new().post(format!("{base}/v1/locks")).json(&json!({"filter": f})));
+    let events = |f: &str| answer(reqwest::Client::new().get(format!("{base}/v1/filters/{f}/events")));
+    let mut hints = vec![];
+    for (f, n) in [("@t:big", "t:big"), ("@t:nope", "t:nope"), ("t:nope", "t:nope")] {
+        for (code, v) in [lock(f).await, events(n).await] {
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("filter.unknown")), "{f}: {v}");
+            assert_eq!(v["params"]["filter"], json!(n), "{f}: {v}");
+            hints.push(v["hint"].clone());
+        }
     }
+    assert!(hints[0].as_str().is_some_and(|h| !h.is_empty()), "{hints:?}");
+    assert!(hints.iter().all(|h| *h == hints[0]), "unknown and unreadable read alike: {hints:?}");
+    // a name without its module: 400 on both routes, the same name and a hint on spelling
+    let (l, e) = (lock("@nope").await, events("nope").await);
+    for (code, v) in [&l, &e] {
+        assert_eq!((*code, v["error_id"].as_str()), (400, Some("filter.unknown")), "{v}");
+        assert_eq!(v["params"]["filter"], json!("nope"), "{v}");
+    }
+    assert_eq!(l.1["hint"], e.1["hint"], "{l:?} {e:?}");
+    assert_ne!(l.1["hint"], hints[0], "{l:?}");
     // who may read the type locks by it
     let v = env.admin.post_value("/locks", &json!({"filter": "@t:big"})).await.unwrap();
     assert!(v.get("objects").is_some(), "{v}");

@@ -1520,16 +1520,8 @@ impl Store {
 
     /// A named filter that may carry events (and hooks): qualified name, entry type.
     pub fn event_filter(&self, name: &str) -> Result<(String, String)> {
-        let n = name.strip_prefix('@').unwrap_or(name);
-        if !n.contains(':') {
-            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
-                .with("filter", name)
-                .hint("use the qualified name, for example dms:needsMd"));
-        }
-        let def = self
-            .model
-            .named_filter(n, "")
-            .ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
         let ns = def.name.split(':').next().unwrap_or_default();
         let f = i3cm_core::paths::filter_in(
             &self.model,
@@ -1577,7 +1569,7 @@ impl Store {
     /// the caller may read its entry type somewhere (otherwise it is unknown to them).
     pub fn event_filter_for(&self, ctx: &Ctx, name: &str) -> Result<(String, String)> {
         let (n, t) = self.event_filter(name)?;
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", n.clone());
+        let unknown = || unknown_filter(&n);
         if ctx.inactive.contains(i3cm_core::Model::module_of(&n)) || ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
             return Err(unknown());
         }
@@ -2002,7 +1994,7 @@ impl Store {
     /// `today()`.
     async fn queue_count(&self, c: &tokio_postgres::Client, dctx: &Ctx, filter: &str) -> Result<i64> {
         let name = filter.trim_start_matches('@');
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", filter.to_string());
+        let unknown = || unknown_filter(name);
         let def = self
             .model
             .named_filter(name, "")
@@ -2263,4 +2255,23 @@ pub struct May {
     /// Per explicit type the caller can see on the object: may it write that type part now.
     #[serde(rename = "writeTypes", default)]
     pub write_types: BTreeMap<String, bool>,
+}
+
+/// The name of a named filter as a request gives it (`ns:name` or `@ns:name`), without the `@`;
+/// a name without its module is 400 `filter.unknown` with a hint on spelling.
+pub(crate) fn qualified_filter(name: &str) -> Result<&str> {
+    let n = name.strip_prefix('@').unwrap_or(name);
+    if !n.contains(':') {
+        return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
+            .with("filter", n)
+            .hint("name the filter with its module, as GET /v1/filters lists it, for example dms:needsMd"));
+    }
+    Ok(n)
+}
+
+/// 404 `filter.unknown` for a named filter that does not exist, whose module is not active or
+/// whose type the caller may read nowhere: the three answer alike, named `ns:name` as
+/// `GET /v1/filters` lists it, with the hint of the error.
+pub(crate) fn unknown_filter(name: &str) -> BaseError {
+    BaseError::not_found("filter.unknown", "no such named filter").with("filter", name.strip_prefix('@').unwrap_or(name))
 }

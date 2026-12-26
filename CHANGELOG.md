@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A lock by filter and the events of a filter name an unknown filter alike.** Both answer a
+  filter that does not exist, whose module is not active or whose type the caller may read
+  nowhere with 404 `filter.unknown`, `params.filter` as `GET /v1/filters` lists the name
+  (`ns:name`, without `@`) and the same hint, so neither tells whether the filter exists. A name
+  without its module (`@open`) is 400 `filter.unknown` with a hint on spelling on both routes.
+  Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
+  filter the caller may not read, and a lock by a name without its module answered 404.
+  Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
+  by a name without its module answers 400 instead of 404.
+
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
   right in the room by the transition rule that already decides deleting and freezing a whole:

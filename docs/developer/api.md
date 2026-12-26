@@ -253,7 +253,10 @@ names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
 "expires": null}`. A filter that does not exist, whose module is not active, or whose type the
-caller may read nowhere is `404 filter.unknown`, as for its events. `GET /v1/locks` lists the
+caller may read nowhere is `404 filter.unknown`, as for its events; `filter` may be given as
+`@ns:name` or `ns:name`, a name without its module is `400 filter.unknown` (see
+[Events of a named filter](#events-of-a-named-filter) for how both errors name the filter).
+`GET /v1/locks` lists the
 caller's locks that have not expired
 (`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
 appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
@@ -414,8 +417,13 @@ detection as filter hooks of modules: only filters without `%me`, time, referenc
 otherwise `400 filter.not_bindable` with `reason`). For a filter with `first`, follow a named filter
 of its condition without `first` and read the window when it reports a change. Each
 event is `{"seq", "kind": "enter" | "leave", "id", "filter"}`. Event numbers grow per tenant in the
-order in which orders committed; they are not contiguous and need not start small. A filter whose type the caller cannot read anywhere, or
-whose module is not active, is `404 filter.unknown`; a subscriber gets only events of
+order in which orders committed; they are not contiguous and need not start small. A filter that
+does not exist, whose type the caller cannot read anywhere, or whose module is not active, is
+`404 filter.unknown`; the three answer alike, so a caller does not learn whether the filter
+exists. A name without its module (`open` instead of `example:open`) is `400 filter.unknown`
+with a hint on spelling. Both errors, here and for a lock by filter, name the filter in
+`params.filter` as `GET /v1/filters` lists it (`ns:name`, without `@`) and carry the same hint
+for the same case. A subscriber gets only events of
 objects it may read (a leave of a deleted object: if it may read objects of the type where the
 object lay). A hidden object's events are left out unless the subscriber may hide it and asks
 with `?hidden=true` (see [Hiding](#hiding)). Two ways to receive them:
