@@ -82,9 +82,9 @@ export function retries(_n?: number): ClassDeco { return noopC; }
 /** The failure context of a processing type: groups its failures in the failure list and its
  *  rights. Without it the context is the processing type itself. Only with `@retries`. */
 export function failureContext(_name: string): ClassDeco { return noopC; }
-/** A facet that moves with its host: on an object carrying a host (`@requires`, `@requiresAll`,
- *  `@imprintsOn`), placing and removing need `place` and `remove` on the object's other explicit
- *  types, not on this one, as for an implied type. Blocks on this type still stop it. Only on such facets. */
+/** Without effect (kept so that modules carrying it still compile; typecat warns): moving an
+ *  object needs `place` or `remove` on `*` or on one original type of it, and every other type,
+ *  facets included, goes along. Only on a facet (`@requires`, `@requiresAll`, `@imprintsOn`). */
 export const movesWithHost: ClassDeco = noopC;
 /** The default view of a type: how an object of it shows in a mixed list (search hits, the header
  *  of a viewer, generic lists). `icon`: an SVG file of the module under `ui/icons/`; `iconRule`:

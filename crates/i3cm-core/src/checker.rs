@@ -135,7 +135,7 @@ pub fn check(m: &Model) -> Result<()> {
                 }
             }
         }
-        // only a facet moves with its host: a type attached to objects of other types
+        // `@movesWithHost` (without effect, still accepted) only on a facet, as before
         if t.moves_with_host && t.requires.types.is_empty() && t.imprints_on.is_empty() {
             return Err(err(
                 "type.moves_with_host_not_facet",

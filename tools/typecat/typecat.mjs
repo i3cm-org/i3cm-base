@@ -1353,6 +1353,10 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("clone.conflict", "@keepOnClone on a facet marked @noFreeze: work still to do never comes along with a clone", { type: t.name }, at(t.name));
     if (t.movesWithHost && !attachable(t))
       fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
+    if (t.movesWithHost && attachable(t) && issues)
+      issues.push({ severity: "warning", source: "typecat", error_id: "movesWithHost.no_effect",
+        description: "@movesWithHost has no effect any more: moving an object needs the right on * or on one original type, and every other type, facets included, goes along",
+        params: { type: t.name }, ...(at(t.name) ?? {}) });
   }
   // `@noFreeze` on a facet or a part is allowed: while it hangs at an object (or a part of it),
   // the object is not frozen, so work still to do keeps it open. A module that attaches such a
