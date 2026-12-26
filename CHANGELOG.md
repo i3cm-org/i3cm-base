@@ -4,7 +4,13 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.1 (2026-12-26)
+
+Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a
+fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.1 is 0.13.0-alpha.4 with the
+changes below; read the notes of 0.13.0-alpha.4, 0.13.0-alpha.3 and 0.13.0-alpha.2 for everything
+else. For an upgrade from 0.12.x, the upgrade notes of all these releases and the ones below apply;
+from 0.13.0-alpha.4, only the ones below.
 
 - **Fix: names shared across modules.** A bare attribute or reference end name that several
   types at an object declare now means the one of the module that writes it: its own types (and
