@@ -287,6 +287,47 @@ impl Store {
         self.readable_at(c, ctx, id, &path).await
     }
 
+    /// Whether the caller may read object `id` now or, for an object deleted since, could read
+    /// it where it lay when it was deleted: read on one of the types it carried then, in one of
+    /// the rooms it lay in (a deleted object keeps its placements), its module active; a hidden
+    /// one only for who may hide it. The rights are asked as for a read of the live object there,
+    /// rights through a whole included. The history of a holder asks it of the other end of a
+    /// link.
+    pub(crate) async fn readable_or_was<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        if st.deleted.is_none() {
+            return self.readable_at(c, ctx, id, &st.places).await;
+        }
+        // the types it carried when it was deleted: the current rows not detached before. An
+        // order's delete leaves the type rows as they are (unmarked); the kernel's own deletes
+        // mark them with the time of the delete, which the state row carries too (`now()` of
+        // the same transaction). A type detached by an earlier order keeps a row marked at its
+        // detach, an earlier time, and is left out. A type detached in the transaction of the
+        // delete itself is marked with the same `now()` as the delete and therefore still
+        // counts: the mark cannot tell it from a type the delete took along.
+        let types: std::collections::BTreeSet<String> = c
+            .query(
+                "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL \
+                 AND (deleted_at IS NULL OR deleted_at = $3)",
+                &[&ctx.tenant, &id, &st.deleted],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some())
+            .collect();
+        for t in self.model.table_types(&types) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            if self.may_obj_raw(c, ctx, Art::Read, &t, &st.places, id).await? {
+                return self.hidden_seen(c, ctx, id, &st.places).await;
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the caller may read the live object `id` that lies at `path` (its places, read
     /// before, e.g. by [`crate::read::states_of`] for several objects at once).
     pub(crate) async fn readable_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &Places) -> Result<bool> {
@@ -1520,16 +1561,8 @@ impl Store {
 
     /// A named filter that may carry events (and hooks): qualified name, entry type.
     pub fn event_filter(&self, name: &str) -> Result<(String, String)> {
-        let n = name.strip_prefix('@').unwrap_or(name);
-        if !n.contains(':') {
-            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
-                .with("filter", name)
-                .hint("use the qualified name, for example dms:needsMd"));
-        }
-        let def = self
-            .model
-            .named_filter(n, "")
-            .ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
         let ns = def.name.split(':').next().unwrap_or_default();
         let f = i3cm_core::paths::filter_in(
             &self.model,
@@ -1574,18 +1607,22 @@ impl Store {
     }
 
     /// A named filter whose events the caller may follow: its module is active in the tenant and
-    /// the caller may read its entry type somewhere (otherwise it is unknown to them).
+    /// the caller may read its entry type somewhere (otherwise it is unknown to them). Whether it
+    /// may carry events is asked only then: who may not know the filter learns nothing of it.
     pub fn event_filter_for(&self, ctx: &Ctx, name: &str) -> Result<(String, String)> {
-        let (n, t) = self.event_filter(name)?;
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", n.clone());
-        if ctx.inactive.contains(i3cm_core::Model::module_of(&n)) || ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
+        let unknown = || unknown_filter(&def.name);
+        if ctx.inactive.contains(i3cm_core::Model::module_of(&def.name))
+            || ctx.inactive.contains(i3cm_core::Model::module_of(&def.type_name))
+        {
             return Err(unknown());
         }
-        let a = self.access(ctx, Art::Read, &t)?;
+        let a = self.access(ctx, Art::Read, &def.type_name)?;
         if a.is_empty() {
             return Err(unknown());
         }
-        Ok((n, t))
+        self.event_filter(name)
     }
 
     /// The named filters of the catalog the caller can use: module active, type readable. Each with
@@ -2002,7 +2039,7 @@ impl Store {
     /// `today()`.
     async fn queue_count(&self, c: &tokio_postgres::Client, dctx: &Ctx, filter: &str) -> Result<i64> {
         let name = filter.trim_start_matches('@');
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", filter.to_string());
+        let unknown = || unknown_filter(name);
         let def = self
             .model
             .named_filter(name, "")
@@ -2263,4 +2300,23 @@ pub struct May {
     /// Per explicit type the caller can see on the object: may it write that type part now.
     #[serde(rename = "writeTypes", default)]
     pub write_types: BTreeMap<String, bool>,
+}
+
+/// The name of a named filter as a request gives it (`ns:name` or `@ns:name`), without the `@`;
+/// a name without its module is 400 `filter.unknown` with a hint on spelling.
+pub(crate) fn qualified_filter(name: &str) -> Result<&str> {
+    let n = name.strip_prefix('@').unwrap_or(name);
+    if !n.contains(':') {
+        return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
+            .with("filter", n)
+            .hint("name the filter with its module, as GET /v1/filters lists it, for example dms:needsMd"));
+    }
+    Ok(n)
+}
+
+/// 404 `filter.unknown` for a named filter that does not exist, whose module is not active or
+/// whose type the caller may read nowhere: the three answer alike, named `ns:name` as
+/// `GET /v1/filters` lists it, with the hint of the error.
+pub(crate) fn unknown_filter(name: &str) -> BaseError {
+    BaseError::not_found("filter.unknown", "no such named filter").with("filter", name.strip_prefix('@').unwrap_or(name))
 }

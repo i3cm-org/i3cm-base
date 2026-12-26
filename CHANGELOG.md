@@ -6,6 +6,44 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
+  instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
+  editor, so a task no longer keeps what it points at from being deleted (the link ends);
+  `@noClone` on `tasks:Deadline` (a clone does not take the deadline over); an icon for the work
+  page, which is now listed only for accounts that see the module. It needs kernel 0.13.0-beta.2
+  with the features `clone`, `blockers` and `weak-references`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version.
+
+- **The history of a holder shows its links to objects deleted since.** In
+  `GET /v1/objects/{id}/versions`, a version that made or ended a link to an object deleted
+  since showed as `kinds: ["hidden"]` without account, even to a tenant administrator: the
+  other end counted only while it could be read now. That included the version a delete gives
+  the holder of a `@weak` link. Such versions now show as `reference` with the account of their
+  order to a caller who could read the deleted object: one who may read a type it carried when
+  it was deleted, in a room it lay in (of its own or through its whole), checked as a read of
+  the live object there (a hidden object counts only for a caller who may hide it). A type
+  detached before the order that deleted the object does not count; a type that the deleting
+  order itself detached does. Any other caller still sees `hidden`, as for every link to an
+  object it cannot read. Versions still name no other end.
+  Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
+
+- **A lock by filter and the events of a filter name an unknown filter alike.** `POST /v1/locks`
+  with `filter` and `GET /v1/filters/{name}/events` answer a filter that does not exist, whose
+  module is not active or whose type the caller may read nowhere with 404 `filter.unknown`,
+  `params.filter` as `GET /v1/filters` lists the name (`ns:name`, without `@`) and the same
+  hint, so neither tells whether the filter exists. A name without its module (`@open`) is 400
+  `filter.unknown` with a hint on spelling on both routes. Module code is not affected: a
+  `filter.unknown` it passes on answers 404 as before, with or without the module in the name.
+  The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
+  may know the filter; to anyone else they answer 404 `filter.unknown` as well.
+  Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
+  filter the caller may not read, a lock by a name without its module answered 404, and the
+  events of a filter that carries none answered 400 with its name and reason to anyone.
+  Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
+  by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
+  filter that carries none answer 404 instead of 400 to a caller who may not read its type or
+  whose tenant has its module inactive.
 - **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
   deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
   with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That

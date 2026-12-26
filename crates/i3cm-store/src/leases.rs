@@ -242,12 +242,8 @@ impl Store {
                 if !req.objects.is_empty() {
                     return Err(BaseError::invalid("lock.source", "give either `objects` or `filter`"));
                 }
-                let name = f.trim_start_matches('@');
-                let unknown = || {
-                    BaseError::not_found("filter.unknown", "no such named filter")
-                        .with("filter", f.clone())
-                        .hint("name the filter with its module, e.g. `@dms:needsMd`")
-                };
+                let name = crate::drones::qualified_filter(f)?;
+                let unknown = || crate::drones::unknown_filter(name);
                 let def = self
                     .model
                     .named_filter(name, "")
