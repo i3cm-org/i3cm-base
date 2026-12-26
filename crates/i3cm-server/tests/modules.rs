@@ -9104,12 +9104,50 @@ fn after_delete_hooks_do_not_read_what_the_transaction_created() {
     });
 }
 
-/// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
+/// Module code of a module that names no `minKernel` (or one before 0.13.0-beta.2) reads an
+/// object its order deleted as before that release: `object.not_found`. The example's `after`
+/// hook then finds no children to release, and the delete is refused for them.
+#[test]
+fn modules_without_a_recent_min_kernel_do_not_read_what_their_order_deleted() {
+    rt().block_on(async {
+        for (tag, min) in [("min-kernel-none", None), ("min-kernel-old", Some("0.13.0-beta.1"))] {
+            let cat = catalog_variant(tag, |cat| {
+                let m = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+                match min {
+                    Some(v) => m["minKernel"] = json!(v),
+                    None => {
+                        m.as_object_mut().unwrap().remove("minKernel");
+                    }
+                }
+            });
+            let e = Env::with_catalog(&cat, &db_url()).await;
+            e.activate().await;
+            let (code, v) = e
+                .post(
+                    "/v1/orders",
+                    json!({"ops": [
+                        {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release me"}}},
+                        {"op": "create", "ref": "c", "types": {"example:Note": {"title": "kid"}}},
+                        {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]}),
+                )
+                .await;
+            assert_eq!(code, 200, "{v}");
+            let p = v["created"]["p"].as_str().unwrap().to_string();
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{tag}: the hook read nothing: {v}");
+        }
+    });
+}
+
+/// The example component built against WIT `i3cm:module@0.13.0` (once per test run), copied out
+/// of the target directory.
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v13-target-{}", std::process::id()));
+        // the same target directory as the 0.13.0 build of tests/agents.rs: one build serves
+        // both test binaries (cargo locks the directory while one of them builds)
+        let target = ex.join("ops/target/v13");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -9121,7 +9159,9 @@ fn v13_component() -> &'static PathBuf {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
         assert!(bytes.windows(b"i3cm:module/host@0.13.0".len()).any(|w| w == b"i3cm:module/host@0.13.0"), "built against 0.13.0");
-        wasm
+        let copy = std::env::temp_dir().join(format!("i3cm-v13-{}.wasm", std::process::id()));
+        std::fs::write(&copy, &bytes).unwrap();
+        copy
     })
 }
 

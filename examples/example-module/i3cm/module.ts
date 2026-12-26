@@ -1,6 +1,6 @@
 import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
 
-export const module = { name: "example", requires: ["base"], version: "1.1.0" };
+export const module = { name: "example", requires: ["base"], version: "1.1.0", minKernel: "0.13.0-beta.2" };
 export const rooms: string[] = ["example"];
 export const profiles: ProfileDef[] = [
   { name: "writer", rights: [

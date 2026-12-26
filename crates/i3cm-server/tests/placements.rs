@@ -695,6 +695,53 @@ fn a_rule_leaves_a_room_by_the_original_type_and_stops_at_a_block() {
     });
 }
 
+/// Taking an object this order created out of a room again (`remove`, here by the carrier) needs
+/// no `remove` there, but a block on `remove` of one of its types still stops it; a rule that
+/// takes such an object out of a room (`leave`) stops at the block as well.
+#[test]
+fn a_block_on_remove_stops_taking_out_an_object_of_the_same_order() {
+    rt().block_on(async {
+        for block in [false, true] {
+            let tag = if block { "remove-new-block" } else { "remove-new" };
+            // the carrier creates stamps as well
+            let cat = leave_catalog(tag, block);
+            let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&cat).unwrap()).unwrap();
+            let m = c["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
+            let worker = m["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "rules:worker").unwrap();
+            worker["rights"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"sign": "+", "art": ["read", "create"], "types": ["example:Stamp"], "room": "root"}));
+            std::fs::write(&cat, c.to_string()).unwrap();
+            let e = Env::new(&cat, &db_named(&format!("rules_{}", tag.replace('-', "_")))).await;
+            let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+            let note = |status: &str| json!({"example:Note": {"title": "n", "status": status}, "example:Stamp": {"mark": "s"}});
+            let (code, v) = e
+                .carrier_order(json!([
+                    {"op": "create", "ref": "n", "room": active, "types": note("open")},
+                    {"op": "place", "id": "n", "room": archive},
+                    {"op": "remove", "id": "n", "room": active}
+                ]))
+                .await;
+            if block {
+                assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+                assert_eq!((v["params"]["art"].as_str(), v["params"]["type"].as_str()), (Some("remove"), Some("example:Stamp")), "{v}");
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(id(&v["created"]["n"])).await, vec![(archive, String::new())]);
+            }
+            // the rule's `leave` for an object of the same order
+            let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note("done")}])).await;
+            if block {
+                refused(code, &v, "placement.denied");
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(id(&v["created"]["n"])).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+            }
+        }
+    });
+}
+
 fn sorted(mut v: Vec<(Uuid, String)>) -> Vec<(Uuid, String)> {
     v.sort();
     v
