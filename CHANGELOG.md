@@ -6,6 +6,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
+  instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
+  editor, so a task no longer keeps what it points at from being deleted (the link ends);
+  `@noClone` on `tasks:Deadline` (a clone does not take the deadline over); an icon for the work
+  page, which is now listed only for accounts that see the module. It needs kernel 0.13.0-beta.2
+  with the features `clone`, `blockers` and `weak-references`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version.
+
 - **A link ended at a delete shows in the history of its holder.** The version a delete gives
   the holder of a `@weak` link showed in `GET /v1/objects/{id}/versions` as `kinds: ["hidden"]`
   without account, even to a tenant administrator, and so did every earlier version that made or
