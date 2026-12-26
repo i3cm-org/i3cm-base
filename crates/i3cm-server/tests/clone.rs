@@ -875,7 +875,8 @@ async fn a_clone_protects_its_source_until_it_unlinks() {
     let e = env.admin.order(&del).await.unwrap_err();
     assert_eq!(err_id(&e), "object.referenced", "{e:?}");
     let p = params(&e);
-    assert_eq!(p["blockers"], json!([{"object": c, "type": "*", "field": "clonedFrom", "target": x}]), "{e:?}");
+    // the type of the clone, not `*`: `base:clonedFrom` is held by any object
+    assert_eq!(p["blockers"], json!([{"object": c, "type": "c:Topic", "field": "clonedFrom", "target": x}]), "{e:?}");
     assert_eq!((p["total"].clone(), p["more_hidden"].clone()), (json!(1), json!(false)), "{e:?}");
     env.admin.post_value("/orders", &json!({"ops": [{"op": "unlink", "id": c, "end": "clonedFrom"}]})).await.unwrap();
     env.admin.order(&del).await.unwrap();

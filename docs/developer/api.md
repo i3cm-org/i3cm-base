@@ -1653,7 +1653,8 @@ ends are data.
   objects that point at each other). A clone's link `clonedFrom` (`base:clonedFrom`, see
   [Cloning](#cloning)) protects its source like any reference: unlink it at the clone (`{"op":
   "unlink", "id": "<clone>", "end": "clonedFrom"}`) or delete the clone first; the refusal names it
-  with `field` `clonedFrom` and `type` `*` (any object may hold it). A clone the caller cannot read
+  with `field` `clonedFrom` and as `type` the clone's own type (the first type of it the caller
+  reads that is not implied; any object may hold the link). A clone the caller cannot read
   protects the source too: the refusal counts it in `more_hidden` without naming it, and a tenant
   administrator sees it. A frozen clone does not protect its source (references held by frozen
   objects do not count, below), and its link cannot be unlinked (409 `object.frozen`).

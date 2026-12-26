@@ -442,7 +442,10 @@ impl Exec<'_> {
                 }
                 continue;
             }
-            let mut e = json!({"object": b.object, "type": b.holder_type, "field": b.field});
+            // a reference any object may hold (`base:clonedFrom`): the holder's own type, as the
+            // caller reads it
+            let ty = if b.holder_type == i3cm_core::catalog::ANY { self.holder_type_shown(b.object).await? } else { b.holder_type.clone() };
+            let mut e = json!({"object": b.object, "type": ty, "field": b.field});
             let readable = match targets.get(&b.target) {
                 _ if self.ctx.order.named_deletes.contains(&b.target) => true,
                 Some(v) => *v,
@@ -475,6 +478,19 @@ impl Exec<'_> {
             p.hidden.settings = types.iter().any(|t| self.m.is_a(t, "base:PersonSettings"));
         }
         Ok(p)
+    }
+
+    /// The type a blocker names for holder `id` of a reference any object may hold: the first
+    /// type of the object the caller reads that is not implied (else the first it reads), `*`
+    /// when it reads none.
+    async fn holder_type_shown(&self, id: Uuid) -> Result<String> {
+        let Ok(v) = self.store.view(self.tx, self.ctx, id, None, "en").await else { return Ok(i3cm_core::catalog::ANY.to_string()) };
+        Ok(v.types
+            .iter()
+            .find(|t| !t.implied)
+            .or_else(|| v.types.first())
+            .map(|t| t.type_name.clone())
+            .unwrap_or_else(|| i3cm_core::catalog::ANY.to_string()))
     }
 
     /// A new link to `b` when it is deleted: `object.deleted` to a caller who could read it before

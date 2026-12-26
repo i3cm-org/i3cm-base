@@ -36,6 +36,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   them. Over HTTP, in other orders and for an object the same order (or its transaction) created,
   the object stays not found. Upgrade: module code that took `object.not_found` in such a hook as
   the sign of a delete now reads the object; tell a delete by the hook's `op` instead.
+- **Fix: the blocker of a clone's link names the clone's type.** An entry for `base:clonedFrom`
+  in `object.referenced`, `GET /v1/objects/{id}/blockers` and `blockers` in module code named
+  `type: "*"`, since any object may hold that link; it now names the clone's own type (the first
+  type of it the caller reads that is not implied). Upgrade: a client that matched `"*"` there
+  matches the field `clonedFrom` instead.
 - **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
   deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
   an object created by an earlier request of the transaction and deleted by a later one did not
