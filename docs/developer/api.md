@@ -1420,10 +1420,13 @@ linking or unlinking them later). The module records `base:Module`, `base:Profil
 updating, attaching, detaching, deleting, linking or unlinking them in an order is
 `409 base.managed` (`not found` for a caller who cannot read the object), and so is deleting,
 placing, removing or moving (also through `base:Room.parent`) a room or a carrier account that
-carries `base:Registered`; the room or account itself can still be changed otherwise. `base:admin`
-reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an object across
-the boundary of a park room is `room.park_boundary`; writing in someone else's park room is
-`park.write_reserved` (`object.not_found` for an existing object there the caller cannot read).
+carries `base:Registered`; the room or account itself can still be changed otherwise. The drone
+account of a module's drone form carries it too, but the tenant may still delete it while no
+approved or running deployment holds it (the deployment gets a new account, registered again).
+`base:admin` reads `base:Module` and `base:Profile` in the park room of `base`. Placing or moving an
+object across the boundary of a park room is `room.park_boundary`; writing in someone else's park
+room is `park.write_reserved` (`object.not_found` for an existing object there the caller cannot
+read).
 
 `mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
 rights acts. `origin` says where an assignment comes from: empty (made by a person),
@@ -3001,10 +3004,12 @@ and may rise without any change for a given host. Without an operator tenant eve
 tenant, mandatory modules at the tenant's setup and at the module sync: state `requested`, the
 form's fixed outbound targets as `egress`, the only host if the instance has exactly one, and a
 drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
-administrator gives it what it needs). Without an operator tenant the activation answers with a
-warning instead. Only a person with `base:operator` approves. A deployment that does not run and
-whose drone account was deleted gets a new account when it is approved, at the module sync or at
-the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
+administrator gives it what it needs). The account acts for its module: it carries `base:Registered`
+with key `<module>:drone:<form>`, linked to the module's record, from its creation on; every module
+sync registers such an account that lacks it. Without an operator tenant the activation answers with
+a warning instead. Only a person with `base:operator` approves. A deployment that does not run and
+whose drone account was deleted gets a new account when it is approved, at the module sync or at the
+next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
 `deployment.drone_renewed` in both tenants).
 
 Routes for people (as above: a person holding `base:operator` with an operator session or their own

@@ -4,6 +4,19 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Drone accounts of drone forms act for their module.** The drone account the kernel makes for a
+  module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
+  `<module>:drone:<form>`, linked to the module's `base:Module`, as carriers and declared rooms do:
+  from its creation on, and every module sync registers such an account that lacks it (also one made
+  by an earlier version; a second sync writes nothing). A drone account a tenant made itself
+  (`POST /v1/drones`, login `drone:<name>`) carries none, also when it is deployed. Unlike a
+  carrier, a registered drone account stays the tenant's to delete while no approved or running
+  deployment holds it; its deployment then gets a new account, registered again. Upgrade: module
+  code that tells a module's accounts by `base:Registered` now finds its drone accounts too; the
+  first module sync after the upgrade registers the existing ones, nothing else to do.
+
 ## 0.13.0-beta.1 (2026-12-26)
 
 Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a

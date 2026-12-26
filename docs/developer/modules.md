@@ -1642,10 +1642,11 @@ The kernel checks the section when the package is installed and when it loads th
 (`module.drones_invalid`, with `path` and `reason`; a module part that fails is left out, not the
 start); `module.json` and `drones.json` must agree. When the module is activated in a tenant, the
 kernel requests one deployment per form in the operator tenant, with a drone account in the tenant
-(`drone:<module>:<form>`, no profiles); an operator approves it and the host's controller starts the
-drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)). Without an operator
-tenant the activation only warns (`warnings` in its answer); the deployment is requested at the
-first start of the server after the operator tenant exists.
+(`drone:<module>:<form>`, no profiles, `base:Registered` with key `<module>:drone:<form>`, see
+[module records](types.md#module-records)); an operator approves it and the host's controller
+starts the drone ([api.md](api.md#hosts-deployments-and-the-bridge-for-drone-tokens)). Without an
+operator tenant the activation only warns (`warnings` in its answer); the deployment is requested
+at the first start of the server after the operator tenant exists.
 
 ## Registry
 
@@ -1743,8 +1744,13 @@ kernel, as in the module sync.
 
 In the same order the kernel records the module as objects (see
 [module records](types.md#module-records)): a `base:Module`, a `base:Profile` per profile, and
-`base:Registered` on each declared room (key `<module>:<path>`) and on each carrier (key: the
-carrier's name, `<module>:<name>`); the park room carries none, `base:Module.park` names it.
+`base:Registered` on each declared room (key `<module>:<path>`), on each carrier (key: the
+carrier's name, `<module>:<name>`) and on the drone account the kernel made for each of its drone
+forms (key `<module>:drone:<form>`); the park room carries none, `base:Module.park` names it. So
+module code tells the accounts that act for a module by this mark: a drone account the tenant made
+itself (`POST /v1/drones`, login `drone:<name>`) carries none, even when it is deployed; a
+registered drone account is no carrier (it acts with the profiles the administrator gave it) and
+stays the tenant's to delete while no approved or running deployment holds it.
 Carriers and room paths share these keys: a carrier named like a declared room path is refused when
 the package is loaded (`carrier.name_taken`). A room path two modules declare is one room,
 registered by the module that created it. Every module sync brings the objects to the installed

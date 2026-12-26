@@ -3475,8 +3475,11 @@ impl Exec<'_> {
                 // the room tree before any object (the order moves take the locks in)
                 let first_types = types_of(self.tx, tenant, id, None).await?;
                 // what the module sync created for a module (its records, the rooms and carriers it
-                // registered) ends only with the module sync
-                if let Err(e) = self.check_managed(first_types.keys()) {
+                // registered) ends only with the module sync; a drone account the kernel registered
+                // for a module's drone form stays the tenant's to delete (its deployment gets a new
+                // one), as long as no approved or running deployment holds it (below)
+                let drone = self.m.set_is_a(first_types.keys(), "base:DroneAccount");
+                if let Err(e) = self.check_managed(first_types.keys().filter(|t| !(drone && t.as_str() == crate::registry::REGISTERED))) {
                     if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                         return Err(not_found(id));
                     }
