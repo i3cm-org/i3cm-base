@@ -5038,6 +5038,62 @@ async fn account_delete_and_limits_of_save_conflicts() {
     assert_eq!(left, 0, "purged with the account's room");
 }
 
+/// Keep `bytes` as a save conflict of the person `pid` on `original` (the kernel's call the
+/// office makes), answering the case.
+async fn keep_case(env: &Env, pid: Uuid, original: Uuid, bytes: &[u8]) -> Uuid {
+    use i3cm_store::save_conflicts::{Kept, Reason, Refusal, SaveSource};
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let src = SaveSource {
+        source: "wopi",
+        session: Uuid::new_v4(),
+        original,
+        version_at_open: None,
+        name: None,
+        filename: None,
+        media_type: None,
+    };
+    let refusal = Refusal { reason: Reason::Denied, text: "test".into(), version_at_save: None };
+    match env.store.keep_refused_save(&ctx, &src, &refusal, bytes).await.unwrap() {
+        Kept::Case(id) => id,
+        k => panic!("not kept: {k:?}"),
+    }
+}
+
+/// The refusal `account.open_save_conflicts` comes after every right and block of the delete: a
+/// caller who reads the account but may not delete it is refused for the right, and learns
+/// nothing of the cases, in the order, its dry run and the blockers.
+#[tokio::test]
+async fn open_save_conflicts_are_named_only_to_who_may_delete_the_account() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let (pid, _person, _) = scan_editor(&env, "sc-leak", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"mine").await;
+    let (rid, reader) = env.person("sc-leak-reader", &[]).await;
+    env.admin.assign("t:read-persons", rid).await.unwrap();
+    reader.get_object(pid, None).await.expect("the reader reads the account");
+    let quiet = |v: &Value| {
+        let s = v.to_string();
+        assert!(!s.contains(&case.to_string()) && v["params"].get("cases").is_none() && v["params"].get("total").is_none(), "{v}");
+    };
+    let (code, v) = sc_call(&reader, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    let (code, v) =
+        sc_call(&reader, reqwest::Method::POST, "/orders", Some(json!({"dry_run": true, "ops": [{"op": "delete", "id": pid}]})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    let (code, v) = sc_call(&reader, reqwest::Method::GET, &format!("/objects/{pid}/blockers"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    // the administrator, who may delete the account, is told
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::POST, "/orders", Some(json!({"dry_run": true, "ops": [{"op": "delete", "id": pid}]})), &[])
+            .await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("account.open_save_conflicts")), "{v}");
+    assert_eq!(v["params"]["cases"][0]["id"], json!(case), "{v}");
+}
+
 /// A request on a content route of the API: status and error body.
 async fn content_call(c: &Client, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
     let mut r = reqwest::Client::new().request(method, format!("{}{path}", c.base_url())).bearer_auth(c.token());

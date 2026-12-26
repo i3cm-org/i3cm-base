@@ -3708,10 +3708,6 @@ impl Exec<'_> {
                 self.lock(&own_rooms).await?;
                 let own = self.personal_cascade(&own_rooms).await?;
                 self.lock(&own).await?;
-                // open save conflicts end with the account only when the order confirms it
-                if !self.ctx.subject.kernel() && !self.ctx.order.confirm.contains(crate::save_conflicts::CONFIRM) {
-                    self.store.refuse_open_cases(self.tx, self.ctx, &own).await?;
-                }
                 let parts = self.with_parts(id).await?;
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
@@ -3784,6 +3780,12 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Delete, x, &p).await? {
                         return Err(denied(Art::Delete, &t));
                     }
+                }
+                // open save conflicts end with the account only when the order confirms it; asked
+                // after every right and block, so that the refusal names cases only to a caller
+                // who may delete the account
+                if !self.ctx.subject.kernel() && !self.ctx.order.confirm.contains(crate::save_conflicts::CONFIRM) {
+                    self.store.refuse_open_cases(self.tx, self.ctx, &own).await?;
                 }
                 // a part of a frozen whole goes only with its whole; a frozen object as a whole
                 // and the targets of frozen references may be deleted
