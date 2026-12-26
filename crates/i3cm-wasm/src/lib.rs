@@ -1664,7 +1664,7 @@ async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IRes
         Op::Unlink { reference, id, end: Some(end), target } => {
             let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
-            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt).await?)
+            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt, ctx.module_code.as_deref()).await?)
         }
         _ => return Ok(vec![]),
     };
@@ -1703,11 +1703,17 @@ fn hooks_for_link<'a>(
     phase: &str,
     types: &[String],
     end: &str,
+    reference: &str,
 ) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
     for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
         for h in &m.hooks {
             if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
+                continue;
+            }
+            // the end as the hook's module means it (its own types first): a link of a reference
+            // of another module with an end of the same name is not the hook's
+            if i3cm_core::paths::step_for(model, &h.type_name, end, Some(&m.name)).is_ok_and(|s| s.reference != reference) {
                 continue;
             }
             if hook_sees(model, types, &m.name, &h.type_name) {
@@ -1922,13 +1928,10 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
                 let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
                     Ok(v) => {
                         let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-                        if let (Some(o), Ok((refs, truncated))) =
+                        if let (Some(o), Ok(refs)) =
                             (out.as_object_mut(), shared.store.references_in(s.client(), ctx, *id, REFS_PER_END).await)
                         {
-                            o.insert("references".into(), json!(refs));
-                            if !truncated.is_empty() {
-                                o.insert("referencesTruncated".into(), json!(truncated));
-                            }
+                            refs.put(o);
                         }
                         out
                     }
@@ -2147,7 +2150,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     }
     let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json });
     for le in &links {
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3) {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3, &le.5) {
             hook_frame(rt, shared, ctx, module, &h.op, depth, false, link_params("before", h, le)).await?;
         }
     }
@@ -2232,11 +2235,11 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
     }
     for le in &links {
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3) {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3, &le.5) {
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
         }
         let mut noted: Vec<(&str, &str, Value)> = vec![];
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3, &le.5) {
             let mut p = link_params("commit", h, le);
             p.as_object_mut().map(|o| o.remove("op"));
             if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
@@ -2448,6 +2451,8 @@ async fn run_frame(
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
     ctx.subject = ctx.subject.for_module(&module);
+    // bare end names this code reads mean the ends of its module's own types
+    ctx.module_code = Some(module.clone());
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
     // local names (`ref`) belong to the frame: it starts with none, and the caller's come back
     // when it returns (a module called twice may name its objects the same)
@@ -3066,16 +3071,13 @@ impl HostConnection for HostState {
             Ok(v) => v,
             Err(e) => return Ok(Err(err(e))),
         };
-        let (refs, truncated) = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
+        let refs = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
             Ok(r) => r,
             Err(e) => return Ok(Err(err(e))),
         };
         let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
         if let Some(o) = out.as_object_mut() {
-            o.insert("references".into(), json!(refs));
-            if !truncated.is_empty() {
-                o.insert("referencesTruncated".into(), json!(truncated));
-            }
+            refs.put(o);
         }
         Ok(Ok(out.to_string()))
     }
@@ -3162,12 +3164,9 @@ impl HostConnection for HostState {
                 let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
                 if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
                     match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
-                        Ok((refs, truncated)) => {
+                        Ok(refs) => {
                             if let Some(m) = o.as_object_mut() {
-                                m.insert("references".into(), json!(refs));
-                                if !truncated.is_empty() {
-                                    m.insert("referencesTruncated".into(), json!(truncated));
-                                }
+                                refs.put(m);
                             }
                         }
                         Err(e) => return Ok(Err(err(e))),
@@ -3272,6 +3271,7 @@ impl HostConnection for HostState {
         }
         drop(g);
         let (read_only, asked) = (c.read_only, c.asked);
+        ctx.module_code = Some(module.clone());
         Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only, asked })?))
     }
 

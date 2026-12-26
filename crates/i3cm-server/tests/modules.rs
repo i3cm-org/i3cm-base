@@ -1630,6 +1630,103 @@ fn filter_hooks_fire_on_enter_and_leave_and_content_hooks_on_every_write_path() 
     });
 }
 
+/// A type of another module attached to an object brings an end named like one of the
+/// module's own (`children`): module code still reads its own end, over HTTP the name is
+/// ambiguous (`referencesAmbiguous`, `GET …/ends/{end}` 400 `path.ambiguous`), never silently one.
+#[test]
+fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "clash", "requires": ["base", "example"], "rooms": [],
+            "profiles": [{"name": "clash:labelReader", "rights": [{"sign": "+", "art": ["read"], "types": ["clash:Label"], "room": "root"}]}],
+            "i18n": {}, "mandatory": true}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Tag", "ns": "clash", "local": "Tag", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": ["example:Note"]}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Label", "ns": "clash", "local": "Label", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["references"].as_array_mut().unwrap().push(json!({"name": "clash:Tag.children",
+            "holder": {"type": "clash:Tag", "end": "children", "min": 0, "max": null},
+            "target": {"type": "example:Note", "end": "clashTags", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let p = model.with_file_name("catalog-end-clash.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        // `clash` is mandatory and requires `example`: both are active
+        let e = Env::with_catalog(&p, &db_named("end_clash")).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent"}, "clash:Tag": {}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "child"}}},
+                    {"op": "create", "ref": "f", "types": {"example:Note": {"title": "foreign"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"},
+                    {"op": "link", "reference": "clash:Tag.children", "from": "p", "to": "f"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        // module code: its own end, from get and from ends
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"]["children"], json!([c]), "{v}");
+        assert_eq!(v["children"], json!([c]), "{v}");
+        // HTTP: the name is ambiguous at this object, and the answer says so
+        let (code, v) = e.post("/v1/objects/batch", json!({"ids": [p], "references": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let o = &v["objects"][0];
+        assert_eq!(o["referencesAmbiguous"], json!(["children"]), "{o}");
+        assert!(o["references"].get("children").is_none(), "{o}");
+        let (code, v) = e.get(&format!("/v1/objects/{p}/ends/children")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // writing names the reference, as before
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // where the name is not ambiguous, nothing changes
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!(code, 200, "{v}");
+        // module code writes the end it reads by that name: its own; the foreign link stays
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(0)), "{v}");
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["references"].get("children").is_none(), "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{f}/ends/clashTags")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // a reader of neither type that declares the end learns nothing of them: no name listed
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "q"}, "clash:Tag": {}, "clash:Label": {}}},
+                    {"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "U"}, "base:PersonAccount": {"login": "u"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (q, u) = (v["created"]["q"].as_str().unwrap().to_string(), v["created"]["u"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "clash:labelReader", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, t) = e.post("/v1/tokens", json!({"account": u, "label": "test", "ttl": 1})).await;
+        assert_eq!(code, 200, "{t}");
+        let batch = |token: String| {
+            let r = e.http.post(format!("{}/v1/objects/batch", e.base)).bearer_auth(token).json(&json!({"ids": [q], "references": true}));
+            async move { r.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let v = batch(t["token"].as_str().unwrap().to_string()).await;
+        let o = &v["objects"][0];
+        assert_eq!(o["id"], json!(q), "{v}");
+        assert!(o.get("referencesAmbiguous").is_none(), "{o}");
+        let v = batch(e.token.clone()).await;
+        assert_eq!(v["objects"][0]["referencesAmbiguous"], json!(["children"]), "{v}");
+    });
+}
+
 /// Hooks of a module not active in the tenant do not run there; parts deleted with their whole
 /// leave the filters they were in.
 #[test]
@@ -1821,6 +1918,74 @@ fn filter_events_reach_subscribers_who_may_read() {
         })
         .await;
         assert_eq!(got.ok(), Some(true), "{seen}");
+    });
+}
+
+/// A stopping server (SIGTERM in a container) ends open event streams and long polls and stops
+/// within the grace time, instead of waiting for them.
+#[test]
+fn a_stopping_server_ends_event_streams_and_long_polls() {
+    rt().block_on(async {
+        use futures_util::StreamExt;
+        let e = Env::new().await;
+        e.activate().await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (addr, task) =
+            i3cm_server::serve_full_until(e.store.clone(), Some(e.rt.clone()), None, "127.0.0.1:0".parse().unwrap(), async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let resp = e
+            .http
+            .get(format!("{base}/v1/filters/example:open/events"))
+            .bearer_auth(&e.token)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut sse = resp.bytes_stream();
+        let (code, v) = e.get("/v1/filters/example:open/events").await;
+        assert_eq!(code, 200, "{v}");
+        let head = v["next"].as_i64().unwrap();
+        let poll = {
+            let (http, token) = (e.http.clone(), e.token.clone());
+            let url = format!("{base}/v1/filters/example:open/events?after={head}&wait=60");
+            tokio::spawn(async move {
+                let r = http.get(url).bearer_auth(token).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            })
+        };
+        // the scheduler starts no pass once the store stops with the server
+        let sched = i3cm_server::spawn_scheduler(e.rt.clone(), "stopping-test".into(), std::time::Duration::from_millis(100));
+        // both requests are open when the stop comes
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!poll.is_finished(), "the long poll waits");
+        assert!(!sched.is_finished() && !e.store.is_stopping());
+        let t0 = std::time::Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("the server stops").unwrap();
+        // the streams ended by the server, not cut off after the grace time
+        assert!(t0.elapsed() < i3cm_server::SHUTDOWN_GRACE, "{:?}", t0.elapsed());
+        let (code, v) = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await.expect("the long poll answers").unwrap();
+        assert_eq!((code, v["events"].clone(), v["next"].is_i64()), (200, json!([]), true), "{v}");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = sse.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "the event stream ends");
+        assert!(e.store.is_stopping());
+        tokio::time::timeout(std::time::Duration::from_secs(10), sched).await.expect("the scheduler ends").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), e.store.background_idle()).await.expect("no pass runs");
+        assert!(e.store.background_pass().is_none());
+        // the server takes no new connection
+        assert!(e.http.get(format!("{base}/health")).send().await.is_err());
     });
 }
 
@@ -8553,6 +8718,57 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
             {"op": "attach", "id": "x", "type": "example:Note", "values": {"title": "on a doc"}}]))
         .await;
         assert_eq!(code, 200, "{v}");
+    });
+}
+
+/// h) Deleting a whole with the right on its original type alone: the delete hooks of every type
+/// it carries still run, those of a type attached later included (here one that refuses), and
+/// the whole goes once no hook refuses.
+#[test]
+fn deleting_a_whole_by_its_original_type_runs_the_hooks_of_all_its_types() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("whole-hooks", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Label", "on": "delete", "phase": "before", "op": "refuse"}));
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:docEnder", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read", "delete"], "types": ["example:Doc"], "room": "root"},
+                {"sign": "+", "art": ["read"], "types": ["example:Label", "example:Note"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("whole_hooks_test")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "l", "types": {"example:Doc": {"name": "labelled later"}}},
+            {"op": "create", "ref": "n", "types": {"example:Doc": {"name": "noted later"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (l, n) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "attach", "id": l, "type": "example:Label", "values": {"code": "late"}},
+            {"op": "attach", "id": n, "type": "example:Note", "values": {"title": "late note"}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, ender) = person(&e, &format!("de{}", rand_u128() % 100000), &["example:docEnder"]).await;
+        let del = |id: &str| {
+            let (e, ender, id) = (&e, ender.clone(), id.to_string());
+            async move { call(e, Method::POST, &ender, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": id}]}))).await }
+        };
+        // the right on the document passes; the label's hook refuses
+        let (code, v) = del(&l).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.refused")), "{v}");
+        // the note's and the document's hooks let it go
+        let (code, v) = del(&n).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 404);
     });
 }
 

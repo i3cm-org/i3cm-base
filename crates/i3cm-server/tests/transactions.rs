@@ -320,6 +320,44 @@ async fn rollback_throws_away() {
     assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.not_open");
 }
 
+/// The failed attempts of work a request of a transaction detaches (or of an object it deletes)
+/// stay until the end: a rollback keeps the count, the end drops it.
+#[tokio::test]
+async fn attempts_of_detached_work_go_at_the_end() {
+    let e = env().await;
+    let db = sql().await;
+    let attempts = async |id: Uuid| -> i64 {
+        db.query_one("SELECT count(*) FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &id]).await.unwrap().get(0)
+    };
+    let mut ids = vec![];
+    for _ in 0..4 {
+        let mut o = Order::new();
+        o.create("i", None, json!({"x:Item": {"title": "work"}, "x:Tag": {"title": "t"}}));
+        let id = e.admin.order(&o).await.unwrap().created["i"];
+        db.execute(
+            "INSERT INTO failure_attempt (tenant_id, object_id, type_name, attempts, message) VALUES ($1,$2,'x:Tag',2,'failed')",
+            &[&e.tenant, &id],
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let detach = |id: Uuid| json!({"op": "detach", "id": id, "type": "x:Tag"});
+    let delete = |id: Uuid| json!({"op": "delete", "id": id});
+    for (id, op, end, left) in [
+        (ids[0], detach(ids[0]), "rollback", 1),
+        (ids[1], detach(ids[1]), "end", 0),
+        (ids[2], delete(ids[2]), "rollback", 1),
+        (ids[3], delete(ids[3]), "end", 0),
+    ] {
+        let t = begin(&e.admin, json!({})).await;
+        order(&e.admin, Some(t), vec![op]).await.unwrap();
+        assert_eq!(attempts(id).await, 1, "kept while the transaction is open");
+        e.admin.post_value(&format!("/transactions/{t}/{end}"), &json!({})).await.unwrap();
+        assert_eq!(attempts(id).await, left, "{end}");
+    }
+}
+
 /// Past its deadline a transaction is rolled back: by the next request (`tx.expired`) or by the
 /// sweep.
 #[tokio::test]
@@ -1283,4 +1321,36 @@ async fn ends_at_the_same_time_run_one_after_the_other() {
     e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
     assert_eq!(state(&e.admin, b).await["state"], "committed");
     assert_eq!(title(&e.admin, x).await.as_deref(), Some("pending"));
+}
+
+/// Group memberships change rights like assignments: creating or deleting one inside a
+/// transaction is refused with `tx.unsupported` (and aborts the transaction); outside of one it
+/// goes through.
+#[tokio::test]
+async fn memberships_are_refused_in_a_transaction() {
+    let e = env().await;
+    let (p, _) = e.user().await;
+    let g =
+        order(&e.admin, None, vec![json!({"op": "create", "ref": "g", "types": {"base:Group": {"name": "g"}}})]).await.unwrap()["created"]
+            ["g"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let member = |g: &str| {
+        vec![
+            json!({"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}}),
+            json!({"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": g}),
+            json!({"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": p.to_string()}),
+        ]
+    };
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), member(&g)).await.unwrap_err();
+    assert_eq!((err.status(), err_id(err)), (Some(400), "tx.unsupported".to_string()));
+    assert_eq!(state(&e.admin, t).await["state"], "aborted");
+    // outside of a transaction it goes through; deleting it in one is refused as well
+    let m = order(&e.admin, None, member(&g)).await.unwrap()["created"]["m"].as_str().unwrap().to_string();
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), vec![json!({"op": "delete", "id": m})]).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.unsupported");
+    assert!(e.admin.get_object(m.parse().unwrap(), None).await.is_ok(), "the membership stays");
 }

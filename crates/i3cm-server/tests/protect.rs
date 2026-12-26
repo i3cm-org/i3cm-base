@@ -1317,6 +1317,37 @@ async fn traversal_through_a_frozen_object() {
     );
 }
 
+/// A target deleted after its frozen object was frozen still shows below it in views, as `ends`
+/// and `via` show it: pinned in its state then, its node and path readable.
+#[tokio::test]
+async fn a_deleted_target_shows_below_its_frozen_object() {
+    let env = env().await;
+    let m = env.mail(None, "m").await;
+    let t = env.make("p:Topic", None, "gone").await;
+    env.link("p:Mail.concerns", m, t).await;
+    env.freeze(&env.admin, m).await.unwrap();
+    let fv = env.admin.get_object(m, None).await.unwrap().frozen_version.unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(t);
+        }))
+        .await
+        .unwrap();
+    let (_, r) = env.user("p:reader").await;
+    assert_eq!(r.ends(m, "concerns", 10, 0).await.unwrap().len(), 1);
+    assert_eq!(r.get_object_via(t, fv, m, "concerns").await.unwrap().attr("title"), Some(&json!("gone")));
+    let node = format!("p:{m}:{t}");
+    for aspect in ["_type", "_id"] {
+        let kids = r.get_q_value(&format!("/aspects/{aspect}/children"), &[("node", format!("f:{m}:concerns").as_str())]).await.unwrap();
+        let k = kids.as_array().unwrap();
+        assert!(k.len() == 1 && k[0]["node"] == json!(node) && k[0]["at"] == json!(fv), "{aspect}: {kids}");
+        let n = r.get_q_value(&format!("/aspects/{aspect}/node"), &[("node", node.as_str())]).await.unwrap();
+        let title = n["attributes"].as_array().unwrap().iter().find(|a| a["key"] == "title").map(|a| a["values"].clone());
+        assert_eq!(title, Some(json!(["gone"])), "{aspect}: {n}");
+        r.get_q_value(&format!("/aspects/{aspect}/path"), &[("node", node.as_str())]).await.unwrap();
+    }
+}
+
 /// `purge-object` refuses a frozen object, and a frozen part.
 #[tokio::test]
 async fn purge_refuses_frozen_objects() {

@@ -830,12 +830,19 @@ impl Store {
         let store = self.clone();
         tokio::spawn(async move {
             loop {
-                match store.reindex_step().await {
+                // a stopping process starts no step; a build goes on from its last batch at the
+                // next start
+                let Some(pass) = store.background_pass() else { return };
+                let step = store.reindex_step().await;
+                drop(pass);
+                match step {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(e) => tracing::warn!(error = %e.description, id = %e.error_id, "search index rebuild step failed; retried"),
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if store.pause(std::time::Duration::from_secs(5)).await {
+                    return;
+                }
             }
         })
     }

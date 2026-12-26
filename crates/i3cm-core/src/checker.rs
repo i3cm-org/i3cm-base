@@ -559,8 +559,10 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
                     .with("type", h.type_name.clone()));
             }
             let Some(end) = &h.end else { return Err(bad("a hook on link or unlink names the reference end (`end`)")) };
-            // the bare end name: it must be unique over the type and the types it can share an object with
-            crate::paths::step(m, &h.type_name, end).map_err(|e| {
+            // the bare end name: it must be unique over the type and the types it can share an
+            // object with, the module's own ends first (another module's end of the same name,
+            // loaded later, neither stops this module nor fires its hook)
+            crate::paths::step_for(m, &h.type_name, end, Some(module)).map_err(|e| {
                 let e = e.with("module", module).with("op", h.op.clone());
                 if e.error_id == "path.ambiguous" { e.hint(HOOK_END_AMBIGUOUS) } else { e }
             })?;

@@ -446,6 +446,18 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
     )
     .await
     .map_err(db)?;
+    // the attempts of work its requests detached, or of objects they deleted, go now (an order of
+    // its own drops them at once; a rollback keeps them)
+    c.execute(
+        "DELETE FROM failure_attempt f USING tx_object b WHERE b.tenant_id=$1 AND b.tx=$2 AND f.tenant_id=b.tenant_id AND f.object_id=b.object_id \
+         AND (NOT EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=f.tenant_id AND y.object_id=f.object_id AND y.type_name=f.type_name \
+           AND y.valid_to IS NULL AND y.deleted_at IS NULL) \
+         OR EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=f.tenant_id AND s.object_id=f.object_id AND s.valid_to IS NULL \
+           AND s.deleted_at IS NOT NULL))",
+        &[&tenant, &t.id],
+    )
+    .await
+    .map_err(db)?;
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t.id)]).await.map_err(db)?;
     // the tickets its requests attached are used now
     c.execute("DELETE FROM pickup WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t.id]).await.map_err(db)?;

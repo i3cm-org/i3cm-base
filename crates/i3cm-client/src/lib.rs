@@ -297,7 +297,7 @@ pub struct ObjectView {
 /// `_may` of an object: whether the reader may write, delete and freeze it now, and write its
 /// content (an office edit session); on a frozen object all false but `delete` (a frozen object
 /// may be deleted as a whole).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct May {
     pub write: bool,
     pub delete: bool,
@@ -308,6 +308,10 @@ pub struct May {
     /// May clone it (readable and no type that cannot be cloned); none from a kernel before 0.13.
     #[serde(default)]
     pub clone: Option<bool>,
+    /// Per explicit type the reader can see: may it write that type part now; none from a
+    /// kernel that does not send it.
+    #[serde(rename = "writeTypes", default)]
+    pub write_types: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 impl ObjectView {

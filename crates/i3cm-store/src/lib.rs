@@ -205,6 +205,32 @@ pub struct Store {
     side_slots: Arc<tokio::sync::Semaphore>,
     /// The instance allows development tenants (`I3CM_ALLOW_DEVELOPMENT`; see `development`).
     pub(crate) allow_development: Arc<std::sync::atomic::AtomicBool>,
+    /// The process is stopping (see [`Store::stop`]): background work starts no new pass.
+    stop: Arc<Stop>,
+}
+
+/// The stop of a process and the background passes still running (see [`Store::stop`]).
+struct Stop {
+    flag: tokio::sync::watch::Sender<bool>,
+    running: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Stop { flag: tokio::sync::watch::channel(false).0, running: Default::default(), idle: Default::default() }
+    }
+}
+
+/// A background pass running (see [`Store::background_pass`]); counted until dropped.
+pub struct BackgroundPass(Arc<Stop>);
+
+impl Drop for BackgroundPass {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -270,6 +296,56 @@ impl Store {
                 let _ = c.batch_execute(&format!("ANALYZE {t}")).await;
             }
         });
+    }
+
+    /// Stop the process's background work (SIGTERM): the scheduler, the sweeps, the search index
+    /// rebuilds and the module syncs start no new pass, and long polls of the store answer at once.
+    /// A pass under way runs on; [`Store::background_idle`] waits for the passes. Each pass is one
+    /// database transaction or picks up again where it was cut off at the next start.
+    pub fn stop(&self) {
+        self.stop.flag.send_replace(true);
+    }
+
+    /// Whether [`Store::stop`] was called.
+    pub fn is_stopping(&self) -> bool {
+        *self.stop.flag.borrow()
+    }
+
+    /// Ends once [`Store::stop`] is called.
+    pub async fn stopping(&self) {
+        let mut rx = self.stop.flag.subscribe();
+        let _ = rx.wait_for(|s| *s).await;
+    }
+
+    /// A background pass about to start, counted while it runs; `None` once the process stops.
+    pub fn background_pass(&self) -> Option<BackgroundPass> {
+        self.stop.running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pass = BackgroundPass(self.stop.clone());
+        if self.is_stopping() {
+            return None;
+        }
+        Some(pass)
+    }
+
+    /// Ends when no background pass runs.
+    pub async fn background_idle(&self) {
+        loop {
+            let idle = self.stop.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.stop.running.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Sleep for `d`, or less when the process stops; whether it stops.
+    pub async fn pause(&self, d: std::time::Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(d) => self.is_stopping(),
+            _ = self.stopping() => true,
+        }
     }
 
     /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
@@ -379,6 +455,7 @@ impl Store {
             provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
             side_slots: Arc::new(tokio::sync::Semaphore::new(side_slots(pool_size))),
             allow_development: Arc::new(std::sync::atomic::AtomicBool::new(development::env_on("I3CM_ALLOW_DEVELOPMENT"))),
+            stop: Default::default(),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")

@@ -355,6 +355,45 @@ fn place_rules_follow_their_trigger_and_fall_back() {
     });
 }
 
+/// Deleting a whole counts every live placement, a rule's included: a pin that lies only where its
+/// rule put it is deleted by who may delete pins in that room.
+#[test]
+fn an_object_placed_only_by_a_rule_is_deleted_by_a_right_there() {
+    rt().block_on(async {
+        let cat = variant("pindel", |m| {
+            let mut p = m["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "rules:guest").unwrap().clone();
+            p["name"] = json!("rules:pinDeleter");
+            p["rights"][0]["art"] = json!(["read", "delete"]);
+            p["rights"][0]["types"] = json!(["rules:Pin"]);
+            m["profiles"].as_array_mut().unwrap().push(p);
+        });
+        let e = Env::new(&cat, &db_named("rules_pindel")).await;
+        let root = e.root().await;
+        let rooms = e.rooms_new(&[("d1", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Pin": {"title": "pin"}}},
+                {"op": "link", "reference": "rules:Pin.at", "from": "p", "to": rooms[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "remove", "id": p, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(p).await, vec![(rooms[0], "rule:rules:pinned".to_string())]);
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": "u"}}}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let u = id(&v["created"]["u"]);
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:pinDeleter", "carrier": u, "room": rooms[0]})).await;
+        assert_eq!(code, 200, "{v}");
+        let ut = e.store.create_token_unchecked(e.tenant, u, None).await.unwrap().token;
+        let (code, v) = e.post_as(&ut, "/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// A placement rule on a type of a module it requires, its target a room of its own: a note of
 /// `example` that is done lies in the archive of `rules` while it is done. The placement is the
 /// rule's: neither the administrator nor the carrier of the module the type belongs to takes it

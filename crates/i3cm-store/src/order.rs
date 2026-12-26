@@ -1510,12 +1510,16 @@ impl Exec<'_> {
             let parks = self.parks_of_objects(&own).await?;
             self.check_park_write(&parks).await?;
         }
+        // a lock on a whole covers its parts (rows with `part`): the whole is named first, so the
+        // answer is the same every time
+        let whole_ids: Vec<Uuid> = wholes.iter().copied().collect();
         if let Some(r) = self
             .tx
             .query_opt(
                 "SELECT id, object_id, holder, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), mode FROM lease \
-                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND id NOT LIKE 'tx\\_%' AND holder = $4 AND mode = 'write') AND id <> $5 LIMIT 1",
-                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease()],
+                 WHERE tenant_id=$1 AND object_id = ANY($2) AND expires_at > now() AND scope = 'all' AND mode <> 'delete' AND NOT (id = ANY($3) AND id NOT LIKE 'tx\\_%' AND holder = $4 AND mode = 'write') AND id <> $5 \
+                 ORDER BY object_id = ANY($6) DESC, object_id, id LIMIT 1",
+                &[&tenant, &want, &self.ctx.order.locks, &self.ctx.order.holder.unwrap_or(self.ctx.me()), &self.ctx.order.tx_lease(), &whole_ids],
             )
             .await
             .map_err(db)?
@@ -1534,9 +1538,13 @@ impl Exec<'_> {
                 }
                 return Err(e.hint("writing a part changes its whole: wait until the lock on the whole expires or is released, or ask its holder"));
             }
-            // only a caller who may read the object learns who holds it
+            // only a caller who may read the object learns which it is and who holds it; the
+            // objects an order names are readable (checked before the operation), so this is one
+            // it locks along (a part of an object it deletes): a lock, not a missing right
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+                return Err(BaseError::conflict("lock.held", "an object the order changes along with this one is locked by someone else")
+                    .with("mode", mode)
+                    .hint("wait until the lock expires or is released (an open transaction holds what it wrote until it ends)"));
             }
             let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
             let lock: String = r.get(0);
@@ -1609,8 +1617,11 @@ impl Exec<'_> {
             .map_err(db)?
         {
             let oid: Uuid = r.get(0);
+            // a part locked along: a lock, without naming the part or the holder
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+                return Err(BaseError::conflict("lock.held", "the file is being edited in an online office")
+                    .with("scope", "content")
+                    .hint("wait until the office session ends (its lock expires 30 minutes after the last activity)"));
             }
             return Err(BaseError::conflict("lock.held", "the file is being edited in an online office")
                 .with("id", oid.to_string())
@@ -2504,8 +2515,9 @@ impl Exec<'_> {
             .get(0);
         let del = if delete { "now()" } else { "deleted_at" };
         let fz = if freeze { "true" } else { "frozen" };
-        // a deleted object's work is not tried again: its attempts go
-        if delete {
+        // a deleted object's work is not tried again: its attempts go (in an explicit transaction
+        // at its end, `transactions::switch`: a rollback keeps them)
+        if delete && self.ctx.order.transaction.is_none() {
             self.tx.execute("DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&t, &id]).await.map_err(db)?;
         }
         if cur == self.txn {
@@ -3435,15 +3447,18 @@ impl Exec<'_> {
                 for t in cur.keys().filter(|t| !closure.contains(*t)) {
                     self.set_type_entry(id, t, cur[t], true).await?;
                 }
-                // the attempts of work that is no longer attached go with it
+                // the attempts of work that is no longer attached go with it (in an explicit
+                // transaction at its end, `transactions::switch`: a rollback keeps them)
                 let dropped: Vec<String> = cur.keys().filter(|t| !closure.contains(*t)).cloned().collect();
-                self.tx
-                    .execute(
-                        "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
-                        &[&tenant, &id, &dropped],
-                    )
-                    .await
-                    .map_err(db)?;
+                if self.ctx.order.transaction.is_none() {
+                    self.tx
+                        .execute(
+                            "DELETE FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2 AND type_name = ANY($3)",
+                            &[&tenant, &id, &dropped],
+                        )
+                        .await
+                        .map_err(db)?;
+                }
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
@@ -3511,9 +3526,9 @@ impl Exec<'_> {
                 self.check_content_lease(&parts).await?;
                 let (_, path) = self.live(id).await?;
                 // groups, memberships and assignments end only with `grant` (an assignment with the
-                // limits of granting); other objects with delete on all types, or on each type the
-                // object carries (explicit ones; implied types go with them); a block at any of its
-                // rooms stops it
+                // limits of granting); other objects with the right on the whole as `whole_right`
+                // decides it (`*` or an original type in a room of it; the other types go with
+                // it); a block at any of its rooms stops it
                 let now_types = types_of(self.tx, tenant, id, None).await?;
                 let granting: Vec<&str> = GRANT_TYPES.iter().copied().filter(|t| self.m.set_is_a(now_types.keys(), t)).collect();
                 if !granting.is_empty() {
@@ -3531,12 +3546,11 @@ impl Exec<'_> {
                             self.limits_checked.insert(g);
                         }
                     }
-                } else if self.check(Art::Delete, ANY, &path).is_err() {
-                    let types = types_of(self.tx, tenant, id, None).await?;
-                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        let r = self.check_on(Art::Delete, t, &path, id).await;
-                        self.hidden(id, r).await?;
-                    }
+                } else if let Some(t) =
+                    self.store.whole_right(self.tx, self.ctx, Art::Delete, id, self.new_objects.contains(&id), None).await?
+                {
+                    let r: Result<()> = Err(denied(Art::Delete, &t));
+                    self.hidden(id, r).await?;
                 }
                 if let Some(t) = self.blocked_types(Art::Delete, id, &path).await? {
                     let r = Err(denied(Art::Delete, &t));
@@ -3643,14 +3657,11 @@ impl Exec<'_> {
                     return Err(not_found(id));
                 }
                 self.lock_parts_as(&[id], false, true).await?;
-                let (_, path) = self.live(id).await?;
-                // freeze on all types, or on each type the object carries (explicit ones); the
-                // right on the whole covers its parts; a block on a part stops it
-                if self.check(Art::Freeze, ANY, &path).is_err() {
-                    let types = types_of(self.tx, tenant, id, None).await?;
-                    for t in types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t) {
-                        self.check_on(Art::Freeze, t, &path, id).await?;
-                    }
+                self.live(id).await?;
+                // freeze on the whole as `whole_right` decides it (`*` or an original type in a
+                // room of it); the right on the whole covers its parts; a block on a part stops it
+                if let Some(t) = self.store.whole_right(self.tx, self.ctx, Art::Freeze, id, self.new_objects.contains(&id), None).await? {
+                    return Err(denied(Art::Freeze, &t));
                 }
                 for x in self.with_parts(id).await? {
                     let (_, p) = self.live(x).await?;
@@ -3937,7 +3948,7 @@ impl Exec<'_> {
                 if set.is_empty() {
                     return Err(not_found(obj));
                 }
-                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref())?;
+                let st = crate::read::end_step(self.m, set.keys(), end, reference.as_deref(), self.ctx.module_code.as_deref())?;
                 let def = self.m.ref_def(&st.reference).ok_or_else(|| BaseError::internal("checked reference"))?.clone();
                 self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };

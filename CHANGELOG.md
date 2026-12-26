@@ -4,8 +4,60 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.1 (2026-12-26)
 
+Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a
+fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.1 is 0.13.0-alpha.4 with the
+changes below; read the notes of 0.13.0-alpha.4, 0.13.0-alpha.3 and 0.13.0-alpha.2 for everything
+else. For an upgrade from 0.12.x, the upgrade notes of all these releases and the ones below apply;
+from 0.13.0-alpha.4, only the ones below.
+
+- **Fix: names shared across modules.** A bare attribute or reference end name that several
+  types at an object declare now means the one of the module that writes it: its own types (and
+  the types they extend), then the base's, else `path.ambiguous`. A module's named filter on an
+  attribute no longer fails to load (`path.ambiguous`) because another module, installed later,
+  attaches a type with an attribute of that name; nor does a link hook on an end another module
+  also declares, and such a hook no longer fires for the other module's reference. Module code
+  (`get`, `ends`, queries) reads the end of its module's own types: before, a foreign type attached
+  to an object could hide it silently, and the first end was used; an `unlink` by `end` from
+  module code means that end too. Rights paths and conditions resolve their ends for their module
+  the same way; they were refused as ambiguous before. So do placement rules and assurances, which
+  used to take the first end silently: where the end stays ambiguous (neither the rule's module
+  nor the base declares it, and two references of other modules do on the rule's type), the
+  catalog check now fails with `placement.trigger_not_datum`, `placement.bad_target` or
+  `assurance.bad_reference`, its `reason` starting with `path.ambiguous`. The paths of an aspect
+  (levels, columns) are read as the caller reads the object, not for the aspect's module: a view
+  over an object where several references have an end of the name answers 400 `path.ambiguous`
+  where it used to take the first; only whether a sort column is numeric is decided for the
+  aspect's module. A filter of a query over HTTP resolves a bare name for the module of its entry
+  type, then the base. Reads of an object's ends over HTTP name no
+  module, so there the name is no longer picked silently: `GET /v1/objects/{id}/ends/{end}` answers
+  400 `path.ambiguous` (params `end`, `references`), and the references of
+  `POST /v1/objects/batch` leave such an end out and list it in `referencesAmbiguous` (only where
+  the caller reads one of the types declaring it). A bare end in a write over HTTP where the object
+  carries several ends of the name answers `path.ambiguous` instead of `reference.unknown_end`.
+  Upgrade: a client that read such an end over HTTP gets the error now; the module that owns the
+  end reads it in its code. A module with a placement rule or assurance that names an end still
+  ambiguous is refused when installed and is not loaded at the next start (`loadError` in
+  `GET /v1/modules`) where it loaded before: run `typecat check` against the modules it is
+  installed with and rename the end in one of them. An aspect whose path names an end that two
+  types of one object declare fails for that object: rename the end, or keep the two types off
+  one object. See [modules.md](docs/developer/modules.md#names-shared-with-other-modules).
+- **The server stops on SIGTERM.** `i3cm-server serve` (PID 1 of the kernel image) ignored SIGTERM,
+  so `docker stop` or `podman stop` waited for its timeout and killed it (exit code 137). It now
+  stops on SIGTERM and SIGINT: no new connections, open event streams and long polls of named
+  filters and of the host controller end at once (a long poll answers with no events), other
+  open requests get at most 5 seconds, then the process exits with code 0. From the signal on, the
+  scheduler, the sweeps, the search index rebuild and the module sync start no new pass; one under
+  way gets the rest of the same grace. `i3cm-server dev` stops on SIGTERM too. See
+  [Stopping](docs/operator/README.md) for what a cut-off request leaves. Upgrade: nothing to
+  change in the deployment; clients of event streams and long polls reconnect as after any lost
+  connection, and a client whose order was cut off repeats it with its idempotency key.
+- **Bundled tasks 0.8.0-alpha.3.** The image bundles tasks 0.8.0-alpha.3 from its signed release
+  package (`deploy/modules.lock.json`) instead of 0.6.0; it needs kernel 0.13.0-alpha.2 or later
+  (`minKernel`). The module sync at the first start moves every tenant to the new version; a tasks
+  the operator installed with a lower version is replaced by the image's copy, one with a higher
+  version is kept. Upgrade: read the release notes of tasks 0.7 and 0.8 before deploying.
 - **Cloning as an order operation.** `{"op": "clone", "id": "<source>", "ref": "c", "room": "<room
   id>"}` (or `sameRoomsAs` instead of `room`) makes a new object like the source, in orders,
   explicit transactions and `order()` of module code. It takes over the types, values, content (by
@@ -78,6 +130,55 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `object.deleted`. Rights and filter paths no longer lead through deleted objects. See
   [Deleting](docs/developer/api.md#references-rights-and-deletion).
 
+- **Deleting or freezing a whole through its original type (transition rule).** Deleting or
+  freezing a whole object needs `delete` (`freeze`) in one of its rooms (as before: its own
+  placements and those through its whole or a placement rule) on `*` or on one type the object
+  has carried without a break since its creation and that the caller may read. Types attached
+  later, facets (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a
+  right on them only detaches them. The rights on the other types are no longer needed. Blocks,
+  `@noFreeze`, locks and the `delete` hooks of all types of the object stop it as before. The
+  same rule answers `_may.delete`, `_may.freeze`, `may(id, "delete")`, `may(id, "freeze")` and
+  `GET /v1/objects/{id}/blockers`. The rule holds until profiles name no types for deleting.
+  An object created in an explicit transaction has its original types also in the later
+  requests of the transaction. A refusal names in `params.type` only a type the caller reads at
+  the object, else `*`.
+- **`_may.writeTypes`.** `_may` of `GET /v1/objects/{id}` names, per explicit type the caller
+  can see, whether the caller may write that type part, so a client offers writing where a type
+  of another module hangs that the caller may not write (`_may.write` stays `false` there). The
+  Rust client gains `May::write_types`; `May` is no longer `Copy`. Upgrade: Rust code that
+  copied a `May` clones it (`.clone()`); other clients ignore the new field or use it.
+- **Fix: deleted targets below a frozen object in views.** A target deleted after its frozen
+  object was frozen showed in `ends` and through `via`, but views left it out below the frozen
+  object and its pinned node `p:<frozen>:<target>` answered 404. It shows there pinned, as the
+  other targets, until it is removed for good; pinned entries carry no `changedAt`. Upgrade: a
+  client that reads `changedAt` of every entry of a view takes it as absent on pinned entries.
+- **Fix: a locked part the caller cannot read.** Deleting (or otherwise changing) an object
+  whose part someone else holds (an open transaction that wrote it, a lock) answered 404
+  `rights.denied` without parameters when the caller could not read the part, as if the object
+  were unknown. It answers 409 `lock.held` (params `mode`, or `scope` for an office session),
+  naming neither the part nor the holder. Upgrade: a client that took this 404 for a missing
+  object now gets 409 and can repeat the order once the lock is gone.
+- **Fix: failed attempts in a transaction.** Detaching a processing type (or deleting its object)
+  in a request of an explicit transaction dropped the failed attempts of that work at once, and a
+  rollback did not bring them back: work that failed inside transactions never reached its limit
+  of attempts. The attempts now go at the end of the transaction; a rollback keeps them.
+- **Fix: group memberships in a transaction.** Creating, linking or deleting a
+  `base:GroupMembership` inside an explicit transaction is now refused with 400 `tx.unsupported`
+  (and aborts the transaction), as documented and as for rooms and assignments: a membership
+  changes rights, which cannot wait for the end of a transaction. Upgrade: this also hits module
+  hooks that write memberships while they run in such a transaction (for example a hook that adds
+  a member when an account is attached): such orders now fail where 0.13.0-alpha.4 let them
+  through; run them outside a transaction.
+- **Fix: lock by filter without read.** `POST /v1/locks {"filter": …}` on a filter whose type
+  the caller may read nowhere answered 200 with nothing locked; it now answers 404
+  `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
+  (it was 400). Upgrade: a client that fetches work with a lock by filter takes 404
+  `filter.unknown` as "no such filter for this caller", not as "nothing to do"; code that matched
+  status 400 for an unknown filter matches 404.
+- **Feature `list-search`.** `GET /v1/version` names `list-search` among its `features`: the
+  lists take the search slot (`q`, `prefix`). `blockers` names that references protect their
+  target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code).
+
 ### Upgrade notes
 
 - After the upgrade every object a caller reads can be cloned where the caller may create its
@@ -114,6 +215,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
   like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
   deleted while a setting or a module configuration names it.
+- Who may delete or freeze an object changes. A caller with `delete` (`freeze`) on the type an
+  object was created with may now delete (freeze) it also when another module attached a type
+  later on which the caller holds no right (a task, a mark, an annotation): such a type no longer
+  blocks deleting the whole. A caller whose right is only on a type attached later, a facet or a
+  failure type can no longer delete or freeze the whole, also where it held the right on every
+  type the object carried; it can still detach that type. A type that was detached and attached
+  again counts as attached later, except inside the explicit transaction that created the object:
+  every type the object carries when that transaction ends counts as carried since its creation.
+  Modules that must keep a part they attach (open work, bookkeeping) refuse in their `delete`
+  hook; modules whose profiles give `delete` on a type objects are created with check where
+  they give it. A refusal names in `params.type` only a type the caller may read, else `*`.
 
 ## 0.13.0-alpha.4 (2026-12-25)
 

@@ -361,6 +361,48 @@ Besides `@i3cm/lib` and `@i3cm/base`, the types of every module given in the sam
 importable as `@i3cm/<module>` if the module has an `i3cm/index.ts` (or `i3cm/types/index.ts`)
 that re-exports them, e.g. `import { Document } from "@i3cm/dms"`.
 
+## Names shared with other modules
+
+A filter, a hook or module code names attributes and reference ends without their type. Several
+types an object can carry may declare the same name: a module's facet and a type another module
+attaches to the same host may both have an attribute `outcome` or an end `account`. Such a bare
+name means the one of the module that writes it:
+
+1. the module's own types (those it declares, and the types they extend), else
+2. the types of the base, else
+3. it is ambiguous: `path.ambiguous` (400).
+
+Who writes it: for a named filter, an aspect `where`, a placement rule or assurance, a rights
+path or condition or a link hook of the catalog the module that declares it; for module code
+(`get`, `ends`, `query` and its paths, and an `unlink` by `end` in `order`) the module whose code
+runs; for a query over HTTP (a list's `where`, `query`) the module of its entry type. So a module
+loads and its names keep their meaning when another module, installed later, brings a type with
+the same name. A module's own types that clash among themselves stay ambiguous
+(`path.ambiguous` at load). A link hook fires only for the reference its end resolves to, not
+for another module's end of the same name.
+
+A placement rule or assurance whose end stays ambiguous (neither its module nor the base
+declares the end, and two references of other modules do on the rule's type) is refused with the
+rule's own error (`placement.trigger_not_datum`, `placement.bad_target`,
+`assurance.bad_reference`), its `reason` starting with `path.ambiguous`: the module is refused
+when installed and not loaded at a start. Earlier versions took the first end silently.
+
+The paths of an aspect (its levels and columns) are not resolved for the aspect's module: they
+are read as the caller reads the object. A view over an object where several references have an
+end of the name answers 400 `path.ambiguous`, as the read of that end over HTTP does. Only
+whether a sort column is numeric is decided for the aspect's module (a column whose end stays
+ambiguous sorts as text).
+
+Reads of an object's ends over HTTP name no module (unlike a query, they have no entry type):
+where several references of an object have an end of the name, `GET /v1/objects/{id}/ends/{end}`
+answers 400 `path.ambiguous` (params `end`, `references`), and the references of the object
+(`POST /v1/objects/batch` with `references`) leave that end out and list it in
+`referencesAmbiguous`, only where the caller reads one of the types that declare such an end at
+the object. Writing over HTTP names the reference (`"reference": "<module>:<Type>.<end>"`); a bare
+end there is `path.ambiguous` (400). Module code writes the end it reads: an `unlink` with a
+bare `end` means the module's own end. A module end named like an end of `base:clonedFrom` still
+hides the kernel's at its own type.
+
 ## Pages
 
 A module declares its browser pages in `module.ts`, each for one level. The server lists the pages
@@ -464,7 +506,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 
 | Function | What it does |
 |---|---|
-| `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
+| `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated`. An end name several types of the object declare is the module's own ([Names shared with other modules](#names-shared-with-other-modules)); one still ambiguous is left out and listed in `referencesAmbiguous` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order (the object form `{"ops", "expectVersions", "transaction"}` names an explicit transaction instead, 0.13.0: see [Explicit transactions in module code](#explicit-transactions-in-module-code)); returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`); an order with a `clone` adds `"cloned": {local name: {"from", "parts", "omitted"}}` beside `conflicts` (as `cloned` of `POST /v1/orders`), and only there the local name `cloned` is refused with `order.bad_local`. A clone's own `ref` names the clone like the `ref` of a create. Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
@@ -488,7 +530,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `deactivate-account(account)`, `activate-account(account)` | switch an agent account of the module off or on (0.11.0), as its carrier; on only in a request of its sponsor, and only for an account the module switched off itself |
 | `revoke-tokens(account)` | ends the valid tokens and the open code of an agent account of the module (0.11.0), as its carrier; answers how many tokens were valid; refused in an order of an invited agent (404 `grant.reserved`, `reason: delegated`, `type: token`) |
 | `account-info(account)` | the state of an agent account of the module (0.11.0): JSON `{"account", "active", "sponsor", "redeemedAt", "attemptsAfterUse", "tokens", "tokenExpires", "lastUsed"}`, for the module's carrier, the guardian role and the sponsor (`agent.not_found` otherwise); also on a read-only handle and in a data source |
-| `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info` |
+| `sponsor-of(account)` | the sponsor of an agent account of the module (0.11.0), with the access of `account-info`; also a sponsor deleted since, unmarked (see *Lifecycle* in [Agent accounts of a module](#agent-accounts-of-a-module)) |
 | `set-sponsor(account, sponsor)` | passes an agent account of the module to another sponsor, an active person (0.11.0), as its carrier in a request of the guardian role; ends the open code, while the account's tokens and assignments stay (end them with `revoke-tokens` and `order`) |
 | `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 | `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). `zone` is the name as configured, an IANA name or an offset; `+00:00` when nothing is set. Errors: `time.bad_request` (not JSON, not an object, a key other than `local`, or `local` not a string), `time.bad_local` (`local` is not a time of that form, or its year is outside 1 to 9999; a zone, an offset or fractions of a second in it are refused). Needs no right; also on a read-only handle and in a data source |
@@ -588,10 +630,16 @@ should it then run into a lock itself, aborts the transaction instead of leaving
 An operation or hook refuses with a JSON error object
 `{"error_id": "<ns>.<what>", "description", "params", "hint", "status"}`. Give every error a `hint`
 with the next step in the caller's terms. `status` (0.6.5) chooses the HTTP status: 400 (default),
-404, 409 or 422; other values answer 400. Errors of kernel functions come back as the same object
-with their `status`; returned unchanged by an operation, they keep it (`lock.held` stays 409,
-`rights.denied` 404). Plain text instead of a JSON object becomes `module.error` (400). A handle of a
-carrier writes with the locks and expected versions of the order that called it.
+404, 409 or 422; every other value answers 400, 403 included (for operations and for hooks of every
+phase alike; a module hides what a caller may not see with 404, as the kernel does). Errors of
+kernel functions come back as the same object with their `status`; returned unchanged by an
+operation or hook, they keep it (`lock.held` stays 409, `rights.denied` 404). An error object the
+module writes itself with an id of the kernel gets that id's status when the id is one of those
+that answer 409 or 404 (`lock.held`, `version.changed`, `rights.denied`, `object.not_found` and
+the like, whatever `status` says); 401 only for a kernel id `auth.…` with `status` 401; any other
+status of a kernel id (403, 429, 500, 503) follows the rule above and answers 400. Plain text
+instead of a JSON object becomes `module.error` (400). A handle of a carrier writes with the
+locks and expected versions of the order that called it.
 
 When an `order` or `call` of module code fails, the whole order is discarded at its end, whatever
 the module does next (see `order` above). The module may still go on: it may read (`get`, `query`,
@@ -670,8 +718,15 @@ for a further type needs create on that type as well, which `may` cannot know. O
 an object it cannot read at all gives `false`. With `+`, a type needing a host also finds it
 among what the others bring along. `may(id,
 "read@ns:Type")` and `may(id, "write@ns:Type")` also cover the part a subtype carries (a mail is a
-document); `remove@` and `delete@` hold only for a type of the object itself. `may` also knows
-`freeze` (as the operation `freeze` needs it; `false` when the object or a part cannot be frozen),
+document); `remove@` and `delete@` hold only for a type of the object itself (`delete@` answers
+for detaching that type: it checks the right on that one type, and `true` does not mean the whole
+object may be deleted, which needs the rule below). `may(id, "delete")` answers as a delete of the
+whole checks it:
+`delete` in one of the object's rooms on `*` or on a type it has carried since its creation,
+not on a type attached later, a facet or a failure type (a transition rule, see
+[Deleting a whole](api.md#deleting-a-whole)). `may` also knows
+`freeze` (as the operation `freeze` needs it, by the same rule; `false` when the object or a part
+cannot be frozen),
 `derive` (write derived texts, also on a frozen object), `hide` (as the operations `hide` and
 `unhide` need it: read on the object and `hide` on one of its types in one of its rooms, or
 through its whole) and `history` (the right to read earlier
@@ -850,7 +905,11 @@ export const filters: Record<string, FilterDef> = {
 * Hooks run in the identity of the frame whose write fired them: a person's own order runs them
   as that person; module code that writes through a carrier's handle (`impersonate`) runs them as
   that carrier, and the original caller is not visible to them. A module that needs the person's
-  rights checks them (`may`, `get`) before it impersonates. One mark of the caller does go along:
+  rights checks them (`may`, `get`) before it impersonates. Filter hooks (`on: "enter"` or
+  `"leave"`) are the exception: entering or leaving is decided over the whole order, to which
+  several frames may have contributed, so they run once at the end of the order's operations in
+  the identity of the order, not of the frame that wrote last. Who created the object is in its
+  `created_by` (`get`). One mark of the caller does go along:
   an order started by an invited agent stays such an order in every hook it fires and in every
   carrier handle reached from there, at any depth. In it, nothing ends an assignment (blocks
   included), a group or a membership: a `delete`, `detach` or `unlink` of one, or a delete whose
@@ -965,7 +1024,9 @@ export const filters: Record<string, FilterDef> = {
   its supertypes and subtypes, the types it requires, brings or imprints on, and the types that
   require, bring or imprint on it. A facet with `@requires(Host)` that declares `room` while the
   host declares `room` too makes `end: "room"` ambiguous for hooks on either type, and the catalog
-  is refused when it is loaded (`path.ambiguous`). Rename one of the ends, or hook the opposite end
+  is refused when it is loaded (`path.ambiguous`); an end of the same name that another module
+  brings does not count ([Names shared with other modules](#names-shared-with-other-modules)).
+  Rename one of the ends, or hook the opposite end
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
@@ -1186,6 +1247,8 @@ person who asks, with the functions of 0.11.0 above
   stand in the way. A deleted account is no account of the module any more: the functions above
   answer `agent.not_found` for it.
 * **Lifecycle:** when the sponsor is deactivated or deleted, so are the sponsor's module agents.
+  A deleted sponsor stays named: `sponsor` of `account-info` and `sponsor-of` keep its id without
+  any mark, so a module that acts on the sponsor checks first that it still exists (`get`).
   The kernel records who switched an account off (`deactivatedBy`: `module`, `sponsor` or
   `admin`). `activate-account` switches on only an account the module switched off, in a request
   of its sponsor (`agent.not_sponsor`; `agent.deactivated_outside`, 409, otherwise). An account

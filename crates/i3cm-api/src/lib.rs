@@ -290,6 +290,7 @@ pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
     "audit-token",
+    "blockers",
     "cli-audit",
     "cli-json",
     "cli-out",
@@ -302,6 +303,7 @@ pub const FEATURES: &[&str] = &[
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
+    "list-search",
     "module-agents",
     "module-list",
     "module-transactions",
@@ -1325,12 +1327,9 @@ async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<Batch
     let mut out = Vec::with_capacity(objects.len());
     for v in &objects {
         let mut o = serde_json::to_value(v).unwrap_or(Value::Null);
-        let (refs, truncated) = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
+        let refs = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
         if let Some(m) = o.as_object_mut() {
-            m.insert("references".into(), json!(refs));
-            if !truncated.is_empty() {
-                m.insert("referencesTruncated".into(), json!(truncated));
-            }
+            refs.put(m);
         }
         out.push(o);
     }
@@ -1961,8 +1960,40 @@ async fn named_filters(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
     Ok(Json(json!({"filters": s.named_filters_for(&r.ctx)})))
 }
 
-async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<String>, Query(q): Query<EventsQ>) -> R<Response> {
+/// Whether the server is stopping. The server puts it on the router (an `Extension`); open event
+/// streams and long polls end as soon as it is set, so that a stopping server waits for none of
+/// them. Without it (a router served by hand) they never see a stop.
+#[derive(Clone, Default)]
+pub struct Stopping(Option<tokio::sync::watch::Receiver<bool>>);
+
+impl Stopping {
+    /// Stopping once `rx` holds `true` (or its sender is gone).
+    pub fn new(rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Stopping(Some(rx))
+    }
+
+    /// Ends when the server stops; never without a receiver.
+    pub async fn wait(&self) {
+        match &self.0 {
+            Some(rx) => {
+                let mut rx = rx.clone();
+                let _ = rx.wait_for(|stop| *stop).await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+async fn filter_events(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<EventsQ>,
+    stopping: Option<axum::Extension<Stopping>>,
+) -> R<Response> {
     use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::StreamExt;
+    let stopping = stopping.map(|e| e.0).unwrap_or_default();
     let r = auth(&s, &h).await?;
     let (filter, _) = s.event_filter_for(&r.ctx, &name)?;
     let wait = q.wait.unwrap_or(0);
@@ -2006,7 +2037,14 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
                 return Ok(Json(json!({"events": page.events, "next": cursor})).into_response());
             }
             if !page.more {
-                tokio::time::sleep(pause).await;
+                // a stopping server answers at once: nothing new, poll again (elsewhere)
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = stopping.wait() => {
+                        drop(slot);
+                        return Ok(Json(json!({"events": [], "next": cursor})).into_response());
+                    }
+                }
             }
         }
     }
@@ -2096,6 +2134,8 @@ async fn filter_events(State(s): State<Store>, h: HeaderMap, Path(name): Path<St
             }
         }
     });
+    // a stopping server ends the stream; the client reconnects with Last-Event-ID
+    let stream = stream.take_until(async move { stopping.wait().await });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))).into_response())
 }
 

@@ -252,7 +252,9 @@ out objects with an open failure of it or waiting for their next attempt
 names the lock (`lock`), the objects and when it expires:
 `{"lock": "lk_…", "mode": "write", "objects": ["<id>"], "expires": "2026-11-29T10:00:00Z"}`. A lock by
 filter that finds nothing to lock creates no lock and answers `{"lock": null, "objects": [],
-"expires": null}`. `GET /v1/locks` lists the caller's locks that have not expired
+"expires": null}`. A filter that does not exist, whose module is not active, or whose type the
+caller may read nowhere is `404 filter.unknown`, as for its events. `GET /v1/locks` lists the
+caller's locks that have not expired
 (`{"locks": [{"lock", "mode", "objects", "expires"}]}`, objects with their parts). Each lock id
 appears once; a transaction's lock (`tx_…`) is listed with the strongest mode it holds on any
 object.
@@ -691,7 +693,8 @@ The single-operation shortcuts take the same fields as the operations of an orde
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null,
- "_may": {"write": true, "delete": false, "freeze": false, "content": true, "clone": true}}
+ "_may": {"write": true, "delete": false, "freeze": false, "content": true, "clone": true,
+          "writeTypes": {"tasks:Task": true}}}
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
@@ -705,9 +708,16 @@ client offers only what will work:
   type. It is stricter than what the office and a content write need.
 - `content`: the right to write the content, on the type part that holds it, as a content write
   and the office check it. For the office, the `mode` that `wopi-session` answers decides.
-- `delete`: on all types (`*`) or on each explicit type, with no block on the object or one of
-  its parts, and neither of them a part of a frozen whole the delete does not take along.
-- `freeze`: as a freeze checks it, the object's parts included.
+- `delete`: the right to delete the whole as a delete checks it (see
+  [Deleting a whole](#deleting-a-whole)), with no block on the object or one of its parts, and
+  neither of them a part of a frozen whole the delete does not take along. There is no `delete`
+  per type in `_may`: the right on one type only detaches that type (`detach`), and a client
+  that offers detaching asks with the order; the right on a type does not delete the whole.
+- `freeze`: as a freeze checks it, by the same rule as `delete`, the object's parts included.
+- `writeTypes`: per explicit type the caller can see on the object, whether it may write that
+  type part (`write` on the type, as `PATCH` checks it for the types it changes). Where `write`
+  is `false` because of a type the caller may not write (a part another module attached), a
+  client still offers writing the types marked `true`. All `false` on a frozen object.
 - `clone`: the object is readable and carries no type that cannot be cloned (`@notClonable`, the
   structural types of the base), see [Cloning](#cloning). It says nothing about a target room,
   and it stays `true` on a frozen object.
@@ -875,10 +885,10 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/objects/{id}` | current state, readable parts only; `?at=<version>` for an earlier state (needs `history`, see [Earlier versions](#earlier-versions)); `?at=&via=&end=` for an object reached through a frozen object |
 | `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
-| `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those) |
+| `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those). An end name that several references of the object have is left out of `references` and listed in `referencesAmbiguous` (see [modules](modules.md#names-shared-with-other-modules)) |
 | `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted, and restored once deleted objects can be restored; a delete counts as `state` only, not as `attributes`, though the rows of the object's types carry the mark), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`, and so does every link while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
-| `GET /v1/objects/{id}/blockers` | the references that stand in the way of deleting the object (needs `delete` on it; `limit`, `after`, next anchor in `I3cm-Next`; the anchor is a position, so references that change between two pages may shift one entry of the same holder and field; one request looks at no more than 10,000 references per reference table and 2,000 holders, beyond that `total_capped` and no next page), see [References, rights and deletion](#references-rights-and-deletion) |
-| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)). `q` and `prefix`: the [search slot](#search-slot-of-lists) |
+| `GET /v1/objects/{id}/blockers` | the references that stand in the way of deleting the object (needs the right to delete the whole, see [Deleting a whole](#deleting-a-whole); `limit`, `after`, next anchor in `I3cm-Next`; the anchor is a position, so references that change between two pages may shift one entry of the same holder and field; one request looks at no more than 10,000 references per reference table and 2,000 holders, beyond that `total_capped` and no next page), see [References, rights and deletion](#references-rights-and-deletion) |
+| `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)). `q` and `prefix`: the [search slot](#search-slot-of-lists). An end name that several references of the object have is 400 `path.ambiguous` (params `end`, `references`) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
 | `PUT /v1/objects/{id}/content` | write content directly (`Content-Type`, `X-Filename`); deprecated, answered with `Deprecation: true`: use upload tokens and tickets |
 | `POST /v1/upload-tokens`; `POST /upload/{tenant}?single=1`, `POST /upload/{tenant}/sessions`, `PUT …/sessions/{id}/parts/{n}`, `GET …/sessions/{id}`, `DELETE …/sessions/{id}`, `POST …/sessions/{id}/complete` (with `Authorization: Upload <token>`); `POST /v1/objects/{id}/content/ticket`, `POST /v1/tickets/release` | uploads and tickets (see [Uploads](#uploads)) |
@@ -910,7 +920,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1095,7 +1105,10 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
 * attributes of attachable types (`@requires` on the entry type) by their name; when the type is not
-  attached the attribute is absent (`empty()` is true, comparisons are false); attributes of the hosts
+  attached the attribute is absent (`empty()` is true, comparisons are false); a name several
+  attachable types declare is the one of the filter's module (for a query over HTTP: the module
+  of its entry type), then of the base, else `path.ambiguous`
+  ([modules](modules.md#names-shared-with-other-modules)); attributes of the hosts
   a type requires (`@requires` with one type, `@requiresAll`, `@imprintsOn` with one type) are
   names of the type itself, in filters as in name rules (display names); on an object that does
   not carry the host yet (see `requiresUnmet` in [types](types.md#when-requires-is-checked)) they
@@ -1614,7 +1627,8 @@ ends are data.
   in the meantime is reported with the objects concerned.
 * Group memberships need `grant` on the membership.
 * **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
-  whole; the right to delete the whole suffices. The groups, memberships, assignments and settings
+  whole; the right to delete the whole suffices (see [Deleting a whole](#deleting-a-whole)).
+  The groups, memberships, assignments and settings
   that end with an object (its own rooms, the assignments and memberships of an account or group)
   are deleted with it, and only these kernel records of rights end their links. The rows of a
   deleted object's types carry the mark as well, so it holds no unique value any more.
@@ -1646,6 +1660,9 @@ ends are data.
     (`base:AgentAccount.sponsor`) and the person and agent of a delegation
     (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
     references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
+  * **Order of the end steps:** after the operations and their hooks come the `commit` hooks, then
+    the freezing of what the order freezes (`freeze` and `@autoFreeze`), then the transaction
+    hooks, and last the check of references: a holder the same order freezes no longer protects.
   * **The refusal** names up to 100 references in `params.blockers`, sorted by field and object:
     each `{"object", "type", "field", "target"}`, the referencing object, the type that declares its
     referencing end, that end's name, and the object of the set it points at, plus `transaction` for
@@ -1867,8 +1884,9 @@ work as before.
 the order it is frozen with all its parts, at the state the order leaves. Operations later in the
 same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot be undone.
 
-* It needs read on the object (otherwise `object.not_found`) and `freeze` on all types (`*`) or on
-  each explicit type of the object; for the parts the right on the whole suffices. A block on the
+* It needs read on the object (otherwise `object.not_found`) and `freeze` on the whole, by the
+  rule of [Deleting a whole](#deleting-a-whole); for the parts the right on the whole suffices.
+  A block on the
   object or a part stops it. An object or part with a type marked `@noFreeze` (rooms, groups,
   memberships, accounts) is refused with 409 `object.no_freeze`, also once a redaction has frozen
   it ([Redaction](#redaction)).
@@ -2131,6 +2149,45 @@ text type in `GET /v1/catalog`). A derived text (a rendering, OCR) is written wi
 `derive` allows nothing else, not even reading: without read the object does not exist for the
 caller (`object.not_found`). Each change of a derived text is a version with its account, as any
 text. Read at an earlier version (`?at=`), an object lists its derived texts as they are now.
+
+### Deleting a whole
+
+Deleting or freezing a whole object (`delete`, `freeze`) is a right at the object's rooms. This
+is a transition rule until profiles name no types for it (a later release):
+
+* The caller needs `delete` (`freeze`) in one of the object's rooms (every live placement, its
+  own ones and those through its whole or a placement rule, as before) on `*`, or on one
+  **original type**: an explicit type the object has carried without a break since its creation
+  (its type from the object's first version on, never detached) and that the caller may read.
+  An object created in an [explicit transaction](transactions.md) has its first version at the
+  end of the transaction, also in its later requests: the types it carries then are original.
+  All its types date from that one version, so a type detached and attached again inside that
+  transaction is not told apart: every explicit type the object carries when the transaction
+  ends is original.
+  A type brought along at creation (`@brings`) and attached explicitly later counts, as it was
+  never gone; one that went with the type that brought it and came back is a later type
+  (outside the transaction that created the object, see above).
+  A refusal (`rights.denied`) names in `params.type` only a type the caller reads at the object
+  (its part or a supertype's part is readable), also for an object created in the same order,
+  and never a type of a module inactive in the tenant; else `*`.
+* A type attached later never counts: the right on it detaches that type, nothing more. So nobody
+  gains the right to delete an object by attaching a type of their own to it first. Facets
+  (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count either, also when
+  the object carries them from the start.
+* The rights on the other types are not needed: they go with the whole, and so do the parts. A
+  block on any type of the object or a part still stops it, `@noFreeze` still refuses a freeze
+  (409 `object.no_freeze`), and locks of others still count (see [Delete locks](#delete-locks)).
+* The `delete` hooks of all types of the object (subtypes included, a hook at a supertype runs for
+  its subtypes) run as before; parts that go with their whole run none of their own. A module that
+  must protect a part it attached (open work, bookkeeping) refuses in its `delete` hook.
+* Detaching one type (`detach`) needs `delete` on that type, as before.
+* The same rule answers `_may.delete` and `_may.freeze`, `may(id, "delete")` and
+  `may(id, "freeze")` from module code, and `GET /v1/objects/{id}/blockers`.
+  `may(id, "delete@<type>")` still answers for that one type (detaching it).
+
+Groups, memberships and assignments end with `grant` as before. Writing (`PATCH`, `update`)
+checks only the types whose attributes it changes; `_may.write` keeps asking every explicit type,
+`_may.writeTypes` tells them one by one.
 
 ### Delete locks
 

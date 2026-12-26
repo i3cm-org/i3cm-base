@@ -464,8 +464,10 @@ versions (`@noFreeze`).
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
 sets it, and it never changes (`409 base.managed`). Such an account also carries
 `deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
-deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
-(`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
+deactivated or deleted) or `admin` (anyone else, through an update). The `sponsor` link stays when
+the sponsor is deleted and carries no mark of it: check that the sponsor still exists. Only the
+kernel writes `deactivatedBy` (`409 base.managed`); see
+[agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 
 ## When `@requires` is checked
@@ -486,6 +488,11 @@ the host as well (or detach the type).
 or in the same one) starts as on its first attach: with the values given in `attach`, every other
 attribute empty (required attributes must be given, `value.required`). The values of the earlier
 attachment stay only in the object's versions (`GET /v1/objects/{id}/versions`).
+
+**Names on several types.** A type that attaches to a host may declare an attribute or reference
+end named like one of another type on the same object, also of another module. Filters, hooks and
+module code resolve such a bare name for the module that writes it (its own types first, then the
+base's), see [Names shared with other modules](modules.md#names-shared-with-other-modules).
 
 ## Aspects (views)
 

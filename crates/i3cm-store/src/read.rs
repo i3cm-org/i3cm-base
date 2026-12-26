@@ -275,6 +275,32 @@ pub const MAX_VERSIONS_PAGE: i64 = 1000;
 /// Most other ends of references whose readability the version list checks per page.
 const VERSIONS_OTHER_ENDS: usize = 200;
 
+/// The references of an object as [`Store::references_in`] reads them.
+#[derive(Debug, Clone, Default)]
+pub struct References {
+    /// Per filled end name, the readable objects there.
+    pub ids: BTreeMap<String, Vec<Uuid>>,
+    /// The ends that hold more than were returned.
+    pub truncated: Vec<String>,
+    /// End names several references of the object have: left out of `ids` (reading one answers
+    /// `path.ambiguous`).
+    pub ambiguous: Vec<String>,
+}
+
+impl References {
+    /// Into an object's answer: `references`, and `referencesTruncated` and
+    /// `referencesAmbiguous` when not empty.
+    pub fn put(&self, o: &mut serde_json::Map<String, Value>) {
+        o.insert("references".into(), serde_json::json!(self.ids));
+        if !self.truncated.is_empty() {
+            o.insert("referencesTruncated".into(), serde_json::json!(self.truncated));
+        }
+        if !self.ambiguous.is_empty() {
+            o.insert("referencesAmbiguous".into(), serde_json::json!(self.ambiguous));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectView {
     pub id: Uuid,
@@ -949,6 +975,7 @@ impl Store {
     /// target) each, for hooks on unlink by end. Locks the object first (it is in the open
     /// order's transaction), so no link can be added at it before the unlink runs: the hooks see
     /// exactly the links the unlink ends.
+    #[allow(clippy::too_many_arguments)]
     pub async fn links_at_end(
         &self,
         c: &tokio_postgres::Client,
@@ -957,9 +984,10 @@ impl Store {
         end: &str,
         reference: Option<&str>,
         target: Option<Uuid>,
+        prefer: Option<&str>,
     ) -> Result<Vec<(String, Uuid, Uuid)>> {
         let types = types_of(c, tenant, id, None).await?;
-        let Ok(st) = end_step(&self.model, types.keys(), end, reference) else { return Ok(vec![]) };
+        let Ok(st) = end_step(&self.model, types.keys(), end, reference, prefer) else { return Ok(vec![]) };
         let Some(def) = self.model.ref_def(&st.reference) else { return Ok(vec![]) };
         let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
         // the object and its other ends in id order, as the unlink locks them
@@ -1135,7 +1163,10 @@ impl Store {
         let mut params: Vec<Param> = vec![Box::new(ctx.tenant)];
         let mut conds = String::new();
         if !expr.trim().is_empty() {
-            let f = i3cm_core::paths::filter_in(&self.model, t, expr, origin, i3cm_core::Model::module_of(t), &ctx.inactive)?;
+            // bare names in a query of module code mean the ones of the calling module
+            let ns = i3cm_core::Model::module_of(t);
+            let prefer = ctx.module_code.as_deref().unwrap_or(ns);
+            let f = i3cm_core::paths::filter_for(&self.model, t, expr, origin, ns, prefer, &ctx.inactive)?;
             conds.push_str(&format!(" AND {}", self.query_filter_sql(&f, t, ctx, &mut params)?));
         }
         if let Some(a) = after {
@@ -1227,7 +1258,7 @@ impl Store {
         pinned: bool,
     ) -> Result<Option<Vec<(Uuid, Uuid, LinkPos)>>> {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
-        let Some((def, side)) = self.model.end_by_name(&set, end) else { return Ok(None) };
+        let Some((def, side)) = self.model.read_end(&set, end, ctx.module_code.as_deref())? else { return Ok(None) };
         let (this, other) = match side {
             Side::Holder => ("a_id", "b_id"),
             Side::Target => ("b_id", "a_id"),
@@ -1299,14 +1330,10 @@ impl Store {
     }
 
     /// The filled reference ends of an object with their readable targets (at most `per_end`
-    /// each), and the ends that have more; inside an open order (module code).
-    pub async fn references_in(
-        &self,
-        c: &tokio_postgres::Client,
-        ctx: &Ctx,
-        id: Uuid,
-        per_end: i64,
-    ) -> Result<(BTreeMap<String, Vec<Uuid>>, Vec<String>)> {
+    /// each), and the ends that have more; inside an open order (module code). An end name that
+    /// several references of the object have (and that `Model::read_end` does not resolve for the
+    /// caller) is left out of both and listed in [`References::ambiguous`] instead.
+    pub async fn references_in(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, per_end: i64) -> Result<References> {
         // at least one per end: with none, every filled end would only be reported as cut
         let per_end = per_end.max(1);
         let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
@@ -1322,11 +1349,20 @@ impl Store {
             .collect();
         names.sort();
         names.dedup();
-        let (mut refs_out, mut truncated) = (BTreeMap::new(), vec![]);
+        let (mut refs_out, mut truncated, mut ambiguous) = (BTreeMap::new(), vec![], vec![]);
         // an end counts as cut only when more readable ends exist than returned; ends the caller
         // cannot read are skipped (scanned page by page, at most REFS_SCAN_PAGES pages: an end
         // still unscanned then is reported as cut, it may hold more)
         for n in names {
+            match self.model.read_end(&set, &n, ctx.module_code.as_deref()) {
+                Err(e) if e.error_id == "path.ambiguous" => {
+                    if self.ambiguous_end_shown(c, ctx, id, &set, &n).await? {
+                        ambiguous.push(n);
+                    }
+                    continue;
+                }
+                r => r.map(|_| ())?,
+            }
             let mut ids = vec![];
             let mut offset = 0i64;
             let mut cut = false;
@@ -1357,7 +1393,29 @@ impl Store {
                 refs_out.insert(n, ids);
             }
         }
-        Ok((refs_out, truncated))
+        Ok(References { ids: refs_out, truncated, ambiguous })
+    }
+
+    /// Whether an end name several references of object `id` (carrying `set`) have is named to the
+    /// caller in [`References::ambiguous`]: only when it reads one of the types declaring such an
+    /// end at the object (as its view shows the type), so the name tells nothing of a type the
+    /// caller cannot read.
+    async fn ambiguous_end_shown<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, set: &BTreeSet<String>, end: &str) -> Result<bool> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        for (r, side) in self.model.ends_for(set) {
+            let (name, at) = match side {
+                Side::Holder => (&r.holder.end, &r.holder.type_name),
+                Side::Target => (&r.target.end, &r.target.type_name),
+            };
+            if name != end {
+                continue;
+            }
+            // an end on every object (`*`) tells nothing of the object's types
+            if at == i3cm_core::catalog::ANY || self.type_shown(c, ctx, at, &st.places, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the caller can read the object at all, as an entry of a list (a hidden object
@@ -1460,7 +1518,7 @@ impl Store {
         let set: BTreeSet<String> = types_of(c, ctx.tenant, f, None).await?.into_keys().collect();
         let (def, side) = self
             .model
-            .end_by_name(&set, end)
+            .read_end(&set, end, ctx.module_code.as_deref())?
             .ok_or_else(|| BaseError::invalid("reference.unknown_end", "the object has no such end").with("end", end))?;
         if !def.is_datum(side) {
             return Err(BaseError::invalid(
@@ -1607,9 +1665,9 @@ impl Store {
     }
 
     /// Whether `end` is a datum end of object `id` (false for an unknown end).
-    pub(crate) async fn is_datum_end<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid, end: &str) -> Result<bool> {
-        let set: BTreeSet<String> = types_of(c, tenant, id, None).await?.into_keys().collect();
-        Ok(self.model.end_by_name(&set, end).is_some_and(|(def, side)| def.is_datum(side)))
+    pub(crate) async fn is_datum_end<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, end: &str) -> Result<bool> {
+        let set: BTreeSet<String> = types_of(c, ctx.tenant, id, None).await?.into_keys().collect();
+        Ok(self.model.read_end(&set, end, ctx.module_code.as_deref())?.is_some_and(|(def, side)| def.is_datum(side)))
     }
 
     /// Every order that changed the object (raised `_version`), oldest first, with time and
@@ -1987,7 +2045,7 @@ impl Store {
             }
             // nothing at a datum end of a frozen object changes, but the objects there do
             None => match v.frozen_version {
-                Some(fv) if self.is_datum_end(&**c, ctx.tenant, id, end).await? => (Some(fv), AtMode::Via),
+                Some(fv) if self.is_datum_end(&**c, ctx, id, end).await? => (Some(fv), AtMode::Via),
                 _ => (None, AtMode::Via),
             },
         };
@@ -2791,22 +2849,30 @@ impl Store {
 }
 
 /// The reference end `end` of an object with these types: exactly one reference may match
-/// (narrowed by `reference` when given), otherwise the end is unknown or ambiguous.
+/// (narrowed by `reference` when given), otherwise the end is unknown or ambiguous. Several
+/// match: for module code (`prefer`, the module whose code writes) the end of the module's own
+/// types, else the base's, as a read resolves it ([`i3cm_core::Model::read_end`]).
 pub(crate) fn end_step<'a>(
     m: &i3cm_core::Model,
     types: impl Iterator<Item = &'a String>,
     end: &str,
     reference: Option<&str>,
+    prefer: Option<&str>,
 ) -> Result<i3cm_core::paths::Step> {
     let mut found: Vec<i3cm_core::paths::Step> = vec![];
+    let mut ambiguous = false;
     for t in types {
-        if let Ok(st) = i3cm_core::paths::step(m, t, end) {
-            if reference.is_some_and(|r| r != st.reference) {
-                continue;
+        match i3cm_core::paths::step_for(m, t, end, prefer) {
+            Ok(st) => {
+                if reference.is_some_and(|r| r != st.reference) {
+                    continue;
+                }
+                if !found.iter().any(|f| f.reference == st.reference && f.from_holder == st.from_holder) {
+                    found.push(st);
+                }
             }
-            if !found.iter().any(|f| f.reference == st.reference && f.from_holder == st.from_holder) {
-                found.push(st);
-            }
+            Err(e) if e.error_id == "path.ambiguous" => ambiguous = true,
+            Err(_) => {}
         }
     }
     // an end of a module named like an end of `base:clonedFrom`: a type of the object found it, so
@@ -2815,8 +2881,24 @@ pub(crate) fn end_step<'a>(
     if found.len() > 1 && found.iter().any(|f| f.reference == i3cm_core::catalog::CLONED_FROM) {
         found.retain(|f| f.reference != i3cm_core::catalog::CLONED_FROM);
     }
+    if found.len() > 1
+        && let Some(ns) = prefer
+    {
+        let at = |st: &i3cm_core::paths::Step| {
+            m.ref_def(&st.reference).map(|d| if st.from_holder { d.holder.type_name.clone() } else { d.target.type_name.clone() })
+        };
+        let typed: Vec<(i3cm_core::paths::Step, String)> =
+            found.into_iter().map(|st| (at(&st).unwrap_or_default(), st)).map(|(t, st)| (st, t)).collect();
+        found = m.prefer_module(ns, typed, |(st, t)| (t.as_str(), Some(st.reference.as_str()))).into_iter().map(|(st, _)| st).collect();
+    }
     match found.len() {
         1 => Ok(found.remove(0)),
+        // the end is there, but several types of the object name it
+        0 if ambiguous && reference.is_none() => {
+            Err(BaseError::invalid("path.ambiguous", "several references of the object have an end with this name")
+                .with("end", end)
+                .hint("name the reference with `reference`"))
+        }
         0 if reference.is_some() => Err(BaseError::invalid("reference.wrong_end", "the end belongs to another reference")
             .with("end", end)
             .hint("name the reference the end belongs to, or leave it out")),
