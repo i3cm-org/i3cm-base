@@ -8,6 +8,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+
+/// The link of a clone to the object it was cloned from (`{"op": "clone"}`).
+pub const CLONED_FROM: &str = "base:clonedFrom";
+/// The end names of `base:clonedFrom`, reserved for it (typecat: `reference.reserved_end`).
+pub const RESERVED_ENDS: [&str; 2] = ["clonedFrom", "clones"];
+
+/// `base:clonedFrom`: held by any object, a lookup at the source. No cardinality: the kernel sets
+/// one link per clone, and an end without bounds costs no check at the end of every order.
+fn cloned_from_ref() -> RefDef {
+    RefDef {
+        name: CLONED_FROM.into(),
+        holder: End { type_name: ANY.into(), end: "clonedFrom".into(), min: 0, max: None, kind: String::new() },
+        target: End { type_name: ANY.into(), end: "clones".into(), min: 0, max: None, kind: String::new() },
+        part_of: false,
+        inherit_rights: false,
+        rights_widened: false,
+        ordered: false,
+        mutual: false,
+        rights_relevant: false,
+        no_clone: true,
+    }
+}
 /// The fields every failure type carries (generated per processing type, `@retries`).
 pub const FAILURE: &str = "base:Failure";
 /// The technical log of a failure: an object of the kernel in the park room of `base`.
@@ -617,6 +639,15 @@ pub struct TypeDef {
     /// An object carrying this type cannot be frozen (`@noFreeze`).
     #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_freeze: bool,
+    /// A facet left out of a clone (`@noClone`; see [`Model::drops_on_clone`]).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
+    /// A facet that comes along with a clone although a named filter names it (`@keepOnClone`).
+    #[serde(rename = "keepOnClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_on_clone: bool,
+    /// An object carrying this type cannot be cloned (`@notClonable`, `object.no_clone`).
+    #[serde(rename = "notClonable", default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_clonable: bool,
     /// A facet that moves with its host (`@movesWithHost`, only on a type with `@requires`,
     /// `@requiresAll` or `@imprintsOn`): on an object that carries a host, placing and removing
     /// need no `place` or `remove` on it, as for an implied type. The facet's own module gives
@@ -708,6 +739,9 @@ pub struct AttrDef {
     /// to `D`; `B` when the decorator names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub searchable: Option<String>,
+    /// Not taken over by a clone (`@noClone`).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -761,6 +795,9 @@ pub struct RefDef {
     /// the rights paths of the profiles (`Model::is_rights_relevant`).
     #[serde(rename = "rightsRelevant", default, skip_serializing_if = "std::ops::Not::not")]
     pub rights_relevant: bool,
+    /// The link the holder holds is not taken over by a clone of the holder (`@noClone`).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
 }
 
 impl RefDef {
@@ -954,6 +991,10 @@ pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(Str
 
 impl Model {
     pub fn new(mut catalog: Catalog) -> Result<Model> {
+        // the link of a clone to its source: a datum end at every object, a lookup at the source
+        if catalog.types.iter().any(|t| t.name == "base:Room") && !catalog.references.iter().any(|r| r.name == CLONED_FROM) {
+            catalog.references.push(cloned_from_ref());
+        }
         for r in catalog.references.iter_mut() {
             r.holder.kind = r.end_kind(Side::Holder).to_string();
             r.target.kind = r.end_kind(Side::Target).to_string();
@@ -1355,12 +1396,18 @@ impl Model {
         out
     }
 
-    /// Find an end by name for an object carrying `set`.
+    /// Find an end by name for an object carrying `set`. An end of a module named like an end of
+    /// `base:clonedFrom` (see [`Model::reserved_end_clashes`]) hides the kernel's.
     pub fn end_by_name(&self, set: &BTreeSet<String>, name: &str) -> Option<(&RefDef, Side)> {
-        self.ends_for(set).into_iter().find(|(r, side)| match side {
-            Side::Holder => r.holder.end == name,
-            Side::Target => r.target.end == name,
-        })
+        let found: Vec<(&RefDef, Side)> = self
+            .ends_for(set)
+            .into_iter()
+            .filter(|(r, side)| match side {
+                Side::Holder => r.holder.end == name,
+                Side::Target => r.target.end == name,
+            })
+            .collect();
+        found.iter().find(|(r, _)| r.name != CLONED_FROM).or(found.first()).copied()
     }
 
     /// The type and all its subtypes, transitively.
@@ -1483,6 +1530,77 @@ impl Model {
             (true, false) => explicit,
             (true, true) => vec![ANY],
         }
+    }
+
+    /// Whether an object carrying type `t` cannot be cloned (`object.no_clone`): `t` or a
+    /// supertype is marked `@notClonable`, or `t` is a structural type of the base or a subtype of
+    /// one, also in a module (rooms, groups, memberships, assignments, accounts, settings such as
+    /// `base:ModuleConfig` and `base:PersonSettings`, and the other types of the base marked
+    /// `@noFreeze` that are not facets).
+    pub fn not_clonable(&self, t: &str) -> bool {
+        let chain = self.ancestors(t);
+        if chain.iter().any(|d| d.not_clonable) {
+            return true;
+        }
+        chain
+            .iter()
+            .filter(|d| Self::module_of(&d.name) == "base")
+            .any(|d| d.name == "base:Account" || (d.no_freeze && !self.is_facet(&d.name)))
+    }
+
+    /// Whether `t` (or a supertype) is a facet: a type with `@requires`, `@requiresAll` or
+    /// `@imprintsOn`.
+    pub fn is_facet(&self, t: &str) -> bool {
+        self.ancestors(t).iter().any(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty())
+    }
+
+    /// Whether facet `t` is left out of a clone: marked `@noClone` (or a supertype), or by
+    /// default when it is marked `@noFreeze` (work still to do) or a named filter names it (or a
+    /// supertype) as its `type`, unless `@keepOnClone` lifts that (never at `@noFreeze`). Types that
+    /// are not facets are never left out.
+    pub fn drops_on_clone(&self, t: &str) -> bool {
+        if !self.is_facet(t) {
+            return false;
+        }
+        let chain = self.ancestors(t);
+        if chain.iter().any(|d| d.no_clone || d.no_freeze) {
+            return true;
+        }
+        if chain.iter().any(|d| d.keep_on_clone) {
+            return false;
+        }
+        self.catalog.modules.iter().flat_map(|m| m.filters.iter()).any(|f| chain.iter().any(|d| d.name == f.type_name))
+    }
+
+    /// Whether the clone of an object with the explicit types `explicit` leaves type `t` out: a
+    /// facet as [`Model::drops_on_clone`] says; a type that is no facet only when it (or a
+    /// supertype) is marked `@noClone` and the object carries a type of another module that is
+    /// not so marked (a task attached to a foreign object stays with the original; an object of
+    /// the module's types alone is cloned whole).
+    pub fn drops_on_clone_in<'a>(&self, t: &str, explicit: impl IntoIterator<Item = &'a String>) -> bool {
+        if self.is_facet(t) {
+            return self.drops_on_clone(t);
+        }
+        if !self.ancestors(t).iter().any(|d| d.no_clone) {
+            return false;
+        }
+        let module = Self::module_of(t);
+        explicit.into_iter().any(|x| Self::module_of(x) != module && !self.ancestors(x).iter().any(|d| d.no_clone))
+    }
+
+    /// Ends of module references named like an end of `base:clonedFrom` (`clonedFrom`,
+    /// `clones`), as packages built before the names were reserved bring them: (reference, end).
+    /// At its type the module's end keeps the name and hides the kernel's.
+    pub fn reserved_end_clashes(&self) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for r in self.catalog.references.iter().filter(|r| r.name != CLONED_FROM) {
+            for e in [&r.holder.end, &r.target.end] {
+                if RESERVED_ENDS.contains(&e.as_str()) {
+                    out.push((r.name.clone(), e.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// The first type of `set` (or a supertype) marked `@noFreeze`.
@@ -1672,5 +1790,71 @@ mod moves_with_host_tests {
         assert_eq!(own.placing_types(&set(&[("x:Sub", false), ("x:C", false)])), vec!["x:C", "x:Sub"]);
         // the checker refuses the mark on a type without a host
         assert_eq!(model(vec![ty("x:Alone", &[], true)]).unwrap_err().error_id, "type.moves_with_host_not_facet");
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    fn ty(name: &str, extends: Option<&str>, requires: &[&str], extra: serde_json::Value) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        let mut t = serde_json::json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": [],
+            "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []});
+        for (k, v) in extra.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        t
+    }
+
+    fn model() -> Model {
+        let module = |n: &str| serde_json::json!({"name": n, "requires": [], "rooms": [], "profiles": [], "i18n": {}});
+        let no_freeze = serde_json::json!({"noFreeze": true, "abstract": true});
+        let types = vec![
+            ty("base:ModuleConfig", None, &[], no_freeze.clone()),
+            ty("base:PersonSettings", None, &[], no_freeze),
+            ty("base:Document", None, &[], serde_json::json!({})),
+            ty("x:Config", Some("base:ModuleConfig"), &[], serde_json::json!({})),
+            ty("x:Settings", Some("base:PersonSettings"), &[], serde_json::json!({})),
+            ty("x:Plain", None, &[], serde_json::json!({})),
+            ty("x:Locked", None, &[], serde_json::json!({"notClonable": true})),
+            ty("x:Sub", Some("x:Locked"), &[], serde_json::json!({})),
+            ty("tasks:Task", None, &[], serde_json::json!({"noClone": true})),
+            ty("tasks:Step", None, &[], serde_json::json!({})),
+            ty("tasks:Hidden", None, &[], serde_json::json!({"noClone": true})),
+            ty("tasks:Job", None, &["base:Document"], serde_json::json!({"noClone": true})),
+        ];
+        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1,
+            "modules": [module("base"), module("x"), module("tasks")], "types": types, "references": [], "textTypes": []}))
+        .unwrap();
+        Model::new(c).unwrap()
+    }
+
+    #[test]
+    fn subtypes_of_types_that_cannot_be_cloned_cannot_be_cloned_either() {
+        let m = model();
+        for t in ["base:ModuleConfig", "base:PersonSettings", "x:Config", "x:Settings", "x:Locked", "x:Sub"] {
+            assert!(m.not_clonable(t), "{t}");
+        }
+        for t in ["base:Document", "x:Plain", "tasks:Task"] {
+            assert!(!m.not_clonable(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_type_marked_no_clone_that_is_no_facet_stays_with_a_foreign_object() {
+        let m = model();
+        let set = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<Vec<String>>();
+        // at an object of another module: left out
+        assert!(m.drops_on_clone_in("tasks:Task", &set(&["base:Document", "tasks:Task"])));
+        assert!(m.drops_on_clone_in("tasks:Task", &set(&["x:Plain", "tasks:Task", "tasks:Step"])));
+        // the module's own types alone, or only other types so marked: cloned whole
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task"])));
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task", "tasks:Step"])));
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task", "tasks:Hidden"])));
+        // unmarked types never, facets as before (always)
+        assert!(!m.drops_on_clone_in("tasks:Step", &set(&["base:Document", "tasks:Step"])));
+        assert!(m.drops_on_clone_in("tasks:Job", &set(&["tasks:Job"])));
+        assert!(!m.drops_on_clone("tasks:Task"), "no facet: decided per object");
     }
 }

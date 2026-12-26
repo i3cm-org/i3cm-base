@@ -1561,6 +1561,8 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     let resolve = |id: String| async move { shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(&id)) };
     Ok(match op {
         Op::Create { types, .. } => Some(("create", types.keys().cloned().collect(), None, None)),
+        // each object of a clone is created as by `create`, with the types taken over
+        Op::CloneOne { step } => Some(("create", step.types.keys().cloned().collect(), None, None)),
         Op::Update { id, .. } | Op::Delete { id } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some((if matches!(op, Op::Delete { .. }) { "delete" } else { "update" }, types_of(uid).await?, Some(uid), None))
@@ -2036,6 +2038,15 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
 fn hook_op_json(op: &Op) -> Value {
     match op {
         Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
+        // an object of a clone: as a `create` of the types and values taken over, in its first
+        // room (`null` for a room of the source the caller cannot read)
+        Op::CloneOne { step } => {
+            let mut o = json!({ "op": "create", "room": step.hook_room, "types": step.types });
+            if let Some(l) = &step.local {
+                o["ref"] = json!(l);
+            }
+            o
+        }
         _ => serde_json::to_value(op).unwrap_or(Value::Null),
     }
 }
@@ -2081,6 +2092,33 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
 }
 
 async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
+    // a clone: laid out first (read, `object.no_clone`, the rights to create), then each of its
+    // objects is created with the create hooks of its types
+    if matches!(op, Op::Clone { .. }) {
+        let steps = {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.check_before_hooks(&shared.store, ctx, op).await?;
+            s.clone_plan(&shared.store, ctx, op).await?
+        };
+        let mut root = None;
+        for step in &steps {
+            let c = Box::pin(apply_hooked(rt, shared, ctx, step, depth)).await?;
+            root = root.or(c);
+        }
+        return Ok(root);
+    }
+    // the source of an object of a clone (hook parameter `clonedFrom`)
+    let cloned_from = match op {
+        Op::CloneOne { step } => Some(step.from),
+        _ => None,
+    };
+    let with_source = |mut p: Value| {
+        if let (Some(f), Some(o)) = (cloned_from, p.as_object_mut()) {
+            o.insert("clonedFrom".into(), json!(f));
+        }
+        p
+    };
     // an object the caller cannot read does not exist for it: no hook sees the operation, which
     // is refused as without hooks (after the guards for invited agents), and nothing is written
     {
@@ -2100,7 +2138,9 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     }
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
-            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
+            let params = with_source(
+                json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json }),
+            );
             // before freezing the hook may still write (render, complete the object)
             hook_frame(rt, shared, ctx, module, &h.op, depth, *on == "freeze", params).await?;
         }
@@ -2129,9 +2169,11 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
     }
-    // a freeze goes through (the caller may freeze), or an `@autoFreeze` type is created
+    // a freeze goes through (the caller may freeze), or an `@autoFreeze` type is created (not
+    // by a clone: it is frozen only by an explicit `freeze`)
+    let auto_frozen = |types: &Vec<String>| cloned_from.is_none() && created.is_some() && rt.model.auto_freezes(types.iter());
     let freezes = match &ev {
-        Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && created.is_some() && rt.model.auto_freezes(types.iter())),
+        Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && auto_frozen(types)),
         None => false,
     };
     Box::pin(transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes)).await?;
@@ -2141,13 +2183,15 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, tt.as_deref()) {
-            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
+            let params = with_source(
+                json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json }),
+            );
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
         }
         // one event counts once per hook operation and type, however many of its hooks match it
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, tt.as_deref()) {
-            let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt });
+            let p = with_source(json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt }));
             if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
                 continue;
             }
@@ -2156,7 +2200,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
         // created with an `@autoFreeze` type: it is frozen at the end of the order, so the freeze
         // hooks run as for the operation `freeze`
-        if *on == "create" && created.is_some() && rt.model.auto_freezes(types.iter()) {
+        if *on == "create" && auto_frozen(types) {
             for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "before", types, None) {
                 let params = json!({ "phase": "before", "on": "freeze", "type": h.type_name, "id": id, "textType": null, "deleted": false, "op": op_json });
                 hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
@@ -2227,6 +2271,13 @@ pub struct PaneCheck {
 fn room_fields(op: &Op) -> Vec<&str> {
     match op {
         Op::Create { room, same_rooms_as, .. } => {
+            let fallback = match same_rooms_as {
+                Some(SameRooms::WithFallback(w)) => w.fallback.as_deref(),
+                _ => None,
+            };
+            room.as_deref().into_iter().chain(fallback).collect()
+        }
+        Op::Clone { room, same_rooms_as, .. } => {
             let fallback = match same_rooms_as {
                 Some(SameRooms::WithFallback(w)) => w.fallback.as_deref(),
                 _ => None,
@@ -2598,11 +2649,23 @@ impl HostState {
             }
         }
         // `conflicts` is the key of the look ahead in the answer: no object may be named so
-        if ops.iter().any(|o| matches!(o, Op::Create { local: Some(l), .. } if l == "conflicts")) {
+        let local_of = |o: &Op| match o {
+            Op::Create { local: Some(l), .. } | Op::Clone { local: l, .. } => Some(l.clone()),
+            _ => None,
+        };
+        if ops.iter().any(|o| local_of(o).as_deref() == Some("conflicts")) {
             return Ok(Err(err(BaseError::invalid("order.bad_local", "`conflicts` is reserved in the answer of order()")
                 .with("ref", "conflicts")
                 .hint("name the object differently"))));
         }
+        // `cloned` is the key of what the clones report, in an order with a clone
+        let cloning = ops.iter().any(|o| matches!(o, Op::Clone { .. }));
+        if cloning && ops.iter().any(|o| local_of(o).as_deref() == Some("cloned")) {
+            return Ok(Err(err(BaseError::invalid("order.bad_local", "`cloned` is reserved in the answer of an order() with a clone")
+                .with("ref", "cloned")
+                .hint("name the object differently"))));
+        }
+        let mut cloned = Map::new();
         let mut created = Map::new();
         // every room-valued field (`room`, the fallback of `sameRoomsAs`, `from` of a move) may
         // name a room of this module
@@ -2642,6 +2705,16 @@ impl HostState {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
                         Op::Move { id, room: named(room), from: from.map(named) }
                     }
+                    Op::Clone { id, local, room, same_rooms_as, types } => {
+                        let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
+                        let same_rooms_as = match same_rooms_as {
+                            Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback })) => {
+                                Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: fallback.map(named) }))
+                            }
+                            other => other,
+                        };
+                        Op::Clone { id, local, room: room.map(named), same_rooms_as, types }
+                    }
                     Op::Place { id, room } if rooms.contains_key(&room) => Op::Place { id, room: rooms[&room].to_string() },
                     Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove { id, room: rooms[&room].to_string() },
                     o => o,
@@ -2660,10 +2733,13 @@ impl HostState {
         for (i, op) in ops.iter().enumerate() {
             match apply_with_hooks(&self.rt, &self.order, &mut ctx, op, depth).await {
                 Ok(Some(id)) => {
-                    let key = match op {
-                        Op::Create { local: Some(l), .. } => l.clone(),
-                        _ => i.to_string(),
-                    };
+                    let key = local_of(op).unwrap_or_else(|| i.to_string());
+                    if matches!(op, Op::Clone { .. }) {
+                        let g = self.order.session.lock().await;
+                        if let Some(r) = g.as_ref().and_then(|sess| sess.clone_report(id)) {
+                            cloned.insert(key.clone(), r);
+                        }
+                    }
                     created.insert(key, Value::String(id.to_string()));
                 }
                 Ok(None) => {}
@@ -2708,6 +2784,9 @@ impl HostState {
             }
         };
         created.insert("conflicts".into(), Value::Array(conflicts));
+        if cloning {
+            created.insert("cloned".into(), Value::Object(cloned));
+        }
         Ok(Ok(Ordered::Done(Value::Object(created).to_string())))
     }
 
@@ -2737,8 +2816,12 @@ impl HostState {
         .await;
         match res {
             Ok(r) => {
+                let cloning = order.ops.iter().any(|o| matches!(o, Op::Clone { .. }));
                 let mut m: Map<String, Value> = r.created.into_iter().map(|(k, v)| (k, Value::String(v.to_string()))).collect();
                 m.insert("conflicts".into(), Value::Array(vec![]));
+                if cloning {
+                    m.insert("cloned".into(), Value::Object(r.cloned.into_iter().collect()));
+                }
                 Ok(Value::Object(m).to_string())
             }
             Err(e) => {

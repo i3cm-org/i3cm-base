@@ -737,6 +737,7 @@ pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) ->
         Some(m) => m,
         None => Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}", catalog_failure(&e)))?,
     };
+    crate::warn_reserved_ends(&m);
     m.not_loaded = merged.not_loaded;
     m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
     m.code = merged.code;

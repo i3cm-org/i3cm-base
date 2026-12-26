@@ -4,7 +4,7 @@
 //! Names are resolved statically against the catalog; the result is a chain of steps that
 //! the store translates into joins over the reference tables.
 
-use crate::catalog::{ANY, Model};
+use crate::catalog::{ANY, CLONED_FROM, Model};
 use crate::error::{BaseError, Result};
 use crate::fhirpath::{self, Expr};
 use std::collections::BTreeSet;
@@ -61,7 +61,18 @@ pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
             all.push((Step { reference: r.name.clone(), from_holder: false, to: r.holder.type_name.clone() }, r.target.type_name.clone()));
         }
     }
-    let pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    let mut pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    // an end of a module named like an end of `base:clonedFrom` (packages built before the names
+    // were reserved) hides the kernel's end at its type and its subtypes; at other types (one
+    // that only shares objects with it as well) the name stays the kernel's
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference == CLONED_FROM) {
+        let at_cur = |at: &str| cur == ANY || m.is_a(cur, at);
+        if pick.iter().any(|(s, at)| s.reference != CLONED_FROM && at_cur(at)) {
+            pick.retain(|(s, _)| s.reference != CLONED_FROM);
+        } else {
+            pick.retain(|(s, _)| s.reference == CLONED_FROM);
+        }
+    }
     match pick.len() {
         1 => Ok(pick[0].0.clone()),
         0 => Err(BaseError::invalid("path.unknown_step", "no reference end with this name").with("type", cur).with("name", name)),
@@ -1109,5 +1120,57 @@ mod host_type_tests {
             "the host sees the attributes of an attachable type (absent when not attached)"
         );
         assert_eq!(m.path_defining_type("m:Deadline", "due").map(|d| d.name.as_str()), Some("m:Task"));
+    }
+}
+
+#[cfg(test)]
+mod reserved_end_tests {
+    use crate::Model;
+    use crate::catalog::CLONED_FROM;
+    use serde_json::json;
+
+    /// An end `clones` of a package built before the name was reserved, at `old:X`; `old:Y` can
+    /// share an object with `old:X` (it requires it), `old:Sub` is a subtype.
+    fn model() -> Model {
+        let t = |name: &str, extends: Option<&str>, req: &[&str]| {
+            let (ns, local) = name.split_once(':').unwrap();
+            json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": [],
+                "requires": {"mode": "any", "types": req}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+        };
+        let module = |n: &str| json!({"name": n, "requires": [], "rooms": [], "profiles": [], "i18n": {}});
+        let r = json!({"name": "old:X.clones", "holder": {"type": "old:X", "end": "clones", "min": 0, "max": null},
+            "target": {"type": "old:T", "end": "copiesOf", "min": 0, "max": null}, "partOf": false, "ordered": false});
+        let cat = json!({"format": 1, "modules": [module("base"), module("old")],
+            "types": [t("base:Room", None, &[]), t("old:X", None, &[]), t("old:Sub", Some("old:X"), &[]), t("old:Y", None, &["old:X"]),
+                      t("old:T", None, &[])],
+            "references": [r], "textTypes": []});
+        Model::from_json(&cat.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_module_end_named_like_a_reserved_end_hides_it_only_at_its_type() {
+        let m = model();
+        for t in ["old:X", "old:Sub"] {
+            assert_eq!(super::step(&m, t, "clones").unwrap().reference, "old:X.clones", "{t}");
+        }
+        for t in ["old:Y", "old:T"] {
+            let s = super::step(&m, t, "clones").unwrap();
+            assert_eq!((s.reference.as_str(), s.from_holder), (CLONED_FROM, false), "{t}");
+        }
+        assert_eq!(super::step(&m, "old:Y", "clonedFrom").unwrap().reference, CLONED_FROM);
+    }
+
+    /// The end of an object by name: the module's end only where the object carries its type.
+    #[test]
+    fn an_object_finds_the_module_end_only_at_its_type() {
+        let m = model();
+        let set = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<std::collections::BTreeSet<String>>();
+        for ts in [&["old:X"][..], &["old:Sub"], &["old:Y", "old:X"], &["old:T", "old:X"]] {
+            assert_eq!(m.end_by_name(&set(ts), "clones").unwrap().0.name, "old:X.clones", "{ts:?}");
+        }
+        for ts in [&["old:T"][..], &["old:Y"]] {
+            let (r, side) = m.end_by_name(&set(ts), "clones").unwrap();
+            assert_eq!((r.name.as_str(), side), (CLONED_FROM, crate::catalog::Side::Target), "{ts:?}");
+        }
     }
 }

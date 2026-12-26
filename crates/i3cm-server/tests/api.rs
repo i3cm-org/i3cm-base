@@ -4231,7 +4231,7 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     let (_, stranger) = env.person("wopi-nobody", &[]).await;
     assert_eq!(session(&stranger, doc, "edit").await.0, 404);
     // _may on an open object
-    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k) };
+    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k), clone: Some(true) };
     assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
     assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false, true)));
     assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true, true)));

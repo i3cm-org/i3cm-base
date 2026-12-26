@@ -98,6 +98,17 @@ test("rejects reserved names as opposite end", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "_id">; }`)), (e) => e.id === "typecat.reserved_name");
 });
 
+test("rejects the end names of base:clonedFrom at either end of a module reference", () => {
+  for (const src of [
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clones">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clonedFrom">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clonedFrom!: Ref<B, "copies">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clones?: Ref<B, "originals">[]; }`,
+  ])
+    assert.throws(() => buildCatalog(one(src)), (e) => e.id === "reference.reserved_end" && e.params.reference.startsWith("m:A."), src);
+  assert.doesNotThrow(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { origin!: Ref<B, "copies">; }`)));
+});
+
 test("rejects the removed @card decorator", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { @card("1") b!: Ref<B, "as">; }`)), (e) => e.id === "typecat.compile_error");
 });
@@ -808,6 +819,55 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(warns(`@ns("x") @autoFreeze export class Receipt {}\n@ns("x") @noFreeze @requires(Receipt) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Receipt" }]);
   assert.deepEqual(warns(`@ns("x") @autoFreeze export class Scan extends Doc {}\n@ns("x") @noFreeze @imprintsOn(Doc) export class Job {}\n`), [{ type: "x:Job", hosts: "x:Scan" }], "through a subtype of the host");
   assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
+});
+
+test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
+  const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, unique, uniqueIn, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const build = (src) => {
+    const issues = [];
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return { cat, issues, errs: issues.filter((i) => i.severity === "error").map((i) => i.error_id) };
+  };
+  const ok = build(`@ns("x") @noClone @requires(Doc) export class Job { step?: string; }
+@ns("x") @keepOnClone @requires(Doc) export class Mark { n?: string; }
+@ns("x") @notClonable export class Ticket { @noClone counter?: string; @noClone owner?: Ref<Doc, "ownedTickets">; }
+@ns("x") export class Sub extends Ticket {}
+`);
+  assert.deepEqual(ok.errs, [], JSON.stringify(ok.issues));
+  const ty = (n) => ok.cat.types.find((t) => t.name === n);
+  assert.equal(ty("x:Job").noClone, true);
+  assert.equal(ty("x:Mark").keepOnClone, true);
+  assert.equal(ty("x:Ticket").notClonable, true);
+  assert.ok(!("notClonable" in ty("x:Sub")), "inherited in the kernel, not repeated in the catalog");
+  assert.ok(!("noClone" in ty("x:Doc")), "left out when not set");
+  assert.equal(ty("x:Ticket").attributes.find((a) => a.name === "counter").noClone, true);
+  assert.equal(ok.cat.references.find((r) => r.name === "x:Ticket.owner").noClone, true);
+  assert.ok(!("noClone" in ty("x:Doc").attributes[0]));
+  // on a type that is no facet as well (decided per object by the kernel); @keepOnClone only on a facet
+  const alone = build(`@ns("x") @noClone export class Alone {}\n`);
+  assert.deepEqual(alone.errs, []);
+  assert.equal(alone.cat.types.find((t) => t.name === "x:Alone").noClone, true);
+  assert.deepEqual(build(`@ns("x") @keepOnClone export class Alone {}\n`).errs, ["keepOnClone.not_facet"]);
+  // conflicts in one line of inheritance
+  assert.deepEqual(build(`@ns("x") @noClone @keepOnClone @requires(Doc) export class Both {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noClone @requires(Doc) export class A {}\n@ns("x") @keepOnClone export class B extends A {}\n`).errs, ["clone.conflict"], "inherited");
+  assert.deepEqual(build(`@ns("x") @notClonable @keepOnClone @requires(Doc) export class C {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noFreeze @keepOnClone @requires(Doc) export class W {}\n`).errs, ["clone.conflict"], "not lifted at @noFreeze");
+  // not at a part reference; a warning at a required attribute
+  assert.deepEqual(build(`@ns("x") export class Page { @noClone @partOf doc!: Ref<Doc, "pages">; }\n`).errs, ["noClone.part_of"]);
+  const req = build(`@ns("x") export class Num { @noClone no!: string; }\n`);
+  assert.deepEqual(req.errs, []);
+  assert.deepEqual(req.issues.filter((i) => i.error_id === "noClone.required").map((i) => i.params), [{ type: "x:Num", attribute: "no" }]);
+  // a required unique value on a part: a clone of the whole leaves it empty (not so on a part
+  // that is never cloned, an optional value, or an object that is no part)
+  const parts = build(`@ns("x") export class Page { @partOf doc!: Ref<Doc, "pages">; @unique no!: string; @uniqueIn("room") code!: string; @unique opt?: string; }
+@ns("x") export class SubPage extends Page { @unique more!: string; }
+@ns("x") @notClonable export class Seal { @partOf doc!: Ref<Doc, "seals">; @unique no!: string; }
+@ns("x") export class Loose { @unique no!: string; }
+`);
+  assert.deepEqual(parts.errs, [], JSON.stringify(parts.issues));
+  assert.deepEqual(parts.issues.filter((i) => i.error_id === "unique.required_part").map((i) => i.params),
+    [{ type: "x:Page", attribute: "no" }, { type: "x:Page", attribute: "code" }, { type: "x:SubPage", attribute: "more" }]);
 });
 
 test("@movesWithHost only on a facet, and into the catalog", () => {

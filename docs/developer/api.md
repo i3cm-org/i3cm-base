@@ -37,6 +37,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | longest `Retry-After` the drones' client (`i3cm-core-client`) waits before repeating (`MAX_RETRY_AFTER`) | 60 s | a drone keeps working through a short outage | — (a longer `Retry-After` is cut to this; after 3 attempts the call ends as an infrastructure error) |
 | distinct items refused for rights in a row after which a drone stops (`MAX_DENIED_IN_A_ROW`) | 20 | a token that reads the filter but none of its items does not churn | — (the drone stops) |
 | wholes above the objects one order changes, over all levels (`MAX_WHOLES`) | 10 000 | a change of a part versions and locks every whole above it | 409 `partOf.too_many_wholes` |
+| parts one clone takes along, at all levels (`MAX_CLONE_PARTS`), counted as found, before any are left out | 10 000 | one clone is one order: it locks and writes everything it copies | 409 `clone.too_many_parts` |
+| links one clone takes over, of the object and its parts together (`MAX_CLONE_LINKS`), counted as read, before links to deleted or unreadable targets are left out; links of `@partOf` references count as parts | 10 000 | each link taken over is checked and written in the one order | 409 `clone.too_many_links` |
 | terms of a search query (`MAX_TERMS`) | 32 words, counted as the index splits them (`a/b` is two) | bounds the cost of a query | `search.too_many_terms` |
 | length of a search query `q` / its `where` (`MAX_QUERY_BYTES`, `MAX_WHERE_BYTES`) | 1 KiB / 4 KiB | bounds the cost of a query | `search.query_too_long` / `search.where_too_long` |
 | the search slot `q` of a list (`MAX_TERMS`, `MAX_QUERY_BYTES`) | as a search query: 32 words, 1 KiB | the same query as a search | `search.too_many_terms` / `search.query_too_long` |
@@ -295,10 +297,13 @@ belongs together goes into one order, or into an [explicit transaction](#explici
   {"op": "content", "id": "e", "mediaType": "application/pdf", "filename": "r-1.pdf", "ticket": "tk_…"},
   {"op": "text", "id": "e", "textType": "dms:mdplain", "content": "..."},
   {"op": "freeze", "id": "e"},
+  {"op": "clone", "id": "<id>", "ref": "c", "room": "<room id>"},
   {"op": "hold", "id": "<id>"},
   {"op": "delete", "id": "<id>"}
 ]}
 ```
+
+`clone` makes a new object like an existing one, with its parts (see [Cloning](#cloning)).
 
 `attach` writes the values given and leaves every other attribute of the type empty, also when
 the object carried the type before and it was detached: a detach removes the type's values, and
@@ -339,7 +344,8 @@ pickup ticket (`ticket`, see [Uploads](#uploads)); `base64` instead of `ticket` 
 for small contents (see [Limits](#limits)) and answered with the warning `content.inline_deprecated`.
 
 Response: `{"txn": 123, "dry_run": false, "created": {"e": "<id>", ...}, "links": [...], "warnings": [...], "_written": {...}}`
-(`warnings` only when there are any). `_written` names what the order wrote, in a dry run what it
+(`warnings` only when there are any; `cloned` per `ref` of a `clone`, only in an order with one,
+see [Cloning](#cloning)). `_written` names what the order wrote, in a dry run what it
 would write: `created`, `updated`, `deleted` (object ids), `linked`, `unlinked` (link ids), `linkEnds`, `txn`,
 and `hidden`, the number of written objects and links the caller cannot read (they are left out of
 the lists; a link counts as readable when one of its ends is; an object created and deleted in the
@@ -685,7 +691,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
  "types": [{"type": "tasks:Task", "implied": false, "displayName": "First task", "displayDescription": ""}],
  "parts": [{"type": "tasks:Task", "attributes": {"subject": "First task", "status": "open"}}],
  "content": null, "texts": [], "_version": 17, "frozen": false, "frozenVersion": null,
- "_may": {"write": true, "delete": false, "freeze": false, "content": true}}
+ "_may": {"write": true, "delete": false, "freeze": false, "content": true, "clone": true}}
 ```
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
@@ -702,6 +708,9 @@ client offers only what will work:
 - `delete`: on all types (`*`) or on each explicit type, with no block on the object or one of
   its parts, and neither of them a part of a frozen whole the delete does not take along.
 - `freeze`: as a freeze checks it, the object's parts included.
+- `clone`: the object is readable and carries no type that cannot be cloned (`@notClonable`, the
+  structural types of the base), see [Cloning](#cloning). It says nothing about a target room,
+  and it stays `true` on a frozen object.
 
 The values are effective, not only the rights: on a deleted object all values are `false`; on a
 frozen object `write`, `freeze` and `content` are `false`, while `delete` follows the rights, since
@@ -901,7 +910,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`; `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1609,15 +1618,21 @@ ends are data.
   that end with an object (its own rooms, the assignments and memberships of an account or group)
   are deleted with it, and only these kernel records of rights end their links. The rows of a
   deleted object's types carry the mark as well, so it holds no unique value any more.
-* **References protect their target.** Nothing is deleted that a live reference still points at.
-  The *deleted set* of an order is everything it deletes: the objects it deletes and what goes
-  with them (parts, the records that end with them). At the end of the order, after the `delete`
-  hooks of module code and together with the cardinalities, the kernel refuses the order with
-  409 `object.referenced` when a reference from an object outside the set points at an object of
-  the set. A reference points at the object at its target end (the holder's own fields never stop
-  its delete); a `@mutual` reference points both ways. So an order may unlink references first and
-  then delete, or delete the referencing objects together with their target (an entry with its
-  lines, two objects that point at each other).
+* **References protect their target.** Nothing is deleted that a live reference still points at. The
+  *deleted set* of an order is everything it deletes: the objects it deletes and what goes with them
+  (parts, the records that end with them). At the end of the order, after the `delete` hooks of
+  module code and together with the cardinalities, the kernel refuses the order with 409
+  `object.referenced` when a reference from an object outside the set points at an object of the
+  set. A reference points at the object at its target end (the holder's own fields never stop its
+  delete); a `@mutual` reference points both ways. So an order may unlink references first and then
+  delete, or delete the referencing objects together with their target (an entry with its lines, two
+  objects that point at each other). A clone's link `clonedFrom` (`base:clonedFrom`, see
+  [Cloning](#cloning)) protects its source like any reference: unlink it at the clone (`{"op":
+  "unlink", "id": "<clone>", "end": "clonedFrom"}`) or delete the clone first; the refusal names it
+  with `field` `clonedFrom` and `type` `*` (any object may hold it). A clone the caller cannot read
+  protects the source too: the refusal counts it in `more_hidden` without naming it, and a tenant
+  administrator sees it. A frozen clone does not protect its source (references held by frozen
+  objects do not count, below), and its link cannot be unlinked (409 `object.frozen`).
   * **Counts:** every reference held by a live object outside the set, required or optional, also
     by hidden objects. A pending reference of another open
     [explicit transaction](transactions.md) counts too: the delete is refused and the entry names
@@ -1631,22 +1646,22 @@ ends are data.
     (`base:AgentAccount.sponsor`) and the person and agent of a delegation
     (`base:Delegation.person`, `.agent`), which the kernel settles in the same order, and the
     references to modules (`base:Profile.module`, `base:Registered.module`, `base:Module.park`).
-  * **The refusal** names up to 100 references in `params.blockers`, sorted by field and
-    object: each `{"object", "type", "field", "target"}`, the referencing object, the type that
-    declares its referencing end, that end's name, and the object of the set it points at, plus
-    `transaction` for a pending reference of an open transaction. A reference is named only when
-    the caller may read the referencing object; its target when the order's `delete` named it
-    (the caller gave that id: so too in a dry run, the blockers route and `blockers`) or the
-    caller may read it (as it was before the delete), otherwise `target` is `null`. `params.total` is the number of
-    references the caller may see, counted up to 1000: `params.total_capped: true` (only then
-    present) says it is a lower bound, as when one reference table holds more than 1000 of them
-    (the kernel reads at most so many per table and direction for the refusal);
-    `params.more_hidden` (always present) is `true` when there are
-    others, without number or field (with `total_capped`, of those it looked at). A tenant administrator sees more of them, but not those held by a person's own settings
-    (`base:PersonSettings` in a personal room, which only that person reads): when one of the
-    hidden references is such a setting, `hidden_settings: true` says so, without naming the
-    person; the people who chose the object in their settings have to choose something else. A
-    dry run (`dry_run`) answers the same.
+  * **The refusal** names up to 100 references in `params.blockers`, sorted by field and object:
+    each `{"object", "type", "field", "target"}`, the referencing object, the type that declares its
+    referencing end, that end's name, and the object of the set it points at, plus `transaction` for
+    a pending reference of an open transaction. A reference is named only when the caller may read
+    the referencing object; its target when the order's `delete` named it (the caller gave that id:
+    so too in a dry run, the blockers route and `blockers`) or the caller may read it (as it was
+    before the delete), otherwise `target` is `null`. `params.total` is the number of references the
+    caller may see, counted up to 1000: `params.total_capped: true` (only then present) says it is a
+    lower bound, as when one reference table holds more than 1000 of them (the kernel reads at most
+    so many per table and direction for the refusal); `params.more_hidden` (always present) is
+    `true` when there are others, without number or field (with `total_capped`, of those it looked
+    at). A tenant administrator sees more of them, but not those held by a person's own settings
+    (`base:PersonSettings` in a personal room, which only that person reads): when one of the hidden
+    references is such a setting, `hidden_settings: true` says so, without naming the person; the
+    people who chose the object in their settings have to choose something else. A dry run
+    (`dry_run`) answers the same.
 
     ```json
     {"error_id": "object.referenced", "description": "live references point at what the order deletes",
@@ -1693,6 +1708,158 @@ ends are data.
   is never deleted (`room.root_fixed`).
 
 ## Object protection
+
+### Cloning
+
+`{"op": "clone", "id": "<source>", "ref": "c", "room": "<room id>"}` makes a new object like the
+source, with a new id and a version history of its own. `ref` is required and names the clone in
+the operations after it, wherever the `ref` of a `create` works (`update`, `link`, `unlink`,
+`attach`, ...). `room` works as for `create` (module code may name one of its module's rooms), as
+does `sameRoomsAs` instead of `room`; without either the clone lies in the root room. Only the
+target room is taken, not the other placements of the source. `clone` works in orders, in
+`order()` of module code and in explicit transactions.
+
+`"types": {"<type>": {<attributes>}}` gives values of the clone over those taken over, in the form
+of `create` (attributes of supertypes under the subtype too; `null` empties one). They count before
+the hooks and before the checks of the end state, so a new unique name or a required value left out
+of clones can come with the clone itself. Only types the clone carries (explicit or implied, not
+those it leaves out): any other is 400 `clone.unknown_type` with `params.type`; values go to the
+object the operation names, not to its parts.
+
+**What is taken over:** the types (implied ones follow from the explicit ones as for `create`), the
+attribute values, the content (by its hash, without a copy), the texts as they are now, the links
+the source holds itself (open, to the current state of their targets; links only the other side
+holds are not; of a `@mutual` reference too, only the links the object holds), and the parts
+(`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
+(over two part references) is cloned once and hangs at both their clones. A link between two objects
+of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
+that points to the next page points to the clone of that page in the clone. A link to an object
+outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
+alone to another part of its whole. Where the target takes only one such link (an end with at most
+one link, or a `@mutual` reference), the clone then fails on the end state with the cardinality
+error of `link`: mark such a reference `@noClone`. The clone links to its source over
+`base:clonedFrom` (`clonedFrom` at the clone, a lookup end `clones` at the source: the source needs
+no right to write and gets no version; freezing the clone keeps the state of the source in that
+moment, as any link). Only the object the operation names gets this link; its cloned parts do not (a
+link per part would keep every part of the source alive as long as any copy lives), while the hooks
+still get each part's own source (see below). A clone of a clone links to its direct source only.
+Only `clone` makes the link: `link` on `base:clonedFrom` is 400 `reference.kernel_managed`; `unlink`
+ends it (to let the source go). The end names `clonedFrom` and `clones` are reserved (typecat:
+`reference.reserved_end`); a module package built before brings such an end and loads with a warning
+in the log: at the module's type its end keeps the name (`GET /v1/objects/{id}/ends/clones`, paths
+in filters) and the kernel's end is hidden there and at its subtypes; at any other type (also one
+that shares objects with it) the name means the kernel's end. A path that names no type takes the
+module's end, as does an object that carries the module's type besides others. A frozen source gives
+the state it was frozen in, in everything taken over: types, values, links, content and texts (a
+derived text written after freezing is not taken over); the clone is open, and `@autoFreeze` does
+not freeze it: only an explicit `freeze` does. `created_by` is the account of the order. A clone is
+a copy, not a view of the source: a later redaction or erasure of the source does not reach its
+clones (the content is shared by its hash, the values and texts are copied).
+
+**The source while it is cloned:** the kernel reads the source and its parts (for a part also the
+wholes its clone hangs at), holds them shared and reads them again under the hold; the clone is made
+from that second read. Nothing held changes until the order ends: every write to an object (also
+placing, freezing and a derived text, which give no new version) waits for the hold. A second read
+that meets objects the first did not (a part added meanwhile) holds them as well and reads once
+more; after three reads it is 409 `order.retry`. The source is held like an object at a lookup end
+(see [References, rights and deletion](#references-rights-and-deletion)) for the rest of the order,
+so the order can no longer move to a newer number: a later operation of the same order that meets an
+object a later order changed first answers 409 `order.retry` (repeat it with the same
+`Idempotency-Key`). Targets of the links taken over are not held: one deleted meanwhile fails as a
+`link` to it does.
+
+**What is left out:**
+
+- What the caller cannot read: a type, a part, a link target. It is counted in
+  `omitted.unreadable` and never named. A type the caller cannot read that comes with the types
+  taken over (`@imprintsOn`, `brings`) is still on the clone, as the model wants it, but without
+  its values and without the links it holds; it counts in `omitted.unreadable` too.
+- Links to deleted objects: left out and listed by the name of their end in
+  `omitted.deletedLinks`, as far as the caller could read the target before it was deleted
+  (otherwise counted in `omitted.unreadable`). In practice only a frozen source still holds such a
+  link, since references held by frozen objects do not protect their target.
+- Facets marked `@noClone`; without a mark every facet marked `@noFreeze` (work still to do, such
+  as a job a drone works off, or a failure) and every facet a named filter of a module names as
+  its `type`; `@keepOnClone` keeps the latter (see [types](types.md)). Listed by type in
+  `omitted.noClone`. Main types never fall under the default.
+- A type marked `@noClone` that is no facet (such as a task attached to an object of another
+  module) when the object carries a type of another module, readable to the caller, that is not
+  marked so: the task belongs to the original. An object of the module's own types alone (a task
+  of its own) is cloned whole. Listed in `omitted.noClone` as well.
+- Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
+  `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
+  whole still fails on the end state.
+- Attributes and references marked `@noClone`, and values unique per attribute (`@unique`,
+  `@uniqueIn` on an attribute): left empty; module hooks or a later `update` of the same order give
+  them anew. `types` gives values to the object the operation names only: a required unique
+  attribute of a part needs a `create` hook of its type that fills it, or every clone of its whole
+  fails with `value.required` (typecat warns `unique.required_part`). Values unique per room of a
+  class (`@uniqueIn("room", "contentHash")` on the class) are taken over: a clone into the same room
+  collides and fails with the message of the type (`integrity.not_unique`), unless a hook gives a
+  new value.
+
+What stays empty this way is decided on the end state of the order: a required attribute without
+a value, or a required reference without a target (also one whose target was deleted), is 400
+`value.required` with the name of the attribute or end (`params.attribute`), without saying why
+it is empty. A later operation of the same order may set it. Cardinalities of the links taken over
+count on the end state as well, as for `link`.
+
+**A clone of a part** hangs at the same whole and lies in its rooms: `room` and `sameRoomsAs` are
+400 `clone.room_at_part`. Hanging at the whole needs write on the whole, as linking any `@partOf`
+reference does (see [References, rights and deletion](#references-rights-and-deletion)); a frozen
+whole is 409 `object.frozen`.
+
+**Checks, in this order.** First everything the kernel checks while it reads the source, before
+any hook runs:
+
+1. A caller who cannot read the source, or a deleted source, gets 404 `object.not_found`, as for an
+   unknown id.
+2. A source that carries a type that cannot be cloned is 409 `object.no_clone` with `params.id`
+   and `params.type` (the type is named only to a caller who reads it at the source), for every
+   caller, the carrier of the type's module too; the structural types of the base (rooms, groups,
+   memberships, assignments, accounts, settings and the other types of the base marked
+   `@noFreeze` that are not facets) answer the same, and so do their subtypes in modules (a
+   module's subtype of `base:ModuleConfig` or `base:PersonSettings`).
+3. Where the clone lies: `room` or `sameRoomsAs` at the clone of a part is 400
+   `clone.room_at_part`, both together 400 `create.room_and_same_rooms`.
+4. When nothing of the source is left to clone (each of its explicit types is one the caller
+   cannot read or one the clone leaves out), it is 409 `object.no_clone` with `params.id` and
+   `params.reason`, without `params.type`. `_may.clone` is still `true` for such an object.
+5. The types of `types` (400 `clone.unknown_type`).
+6. The bounds, as the walk through the object and its parts meets them: 409
+   `clone.too_many_links` and 409 `clone.too_many_parts`, both with `params.max` (see
+   [Limits](#limits)).
+7. A frozen whole of a cloned part (409 `object.frozen`).
+8. A source that kept changing while it was read (409 `order.retry`, see above).
+
+Then per object of the clone, parent first, in the order of `create`: its `before` hooks, the right
+`create` in the target room for every type taken over (404 `rights.denied` with `params.type`, or
+`room.unknown` for a named room the caller cannot read, as for `create`), its `after` hooks; then
+the checks of the end state. Named filters with hooks (`on: "enter"`) judge the objects of a clone
+on the end state of the order, as any created object: an `update` after the clone in the same order
+counts.
+
+**The answer** names the clone in `created` under its `ref`, and reports per `ref`:
+
+```json
+{"created": {"c": "<new id>"},
+ "cloned": {"c": {"from": "<source>", "parts": 2, "omitted": {"unreadable": 0, "deletedLinks": ["topic"], "noClone": ["mail:Send"]}}},
+ "_written": {"created": ["<new id>", "<part>", "<part>"], ...}}
+```
+
+`from` is the source, `parts` the number of parts cloned along, at all levels (parts left out do not
+count). `omitted` says what was left out: `unreadable` the number of types, parts and link targets
+the caller cannot read (never named), `deletedLinks` the names of the ends whose links to deleted
+objects were left out, `noClone` the names of the types left out, also those of left-out parts.
+`_written.created` names the cloned parts as well. **Hooks:** the create hooks of every type taken
+over run for each object of the clone, as for `create`: `before`, `after` and `commit`, with `op.op`
+`"create"` and `op.types` the values taken over (`commit` gets no `op`), and `clonedFrom` (the id of
+the object's own source, also for a part); transaction hooks see `kinds: ["create"]` (see
+[modules](modules.md#hooks)). A large clone is a long order. `GET /v1/types/{type}` tells whether
+objects of a type can be cloned (`clonable`) and whether a clone always leaves the type out
+(`leftOutOnClone`; `false` for a type marked `@noClone` that is no facet, which a clone leaves out
+only next to a type of another module, see above). Generator templates (`"target": {"clone": true}`)
+work as before.
 
 ### Freezing
 

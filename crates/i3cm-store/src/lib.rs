@@ -180,6 +180,8 @@ pub struct Store {
     pub(crate) queue_cache: Arc<std::sync::Mutex<QueueCache>>,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+    /// Smaller bounds of a clone (parts, links) set for tests; `None`: the kernel's.
+    clone_caps: Arc<std::sync::RwLock<Option<(usize, usize)>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
     zone: Arc<std::sync::RwLock<Zone>>,
     /// The tenant sync gate of this process (see [`sync_gate`]).
@@ -295,6 +297,20 @@ impl Store {
         }
     }
 
+    /// The most parts and links one clone takes along.
+    pub(crate) fn clone_caps(&self) -> (usize, usize) {
+        self.clone_caps.read().ok().and_then(|c| *c).unwrap_or((order::MAX_CLONE_PARTS, order::MAX_CLONE_LINKS))
+    }
+
+    /// Set smaller bounds for a clone, (parts, links) (tests only, feature `test-hooks`); `None`
+    /// goes back to the kernel's.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_clone_caps(&self, caps: Option<(usize, usize)>) {
+        if let Ok(mut c) = self.clone_caps.write() {
+            *c = caps;
+        }
+    }
+
     /// Set the server's zone as if `I3CM_TIMEZONE` said so (tests only, feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub fn set_test_default_zone(&self, z: Zone) {
@@ -351,6 +367,7 @@ impl Store {
             queue_cache: Default::default(),
             workers_info: Default::default(),
             clock: Default::default(),
+            clone_caps: Default::default(),
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
             gate,
             wasm_cache_key: [0; 32],

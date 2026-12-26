@@ -51,6 +51,7 @@ const SEARCHED: i32 = 32;
 const FREEZE: i32 = 64;
 const FREEZE_EXPLICIT: i32 = 128;
 const UNNAMED: i32 = 256;
+const CLONED: i32 = 512;
 
 /// The id of the lock a transaction holds on what it writes.
 pub fn lease_id(t: Uuid) -> String {
@@ -83,6 +84,8 @@ pub struct TxSets {
     pub freeze: BTreeSet<Uuid>,
     pub freeze_explicit: BTreeSet<Uuid>,
     pub unnamed: BTreeSet<Uuid>,
+    /// Objects made by a clone: their required values are checked at the end.
+    pub cloned: BTreeSet<Uuid>,
 }
 
 /// `POST /v1/transactions`.
@@ -282,6 +285,7 @@ pub(crate) async fn sets_of(c: &tokio_postgres::Client, t: &TxCall) -> Result<Tx
             (FREEZE, &mut s.freeze),
             (FREEZE_EXPLICIT, &mut s.freeze_explicit),
             (UNNAMED, &mut s.unnamed),
+            (CLONED, &mut s.cloned),
         ] {
             if f & bit != 0 {
                 set.insert(id);
@@ -327,6 +331,7 @@ pub(crate) async fn park(
         (FREEZE, &sets.freeze),
         (FREEZE_EXPLICIT, &sets.freeze_explicit),
         (UNNAMED, &sets.unnamed),
+        (CLONED, &sets.cloned),
     ] {
         for id in set {
             *flags.entry(*id).or_default() |= bit;

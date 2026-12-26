@@ -87,6 +87,8 @@ export const operations: OperationDef[] = [
   { name: "queryAsSystem", impersonates: ["system"] },
   { name: "orderIgnore" },
   { name: "onAttached" },
+  /** A create hook where a test catalog binds one: refuses a clone with what it got. */
+  { name: "hookReport" },
   { name: "onNoteDelete" },
   { name: "onDocDelete" },
   { name: "rawQuery" },
