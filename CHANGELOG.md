@@ -23,6 +23,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   module that relied on its own type stopping a move protects the object with a lock. Links to
   the old anchor `#deleting-a-whole` lead to the top of the page.
 
+- **`@movesWithHost` has no effect any more.** Moving needs the right on `*` or on one original
+  type, and every other type, facets included, goes along, so the mark has nothing left to
+  spare. typecat and the kernel still accept it (only on a facet, as before), so catalogs that
+  carry it keep loading; `typecat check` warns `movesWithHost.no_effect`. Record 0046 is
+  superseded. Upgrade: nothing to do; the mark can stay, or be removed at the next change of the
+  module.
+
 - **Weak links in transactions, documented.** The developer docs now say that no transaction hook
   sees the holder of a weak link the kernel ends at a delete (no `unlink` or other kind in
   `changed`), and that a pending weak link of an open transaction holds its target with the

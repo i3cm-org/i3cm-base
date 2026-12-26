@@ -475,7 +475,7 @@ fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
 }
 
 /// The catalog with `rules` filing done notes of `example` into its archive, two facets of
-/// `example` on notes: `example:Tag` moves with its host (`@movesWithHost`), `example:Stamp` does
+/// `example` on notes: `example:Tag` marked `@movesWithHost` (without effect), `example:Stamp`
 /// not, and `example:Todo`, a type of its own that can be attached to any object; `block` adds a
 /// block on `place` of tags to the carrier of `rules`.
 fn facet_catalog(tag: &str, block: bool) -> PathBuf {

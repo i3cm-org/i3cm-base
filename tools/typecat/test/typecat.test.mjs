@@ -890,7 +890,7 @@ test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into th
     [{ type: "x:Page", attribute: "no" }, { type: "x:Page", attribute: "code" }, { type: "x:SubPage", attribute: "more" }]);
 });
 
-test("@movesWithHost only on a facet, and into the catalog", () => {
+test("@movesWithHost only on a facet, into the catalog, with a warning that it has no effect", () => {
   const src = `import { ns, requires, imprintsOn, movesWithHost } from "../../lib";
 @ns("x") export class Task { subject!: string; }
 @ns("x") @requires(Task) @movesWithHost export class Step { phase?: string; }
@@ -902,6 +902,8 @@ test("@movesWithHost only on a facet, and into the catalog", () => {
   assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
   assert.deepEqual(cat.types.filter((t) => t.movesWithHost).map((t) => t.name).sort(), ["x:Mark", "x:Step"]);
   assert.ok(!("movesWithHost" in cat.types.find((t) => t.name === "x:Plain")), "left out when not set");
+  assert.deepEqual(issues.filter((i) => i.error_id === "movesWithHost.no_effect").map((i) => [i.severity, i.params.type]).sort(),
+    [["warning", "x:Mark"], ["warning", "x:Step"]]);
   const bad = [];
   buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, movesWithHost } from "../../lib";\n@ns("x") @movesWithHost export class Alone {}\n` }), { issues: bad });
   assert.deepEqual(bad.filter((i) => i.severity === "error").map((i) => i.error_id), ["movesWithHost.not_facet"], JSON.stringify(bad));
