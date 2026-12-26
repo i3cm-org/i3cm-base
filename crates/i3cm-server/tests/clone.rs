@@ -54,7 +54,9 @@ fn db_url() -> String {
 /// and a document to its first page; a configuration (a subtype of `base:ModuleConfig`); a link of
 /// topics to documents whose end is named `clones`, as packages built before the name was reserved
 /// have it. Module `c2` brings a seal that cannot be cloned, attachable to documents. Module `tk`
-/// brings tasks marked `@noClone` that are no facet, and their steps. A page can also be a part of a
+/// brings tasks marked `@noClone` that are no facet, their steps and deadlines (a facet of tasks).
+/// Pages take pins (a facet marked `@noClone`), facets that require a pin, one after the other,
+/// one that requires a page and a pin, and one that requires a pin or a page. A page can also be a part of a
 /// note, and so can a twig, a part of documents declared after notes (pages before). Module `c3`
 /// imprints a posting with an account (a topic) on every fee of `c`.
 fn model() -> Model {
@@ -95,6 +97,12 @@ fn model() -> Model {
     c.types.push(ty("c:Config", json!([at("title")]), &[], json!({"extends": "base:ModuleConfig"})));
     c.types.push(ty("tk:Task", json!([at("task")]), &[], json!({"noClone": true})));
     c.types.push(ty("tk:Step", json!([at("step")]), &[], json!({})));
+    c.types.push(ty("tk:Deadline", json!([at("due")]), &["tk:Task"], json!({})));
+    c.types.push(ty("c:Pin", json!([at("pin")]), &["c:Page"], json!({"noClone": true})));
+    c.types.push(ty("c:PinNote", json!([at("note")]), &["c:Pin"], json!({})));
+    c.types.push(ty("c:PinMore", json!([at("more")]), &["c:PinNote"], json!({})));
+    c.types.push(ty("c:Both", json!([at("both")]), &[], json!({"requires": {"mode": "all", "types": ["c:Page", "c:Pin"]}})));
+    c.types.push(ty("c:Either", json!([at("either")]), &["c:Pin", "c:Page"], json!({})));
     c.types.push(ty("c:Fee", json!([at("title")]), &[], json!({})));
     c.types.push(ty("c3:Posting", json!([at("code")]), &["c:Fee"], json!({"imprintsOn": ["c:Fee"]})));
     for (name, derived) in [("c:txt", false), ("c:md", true)] {
@@ -734,6 +742,42 @@ async fn a_no_clone_type_that_is_no_facet_stays_with_a_foreign_object() {
     let o = env.admin.get_object(c, None).await.unwrap();
     assert_eq!(types(&o), vec!["tk:Step".to_string(), "tk:Task".to_string()]);
     assert_eq!(attr(&o, "tk:Task", "task"), json!("own"));
+}
+
+/// A type whose prerequisite a clone leaves out is left out as well, and so on: a deadline of a
+/// task that stays with the original, facets that require a pin a part carries, one after the
+/// other, and a facet that requires a page and a pin. A facet that still has one of its hosts stays.
+#[tokio::test]
+async fn a_type_whose_prerequisite_is_left_out_is_left_out_too() {
+    let env = env().await;
+    let (d, _, pages) = env.doc().await;
+    let mut o = Order::new();
+    o.attach(d, "tk:Task", json!({"task": "review"}));
+    o.attach(d, "tk:Deadline", json!({"due": "friday"}));
+    o.attach(pages[0], "c:Pin", json!({"pin": "x"}));
+    o.attach(pages[0], "c:PinNote", json!({"note": "x"}));
+    o.attach(pages[0], "c:PinMore", json!({"more": "x"}));
+    o.attach(pages[0], "c:Both", json!({"both": "x"}));
+    o.attach(pages[0], "c:Either", json!({"either": "x"}));
+    env.admin.order(&o).await.unwrap();
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
+    assert_eq!(
+        v["cloned"]["c"]["omitted"]["noClone"],
+        json!(["c:Both", "c:Flag", "c:Job", "c:Pin", "c:PinMore", "c:PinNote", "tk:Deadline", "tk:Task"]),
+        "{v}"
+    );
+    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
+    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
+    assert_eq!(types(&env.admin.get_object(c, None).await.unwrap()), vec!["c:Doc".to_string(), "c:Mark".to_string()]);
+    let mut seen = vec![];
+    for s in env.admin.ends(c, "pages", 50, 0).await.unwrap() {
+        seen.push(types(&env.admin.get_object(s.id, None).await.unwrap()));
+    }
+    seen.sort();
+    assert_eq!(seen, vec![vec!["c:Either".to_string(), "c:Page".to_string()], vec!["c:Page".to_string()]]);
+    // the page alone: what it leaves out is reported the same way
+    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(pages[0], "p", None)]})).await.unwrap();
+    assert_eq!(v["cloned"]["p"]["omitted"]["noClone"], json!(["c:Both", "c:Pin", "c:PinMore", "c:PinNote"]), "{v}");
 }
 
 /// Subtypes of the base's types that cannot be cloned (here of `base:ModuleConfig`) cannot be

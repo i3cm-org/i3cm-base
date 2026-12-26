@@ -1877,6 +1877,10 @@ object a later order changed first answers 409 `order.retry` (repeat it with the
   module) when the object carries a type of another module, readable to the caller, that is not
   marked so: the task belongs to the original. An object of the module's own types alone (a task
   of its own) is cloned whole. Listed in `omitted.noClone` as well.
+- A type whose prerequisite the clone leaves out by one of the rules here (`@requires` with no
+  host left, `@requiresAll` with one of them gone), and so on, such as the deadline facet of a
+  task left with the original: listed in `omitted.noClone` too, also at parts. Without this the
+  clone would fail on its end state (`type.precondition`).
 - Parts whose type cannot be cloned (`@notClonable`): left out with what hangs at them, listed in
   `omitted.noClone`. Only the source itself refuses the clone; a minimum such as `1..n` of the
   whole still fails on the end state.

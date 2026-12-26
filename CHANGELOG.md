@@ -55,6 +55,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Upgrade: module code that checks before it changes its own part asks
   `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
 
+- **A clone leaves out types whose prerequisite it leaves out.** When a clone left out a type
+  (`@noClone`, a facet marked `@noFreeze`, a type the caller cannot read, ...) that another type
+  of the object requires (`@requires`, `@requiresAll`), the clone failed on its end state with
+  409 `integrity.violated` (`type.precondition`), for example a deadline facet of a task that
+  stays with the original. The clone now leaves such a type out as well, and so on, at the source
+  and at its parts, and lists it in `omitted.noClone`.
+  Upgrade: nothing to do; clients that read `omitted.noClone` may see more types there.
+
 ## 0.13.0-beta.2 (2026-12-26)
 
 Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where

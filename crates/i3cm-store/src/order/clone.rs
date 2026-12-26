@@ -321,6 +321,30 @@ impl Exec<'_> {
                 }
                 explicit.insert(t.clone());
             }
+            // a type whose prerequisite the clone leaves out goes as well, and so on (a facet left
+            // without its host too): the clone would fail on `type.precondition` otherwise
+            loop {
+                let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+                let unmet: Vec<&String> = closure.iter().filter(|t| !self.m.requires_met(t, &closure)).collect();
+                if unmet.is_empty() {
+                    break;
+                }
+                let gone: Vec<String> = explicit
+                    .iter()
+                    .filter(|e| {
+                        let one = self.m.implied_closure_in(&BTreeSet::from([(*e).clone()]), &self.ctx.inactive);
+                        unmet.iter().any(|u| one.contains(*u))
+                    })
+                    .cloned()
+                    .collect();
+                if gone.is_empty() {
+                    break;
+                }
+                for t in gone {
+                    explicit.remove(&t);
+                    omitted.no_clone.insert(t);
+                }
+            }
             if explicit.is_empty() {
                 if root {
                     return Err(no_clone_error(src, None).with("reason", "nothing of the object is left to clone"));
