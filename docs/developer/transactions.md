@@ -360,11 +360,16 @@ at the end only (see "Open").
    tree): what an order changes there meanwhile is checked as in any order, not against the end;
 2. the expected versions are compared with the valid versions (`version.changed`);
 3. the transaction is applied; filter hooks and placement rules run on the end state (the filter
-   transitions against the state before the transaction);
+   transitions against the state before the transaction). An object a request deleted also leaves
+   the filters it was in just before that request, with `deleted` and `old` as at the end of an
+   order, also when an earlier request created it: a `leave` hook releases what points at it
+   before the reference check. Within one request, as within an order, out and back is nothing;
 4. the hooks of the phase `commit` for what the end itself changed; then the objects the
    transaction marked are frozen, and the **transaction hooks** run once over all orders of the
    transaction, on the end state with those objects frozen;
-5. the kernel's checks of the end state (integrity, `@requires`, cardinalities, `@uniqueIn`);
+5. the kernel's checks of the end state (integrity, the references to what it deleted,
+   `@requires`, cardinalities, `@uniqueIn`); a link the transaction made whose holder it deleted too
+   is no longer checked;
 6. switching to valid: in one database transaction all pending versions get `valid_from` and all
    ended versions `valid_to` = the number of the end, the marks go, change rows, `created_txn` and
    `last_txn` are written with that number, the full-text index is written, the locks end, the

@@ -1152,6 +1152,8 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
                     let m = membership(inner, &shared, ctx, *id).await?;
                     shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
                 }
+                // what a request deleted leaves the filters it was in before that request
+                transaction::take_gone(inner, &shared).await?;
             }
             {
                 let mut g = shared.session.lock().await;

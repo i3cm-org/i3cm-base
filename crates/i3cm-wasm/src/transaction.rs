@@ -341,17 +341,81 @@ fn merge_changes(into: &mut Changes, v: &Value) {
 /// what it changed with its pending work.
 pub(crate) async fn step_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     super::run_commit_hooks(rt, shared, ctx).await?;
-    // kept only when an active module declares a transaction hook (one entry per object)
-    if hooks(&rt.model, &ctx.inactive).is_empty() {
-        return Ok(());
+    // the changes are kept only when an active module declares a transaction hook (one entry per
+    // object); what the request deleted out of a bound filter always, for the filter hooks of the
+    // end
+    let mut changes = if hooks(&rt.model, &ctx.inactive).is_empty() {
+        json!({})
+    } else {
+        changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    let gone = gone_json(rt, shared);
+    if !gone.is_empty() {
+        changes[GONE] = Value::Object(gone);
     }
-    let changes = changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()));
     if changes.as_object().is_some_and(|m| m.is_empty()) {
         return Ok(());
     }
     let mut g = shared.session.lock().await;
     let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
     s.set_tx_changes(changes);
+    Ok(())
+}
+
+/// The key in `tx_call.changes` under which a request of a long transaction keeps the objects it
+/// deleted out of bound filters (no object id: [`merge_changes`] passes over it).
+const GONE: &str = "_gone";
+
+/// The objects this request deleted (its parts included) that belonged to bound filters when the
+/// request first touched them: the filters (name and type), the object as the request could read
+/// it before the delete (`old`, null if it could not) and its types then.
+fn gone_json(rt: &Inner, shared: &Shared) -> serde_json::Map<String, Value> {
+    let old = shared.old.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let trans = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let types = shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = serde_json::Map::new();
+    for (id, o) in old {
+        let filters: Vec<Value> =
+            trans.get(&id).into_iter().flatten().filter_map(|i| rt.bound.get(*i)).map(|b| json!([b.name, b.type_name])).collect();
+        if filters.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), json!({"filters": filters, "old": o, "types": types.get(&id)}));
+    }
+    out
+}
+
+/// The end of a long transaction, before it applies the transaction: an object a request deleted
+/// counts as belonging, before the transaction, also to the bound filters it belonged to just
+/// before that request, so it leaves them at the end (with `deleted` and `old`), also when an
+/// earlier request of the transaction created it. Within one request, as within an order, out and
+/// back is nothing.
+pub(crate) async fn take_gone(rt: &Inner, shared: &Shared) -> IResult<()> {
+    let kept = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.tx_kept_changes().await?
+    };
+    for v in &kept {
+        for (id, g) in v.get(GONE).and_then(Value::as_object).into_iter().flatten() {
+            let Ok(id) = Uuid::parse_str(id) else { continue };
+            let filters: BTreeSet<usize> = g["filters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| rt.bound.iter().position(|b| f[0] == json!(b.name) && f[1] == json!(b.type_name)))
+                .collect();
+            if filters.is_empty() {
+                continue;
+            }
+            shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default().extend(filters);
+            shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert_with(|| g["old"].clone());
+            if let Some(t) = g["types"].as_array() {
+                let t: Vec<String> = t.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(t);
+            }
+        }
+    }
     Ok(())
 }
 

@@ -4564,12 +4564,15 @@ impl Exec<'_> {
 
     /// The targets of the links transaction `t` creates, at its end: each one still exists
     /// (`reference.target_deleted`) and has the type its reference needs (`reference.type_lost`).
-    /// What it deletes is checked like the deletes of any order ([`Exec::check_referenced`]).
+    /// What it deletes is checked like the deletes of any order ([`Exec::check_referenced`]). A
+    /// link whose holder is deleted as well is no longer checked: the links of a deleted object
+    /// stay as its record (a hook deleted what pointed at an object the transaction deletes).
     async fn check_pending_targets_at_end(&self, t: Uuid, violations: &mut Vec<Value>) -> Result<()> {
         let tenant = self.tenant();
         for r in &self.m.catalog.references {
             let sql = format!(
-                "SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND pending_tx=$2 AND valid_to IS NULL ORDER BY b_id",
+                "SELECT DISTINCT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.pending_tx=$2 AND x.valid_to IS NULL ORDER BY x.b_id",
                 ref_table(r)
             );
             for row in self.tx.query(&sql, &[&tenant, &t]).await.map_err(db)? {

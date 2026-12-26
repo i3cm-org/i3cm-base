@@ -561,6 +561,12 @@ impl Guest for Example {
                     // the references it had (here: its parent), as `get` showed them
                     let parents = args["old"]["references"]["parent"].as_array().map(|a| a.len()).unwrap_or(0);
                     ops.push(json!({ "op": "create", "ref": format!("old-{id}"), "types": { "example:Note": { "title": format!("old {id} {} parents {parents}", old.as_str().unwrap_or("?")), "author": conn.me() } } }));
+                    // a note titled "cascade …" takes its children with it: they point at it
+                    if old.as_str().is_some_and(|t| t.starts_with("cascade")) {
+                        for c in args["old"]["references"]["children"].as_array().into_iter().flatten() {
+                            ops.push(json!({ "op": "delete", "id": c }));
+                        }
+                    }
                 }
                 conn.order(&Value::Array(ops).to_string())?;
                 Ok("{}".into())

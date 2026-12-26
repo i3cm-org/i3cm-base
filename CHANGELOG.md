@@ -17,6 +17,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   code that tells a module's accounts by `base:Registered` now finds its drone accounts too; the
   first module sync after the upgrade registers the existing ones, nothing else to do.
 
+- **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
+  deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
+  an object created by an earlier request of the transaction and deleted by a later one did not
+  leave its filters at all. So a module that releases what points at a deleted object in its
+  `leave` hook (records of a document, say) could not, and the end (also with `dry_run`) answered
+  409 `object.referenced`, or 409 `integrity.violated` with `reference.target_deleted` for a link
+  the transaction made whose holder the hook deleted. Now an object a request deletes leaves the
+  filters it was in just before that request, with `deleted` and `old` as at the end of an order,
+  before the reference check; within one request, as within an order, out and back is still
+  nothing. A link the transaction made is no longer checked when its holder is deleted as well.
+  Upgrade: nothing to do; a module's `leave` hook may now run at the end of a transaction for an
+  object an earlier request of it created.
+
 ## 0.13.0-beta.1 (2026-12-26)
 
 Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a

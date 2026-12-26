@@ -8925,6 +8925,71 @@ fn transaction_hooks_run_once_at_the_end_of_a_long_transaction() {
     });
 }
 
+/// A leave filter hook that deletes what points at a deleted object works at the end of a long
+/// transaction as at the end of an order: the hook gets `deleted` and `old` (with the references),
+/// its deletes run before the reference check, for an object that existed before the transaction
+/// and for one an earlier request of it created; a dry run of the end answers the same.
+#[test]
+fn leave_hooks_release_references_at_the_end_of_a_long_transaction() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title, "status": "done"}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} child"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]})
+        };
+
+        // an order: the leave hook deletes the child that points at the note
+        let (code, v) = e.post("/v1/orders", family("cascade order")).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+
+        // a note from before the transaction, deleted in its second request
+        let (_, v) = e.post("/v1/orders", family("cascade tx")).await;
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "a dry run ends as the end does: {v}");
+        assert_eq!(e.get(&format!("/v1/objects/{c}")).await.0, 200, "a dry run keeps nothing");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        let notes = e.notes().await;
+        assert!(notes.iter().any(|n| n.starts_with(&format!("old {p} cascade tx"))), "the hook got the state before: {notes:?}");
+
+        // created by the first request, deleted by the second
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let mut created = family("cascade new");
+        created["transaction"] = json!(t);
+        let (code, v) = e.post("/v1/orders", created).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade new"))));
+    });
+}
+
 /// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
