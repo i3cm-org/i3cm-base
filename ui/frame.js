@@ -1458,8 +1458,11 @@ async function askDelete(id, here, slot, button, editButton = null) {
     const view = referencedRefusal(e);
     if (view) paging = new AbortController();
     // only the refusal is read out at once; the list of references is read when the person goes to it
-    slot.replaceChildren(el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
-      view ? blockersList(id, view, paging.signal) : "", el("div", { class: "of-bar" }, cancel)));
+    const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
+      view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
+    // Escape closes the refusal as it closes the confirmation
+    box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
+    slot.replaceChildren(box);
     cancel.focus();
   };
   button.disabled = true;
@@ -1505,7 +1508,7 @@ let deleteSeq = 0;
  * on settings, and "Show all" while the server counts more than shown: it reads the pages of
  * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
  */
-function blockersList(id, view, outer) {
+function blockersList(id, view, outer, cancel = null) {
   // its own controller: the caller's, or the box being gone from the page, stops the reading
   const reading = new AbortController(), signal = reading.signal;
   if (outer.aborted) reading.abort(); else outer.addEventListener("abort", () => reading.abort(), { once: true });
@@ -1548,7 +1551,12 @@ function blockersList(id, view, outer) {
       if (signal.aborted) return;
       msg.replaceChildren();
       // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
-      if (done.complete) more.hidden = true;
+      if (done.complete) {
+        // the button goes away: the focus moves to the list's count, else to Cancel
+        const had = document.activeElement === more;
+        more.hidden = true;
+        if (had) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
+      }
       else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); }
     } catch (e) {
       if (signal.aborted || aborted(e) || !msg.isConnected) return;

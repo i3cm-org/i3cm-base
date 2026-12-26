@@ -28,6 +28,10 @@ test("a refusal object.referenced: the references, the count and the hints", () 
   });
 });
 
+test("a reference to any type (type \"*\") names no type", () => {
+  assert.equal(blockerItem({ object: A, type: "*", field: "clonedFrom" }).type, null);
+});
+
 test("other failures are no list of blockers", () => {
   assert.equal(referencedRefusal(new ApiError(409, { error_id: "room.not_empty" })), null);
   assert.equal(referencedRefusal(new Error("x")), null);

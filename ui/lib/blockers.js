@@ -18,7 +18,8 @@ export function blockerItem(b) {
   if (!b || typeof b !== "object" || !isId(b.object)) return null;
   return {
     object: b.object.toLowerCase(),
-    type: text(b.type),
+    // "*": a reference that may point at any type names no type of its own
+    type: text(b.type) === "*" ? null : text(b.type),
     field: text(b.field),
     target: isId(b.target) ? b.target.toLowerCase() : null,
     transaction: isId(b.transaction) ? b.transaction.toLowerCase() : (text(b.transaction) ?? null),
