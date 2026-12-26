@@ -5059,6 +5059,50 @@ async fn keep_case(env: &Env, pid: Uuid, original: Uuid, bytes: &[u8]) -> Uuid {
     }
 }
 
+/// The limits of a person hold for refused saves of several passes at once: with room for one
+/// more save, two at the same time keep one case and nothing of the other.
+#[tokio::test]
+async fn save_conflict_limits_hold_for_saves_at_once() {
+    use i3cm_store::save_conflicts::{Kept, MAX_SAVE_CONFLICT_BYTES, Reason, Refusal, SaveSource};
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-race", false).await;
+    let doc = scan(&env, b"v1").await;
+    let first = keep_case(&env, pid, doc, b"first").await;
+    // room for 6 more bytes
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "UPDATE content SET size = $2 WHERE tenant_id=$1 AND object_id=$3",
+        &[&env.init.tenant, &(MAX_SAVE_CONFLICT_BYTES - 6), &first],
+    )
+    .await
+    .unwrap();
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let refusal = Refusal { reason: Reason::Denied, text: "test".into(), version_at_save: None };
+    for round in 0..3 {
+        let src = || SaveSource {
+            source: "wopi",
+            session: Uuid::new_v4(),
+            original: doc,
+            version_at_open: None,
+            name: None,
+            filename: None,
+            media_type: None,
+        };
+        let (a, b) = (src(), src());
+        let (ka, kb) = tokio::join!(
+            env.store.keep_refused_save(&ctx, &a, &refusal, b"aaaaaa"),
+            env.store.keep_refused_save(&ctx, &b, &refusal, b"bbbbbb")
+        );
+        let kept: Vec<Kept> = vec![ka.unwrap(), kb.unwrap()];
+        let cases: Vec<Uuid> = kept.iter().filter_map(|k| if let Kept::Case(id) = k { Some(*id) } else { None }).collect();
+        assert_eq!(cases.len(), 1, "round {round}: {kept:?}");
+        assert!(kept.contains(&Kept::TooMany), "round {round}: {kept:?}");
+        // end the new case again for the next round
+        let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{}/discard", cases[0]), None, &[]).await;
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
 /// The refusal `account.open_save_conflicts` comes after every right and block of the delete: a
 /// caller who reads the account but may not delete it is refused for the right, and learns
 /// nothing of the cases, in the order, its dry run and the blockers.

@@ -307,7 +307,7 @@ impl Store {
             }
         };
         // the function of the transaction depends on whether the case exists; checked again
-        // under the key's lock, and tried once more when another save came first
+        // under the person's lock, and tried once more when another save came first
         let mut tries = 0;
         loop {
             tries += 1;
@@ -335,7 +335,7 @@ impl Store {
 
     /// One try of [`Store::keep_refused_save`]: what became of the save and whether the staged
     /// bytes were written; `None` when the case appeared or went between the first look
-    /// (`exists`) and the key's lock.
+    /// (`exists`) and the person's lock.
     #[allow(clippy::too_many_arguments)]
     async fn keep_once(
         &self,
@@ -348,7 +348,7 @@ impl Store {
         staged: &Option<String>,
         exists: bool,
     ) -> Result<Option<(Result<Kept>, bool)>> {
-        /// What the look under the key's lock decided.
+        /// What the look under the person's lock decided.
         enum Step {
             Write(Order),
             Done(Kept),
@@ -357,8 +357,10 @@ impl Store {
         let function = if exists { "save_conflict_version" } else { "save_conflict" };
         let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
         let prepared: Result<Step> = async {
+            // the person's lock (the one their own room is made under): the limits count all
+            // the person's cases, and the key names the person, so it covers the key as well
             let c = sess.client();
-            c.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("save_conflict|{}|{key}", ctx.tenant)])
+            c.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{}|{}", ctx.tenant, ctx.me())])
                 .await
                 .map_err(db)?;
             let case = self.case_by_key(c, ctx.tenant, key).await?;
