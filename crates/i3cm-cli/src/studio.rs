@@ -469,6 +469,38 @@ fn order_error(e: crate::api::OrderError) -> String {
     if e.uncertain { format!("{}; look with i3cm studio status before you repeat the command", e.message) } else { e.message }
 }
 
+/// The message of a refused `load`. When live references protect files it would delete
+/// (`object.referenced`), it names them: file, type and id of the referring object, field. The server
+/// lists only references the caller may read and says when there are others.
+fn refusal(e: &crate::api::OrderError, files: &[TenantFile]) -> String {
+    let Some(blockers) = e.params["blockers"].as_array().filter(|_| e.error_id.as_deref() == Some("object.referenced")) else {
+        return e.message.clone();
+    };
+    let mut out = format!("{}; nothing was loaded", e.message);
+    for b in blockers {
+        let target = match b["target"].as_str() {
+            Some(id) => files.iter().find(|f| f.id == id).map_or(id.to_string(), |f| format!("{SOURCE_DIR}/{}", f.path)),
+            None => "an object you may not read".into(),
+        };
+        let [object, of_type, field] = ["object", "type", "field"].map(|k| b[k].as_str().unwrap_or("?"));
+        out.push_str(&format!("\n  {target}: referred to by {of_type} {object} ({field})"));
+    }
+    let more = e.params["total"].as_u64().unwrap_or(0).saturating_sub(blockers.len() as u64);
+    if more > 0 {
+        let least = if e.params["total_capped"] == true { "at least " } else { "" };
+        out.push_str(&format!("\n  and {least}{more} more references"));
+    }
+    if e.params["more_hidden"] == true {
+        out.push_str(if blockers.is_empty() {
+            "\n  referred to only by objects you may not read"
+        } else {
+            "\n  and references of objects you may not read"
+        });
+    }
+    out.push_str("\nremove these references or keep the files, then load again");
+    out
+}
+
 /// Give up the tickets of an order that did not go through, so that they stop counting against the
 /// account's limits. Ends at the first failure (a server that does not answer would hold up the
 /// message once per file); what is left expires after a day.
@@ -535,7 +567,7 @@ pub fn load(api: &Api, start: &Path, force: bool) -> Result<i32, String> {
             return Err(order_error(e));
         }
         release(api, &tickets);
-        return Err(e.message);
+        return Err(refusal(&e, &remote.files));
     }
     println!("i3cm studio load: module {name}: {} new, {} changed, {} deleted", plan.create.len(), plan.update.len(), plan.delete.len());
     Ok(0)
@@ -864,6 +896,49 @@ mod tests {
         assert_eq!(r.unwrap_err(), "locked (409 lock.held)");
         let order = asked.iter().find(|a| a.0 == "POST /v1/orders").unwrap();
         assert!(order.2.contains(r#""ticket":"tk_1""#) && !order.2.contains("base64"), "{}", order.2);
+        assert_eq!(asked.last().unwrap().0, "POST /v1/tickets/release");
+    }
+
+    #[test]
+    fn a_load_refused_for_references_names_them() {
+        let files = [tf("a.ts", "a", None), tf("b.ts", "b", None)];
+        let said = |id: &str, params: Value| {
+            let e = crate::api::OrderError { message: "M".into(), uncertain: false, error_id: Some(id.into()), params };
+            refusal(&e, &files)
+        };
+        let task = |target: Value| json!({"object": "t1", "type": "tasks:Task", "field": "concerns", "target": target});
+        const END: &str = "\nremove these references or keep the files, then load again";
+        assert_eq!(
+            said("object.referenced", json!({"blockers": [task(json!("id-a.ts"))], "total": 1, "more_hidden": false})),
+            format!("M; nothing was loaded\n  i3cm/a.ts: referred to by tasks:Task t1 (concerns){END}")
+        );
+        // a target that is no file of the module, one the caller may not read, more than the server lists
+        assert_eq!(
+            said(
+                "object.referenced",
+                json!({"blockers": [task(json!("x")), task(Value::Null)], "total": 1000, "total_capped": true, "more_hidden": true})
+            ),
+            format!(
+                "M; nothing was loaded\n  x: referred to by tasks:Task t1 (concerns)\n  an object you may not read: referred to by \
+                 tasks:Task t1 (concerns)\n  and at least 998 more references\n  and references of objects you may not read{END}"
+            )
+        );
+        // only references the caller may not read
+        assert_eq!(
+            said("object.referenced", json!({"blockers": [], "total": 0, "more_hidden": true})),
+            format!("M; nothing was loaded\n  referred to only by objects you may not read{END}")
+        );
+        // other refusals, and a server that names nothing, keep their message
+        assert_eq!(said("lock.held", json!({"blockers": []})), "M");
+        assert_eq!(said("object.referenced", Value::Null), "M");
+    }
+
+    #[test]
+    fn a_load_refused_for_references_gives_up_its_tickets_and_shows_them() {
+        const REFERENCED: &str = r#"{"error_id": "object.referenced", "description": "live references", "params": {"blockers": [{"object": "t1", "type": "tasks:Task", "field": "concerns", "target": "f1"}], "total": 1, "more_hidden": false}}"#;
+        let (r, asked) = load_with_orders("referenced", vec![(409, REFERENCED)]);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("live references (409 object.referenced); nothing was loaded\n  f1: referred to by tasks:Task t1"), "{e}");
         assert_eq!(asked.last().unwrap().0, "POST /v1/tickets/release");
     }
 

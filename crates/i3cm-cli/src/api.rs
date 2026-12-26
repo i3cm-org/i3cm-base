@@ -44,6 +44,9 @@ pub struct OrderError {
     pub message: String,
     /// It is not known whether the order was written.
     pub uncertain: bool,
+    /// `error_id` and `params` of the server's refusal; none and null when it did not refuse the order.
+    pub error_id: Option<String>,
+    pub params: Value,
 }
 
 /// How a message begins when no answer came from the server.
@@ -55,13 +58,15 @@ struct Failure {
     /// Status and `error_id` of the answer; none when no answer came.
     status: Option<u16>,
     error_id: Option<String>,
+    /// `params` of the answer, else null.
+    params: Value,
     /// No connection was made, so nothing was sent.
     unsent: bool,
 }
 
 impl Failure {
     fn lost(e: reqwest::Error) -> Failure {
-        Failure { unsent: e.is_connect(), message: format!("{UNREACHABLE}: {e}"), status: None, error_id: None }
+        Failure { unsent: e.is_connect(), message: format!("{UNREACHABLE}: {e}"), status: None, error_id: None, params: Value::Null }
     }
 
     /// An error answer with its status and body.
@@ -70,6 +75,7 @@ impl Failure {
             message: error_message(status, v),
             status: Some(status),
             error_id: v["error_id"].as_str().map(String::from),
+            params: v["params"].clone(),
             unsent: false,
         }
     }
@@ -303,6 +309,7 @@ impl Api {
                     message: format!("the answer to the order could not be read: {e}"),
                     status: None,
                     error_id: None,
+                    params: Value::Null,
                 };
                 r.json().map_err(unread)
             }) {
@@ -310,7 +317,9 @@ impl Api {
                 Err(f) => f,
             };
             match f.outcome(lost) {
-                Outcome::Refused => return Err(OrderError { message: f.message, uncertain: false }),
+                Outcome::Refused => {
+                    return Err(OrderError { message: f.message, uncertain: false, error_id: f.error_id, params: f.params });
+                }
                 Outcome::Again => {}
                 // kept from then on, to be on the safe side: a request without an answer may still be in
                 // transit when the server asks to repeat a later one
@@ -324,7 +333,7 @@ impl Api {
                     }
                     (true, _) => format!("{} (the order may have gone through all the same)", f.message),
                 };
-                return Err(OrderError { message, uncertain: lost });
+                return Err(OrderError { message, uncertain: lost, error_id: None, params: Value::Null });
             }
         }
         unreachable!("the loop ends with an answer")
@@ -476,10 +485,10 @@ mod repeat_tests {
         ];
         for (status, id, first, after) in cases {
             let error_id = (!id.is_empty()).then(|| id.to_string());
-            let f = Failure { message: String::new(), status, error_id, unsent: false };
+            let f = Failure { message: String::new(), status, error_id, params: Value::Null, unsent: false };
             assert_eq!((f.outcome(false), f.outcome(true)), (first, after), "{status:?} {id}");
         }
-        let f = Failure { message: String::new(), status: None, error_id: None, unsent: true };
+        let f = Failure { message: String::new(), status: None, error_id: None, params: Value::Null, unsent: true };
         assert_eq!((f.outcome(false), f.outcome(true)), (Refused, Unknown), "nothing was sent");
     }
 

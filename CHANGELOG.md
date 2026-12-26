@@ -4,6 +4,12 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **`i3cm studio load` names what stands in its way:** when live objects refer to files it would delete
+  (409 `object.referenced`), the command lists the references the caller may read, with the file, the
+  type and id of the referring object and the field, and says when there are others.
+
 ## 0.13.0-beta.1 (2026-12-26)
 
 Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a

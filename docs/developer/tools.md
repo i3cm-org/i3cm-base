@@ -193,6 +193,18 @@ pass, unless it took longer than about a minute and a half already; an attempt w
 leaves a ticket that expires by itself.
 If the server refuses the order, the command gives the uploads up again.
 
+`load` deletes the files in the tenant that are gone from the disk. When a live object refers to one of
+them, the server refuses the whole order (`object.referenced`, see
+[Deleting](api.md#references-rights-and-deletion)) and nothing is loaded. The command then names the
+references you may read, with the file, type and id of the referring object and the field, and says when
+there are others:
+
+```text
+live references point at what the order deletes (409 object.referenced); nothing was loaded
+  i3cm/types/old.ts: referred to by tasks:Task 6d780f6b-… (concerns)
+remove these references or keep the files, then load again
+```
+
 `load` and `save` send their order again with the same `Idempotency-Key`, for about a minute, when the
 server asks for it (`order.retry`, `tenant.busy`, `server.busy`) or the outcome is not known: no
 answer, a gateway or internal error (a few minutes when the server accepts requests but does not
