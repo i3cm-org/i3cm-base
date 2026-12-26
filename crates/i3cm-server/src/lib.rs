@@ -211,10 +211,17 @@ pub fn runtime_with(store: &Store, dir: &Path, trust: &install::Trust) -> Result
 pub fn spawn_scheduler(rt: i3cm_wasm::Runtime, worker: String, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
+            // a stopping process starts no pass ([`i3cm_store::Store::stop`]); one under way runs
+            // on within the grace of the stop
+            let store = rt.store().clone();
+            let Some(pass) = store.background_pass() else { return };
             if let Err(e) = rt.tick(&worker).await {
                 tracing::warn!(error = %e.description, "scheduler pass failed");
             }
-            tokio::time::sleep(every).await;
+            drop(pass);
+            if store.pause(every).await {
+                return;
+            }
         }
     })
 }
@@ -595,7 +602,8 @@ pub async fn serve_full(
 }
 
 /// Like [`serve_full`], until `stop` ends (for instance [`shutdown_signal`]); see `spawn_server`
-/// for how the server stops.
+/// for how the server stops. The store stops with it ([`Store::stop`]): its background work
+/// starts no new pass.
 pub async fn serve_full_until<F>(
     store: Store,
     rt: Option<i3cm_wasm::Runtime>,
@@ -609,8 +617,13 @@ where
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));
+    let stopping = store.clone();
     if let Some(op) = op {
         app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
     }
+    let stop = async move {
+        stop.await;
+        stopping.stop();
+    };
     Ok((bound, spawn_server(listener, app, stop)))
 }

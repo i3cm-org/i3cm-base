@@ -101,10 +101,23 @@ waiting and failed (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiti
 names no tenant; through the UI image it is reachable from outside like `/health` itself.
 
 Stopping: `serve` ends on SIGTERM (what `docker stop` and `podman stop` send) or SIGINT. It takes
-no new connection, ends open event streams and long polls of named filters at once (clients
-reconnect, with `Last-Event-ID`, to another container or after the restart), waits for the other
-open requests at most 5 seconds and exits with code 0. Work it cuts off this way (a module sync, a
-backup download) is safe to repeat: the next start or request takes it up again.
+no new connection, ends open event streams and long polls (of named filters, and the host
+controller's `GET /v1/operator/hosts/me/events`) at once (clients reconnect, with `Last-Event-ID`,
+to another container or after the restart), waits for the other open requests at most 5 seconds
+and exits with code 0. Background work starts nothing new from the signal on: no scheduler pass
+(module schedules and generators; a pass under way runs no further occurrence), no sweep, no step
+of a search index rebuild, no further tenant of the module sync. A pass already under way gets
+what is left of the same 5 seconds, then the process ends.
+
+Work cut off this way is safe to repeat. An order (also a module sync of one module, a sweep step,
+a rebuild batch) is one database transaction: its rows, its filter events, the notes and writes
+of its hooks (`commit` and `transaction` hooks included) and its audit lines commit together or
+not at all. The module sync records a tenant as done only at its end, so the next start (or
+another container) syncs it again; a search index build goes on from its last batch. What follows
+a commit outside the database is only the removal of staging copies of uploaded files; one left
+behind is removed by the blob collector. A client whose request was cut off does not learn whether
+its order committed: send orders with an idempotency key (`Idempotency-Key`) and repeat them with
+the same key after the restart, or read the objects again before repeating.
 
 ### Running the UI image
 

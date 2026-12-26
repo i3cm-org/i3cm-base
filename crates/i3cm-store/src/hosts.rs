@@ -1315,13 +1315,15 @@ impl Store {
                 return Ok(json!({"host": h.host, "generation": generation, "changed": true}));
             }
             let now = tokio::time::Instant::now();
-            if now >= deadline {
+            // a stopping server answers at once: nothing new, poll again (elsewhere)
+            if now >= deadline || self.is_stopping() {
                 return Ok(json!({"host": h.host, "generation": generation, "changed": false}));
             }
             let step = (deadline - now).min(std::time::Duration::from_millis(EVENTS_POLL_MS));
             tokio::select! {
                 _ = tokio::time::sleep(step) => {}
                 _ = &mut woken => {}
+                _ = self.stopping() => {}
             }
         }
     }

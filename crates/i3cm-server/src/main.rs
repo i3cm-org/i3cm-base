@@ -524,6 +524,8 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
     tokio::spawn(async move {
         let mut last_gc: Option<chrono::NaiveDate> = None;
         loop {
+            // a stopping process starts no sweep (each step is one transaction of its own)
+            let Some(pass) = store.background_pass() else { return };
             match store.sweep().await {
                 Ok(n) if n > 0 => tracing::info!(expired = n, "tickets expired"),
                 Ok(_) => {}
@@ -554,7 +556,10 @@ fn spawn_sweep(store: i3cm_store::Store, gc_at: Option<chrono::NaiveTime>) {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e.description, "taking autosaves of expired office locks failed"),
             }
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            drop(pass);
+            if store.pause(std::time::Duration::from_secs(60)).await {
+                return;
+            }
         }
     });
 }
@@ -993,7 +998,16 @@ async fn run(cli: Cli) -> Result<()> {
             let sync_store = store.clone();
             // SIGTERM (container stop) and SIGINT end the server: as PID 1 of a container it has no
             // default handler, so without this a stop waits for SIGKILL
-            let (addr, task) = serve_full_until(store, rt, op, listen, shutdown_signal()).await?;
+            // the background work stops with it (see `Store::stop`)
+            let idle_store = store.clone();
+            let signal = shutdown_signal();
+            let stopped_at = std::sync::Arc::new(std::sync::OnceLock::new());
+            let at = stopped_at.clone();
+            let stop = async move {
+                signal.await;
+                let _ = at.set(tokio::time::Instant::now());
+            };
+            let (addr, task) = serve_full_until(store, rt, op, listen, stop).await?;
             tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), revision = i3cm_api::REVISION, operator, "ready");
             // bring tenants to the installed module versions (new profiles, rights, carriers;
             // lifecycle hooks of module code) in the background, after serving began: a tenant not
@@ -1016,6 +1030,14 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             });
             task.await?;
+            // background passes under way (a scheduler tick, a module sync, a rebuild step) get
+            // what is left of the same grace as the requests; each is one transaction or goes on
+            // at the next start
+            if let Some(at) = stopped_at.get().copied()
+                && tokio::time::timeout_at(at + i3cm_server::SHUTDOWN_GRACE, idle_store.background_idle()).await.is_err()
+            {
+                tracing::warn!(grace = ?i3cm_server::SHUTDOWN_GRACE, "stopping: background work still running is cut off");
+            }
             tracing::info!("stopped");
             // background work (module sync, scheduler, blocking calls) ends with the process; the
             // runtime would otherwise wait for blocking calls still running

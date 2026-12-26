@@ -35,6 +35,10 @@ impl Runtime {
         }
         let mut ran = 0;
         for (g, due) in store.open_generator_runs(RUNS_PER_PASS).await? {
+            // a stopping process runs no further occurrence; a later pass (or container) does
+            if store.is_stopping() {
+                break;
+            }
             if self.run_generator(&g, due).await {
                 ran += 1;
             }

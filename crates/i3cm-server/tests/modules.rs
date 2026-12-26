@@ -1958,9 +1958,12 @@ fn a_stopping_server_ends_event_streams_and_long_polls() {
                 (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
             })
         };
+        // the scheduler starts no pass once the store stops with the server
+        let sched = i3cm_server::spawn_scheduler(e.rt.clone(), "stopping-test".into(), std::time::Duration::from_millis(100));
         // both requests are open when the stop comes
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!poll.is_finished(), "the long poll waits");
+        assert!(!sched.is_finished() && !e.store.is_stopping());
         let t0 = std::time::Instant::now();
         stop.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("the server stops").unwrap();
@@ -1977,6 +1980,10 @@ fn a_stopping_server_ends_event_streams_and_long_polls() {
         })
         .await;
         assert!(end.is_ok(), "the event stream ends");
+        assert!(e.store.is_stopping());
+        tokio::time::timeout(std::time::Duration::from_secs(10), sched).await.expect("the scheduler ends").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), e.store.background_idle()).await.expect("no pass runs");
+        assert!(e.store.background_pass().is_none());
         // the server takes no new connection
         assert!(e.http.get(format!("{base}/health")).send().await.is_err());
     });
