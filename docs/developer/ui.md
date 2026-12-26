@@ -2353,13 +2353,17 @@ probe's type it does not know (`type.unknown`), and a 400 without an id comes fr
 between (a proxy), not from the server; both count as no search on the server. Without that
 answer the slot is shown all the same, but filters only the rows already loaded in the browser and
 never sends `q`: it carries the attribute `loaded`, so its placeholder reads "Filter loaded
-entries…" and the note "only loaded entries" stands below it from the start. It matches as the
-server would from the same 2 characters on: every word must occur in what the list shows of a
-row (display name, secondary line, type; for a grid the cells of the row), ignoring case and
-accents. Its line says "{n} of {m} loaded entries"; "Load more" of a list loads further pages
-as before, and the filter applies to them (the line counts anew). A grid filters the page it
-shows; "Previous" and "Next" page through the whole tab, and the download exports all rows,
-unfiltered. Clearing the slot shows every loaded row again. The picker keeps its own filter of
+entries…" and the note "only loaded entries" stands below it from the start. From 2 characters
+on, every word of the text (split at white space) must occur as a substring of what is shown of
+a row, ignoring case and accents: in a list the display name, the badge and the secondary line;
+in a grid the cells of the row. This is a plain text match in the browser, not the server's
+search. The slot's line says "{n} of {m} loaded entries", and the list's own line below it
+"{n} of {m} shown"; "Load more" of a list loads further pages as before, and the filter applies
+to them (both lines count anew). A grid filters the page it shows; a page without a match keeps
+its header (sorting stays possible) and says "No match among the loaded rows."; "Previous" and
+"Next" page through the whole tab, and the download exports all rows, unfiltered. A first page
+or a grid page that failed shows its error and no count. Clearing the slot shows every loaded
+row again. The picker keeps its own filter of
 what it loaded. No answer at all (no network, a server error) counts as no search on the server
 this time and is asked again next time.
 
@@ -2397,9 +2401,29 @@ slot.addEventListener("clear", () => this.showAll());
 this.prepend(slot);
 ```
 
-A module whose list is a `<base-list-view>` or `<base-grid-view>` sets its `filter` to
-`loadedFilter(text)` instead (null on `clear`) and passes the view's `filtered` events on with
-`slot.report(event.detail)`.
+In the filtering case `search` returns `{ items, loaded }`: the entries kept and how many were
+looked at; the slot counts them as "{n} of {loaded} loaded entries" (a `results` event follows
+as usual).
+
+A module whose list is a `<base-list-view>` or `<base-grid-view>` sets the view's `filter`
+instead. Setting `filter` fires no `filtered` event: the view only fires it when a page arrives
+under a filter ("Load more", another page of a grid), so `search` still returns the count of
+what is loaded now, and the `filtered` events are passed on to the slot:
+
+```js
+slot.setAttribute("loaded", "");
+slot.search = async (text) => {
+  const f = (view.filter = loadedFilter(text));        // null: show every loaded row
+  await view.ready;                                     // the first page
+  const all = view.loaded;
+  return { items: f ? all.filter(f) : all, loaded: all.length };
+};
+view.addEventListener("filtered", (ev) => {
+  if (ev.detail.error) slot.say("");                    // a page failed: the view shows the error
+  else slot.report(ev.detail);                          // { n, loaded } of the page that came
+});
+slot.addEventListener("clear", () => { view.filter = null; });
+```
 
 `aborted(error)` tells an aborted request (also one the frame's `api` wraps as a network error)
 from a failure.

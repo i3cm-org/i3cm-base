@@ -455,12 +455,12 @@ test("matchesLoaded: every word in a shown field, ignoring case and accents; a s
   const it = { displayName: "Rechnung Müller", secondary: "acme:Invoice · 12.05.2026", type: "acme:Invoice", id: "zz-hidden" };
   assert.ok(matchesLoaded(it, "rechnung"));
   assert.ok(matchesLoaded(it, "  MULLER  rech "), "words in any order, accents folded");
-  assert.ok(matchesLoaded(it, "invoice 2026"), "the secondary line and the type count");
+  assert.ok(matchesLoaded(it, "invoice 2026"), "the secondary line counts");
   assert.ok(!matchesLoaded(it, "rechnung meier"), "every word has to occur");
   assert.ok(!matchesLoaded(it, "zz-hidden"), "fields not shown do not count");
   assert.ok(matchesLoaded(it, "x"), "one character is the plain list, as on the server");
   assert.ok(matchesLoaded(it, "   "));
-  assert.ok(matchesLoaded({ name: "Garten" }, "gar"));
+  assert.ok(!matchesLoaded({ name: "Garten" }, "gar"), "a name a list does not show does not count");
   const row = { displayName: "Order 7", cells: ["Order 7", 42, { amount: "12.50", currency: "EUR" }, { content: "Bemerkung über Lieferung" }, null, ["rot", "grün"]] };
   assert.ok(matchesLoaded(row, "12.50 eur"), "an amount as shown");
   assert.ok(matchesLoaded(row, "uber liefer"), "a text's content");
@@ -468,6 +468,21 @@ test("matchesLoaded: every word in a shown field, ignoring case and accents; a s
   assert.ok(matchesLoaded(row, "grun"));
   assert.ok(!matchesLoaded(row, "null"));
   assert.ok(matchesLoaded({ displayName: "Ab" }, "ab", { min: 3 }) && !matchesLoaded({ displayName: "Ab" }, "abc", { min: 3 }));
+});
+
+test("matchesLoaded: a grid row with cells matches only its cells; a list row what the list shows", () => {
+  const row = { displayName: "Hidden title", name: "hidden-name", secondary: "hidden line", type: "acme:Order", cells: ["Order 7", "Berlin"] };
+  assert.ok(matchesLoaded(row, "berlin"));
+  for (const t of ["hidden", "title", "acme", "line"]) assert.ok(!matchesLoaded(row, t), `${t}: not in the cells`);
+  const bare = { displayName: "Order 8", secondary: "Köln", cells: [] };
+  assert.ok(matchesLoaded(bare, "order") && matchesLoaded(bare, "koln"), "no cells: what a list shows");
+  const li = { displayName: "Rechnung", secondary: "acme:Invoice", badge: "Entwurf", name: "rg-17", type: "acme:Invoice", id: "x1" };
+  assert.ok(matchesLoaded(li, "rechnung"));
+  assert.ok(matchesLoaded(li, "entwurf"), "the badge is shown");
+  assert.ok(matchesLoaded(li, "invoice"), "the secondary line is shown");
+  assert.ok(!matchesLoaded(li, "rg-17"), "the name is not shown");
+  assert.ok(!matchesLoaded({ displayName: "A", type: "acme:Order" }, "order"), "the type alone is not shown");
+  assert.ok(matchesLoaded({ displayName: "A", badge: 3 }, "3 a", { min: 1 }), "a number badge");
 });
 
 test("loadedFilter: a predicate from 2 characters, null below; loadedCount says how many of the loaded", () => {
@@ -509,12 +524,28 @@ test("the slot with `loaded`: a note always shown, its own placeholder, the coun
   assert.equal(s.count.textContent, "");
   assert.equal(s.note.textContent, "only loaded entries", "the note stays");
   const plain = slot();
-  assert.equal(plain.note, null);
+  assert.equal(plain.note.hidden, true, "without `loaded` the note is hidden");
   assert.equal(plain.input.getAttribute("aria-describedby"), null);
+  const field = plain.input, kids = [...plain.children];
+  plain.value = "ga";
   plain.setAttribute("loaded", "");
-  plain.attributeChangedCallback("loaded");
-  assert.equal(plain.note.textContent, "only loaded entries", "set later, the note comes");
+  plain.attributeChangedCallback("loaded", null, "");
+  assert.equal(plain.input, field, "the field stays (and with it the focus)");
+  assert.deepEqual(plain.children, kids, "nothing is replaced");
+  assert.equal(plain.value, "ga");
+  assert.equal(plain.note.hidden, false, "set later, the note shows");
+  assert.equal(plain.note.textContent, "only loaded entries");
+  assert.equal(plain.input.getAttribute("aria-describedby"), plain.note.getAttribute("id"));
   assert.equal(plain.input.getAttribute("placeholder"), "Filter loaded entries…");
+  plain.note.textContent = "untouched";
+  plain.attributeChangedCallback("loaded", "", "");
+  assert.equal(plain.note.textContent, "untouched", "the same value changes nothing");
+  plain.removeAttribute("loaded");
+  plain.attributeChangedCallback("loaded", "", null);
+  assert.equal(plain.input, field);
+  assert.equal(plain.note.hidden, true, "taken away, the note hides");
+  assert.equal(plain.input.getAttribute("aria-describedby"), null);
+  assert.equal(plain.input.getAttribute("placeholder"), "Search…");
   const own = document.createElement("base-search-slot");
   own.setAttribute("loaded", ""); own.setAttribute("placeholder", "Filter invoices…");
   document.connect(own);
@@ -531,4 +562,11 @@ test("module code gets the filter of loaded entries from the frame's library", a
   const ui = await import("../lib/i3cm-ui.js");
   assert.equal(typeof ui.loadedFilter, "function");
   assert.equal(typeof ui.matchesLoaded, "function");
+});
+
+test("the lists' lines under a filter of loaded rows have German entries", () => {
+  const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
+  assert.ok(frame.includes('"{n} of {m} shown": "{n} von {m} angezeigt"'));
+  assert.ok(frame.includes('"No match among the loaded rows.": "'));
+  for (const k of ["{n} of {m} shown", "No match among the loaded rows."]) assert.ok(frame.includes(`T("${k}")`), k);
 });

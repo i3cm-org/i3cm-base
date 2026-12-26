@@ -55,7 +55,7 @@ const UI_DE = {
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
-  "{n} shown": "{n} angezeigt", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
+  "{n} shown": "{n} angezeigt", "{n} of {m} shown": "{n} von {m} angezeigt", "No match among the loaded rows.": "Kein Treffer unter den geladenen Zeilen.", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
   "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
@@ -530,13 +530,23 @@ class BaseListView extends HTMLElement {
   get loaded() { return this.items ?? []; }
   get filter() { return this._filter; }
   set filter(fn) { this._filter = typeof fn === "function" ? fn : null; this.applyFilter(); }
-  /** Hide the rows the filter rejects; the row that takes the focus (tabindex 0) is a shown one. */
+  /** Hide the rows the filter rejects; the row that takes the focus (tabindex 0) is a shown one,
+   *  and the line below the list counts the rows shown. */
   applyFilter() {
     if (!this.ul) return;
     const lis = [...this.ul.children];
     for (const li of lis) { li.hidden = !!this._filter && !this._filter(li._item); if (li.hidden) li.tabIndex = -1; }
     const shown = lis.filter((li) => !li.hidden);
     if (shown.length && !shown.some((li) => li.tabIndex === 0)) shown[0].tabIndex = 0;
+    // while a page loads the line is a spinner, after an error the error: the next page counts
+    this.foot?.querySelector(".lv-count")?.replaceWith(this.countLine());
+  }
+  /** The line below the list: "{n} shown", under a filter "{n} of {m} shown", or "No entries.". */
+  countLine() {
+    const m = this.items?.length ?? 0;
+    if (!m) return el("span", { class: "lv-count empty" }, T("No entries."));
+    if (!this._filter) return el("span", { class: "lv-count gv-info" }, T("{n} shown").replace("{n}", m));
+    return el("span", { class: "lv-count gv-info" }, fill(T("{n} of {m} shown"), { n: this.items.filter(this._filter).length, m }));
   }
   set source(fn) {
     // the old source's answers still on their way are dropped
@@ -580,14 +590,17 @@ class BaseListView extends HTMLElement {
       this.applyFilter();
       this.dispatchEvent(new CustomEvent("filtered", { detail: { n: this.items.filter(this._filter).length, loaded: this.items.length } }));
     }
-    this.foot.replaceChildren(
-      this.items.length ? el("span", { class: "gv-info" }, T("{n} shown").replace("{n}", this.items.length)) : el("span", { class: "empty" }, T("No entries.")),
+    this.foot.replaceChildren(this.countLine(),
       r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
-    // after "Load more" the focus goes to the first row added, else to the new "Load more"
+    // after "Load more" the focus goes to the first row added that is shown, else to the new
+    // "Load more", else (the last page, all its rows filtered out) to the last row shown, else
+    // to the list itself: never to nothing
     if (focused && focusFree(this.foot)) {
-      const li = [...this.ul.children].slice(before).find((x) => !x.hidden);
-      if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
-      else this.foot.querySelector("fluent-button")?.focus();
+      const lis = [...this.ul.children], btn = this.foot.querySelector("fluent-button");
+      const li = lis.slice(before).find((x) => !x.hidden) ?? (btn ? null : lis.filter((x) => !x.hidden).pop());
+      if (li) { for (const x of lis) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
+      else if (btn) btn.focus();
+      else { this.ul.tabIndex = -1; this.ul.focus(); }
     }
     return r;
   }
@@ -613,14 +626,17 @@ customElements.define("base-list-view", BaseListView);
  * `exporter = async (format) => void`.
  * `filter` (a predicate over the rows of the page shown, null: all) shows only the rows it keeps,
  * without asking the server; paging and the download still cover every row. `loaded` is the rows
- * of the page; a page shown under a filter fires `filtered` (detail: { n, loaded }).
+ * of the page (none after a page failed); `loading`: a page is on its way (a filter set meanwhile
+ * applies when it arrives). A page shown under a filter fires `filtered` (detail: { n, loaded }),
+ * a page that failed under a filter `filtered` with { error } (setting `filter` fires nothing).
  */
 class BaseGridView extends HTMLElement {
-  pageSize = 25; offset = 0; sort = null; desc = false; _filter = null; last = null;
+  pageSize = 25; offset = 0; sort = null; desc = false; _filter = null; last = null; loading = false;
   get loaded() { return this.last?.rows ?? []; }
   get filter() { return this._filter; }
-  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; if (this.last) this.render(this.last); }
-  set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
+  /** The old page is not drawn anew while the next one loads: that one comes with the filter. */
+  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; if (this.last && !this.loading) this.render(this.last); }
+  set source(fn) { this._source = fn; this.offset = 0; this.last = null; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
       this.info = el("span", { class: "gv-info" }, T("Loading…")), el("span", { class: "spacer" }),
@@ -637,25 +653,33 @@ class BaseGridView extends HTMLElement {
   async fill() {
     let r;
     const src = this._source, seq = this.seq = (this.seq ?? 0) + 1;
+    this.loading = true;
     try { r = await src({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
     catch (e) {
+      if (seq === this.seq) this.loading = false;
       if (aborted(e) || seq !== this.seq) return null;
-      this.last = null; this.tableBox.replaceChildren(errorView(e)); return { error: e };
+      this.last = null; this.tableBox.replaceChildren(errorView(e));
+      if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { error: e } }));
+      return { error: e };
     }
     if (seq !== this.seq) return null;
+    this.loading = false;
     this.last = r;
     this.render(r);
     if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { n: r.rows.filter(this._filter).length, loaded: r.rows.length } }));
     return r;
   }
-  /** The table of the answer `r`, only the rows the filter keeps; the line and paging count all. */
+  /** The table of the answer `r`, only the rows the filter keeps; the line and paging count all.
+   *  A filter that keeps none leaves the header (sorting stays) and says so. */
   render(r) {
     const rows = this._filter ? r.rows.filter(this._filter) : r.rows;
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
     const body = rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
       (row.cells.length ? row.cells : [row.displayName]).map((c) => el("td", {}, fmt(c)))));
-    this.tableBox.replaceChildren(rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
+    if (!r.rows.length) this.tableBox.replaceChildren(el("p", { class: "empty" }, T("No entries.")));
+    else this.tableBox.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, body)),
+      rows.length ? "" : el("p", { class: "empty" }, T("No match among the loaded rows.")));
     this.info.textContent = r.total ? fill(T("{from}–{to} of {total}"), { from: this.offset + 1, to: this.offset + r.rows.length, total: r.total }) : T("0 rows");
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
   }
@@ -1729,12 +1753,16 @@ function searchableList(list, name, show) {
     } else {
       slot.search = async (text) => {
         const f = list.filter = loadedFilter(text);
-        await list.ready;
+        const r = await list.ready;
+        // nothing loaded (the first page failed, its error stands below), or a page of a grid on
+        // its way (it counts when it arrives, `filtered`): no count
+        if (!r || r.error || list.loading || (list.localName === "base-grid-view" && !list.last)) return null;
         const all = list.loaded;
         return { items: f ? all.filter(f) : all, loaded: all.length };
       };
-      // "Load more" or another page of a grid: the line counts the rows loaded now
-      list.addEventListener("filtered", (ev) => slot.report(ev.detail));
+      // "Load more" or another page of a grid: the line counts the rows loaded now (none after
+      // a page failed: its error stands in the grid)
+      list.addEventListener("filtered", (ev) => { if (ev.detail?.error) slot.say(""); else slot.report(ev.detail); });
       slot.addEventListener("clear", () => { list.filter = null; });
     }
     box.prepend(slot);

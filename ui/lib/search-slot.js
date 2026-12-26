@@ -212,19 +212,19 @@ function cellText(v) {
   return String(v);
 }
 
-/** The texts of an entry the filter looks at: what a list or grid shows of it. */
+/** The texts of an entry the filter looks at: only what a list or grid shows of it. A grid row
+ *  with cells shows only its cells; any other entry its display name, badge and secondary line. */
 function shownTexts(item) {
   if (item == null || typeof item !== "object") return [cellText(item)];
-  const out = ["displayName", "name", "secondary", "type"].map((k) => item[k]).filter((v) => typeof v === "string" || typeof v === "number");
-  if (Array.isArray(item.cells)) out.push(...item.cells.map(cellText));
-  return out.map(String);
+  if (Array.isArray(item.cells) && item.cells.length) return item.cells.map(cellText);
+  return ["displayName", "badge", "secondary"].map((k) => item[k]).filter((v) => typeof v === "string" || typeof v === "number").map(String);
 }
 
 /**
  * Whether an entry already loaded matches `text`: every word of it (split at white space) occurs
- * in what is shown of the entry (`displayName`, `name`, `secondary`, `type`, the `cells` of a grid
- * row), ignoring case and accents. A text shorter than `min` (trimmed) matches everything, as the
- * plain list.
+ * as a substring of what is shown of the entry, ignoring case and accents. What is shown: the
+ * `cells` of a grid row that has any, else `displayName`, `badge` and `secondary` (as a list shows
+ * them). A text shorter than `min` (trimmed) matches everything, as the plain list.
  */
 export function matchesLoaded(item, text, { min = SLOT_MIN } = {}) {
   const q = String(text ?? "").trim();

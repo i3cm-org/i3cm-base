@@ -57,13 +57,21 @@ export class BaseSearchSlot extends HTMLElement {
   /** Taken out of the document, the slot stops searching; moved (taken out and put back at once,
    *  as a holder that renders anew does), it goes on. */
   disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) this.#ctl.cancel(); }); }
-  /** A new label or placeholder changes the field in place (the focus stays); `loaded` adds or
-   *  removes the note. */
-  attributeChangedCallback(name) {
+  /** A new label, placeholder or `loaded` changes the field in place (the field and its focus
+   *  stay); `loaded` shows or hides the note. Setting `loaded` to what it is changes nothing. */
+  attributeChangedCallback(name, before, after) {
     if (!this.input) return;
-    if (name === "loaded") { this.render(); return; }
+    if (name === "loaded" && arguments.length > 1 && (before == null) === (after == null)) return;
     this.input.setAttribute("placeholder", this.#placeholder());
     this.label.replaceChildren(this.#t(this.getAttribute?.("label") || "Search"));
+    this.#note();
+  }
+  /** The note "only loaded entries": shown with `loaded` (and the field's description), else hidden. */
+  #note() {
+    this.note.replaceChildren(this.#t("only loaded entries"));
+    this.note.hidden = !this.local;
+    if (this.local) this.input.setAttribute("aria-describedby", this.note.getAttribute("id"));
+    else this.input.removeAttribute("aria-describedby");
   }
   /** Whether the slot filters only the entries already loaded (attribute `loaded`). */
   get local() { return !!this.hasAttribute?.("loaded"); }
@@ -83,9 +91,10 @@ export class BaseSearchSlot extends HTMLElement {
     this.count ??= el("p", { class: "ss-count", role: "status", "aria-live": "polite" });
     this.label = el("label", { for: id, class: "sr-only" }, T(this.getAttribute?.("label") || "Search"));
     // filtering only what is loaded is said before anything is typed, visibly and to a screen reader
-    this.note = this.local ? el("p", { id: `${id}-note`, class: "ss-note" }, T("only loaded entries")) : null;
-    if (this.note) this.input.setAttribute("aria-describedby", this.note.getAttribute("id"));
-    this.replaceChildren(this.label, this.input, ...(this.note ? [this.note] : []), this.count);
+    // (the note is always there, hidden without `loaded`, so that the attribute changes it in place)
+    this.note = el("p", { id: `${id}-note`, class: "ss-note" });
+    this.#note();
+    this.replaceChildren(this.label, this.input, this.note, this.count);
   }
   get value() { return this.input?.value ?? ""; }
   /** Set the text (from an attribute of the module, say) and search it at once. */
