@@ -133,7 +133,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fix: a locked part the caller cannot read.** Deleting (or otherwise changing) an object
   whose part someone else holds (an open transaction that wrote it, a lock) answered 404
   `rights.denied` without parameters when the caller could not read the part, as if the object
-  were unknown. It answers 409 `lock.held` (params `mode`), naming neither the part nor the holder.
+  were unknown. It answers 409 `lock.held` (params `mode`, or `scope` for an office session),
+  naming neither the part nor the holder.
 - **Fix: failed attempts in a transaction.** Detaching a processing type (or deleting its object)
   in a request of an explicit transaction dropped the failed attempts of that work at once, and a
   rollback did not bring them back: work that failed inside transactions never reached its limit

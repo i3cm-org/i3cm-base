@@ -1617,8 +1617,11 @@ impl Exec<'_> {
             .map_err(db)?
         {
             let oid: Uuid = r.get(0);
+            // a part locked along: a lock, without naming the part or the holder
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+                return Err(BaseError::conflict("lock.held", "the file is being edited in an online office")
+                    .with("scope", "content")
+                    .hint("wait until the office session ends (its lock expires 30 minutes after the last activity)"));
             }
             return Err(BaseError::conflict("lock.held", "the file is being edited in an online office")
                 .with("id", oid.to_string())
