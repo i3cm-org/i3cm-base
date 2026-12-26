@@ -18,6 +18,10 @@ base-PersonSettings-name = Settings
 base-PersonSettings-description = Settings of a person for a module
 base-ModuleConfig-name = Configuration
 base-ModuleConfig-description = Configuration of a module in the tenant
+base-SavedDocument-name = Kept document
+base-SavedDocument-description = Content of a refused save, kept for the person
+base-SaveConflict-name = Not saved: { $originalName }
+base-SaveConflict-description = Why a save did not reach its document
 
 ## Default views (descriptions in Markdown; values are inserted as text)
 base-Person--view-description = Person { $firstName } **{ $lastName }**
@@ -39,3 +43,4 @@ base-page-devices = Devices
 base-page-invite-agent = Invite an agent
 base-page-modules = Modules
 base-page-drones = Drones
+base-page-save-conflicts = Save conflicts

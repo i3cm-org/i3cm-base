@@ -27,9 +27,12 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["write", "create", "delete"], types: ["base:Person", "base:Company"], room: "root" },
     { sign: "+", art: ["place", "remove"], types: ["*"], room: "root" } ] },
   // the kernel assigns it to each person at the person's own room, and only there: the person's
-  // settings (every subtype of base:PersonSettings, which the kernel adds to the right)
+  // settings (every subtype of base:PersonSettings, which the kernel adds to the right), and the
+  // person's save conflicts, which the person reads and never changes (only the kernel writes them)
   { name: "self", assign: "data", rights: [
-    { sign: "+", art: ["read", "write", "create", "history"], types: ["base:PersonSettings"] } ] },
+    { sign: "+", art: ["read", "write", "create", "history"], types: ["base:PersonSettings"] },
+    { sign: "+", art: ["read", "history"], types: ["base:SavedDocument"] },
+    { sign: "+", art: ["read"], types: ["base:SaveConflict"] } ] },
   // reads the backup of the tenants in its scope (base:BackupScope): assigned only in the operator
   // tenant, at its root, to drone accounts, by a person holding base:operator (the kernel checks);
   // `*` never includes the art backup, and it counts only at the backup routes
