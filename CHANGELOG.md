@@ -6,6 +6,31 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A save the kernel refuses becomes a save conflict.** When an online office's regular save
+  (not an autosave) of an edit session is refused (the document is gone or unreadable, the right
+  to write is gone, it was frozen, the lock was lost, the office saw an outdated state, or a
+  content hook refused), the kernel keeps the bytes as a read-only document of the new kernel
+  types `base:SavedDocument` and `base:SaveConflict` in the person's own room (made for it if
+  needed). The office gets the answer it knows plus `X-I3cm-Save-Conflict: <id>`; a hook refusal
+  now answers 500 with `X-WOPI-ServerError` instead of the hook's status. A pass that expired at
+  most a day ago still has its save kept (answer unchanged: 401 `wopi.session_expired`). One
+  session makes one case, a later refused save of it a new version; when the user overwrites in
+  the office with exactly the case's bytes, the case ends. Up to 100 open cases and 2 GiB per
+  person. New routes: `GET /v1/save-conflicts` (the caller's open cases, newest first, paged)
+  and `POST /v1/save-conflicts/{id}/accept` (`expectVersion` required), `…/keep` (`room`,
+  `types`, `name`) and `…/discard`; a frame page "Save conflicts" lists them. Only the kernel
+  creates or changes the two types (`saveconflict.kernel_only`); the person reads a case and its
+  versions but cannot write or delete it (`saveconflict.use_discard`). Deleting an account with
+  open cases answers 409 `account.open_save_conflicts` unless confirmed: an order takes
+  `"confirm": ["save-conflicts"]`, `DELETE /v1/objects/{id}` the header
+  `I3cm-Confirm: save-conflicts`. This is the first of two steps; the feature is not listed in
+  `features` yet.
+  Upgrade: the database gains columns on `wopi_session` (`id`, `version_at_open`, `name`,
+  `filename`, `media_type`) and `wopi_buffer` (`session`), added at start; passes issued before
+  have no recorded version or name. The catalog gains the two kernel types (their tables and a
+  unique index on `saveKey`) and `base:self` reads them in the person's own room. Clients that
+  read a hook refusal from the office's PutFile status see 500 now.
+
 - **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
   instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
   editor, so a task no longer keeps what it points at from being deleted (the link ends);

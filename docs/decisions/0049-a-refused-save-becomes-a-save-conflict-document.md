@@ -413,6 +413,28 @@ Two steps, each one pull request; the feature is listed with the second.
    row needs the display kinds of record 0048; if they are not built by then, the row action
    and test 16 follow with them, and the task shows as a plain row that cannot be ticked off.
 
+## Notes from building step 1
+
+Where the first build step differs from or adds to the text above:
+
+- `saveKey` is declared `@unique` rather than `@indexed`: the catalog then makes the partial
+  unique index over current rows that point 6 asks for, so no index is added by hand.
+- Transactions that write a case carry the function `save_conflict` (a new case) or
+  `save_conflict_version` (a new version of it); the ends carry `accept`, `keep` or `discard`.
+- A hook refusal answers the office 500 with `X-WOPI-ServerError` and the body error id
+  `wopi.save_refused`. Every refusal of the save's order that is not one of the other reasons
+  (an invalid, conflict or not-found answer that is no lock, version, right or frozen error)
+  counts as `hook`.
+- `keep` takes `types` as a list of type names or as a map of type to attributes; `name` (or
+  `originalName`) fills the string attribute `name` of the first given type that has one, and
+  is dropped when none has.
+- `GET save-conflicts` answers 400 `saveconflict.bad_since`, `saveconflict.bad_after` and
+  `saveconflict.bad_limit` for malformed query values.
+- `saveconflict.too_many` belongs to the save route and comes with step 2; the office never
+  sees it (point 12).
+- The kernel's list and case page are one frame page, `save-conflicts`; a link to one case for
+  the Inbox row comes with step 2.
+
 ## To confirm in the office tests
 
 The build follows the decision above; these two points are checked against Collabora and

@@ -96,6 +96,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
 | WOPI lock (`LOCK_TTL_SECS`) | 30 minutes, refreshed by the office | WOPI | — |
+| open save conflicts of a person (`MAX_SAVE_CONFLICTS`) | 100 | a person's own room stays small | — (the refused save is answered as before, nothing kept) |
+| bytes of a person's open save conflicts, every version counted (`MAX_SAVE_CONFLICT_BYTES`) | 2 GiB | storage | — (as above) |
 | event streams per tenant, Server-Sent Events and waiting long polls (`MAX_EVENT_STREAMS`) | 50 | connections of the server | 409 `events.too_many` |
 | wait of a long poll for events (`MAX_EVENT_WAIT`) | 60 s | proxies cut idle connections | `events.wait_too_long` |
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
