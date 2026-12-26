@@ -301,7 +301,10 @@ impl Store {
         // the types it carried when it was deleted: the current rows not detached before. An
         // order's delete leaves the type rows as they are (unmarked); the kernel's own deletes
         // mark them with the time of the delete, which the state row carries too (`now()` of
-        // the same transaction). A type detached earlier keeps a row marked at its detach.
+        // the same transaction). A type detached by an earlier order keeps a row marked at its
+        // detach, an earlier time, and is left out. A type detached in the transaction of the
+        // delete itself is marked with the same `now()` as the delete and therefore still
+        // counts: the mark cannot tell it from a type the delete took along.
         let types: std::collections::BTreeSet<String> = c
             .query(
                 "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL \

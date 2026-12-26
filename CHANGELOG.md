@@ -15,31 +15,35 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
   operator installed a tasks of the same or a higher version.
 
-- **A link ended at a delete shows in the history of its holder.** The version a delete gives
-  the holder of a `@weak` link showed in `GET /v1/objects/{id}/versions` as `kinds: ["hidden"]`
-  without account, even to a tenant administrator, and so did every earlier version that made or
-  ended a link to an object deleted since: the other end counted only while it could be read now.
-  An other end deleted since now counts as readable where the caller may read one of the types it
-  carried when it was deleted (not one detached before) in one of the rooms it lay in, as a read
-  of the live object there would ask it (a hidden one only for who may hide it). Such versions
-  show as `reference` with the account of their order; for a caller who could not read the
-  target they stay `hidden`, as any link to an object it cannot read. Versions still name no
-  other end.
+- **The history of a holder shows its links to objects deleted since.** In
+  `GET /v1/objects/{id}/versions`, a version that made or ended a link to an object deleted
+  since showed as `kinds: ["hidden"]` without account, even to a tenant administrator: the
+  other end counted only while it could be read now. That included the version a delete gives
+  the holder of a `@weak` link. Such versions now show as `reference` with the account of their
+  order to a caller who could read the deleted object: one who may read a type it carried when
+  it was deleted, in a room it lay in (of its own or through its whole), checked as a read of
+  the live object there (a hidden object counts only for a caller who may hide it). A type
+  detached before the order that deleted the object does not count; a type that the deleting
+  order itself detached does. Any other caller still sees `hidden`, as for every link to an
+  object it cannot read. Versions still name no other end.
   Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
 
-- **A lock by filter and the events of a filter name an unknown filter alike.** Both answer a
-  filter that does not exist, whose module is not active or whose type the caller may read
-  nowhere with 404 `filter.unknown`, `params.filter` as `GET /v1/filters` lists the name
-  (`ns:name`, without `@`) and the same hint, so neither tells whether the filter exists. A name
-  without its module (`@open`) is 400 `filter.unknown` with a hint on spelling on both HTTP
-  routes; a `filter.unknown` that module code passes on answers 404 as before, either way.
+- **A lock by filter and the events of a filter name an unknown filter alike.** `POST /v1/locks`
+  with `filter` and `GET /v1/filters/{name}/events` answer a filter that does not exist, whose
+  module is not active or whose type the caller may read nowhere with 404 `filter.unknown`,
+  `params.filter` as `GET /v1/filters` lists the name (`ns:name`, without `@`) and the same
+  hint, so neither tells whether the filter exists. A name without its module (`@open`) is 400
+  `filter.unknown` with a hint on spelling on both routes. Module code is not affected: a
+  `filter.unknown` it passes on answers 404 as before, with or without the module in the name.
   The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
   may know the filter; to anyone else they answer 404 `filter.unknown` as well.
   Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
   filter the caller may not read, a lock by a name without its module answered 404, and the
   events of a filter that carries none answered 400 with its name and reason to anyone.
   Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
-  by a name without its module (`POST /v1/locks`) answers 400 instead of 404.
+  by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
+  filter that carries none answer 404 instead of 400 to a caller who may not read its type or
+  whose tenant has its module inactive.
 
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
