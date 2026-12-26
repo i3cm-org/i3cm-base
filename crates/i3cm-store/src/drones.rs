@@ -290,7 +290,9 @@ impl Store {
     /// Whether the caller may read object `id` now or, for an object deleted since, could read
     /// it where it lay when it was deleted: read on one of the types it carried then, in one of
     /// the rooms it lay in (a deleted object keeps its placements), its module active; a hidden
-    /// one only for who may hide it. The rule of the leave event of a deleted object.
+    /// one only for who may hide it. The rights are asked as for a read of the live object there,
+    /// rights through a whole included. The history of a holder asks it of the other end of a
+    /// link.
     pub(crate) async fn readable_or_was<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
         if st.deleted.is_none() {
