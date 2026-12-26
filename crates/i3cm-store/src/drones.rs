@@ -296,11 +296,15 @@ impl Store {
         if st.deleted.is_none() {
             return self.readable_at(c, ctx, id, &st.places).await;
         }
-        // the types it carried when it was deleted: the rows the delete marked
+        // the types it carried when it was deleted: the current rows not detached before. An
+        // order's delete leaves the type rows as they are (unmarked); the kernel's own deletes
+        // mark them with the time of the delete, which the state row carries too (`now()` of
+        // the same transaction). A type detached earlier keeps a row marked at its detach.
         let types: std::collections::BTreeSet<String> = c
             .query(
-                "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL",
-                &[&ctx.tenant, &id],
+                "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL \
+                 AND (deleted_at IS NULL OR deleted_at = $3)",
+                &[&ctx.tenant, &id, &st.deleted],
             )
             .await
             .map_err(db)?

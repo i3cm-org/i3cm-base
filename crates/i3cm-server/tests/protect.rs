@@ -127,6 +127,7 @@ fn model() -> Model {
             {"name": "p:historian", "rights": [plus(&["read", "history"], &["p:Mail"]), plus(&["read"], &["p:Task", "p:Topic"])]},
             {"name": "p:task-historian", "rights": [plus(&["read", "history"], &["p:Task"]), plus(&["read"], &["p:Topic"])]},
             {"name": "p:task-only-historian", "rights": [plus(&["read", "history"], &["p:Task"])]},
+            {"name": "p:archive-historian", "rights": [plus(&["read", "history"], &["p:Task"]), plus(&["read"], &["p:Archive"])]},
             {"name": "p:writer", "rights": [plus(&["read", "write"], &["p:Mail", "p:Task", "p:Topic"])]},
             {"name": "p:deriver", "rights": [plus(&["read", "derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
             {"name": "p:blind", "rights": [plus(&["derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
@@ -1760,6 +1761,41 @@ async fn weak_references_end_with_their_target() {
     let vs = env.admin.versions(task3).await.unwrap();
     let after = vs.iter().find(|v| v.version == unlinked.version).unwrap();
     assert_eq!(after.kinds, vec!["reference".to_string()], "{vs:?}");
+    // only the types carried at the delete count: a type detached before it does not, so a
+    // reader of that type alone, who lost the target with the detach, does not get it back
+    let topic4 = env.make("p:Topic", None, "t4").await;
+    env.admin
+        .order(&one(|o| {
+            o.attach(topic4, "p:Archive", json!({"title": "a4"}));
+        }))
+        .await
+        .unwrap();
+    let task4 = env.make("p:Task", None, "k4").await;
+    env.link("p:Task.about", task4, topic4).await;
+    env.admin
+        .order(&one(|o| {
+            o.detach(topic4, "p:Archive");
+        }))
+        .await
+        .unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(topic4);
+        }))
+        .await
+        .unwrap();
+    let (_, ar) = env.user("p:archive-historian").await;
+    let (_, tr) = env.user("p:task-historian").await;
+    let changes = |vs: &[i3cm_client::Version]| -> Vec<(Vec<String>, Option<Uuid>)> {
+        let first = vs.iter().map(|v| v.version).min().unwrap();
+        vs.iter().filter(|v| v.version != first).map(|v| (v.kinds.clone(), v.account)).collect()
+    };
+    let vs = ar.versions(task4).await.unwrap();
+    assert_eq!(changes(&vs), vec![(vec!["hidden".to_string()], None); 2], "link and its end: {vs:?}");
+    let vs = tr.versions(task4).await.unwrap();
+    let kinds: Vec<Vec<String>> = changes(&vs).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, vec![vec!["reference".to_string()]; 2], "link and its end: {vs:?}");
+    assert!(changes(&vs).iter().all(|(_, a)| a.is_some()), "{vs:?}");
 
     // mutual: deleting the task, the holder, ends the twin link, and the mail gets a version
     let mail = env.mail(None, "m").await;
