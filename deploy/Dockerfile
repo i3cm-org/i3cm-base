@@ -100,7 +100,7 @@ LABEL org.opencontainers.image.title="i3cm-kernel" \
       org.opencontainers.image.description="i3cm kernel: i3cm-server, the i3cm agent program, catalog and bundled modules" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.i3cm.role="kernel" \
-      org.i3cm.kernel.features="agent-invitations,agent-panes,audit-token,cli-audit,cli-json,cli-out,clone,db-url-file,events,failures,host-objects,host-trust-audit,install-objects,keys-by-prefix,keys-reload,module-agents,module-list,module-transactions,operator-tenant,pane-typed,redact,solo-http,tenant-time,ui-pages"
+      org.i3cm.kernel.features="agent-invitations,agent-panes,audit-token,blockers,cli-audit,cli-json,cli-out,clone,db-url-file,events,failures,host-objects,host-trust-audit,install-objects,keys-by-prefix,keys-reload,list-search,module-agents,module-list,module-transactions,operator-tenant,pane-typed,redact,solo-http,tenant-time,ui-pages"
 USER 10001:10001
 EXPOSE 8480
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 CMD ["i3cm-server", "health"]
