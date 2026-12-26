@@ -1,5 +1,5 @@
 [
   { "name": "dms", "version": "0.5.4", "sha256": "829b81b9aaeca558526c3acb98f4caa5e28db817f51b75660c9cba6efb5360fd" },
   { "name": "mail", "version": "0.14.1", "sha256": "68fd40e12c8f2ca5af621ca17248af254b79fd9f8f73c9780a0d2ee543ed2e6f" },
-  { "name": "tasks", "version": "0.8.0-alpha.3", "sha256": "8ac35ffa7008070bb9ebfa6971aa59b7c1b97349b4658a9541a7354fbafe025e" }
+  { "name": "tasks", "version": "0.8.0-alpha.5", "sha256": "2dd709f033cb72e38541da64996cb715d6dacf1c78ecf640a4c6bb896a6f2985" }
 ]

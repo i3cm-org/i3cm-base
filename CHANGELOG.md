@@ -6,6 +6,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Bundled tasks 0.8.0-alpha.5.** The image bundles tasks 0.8.0-alpha.5 from its signed release
+  instead of 0.8.0-alpha.3: clone marks on its task types (a task stays with the original), a
+  default view with icons, and subject, description and waiting reason searchable. It needs kernel
+  0.13.0-beta.1 with the features `clone` and `blockers`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start; the search index
+  is rebuilt by itself after the upgrade.
+
 - **Drone accounts of drone forms act for their module.** The drone account the kernel makes for a
   module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
   `<module>:drone:<form>`, linked to the module's `base:Module`, as carriers and declared rooms do:
