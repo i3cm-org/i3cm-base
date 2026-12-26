@@ -9060,6 +9060,50 @@ fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
     });
 }
 
+/// In a long transaction, module code's `get` answers an object an earlier request of the
+/// transaction created and a later one deleted with `object.not_found`, as for an object the same
+/// order created: the after hook of the delete does not read it, so its children keep pointing at
+/// it and the end is refused. A note from before the transaction is read and released.
+#[test]
+fn after_delete_hooks_do_not_read_what_the_transaction_created() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!([
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} kid")}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}])
+        };
+        // created by the first request, deleted by the second: not read, so not released
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": family("release new")})).await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 409, "the child still points at the note: {v}");
+
+        // from before the transaction: read in the request that deletes it, and released
+        let (code, v) = e.post("/v1/orders", json!({"ops": family("release old")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, kid) = e.op("refs", json!({"id": c})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+    });
+}
+
 /// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();

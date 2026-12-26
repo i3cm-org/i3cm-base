@@ -276,7 +276,11 @@ present the lock, its holder included, is refused with 409 `lock.held` (`params.
 lock id, or an own read lock, does not open an object. A caller who may not read an object gets
 404 `object.not_found` from the operation that names it instead of `lock.held` or
 `version.changed` (`rights.denied` for an object the order changes without naming it, and from
-`POST /v1/locks`). `POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
+`POST /v1/locks`). A lock on an object the order changes along without naming it (a part of an
+object it deletes) that the caller may not read answers 409 `lock.held` with `mode` only, for the
+holder of a weak link the kernel ends without even that: no `id`, `holder` or `expires`, since
+when a lock ends tells how someone works on an object the caller does not see.
+`POST /v1/locks/{id}/refresh {"ttl": …}` sets the lock to expire `ttl` seconds from now (default
 10 minutes; this may also shorten it), `DELETE /v1/locks/{id}`
 releases it; whoever may grant rights in the rooms of the objects can break someone else's lock
 with `DELETE /v1/locks/{id}?break=true` (recorded as a transaction of its own with `function`
