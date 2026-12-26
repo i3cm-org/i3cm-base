@@ -723,13 +723,13 @@ client offers only what will work:
 - `write`: an update of the object as `PATCH` checks it, the right to write on every explicit
   type. It is stricter than what the office and a content write need: once another module
   attaches a part the caller may not write (a task), `write` is `false`, although the caller may
-  still write its own part; `writeTypes` tells that part (module code asks
+  still write its own part; `writeTypes` shows which parts it may write (module code asks
   `may(id, "write@<module>:<Type>")`).
 - `content`: the right to write the content, on the type part that holds it, as a content write
   and the office check it. For the office, the `mode` that `wopi-session` answers decides.
 - `delete`: the right to delete the whole as a delete checks it (see
-  [Deleting, freezing and moving a whole](#deleting-freezing-and-moving-a-whole)), with no block on
-  the object or one of its parts, and
+  [Deleting, freezing and moving a whole](#deleting-freezing-and-moving-a-whole)), with no block
+  on the object or one of its parts, and
   neither of them a part of a frozen whole the delete does not take along. There is no `delete`
   per type in `_may`: the right on one type only detaches that type (`detach`), and a client
   that offers detaching asks with the order; the right on a type does not delete the whole.
@@ -1465,24 +1465,25 @@ room. Rooms lie in their parent and form a tree under the root room.
 
 * `{"op": "place", "id": "<id>", "room": "<room id>"}` puts the object into one more room. It needs
   `place` in the target room on `*` or on one original type of the object that the caller may
-  read, by the rule of [Deleting, freezing and moving a
-  whole](#deleting-freezing-and-moving-a-whole):
-  types attached later, facets and failure types never count, and they go along without a right
-  of their own, as do the parts. A right on a supertype does not place an object of a subtype.
-  The caller must be able to read the object, otherwise the answer is `object.not_found`. An
-  object created in the same order is placed with `create` in the target room as well. A
-  refusal (`rights.denied`) names in `params.type` only a type the caller reads, else `*`.
+  read, by the rule of
+  [Deleting, freezing and moving a whole](#deleting-freezing-and-moving-a-whole): types attached
+  later, facets and failure types never count, and they go along without a right of their own,
+  as do the parts. A right on a supertype does not place an object of a subtype. The caller must
+  be able to read the object, otherwise the answer is `object.not_found`. In the order that
+  creates an object, `create` on a type in the target room serves as `place` on it as well (for
+  an object created in an explicit transaction, see that rule). A refusal (`rights.denied`)
+  names in `params.type` only a type the caller reads, else `*`.
 * `{"op": "remove", "id": "<id>", "room": "<room id>"}` ends a placement. It needs `remove` in
-  that room by the same rule. The last placement is never removed (`object.last_room`), and
-  neither is one the object has through its whole or through a placement rule of a module
-  (`placement.owned`, with `rule` for a rule's). A room the object does not
-  lie in answers `object.not_in_room`. An unknown or deleted target room answers `room.unknown`.
+  that room by the same rule; the order that creates an object takes it out of a room without
+  `remove`. The last placement is never removed (`object.last_room`), and neither is one the
+  object has through its whole or through a placement rule of a module (`placement.owned`, with
+  `rule` for a rule's). A room the object does not lie in answers `object.not_in_room`. An
+  unknown or deleted target room answers `room.unknown`.
 * `{"op": "move", "id": "<id>", "room": "<room id>", "from": "<room id>"}` is `place`, then
   `remove` from `from`, each with its right as above. `from` may be left out when the object has
-  exactly one placement of its
-  own; otherwise the answer is `move.from_required`. A `from` the object does not lie in answers
-  `object.not_in_room`; `from` equal to `room` changes nothing. `POST /v1/objects/{id}/move` takes
-  `{"room", "from"?}`.
+  exactly one placement of its own; otherwise the answer is `move.from_required`. A `from` the
+  object does not lie in answers `object.not_in_room`; `from` equal to `room` changes nothing.
+  `POST /v1/objects/{id}/move` takes `{"room", "from"?}`.
 * A block on `place` or `remove` that names any type of the object (implied types, supertypes,
   types attached later and facets included) stops the operation.
 * Placing and removing change no data of the object: its `_version` stays.
@@ -1505,9 +1506,9 @@ what the order wrote and checks the assurances; both are part of the order:
   lacks a right: `rule`, `art`, `room`; the carrier needs `place` and `remove` by the rule of
   [Deleting, freezing and moving a whole](#deleting-freezing-and-moving-a-whole), so a type
   another module attached later does not stop a rule), `placement.no_target` (the rule holds but
-  names no room:
-  `rule`, `id`), `placement.last_room` (the rule's placement would be the object's last one,
-  without a fallback: `rule`, `id`). A `room` or `id` the caller may not read is left out.
+  names no room: `rule`, `id`), `placement.last_room` (the rule's placement would be the
+  object's last one, without a fallback: `rule`, `id`). A `room` or `id` the caller may not
+  read is left out.
 * `assurance.violated` (409; `assurance`, `room`, `id`, `reason` `requires` or `excludes`): the
   order breaks an assurance of a module, also when it only changes an assignment, a membership or
   a room's parent. A `room` or `id` the caller may not read is left out.
@@ -1721,9 +1722,11 @@ ends are data.
     leaves the link between two deleted objects. A link another open transaction makes is still
     pending and is not ended: like any pending link, it holds its target with that transaction's
     delete lock (see [transactions](transactions.md#locks)), so a delete by someone else is
-    refused with `lock.held`, `params.holders` naming the accounts that hold the lock, until the
-    transaction ends; then the delete ends the link like any other. Who holds a delete lock is
-    always named; the refusal names neither the holder object of the pending link nor its id.
+    refused with `lock.held` until the transaction ends; then the delete ends the link like any
+    other. This refusal differs from the one for a write lock on a holder above: it carries
+    `mode` `delete` and `params.holders`, the accounts that hold the delete lock, for every
+    caller, as for any [delete lock](#delete-locks), and it names no object, so it does not tell
+    which object holds the pending link.
     `@weak` is refused on `@partOf` and on a reference whose end needs a link (`weak.part_of`,
     `weak.required`; `reference.weak_not_allowed` for a catalog built otherwise). A clone takes a
     weak link over like any other.
@@ -2234,14 +2237,19 @@ leaves. This is a transition rule until profiles name no types for it (a later r
   (its type from the object's first version on, never detached) and that the caller may read.
   `place` and `remove` are needed in the room the object goes into or leaves, on `*` or on one
   original type the caller may read; a placement rule asks the same of its module's carrier.
-  Inside the order that creates an object, and the explicit transaction that creates it, every
-  type it carries counts as original; in that order `create` on a type in the room serves the
-  caller (not a rule's carrier) as `place` on it.
+  In the order that creates an object, every explicit type it carries is original (facets and
+  failure types still never count). For the caller of that order the type also counts as
+  readable, `create` on it in the target room serves as `place` on it, and taking the object
+  out of a room needs no `remove`. A rule's carrier has none of these three: it must read the
+  type and needs `place` or `remove` on it.
   An object created in an [explicit transaction](transactions.md) has its first version at the
   end of the transaction, also in its later requests: the types it carries then are original.
   All its types date from that one version, so a type detached and attached again inside that
   transaction is not told apart: every explicit type the object carries when the transaction
-  ends is original.
+  ends is original. What the creating order gives its caller beyond that (the type readable,
+  `create` as `place`, no `remove`) holds in the request that creates the object and in the
+  request that ends the transaction, not in the requests between: there the caller needs
+  `place` or `remove` on a type it reads.
   A type brought along at creation (`@brings`) and attached explicitly later counts, as it was
   never gone; one that went with the type that brought it and came back is a later type
   (outside the transaction that created the object, see above).

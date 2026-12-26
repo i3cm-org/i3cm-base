@@ -203,10 +203,13 @@ headers); that needs a right on mails.
   type the object has carried since its creation and that the holder may read (the same
   transition rule as for deleting, below). Types attached later (by another module), facets and
   failure types need no right of their own: they go with the object, and a right on them moves
-  nothing. A right on a supertype does not place or remove an object of a subtype. A block on
-  any type of the object still stops the move.
-- Attaching an existing object as a part needs read on it and `place` in each room of the whole
-  where the object does not lie yet. A part created in the same order needs only `create`.
+  nothing. An object created with several types moves by the right on one of them; to keep
+  holders of that right from moving it, block `place` or `remove` on another of its types. A
+  right on a supertype does not place or remove an object of a subtype. A block on any type of
+  the object still stops the move.
+- Attaching an existing object as a part needs read on it and `place`, by the same rule, in
+  each room of the whole where the object does not lie yet. A part created in the same order
+  needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
   `hide`, `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,

@@ -179,9 +179,9 @@ export const placements = [
   read (a type the object has carried since its creation; types another module attached later,
   facets and failure types go along without a right, see
   [Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)) and read
-  on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the object
-  and `remove` and `place` on
-  `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
+  on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the
+  object and `remove` and `place` on `base:Room`. A missing right fails the order with
+  `placement.denied` (`rule`, `art`, `room`).
   Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
   (`room.cycle`). A target in a park room whose module does not keep the type fails with
   `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
@@ -689,9 +689,12 @@ identity read, write, remove or delete the object now; `false` for objects it ca
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
 clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` asks for
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
-checks what a move checks (`remove` on `*` or on one original type the identity reads, as in
+checks what a move checks: `remove` in one of the object's rooms on `*` or on one original type
+the identity reads (see
 [Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)), and no
-block on the object or its parts.
+block on the object or its parts. It does not ask `remove` on the other types or on the parts,
+and it answers for the object's rooms together: a `remove` from one room needs the right in
+that room.
 `may(id, "write")` without a type asks for the right to write the whole object, that is every
 explicit type it carries. Once another module attaches a part the identity may not write (a task
 on a document), the answer is `false`, although the identity may still write its own part.

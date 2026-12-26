@@ -34,5 +34,5 @@ structural objects lie.
 - Sharing is placing, so `place` is handed out with care.
 - States of a process can be rooms; moving an object changes who may see it.
 - Moving an object needs the right on `*` or on one original type of it; facets and types
-  attached later go along (this superseded
+  attached later go along (this replaces
   [0046](0046-facets-move-with-their-host-by-consent.md)).

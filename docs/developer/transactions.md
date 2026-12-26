@@ -172,12 +172,12 @@ content, its other links, and may take a write lock on it. Until the transaction
 nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of: a
 pending reference of the transaction to it counts as a live reference (409 `object.referenced`, its
 entry naming the `transaction`), a lock without such a reference refuses with `lock.held` and
-`holders`. A pending link of a reference marked `@weak` holds its target the same way: a weak
-reference protects no target, so a delete by someone else is refused with `lock.held` and
-`holders` naming the accounts that hold the lock (always named), not with `object.referenced`;
-the refusal does not name the holder object of the link. Nor does anyone detach a type that a link
-pending in the transaction needs (`lock.held`
-with `reference` and `type`); a purge waits as for every object of an open transaction
+`holders`. A pending link of a reference marked `@weak` holds its target by that lock alone: a
+weak reference protects no target, so a delete by someone else is refused with `lock.held`, not
+with `object.referenced`. `holders` names the accounts that hold the lock, for every caller;
+the refusal names no object, so it does not tell which object holds the link. Nor does anyone
+detach a type that a link pending in the transaction needs (`lock.held` with `reference` and
+`type`); a purge waits as for every object of an open transaction
 (`purge.in_transaction`). A person who may only read a shared object (a color scheme picked in their
 settings) thus blocks nobody's writes to it. Once the transaction writes the object as well, the
 lock becomes a write lock. Conversely, nobody else can link to an object that an open transaction

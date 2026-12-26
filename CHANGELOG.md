@@ -16,22 +16,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   accounting draft) made a placement rule fail with `placement.denied`. Attaching a type gives
   nobody the right to move the object. A refusal (`rights.denied`) names in `params.type` only a
   type the caller reads, else `*`. Blocks on any type, park rooms, managed objects and locks
-  count as before; `may(id, "remove")` in module code answers by the same rule. A placement rule
-  that takes an object out of a room (`leave`) now checks blocks on every type of the object,
-  implied ones and supertypes included, as `remove` does; before it did so only on an object
-  with a facet marked `@movesWithHost`. `may(id, "remove")` answers as the order decides: it no
-  longer asks `remove` on each explicit type of the object and of its parts, only on `*` or one
-  original type of the object (blocks on the object and its parts still give `false`). The section "Deleting a whole" of the API reference is now "Deleting,
-  freezing and moving a whole".
-  Upgrade: nothing to do. Profiles that give `place` or `remove` on a type attached later (or on
-  a facet) move no objects by it any more; give the right on an original type or on `*`. A
-  module that relied on its own type stopping a move protects the object with a lock. Links to
-  the old anchor `#deleting-a-whole` lead to the top of the page.
+  count as before. Three things follow. An object created with several types moves by the right
+  on one of them; before, it needed the right on each. A placement rule that takes an object out
+  of a room (`leave`) is stopped by a block on `remove` on any type of the object, implied ones
+  and supertypes included, as the operation `remove` is; before, only blocks on the explicit
+  types counted there, unless the object carried a facet marked `@movesWithHost`. And
+  `may(id, "remove")` in module code answers by the same rule: `remove` in one of the object's
+  rooms on `*` or on one original type the identity reads. It no longer asks `remove` on each
+  explicit type of the object and of its parts; a block on the object or one of its parts still
+  gives `false`. The section "Deleting a whole" of the API reference is now "Deleting, freezing
+  and moving a whole".
+  Upgrade: no migration; check profiles and module code. A profile that gives `place` or
+  `remove` only on a type attached later or on a facet moves no objects by it any more: give the
+  right on an original type or on `*`. Whoever holds the right on one of several original types
+  now moves the object; where the missing right on another type was meant to prevent that, add a
+  block on that type. A module that relied on its own type stopping a move holds a lock on the
+  object instead. Module code that asks `may(id, "remove")` gets `true` without rights on the
+  other types and on the parts, and `false` where the only right is on a later type or a facet.
+  Links to the old anchor `#deleting-a-whole` lead to the top of the page.
 
 - **`@movesWithHost` has no effect any more.** Moving needs the right on `*` or on one original
-  type, and every other type, facets included, goes along, so the mark has nothing left to
-  spare. typecat and the kernel still accept it (only on a facet, as before), so catalogs that
-  carry it keep loading; `typecat check` warns `movesWithHost.no_effect`. Record 0046 is
+  type, and every other type, facets included, goes along, so the mark has nothing left to do.
+  typecat and the kernel still accept it (only on a facet, as before), so catalogs that carry it
+  keep loading; `typecat check` warns `movesWithHost.no_effect`. Decision record 0046 is
   superseded. Upgrade: nothing to do; the mark can stay, or be removed at the next change of the
   module.
 

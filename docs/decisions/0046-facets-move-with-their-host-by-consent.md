@@ -1,11 +1,13 @@
 # 0046 — Facets move with their host when their module consents
 
-- Status: superseded by [moving a whole](../developer/api.md#deleting-freezing-and-moving-a-whole)
+- Status: superseded by the rule for
+  [moving a whole](../developer/api.md#deleting-freezing-and-moving-a-whole)
 - Date: 2026-12-16
 
 > Superseded: moving an object now needs the right in the room on `*` or on one original type
 > of the object; every other type, facets included, goes along without a right of its own.
-> `@movesWithHost` stays accepted in catalogs, without effect.
+> `@movesWithHost` stays accepted in catalogs, without effect; typecat warns
+> `movesWithHost.no_effect`. The text below describes the rule as it was.
 
 ## Context
 
