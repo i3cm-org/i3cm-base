@@ -9922,6 +9922,68 @@ fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
     });
 }
 
+/// Parts deleted with their whole: `blockers` for the whole this order deleted already names
+/// what points at its parts too (as for a live id), and at the end of an explicit transaction a
+/// part deleted with its whole in an earlier request leaves its filters with `deleted` and `old`.
+#[test]
+fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("wholeparts", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-parts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let family = |title: &str, status: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "w", "types": {"example:Note": {"title": format!("{title} whole"), "status": "open"}}},
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": format!("{title} part"), "status": status}}},
+                {"op": "create", "ref": "k", "types": {"example:Note": {"title": format!("{title} kid"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.whole", "from": "p", "to": "w"},
+                {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "p"}]})
+        };
+        let ids = |v: &Value| ["w", "p", "k"].map(|k| v["created"][k].as_str().unwrap().to_string());
+
+        // blockers of a whole deleted earlier in the order: what points at its part
+        let (code, v) = e.post("/v1/orders", family("ask", "open")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": w}]}}});
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [w]}});
+        let unlink = json!({"order": {"ops": [{"op": "unlink", "id": k, "end": "parent", "target": p}]}});
+        let (code, v) = e.op("steps", json!({"steps": [del, ask, unlink]})).await;
+        assert_eq!(code, 200, "{v}");
+        let want = json!([{"object": k, "type": "example:Note", "field": "parent", "target": p}]);
+        assert_eq!(v["results"][1]["answer"]["blockers"], want, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404, "the part went with its whole");
+
+        // a part (in `@done`, titled "cascade …") deleted with its whole in the second request of
+        // a transaction: its leave hook at the end gets `deleted` and `old` and deletes the kid
+        let (code, v) = e.post("/v1/orders", family("cascade", "done")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_ne!(e.get(&format!("/v1/objects/{k}")).await.0, 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade part"))));
+    });
+}
+
 /// An after-delete hook asks for the blockers of the object its order just deleted, as a module
 /// account that may not read that object (the carrier `blind` reads notes only in the room
 /// `example`): the id needs no read right (the order deleted it), the answer names the holders

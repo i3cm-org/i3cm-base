@@ -53,6 +53,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   nothing. A link the transaction made is no longer checked when its holder is deleted as well.
   Upgrade: nothing to do; a module's `leave` hook may now run at the end of a transaction for an
   object an earlier request of it created.
+- **Fix: `blockers` for a whole the order deleted names what points at its parts.** In module
+  code, `blockers([id])` for an object the order deleted already listed only references to that
+  object, not to the parts deleted with it; it now lists those too, as for a live id. Upgrade:
+  nothing to do; the answer may now name more blockers.
 
 ## 0.13.0-beta.1 (2026-12-26)
 

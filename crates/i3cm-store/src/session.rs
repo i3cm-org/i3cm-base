@@ -984,7 +984,9 @@ impl Session {
                 .map_err(db)?
                 .is_some();
             if deleted {
+                // with the parts this order deleted with it, as a live id would have them
                 gone.insert(*id);
+                gone.extend(self.parts_deleted_with(store, ctx.tenant, *id, &before).await?);
             } else {
                 self.apply_op(store, &mut trial, &Op::Delete { id: id.to_string() }).await?;
             }
@@ -1002,6 +1004,29 @@ impl Session {
             o.remove("next");
         }
         Ok(v)
+    }
+
+    /// The parts (all levels) of the deleted whole `id` that this order deleted (`deleted`): the
+    /// part links stay as they were when the whole goes, and those ended by this order count too.
+    async fn parts_deleted_with(&self, store: &Store, tenant: Uuid, id: Uuid, deleted: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut out: Vec<Uuid> = vec![];
+        let mut todo = vec![id];
+        while let Some(w) = todo.pop() {
+            for r in store.model.catalog.references.iter().filter(|r| r.part_of) {
+                let sql = format!(
+                    "SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND (valid_to IS NULL OR valid_to=$3)",
+                    crate::schema::ref_table(r)
+                );
+                for row in self.client().query(&sql, &[&tenant, &w, &self.txn]).await.map_err(db)? {
+                    let p: Uuid = row.get(0);
+                    if p != id && deleted.contains(&p) && !out.contains(&p) && out.len() < 10_000 {
+                        out.push(p);
+                        todo.push(p);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run `f` on an executor of this session's state (outside a single operation).
