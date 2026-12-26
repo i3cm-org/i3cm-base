@@ -63,8 +63,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   filters it was in just before that request, with `deleted` and `old` as at the end of an order,
   before the reference check; within one request, as within an order, out and back is still
   nothing. A link the transaction made is no longer checked when its holder is deleted as well.
-  Upgrade: nothing to do; a module's `leave` hook may now run at the end of a transaction for an
-  object an earlier request of it created.
+  `old` is kept for at most 1,000 deleted objects per order or request and 10,000 per
+  transaction; further `leave` hooks get `deleted` without `old` (before, an order kept the state
+  of every deleted object). Upgrade: nothing to do; a module's `leave` hook may now run at the
+  end of a transaction for an object an earlier request of it created (so it removes what it
+  recorded for that object), and gets no `old` beyond those limits.
 - **Fix: `blockers` for a whole the order deleted names what points at its parts.** In module
   code, `blockers([id])` for an object the order deleted already listed only references to that
   object, not to the parts deleted with it; it now lists those too, as for a live id. Upgrade:

@@ -1033,9 +1033,13 @@ export const filters: Record<string, FilterDef> = {
   to a schedule). What filter hooks write is tested again, up to depth 16 (`module.depth`).
   A `leave` caused by deleting the object adds `"deleted": true` and `"old"`, the object as the
   order's identity could read it before the delete, with its `references` as `get` shows them.
-  At the end of an explicit transaction, filter hooks run once on its end state; an object a
-  request of it deleted leaves the filters it was in before that request (with `deleted` and
-  `old`), also one an earlier request created ([transactions](transactions.md)).
+  An order keeps `old` for at most 1,000 deleted objects (as many as `_written` names one by
+  one), an explicit transaction for at most 10,000 over its requests (as many parts as one
+  delete takes along); the `leave` hooks of further deleted objects get `deleted` without `old`,
+  and nothing fails for it. At the end of an explicit transaction, filter hooks run once on its
+  end state; an object a request of it deleted leaves the filters it was in before that request
+  (with `deleted` and `old`), also one an earlier request created: so module records made for an
+  object within the transaction go with it ([transactions](transactions.md)).
 * Hooks on references (`on: "link" | "unlink"`, `type`, `end`) run when a link at end `end` of an
   object of the type is made or ended (by link id or by end), in phase `before` or `after`, with
   `{"phase", "on", "type", "id", "end", "other", "reference", "op"}` (`id` the object at the end,

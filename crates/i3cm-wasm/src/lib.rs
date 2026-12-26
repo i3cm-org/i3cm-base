@@ -1920,11 +1920,29 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
             }
         }
     }
+    for id in &ids {
+        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+            continue;
+        }
+        let m = membership(rt, shared, ctx, *id).await?;
+        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(m);
+    }
     if matches!(op, Op::Delete { .. }) {
         // `leave` hooks fired by the delete learn the state before it (what the caller may read)
         let g = shared.session.lock().await;
         if let Some(s) = g.as_ref() {
+            // the states kept so far: at most OLD_MAX per order (the rest leave with `old: null`)
+            let mut kept = shared.old.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|v| !v.is_null()).count();
             for id in &ids {
+                if shared.old.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                    continue;
+                }
+                // only an object in a bound filter can leave one: no state for the others
+                let member = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|m| !m.is_empty());
+                if !member || kept >= OLD_MAX {
+                    shared.old.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, Value::Null);
+                    continue;
+                }
                 // the state as `get` shows it, references included; null if the caller cannot
                 // read it (the hook still learns that the object was deleted)
                 let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
@@ -1939,19 +1957,18 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
                     }
                     Err(_) => Value::Null,
                 };
+                kept += usize::from(!old.is_null());
                 shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(old);
             }
         }
     }
-    for id in ids {
-        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
-            continue;
-        }
-        let m = membership(rt, shared, ctx, id).await?;
-        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(m);
-    }
     Ok(())
 }
+
+/// The most states before a delete (`old` of a `leave` hook) one order or request keeps, as many
+/// as `_written` names one by one; the hooks of further deleted objects get `deleted` without
+/// `old`.
+pub(crate) const OLD_MAX: usize = i3cm_store::order::WRITTEN_MAX;
 
 /// At the end of an order: run the filter hooks of every object written in it that entered or
 /// left a bound filter (state at first touch against now); what they write is evaluated again,

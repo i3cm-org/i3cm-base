@@ -362,8 +362,11 @@ at the end only (see "Open").
 3. the transaction is applied; filter hooks and placement rules run on the end state (the filter
    transitions against the state before the transaction). An object a request deleted also leaves
    the filters it was in just before that request, with `deleted` and `old` as at the end of an
-   order, also when an earlier request created it: a `leave` hook releases what points at it
-   before the reference check. Within one request, as within an order, out and back is nothing;
+   order, also when an earlier request created it (the hook removes what module code recorded
+   for the object within the transaction): a `leave` hook releases what points at it before the
+   reference check. Within one request, as within an order, out and back is nothing. The
+   requests keep `old` for at most 1,000 deleted objects each and 10,000 together; the hooks of
+   further ones get `deleted` without `old`;
 4. the hooks of the phase `commit` for what the end itself changed; then the objects the
    transaction marked are frozen, and the **transaction hooks** run once over all orders of the
    transaction, on the end state with those objects frozen;
