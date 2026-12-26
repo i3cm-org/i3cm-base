@@ -63,16 +63,12 @@ export class JournalLine {
   frozen while that part hangs at it). `@autoFreeze` and `@noFreeze` in one line of inheritance
   are `freeze.conflict`.
   `@movesWithHost` (only on a facet, a type with `@requires`, `@requiresAll` or `@imprintsOn`;
-  elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`): on an
-  object that carries a host of the facet, `place` and `remove` (by people, module code and
-  placement rules alike) need the right on the object's other explicit types, not on the facet,
-  as for an implied type. The facet's own module gives this consent in its catalog; a module
-  cannot give it for another module's facet. A block on `place` or `remove` of the facet's type
-  still stops the move, and the rights to read and write the facet stay as they are. Not
-  inherited: a subtype that wants it declares `@movesWithHost` and its own `@requires`,
-  `@requiresAll` or `@imprintsOn` again. The host must be carried by a type that is not itself
-  marked; without it, or when the object has no other explicit type (its host is only implied),
-  the facet counts as before.
+  elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`) has no
+  effect any more; typecat warns `movesWithHost.no_effect`. It stays accepted so that catalogs
+  carrying it keep loading. Moving an object needs `place` or `remove` on `*` or on one original
+  type of the object; every other type, facets included, goes along without a right of its own
+  ([Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)). A
+  block on any type of the object still stops the move.
   `@retries(n)` marks a processing type (work a drone or a schedule does: an order subtype, or
   the result type of work on frozen objects): the kernel counts its failed attempts and after `n`
   (1 to 20, `@retries()` 3; else `failure.bad_retries`, not on an abstract class,

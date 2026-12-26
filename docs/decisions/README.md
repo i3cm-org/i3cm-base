@@ -54,7 +54,7 @@ New records start from [the template](0000-template.md).
 | [0043](0043-redaction-replaces-in-place-and-always-freezes.md) | Redaction replaces values in place, in every version, and always freezes | proposed |
 | [0044](0044-upgrade-012-checks-and-completes-the-start-migration.md) | `upgrade-012` checks and completes the migration the start makes | proposed |
 | [0045](0045-a-module-gives-another-modules-agent-a-profile-of-its-own.md) | A module gives another module's agent account a profile of its own, at the sponsor's request | proposed |
-| [0046](0046-facets-move-with-their-host-by-consent.md) | Facets move with their host when their module consents (`@movesWithHost`) | proposed |
+| [0046](0046-facets-move-with-their-host-by-consent.md) | Facets move with their host when their module consents (`@movesWithHost`) | superseded: moving needs the right on `*` or on one original type, every other type goes along |
 | [0047](0047-accept-then-attach-a-part-type-drones-finish.md) | Accept, attach a part type, let drones finish; no queue, clients stay simple | proposed |
 | [0048](0048-modules-register-entries-the-frame-decides-how-they-behave.md) | Modules register apps, work views, administration views, settings and object tabs; the frame decides how they behave | accepted |
 

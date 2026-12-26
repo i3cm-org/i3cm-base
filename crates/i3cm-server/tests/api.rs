@@ -276,6 +276,14 @@ fn test_cat() -> Catalog {
                 // creates cases with tags, reads only the tags
                 {"name": "t:case-maker-blind", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Case", "t:Tag"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // places, removes and moves cases (creates them), reads tags and rooms; tags only;
+                // cases without reading them (reads only tags and rooms)
+                {"name": "t:case-mover", "rights": [{"sign": "+", "art": ["create", "read", "place", "remove"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "base:Room"], "room": "root"}]},
+                {"name": "t:tag-mover", "rights": [{"sign": "+", "art": ["read", "place", "remove"], "types": ["t:Tag"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case", "base:Room"], "room": "root"}]},
+                {"name": "t:case-mover-blind", "rights": [{"sign": "+", "art": ["place", "remove"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "base:Room"], "room": "root"}]},
                 // deletes pages where it is assigned (a page may lie there only through its scan)
                 {"name": "t:page-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Page"]}]},
     ])).unwrap());
@@ -2668,9 +2676,12 @@ async fn subtype_rights_and_move_per_type() {
     let mut o = Order::new();
     o.move_to(r.created["p"], sub);
     assert!(cu.order(&o).await.is_err(), "no remove/place on base:Person");
+    // the right on one of two types the object has carried since its creation moves it (the
+    // transition rule of deleting a whole)
     let mut o = Order::new();
     o.move_to(r.created["tp"], sub);
-    assert!(cu.order(&o).await.is_err(), "rights on one of two types do not move the object");
+    cu.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(r.created["tp"], None).await.unwrap().room, Some(sub), "moved");
 }
 
 /// Linking a part to a whole in another room moves the part: it needs remove (existing part)
@@ -3603,6 +3614,85 @@ async fn delete_and_freeze_a_whole_by_its_original_type() {
     let e = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap_err();
     let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
     assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+}
+
+/// Placing, removing and moving an object follow the transition rule of deleting a whole:
+/// `place` (`remove`) in the room on `*` or on one original type the caller reads suffices; a
+/// type another account attached later goes along without a right of its own, and attaching it
+/// gives nobody the right to move the object.
+#[tokio::test]
+async fn place_remove_and_move_by_the_original_type() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (a, owner) = env.person("case-mover", &[]).await;
+    env.admin.assign("t:case-mover", a).await.unwrap();
+    let (b, tag_mover) = env.person("tag-mover", &[]).await;
+    env.admin.assign("t:tag-mover", b).await.unwrap();
+    let (c, blind) = env.person("case-mover-blind", &[]).await;
+    env.admin.assign("t:case-mover-blind", c).await.unwrap();
+    let r = rooms_under(&env, root, &["one", "two"]).await;
+    // the owner creates the case, another account attaches a tag later
+    let mut o = Order::new();
+    o.create("c", Some(root), json!({"t:Case": {"title": "mine"}}));
+    let x = owner.order(&o).await.unwrap().created["c"];
+    let mut o = Order::new();
+    o.attach(x, "t:Tag", json!({"word": "w"}));
+    env.admin.order(&o).await.unwrap();
+    let op = |kind: &str, room: Uuid| json!({"ops": [{"op": kind, "id": x.to_string(), "room": room.to_string()}]});
+    let refusal = |e: i3cm_client::ClientError| {
+        let i3cm_client::ClientError::Api { ref params, .. } = e else { panic!("{e:?}") };
+        assert_eq!(e.error_id(), Some("rights.denied"), "{e:?}");
+        params["type"].clone()
+    };
+    // attaching the tag gave its account no right to move the case
+    let e = tag_mover.post_value("/orders", &op("place", r[0])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Case"));
+    // the owner, with `place` and `remove` on the case only: place, remove and move
+    owner.post_value("/orders", &op("place", r[0])).await.unwrap();
+    owner.post_value("/orders", &op("remove", root)).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().rooms, vec![r[0]]);
+    let e = tag_mover.post_value("/orders", &op("move", r[1])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Case"));
+    owner.post_value("/orders", &op("move", r[1])).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().rooms, vec![r[1]]);
+    // the right on a type the caller may not read does not count; the refusal names only the
+    // type it reads
+    let e = blind.post_value("/orders", &op("place", r[0])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Tag"));
+    let e = blind.post_value("/orders", &op("move", root)).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Tag"));
+}
+
+/// An object created in an explicit transaction moves in a later request of the same
+/// transaction by the right on the type it was created with: every type it carries there counts
+/// as original. In the order that creates an object, `create` in the target room serves as
+/// `place`.
+#[tokio::test]
+async fn an_object_created_in_a_transaction_moves_by_its_type() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (a, mover) = env.person("case-mover", &[]).await;
+    env.admin.assign("t:case-mover", a).await.unwrap();
+    let r = rooms_under(&env, root, &["one", "two"]).await;
+    let v = mover.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "in a transaction"}}}]);
+    let v = mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let x = v["created"]["c"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "place", "id": x, "room": r[0].to_string()}, {"op": "remove", "id": x, "room": root.to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let ops = json!([{"op": "move", "id": x, "room": r[1].to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    mover.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(env.admin.get_object(x.parse().unwrap(), None).await.unwrap().rooms, vec![r[1]]);
+    // created and moved in one order with `create` and no `place`
+    let (b, maker) = env.person("case-maker", &[]).await;
+    env.admin.assign("t:case-maker", b).await.unwrap();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "moved at once"}}},
+        {"op": "move", "id": "c", "room": r[0].to_string()}]);
+    let v = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let y: Uuid = v["created"]["c"].as_str().unwrap().parse().unwrap();
+    assert_eq!(env.admin.get_object(y, None).await.unwrap().rooms, vec![r[0]]);
 }
 
 /// An object created in an explicit transaction of several requests gets its first version at

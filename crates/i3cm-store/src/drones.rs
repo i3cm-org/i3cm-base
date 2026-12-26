@@ -242,6 +242,30 @@ pub enum CreateOn {
     Like(Option<Uuid>),
 }
 
+/// How an object stands to the order that asks [`Store::placing_right`] about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fresh {
+    /// An object from before the order: its original types are read (or given).
+    No,
+    /// Created in the running order, asked for a placement rule's carrier: every explicit type it
+    /// carries dates from its first version and counts as original; reading it is still asked.
+    Created,
+    /// Created in the running order by the caller itself: as [`Fresh::Created`], and its types
+    /// count as readable, and `create` on a type in the room serves as `place` on it.
+    Own,
+}
+
+/// What the caller of [`Store::placing_right`] already read of the object.
+pub(crate) struct Placing<'a> {
+    /// Its current types (`true`: implied).
+    pub(crate) types: &'a BTreeMap<String, bool>,
+    /// The places it lies at now; `None`: read there.
+    pub(crate) places: Option<&'a Places>,
+    /// Its original types ([`Store::original_types`]); `None`: read there when needed.
+    pub(crate) original: Option<&'a BTreeSet<String>>,
+    pub(crate) fresh: Fresh,
+}
+
 impl Store {
     pub(crate) fn may_grant_root(ctx: &Ctx) -> bool {
         ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
@@ -761,7 +785,7 @@ impl Store {
 
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
-    /// it (each explicit type of the object and its parts, no block); `delete`: as a delete of
+    /// it ([`Self::placing_right`], no block on the object or its parts); `delete`: as a delete of
     /// the whole needs it ([`Self::whole_right`]: `*` or an original type in a room of it), and no
     /// block on the object or its parts; `freeze` likewise, and nothing on the object or its
     /// parts may stop it; `derive` and `history`: on at least one type. With
@@ -955,9 +979,15 @@ impl Store {
                 self.may_whole(c, ctx, id, art, &path, &explicit, &parts, except_own).await
             }
             Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[], None).await,
-            // remove: as a move checks it, on the object and its parts: remove on each explicit
-            // type, and no block on any type (implied ones and supertypes included)
+            // remove: as a move checks it: `remove` on `*` or on one original type of the object
+            // the caller reads ([`Self::placing_right`]; types attached later, facets and parts go
+            // along), and no block on any type of the object or a part (implied ones and
+            // supertypes included)
             _ => {
+                let obj = Placing { types: &types, places: Some(&path), original: None, fresh: Fresh::No };
+                if self.placing_right(c, ctx, Art::Remove, id, &path, obj).await?.is_some() {
+                    return Ok(false);
+                }
                 let mut todo = vec![id];
                 let mut seen = std::collections::BTreeSet::new();
                 while let Some(x) = todo.pop() {
@@ -965,19 +995,9 @@ impl Store {
                         continue;
                     }
                     let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
-                    let tx = types_of(c, ctx.tenant, x, None).await?;
                     // a block on any type, implied ones and supertypes included, with or without condition
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
-                    }
-                    // a facet marked `@movesWithHost` goes with its host; without an explicit type
-                    // a right on `*` is needed
-                    for t in self.model.placing_types(&tx) {
-                        let ok = ctx.subject.may(Art::Remove, t, &p)
-                            || (t != i3cm_core::catalog::ANY && self.may_obj(c, ctx, Art::Remove, t, &p, x).await?);
-                        if !ok {
-                            return Ok(false);
-                        }
                     }
                     for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
                         let sql =
@@ -1107,31 +1127,7 @@ impl Store {
             .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
             .map(|(t, _)| t)
             .collect();
-        // carried since the first version without a break: a row from the object's first version
-        // on, never detached (a detach writes a row with `deleted_at`), and no later row that does
-        // not continue an earlier one. The first version is the first type row, not
-        // `object.created_txn`: an object created in an explicit transaction gets its rows at the
-        // end of the transaction (`i3cm_tx_shift`). Rows of a request still open in a transaction
-        // (`valid_to = valid_from`) are not there yet. One row per change of the type, so this
-        // reads a handful of rows.
-        crate::read::trip();
-        let original: BTreeSet<String> = c
-            .query(
-                "SELECT t.type_name FROM object_type t WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.deleted_at IS NULL \
-                 AND t.valid_to IS DISTINCT FROM t.valid_from \
-                 AND t.valid_from = (SELECT min(f.valid_from) FROM object_type f WHERE f.tenant_id=$1 AND f.object_id=$2 \
-                   AND f.valid_to IS DISTINCT FROM f.valid_from) \
-                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=$1 AND d.object_id=$2 AND d.type_name=t.type_name \
-                   AND d.valid_from > t.valid_from AND d.valid_to IS DISTINCT FROM d.valid_from \
-                   AND (d.deleted_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM object_type p WHERE p.tenant_id=$1 \
-                     AND p.object_id=$2 AND p.type_name=t.type_name AND p.valid_to=d.valid_from)))",
-                &[&ctx.tenant, &id],
-            )
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        let original = Self::original_types(c, ctx.tenant, id).await?;
         let counting: Vec<&String> = explicit
             .iter()
             .copied()
@@ -1152,6 +1148,122 @@ impl Store {
         // one of an inactive module or one the caller cannot read stays unnamed: `*`
         for t in counting.iter().chain(explicit.iter()) {
             if self.type_shown(c, ctx, t, &st.places, id).await? {
+                return Ok(Some(t.to_string()));
+            }
+        }
+        Ok(Some(ANY.to_string()))
+    }
+
+    /// The original types of object `id`: the explicit types it has carried without a break
+    /// since its creation (see [`Self::whole_right`]), facets and failure types not filtered out.
+    pub(crate) async fn original_types<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<BTreeSet<String>> {
+        // carried since the first version without a break: a row from the object's first version
+        // on, never detached (a detach writes a row with `deleted_at`), and no later row that does
+        // not continue an earlier one. The first version is the first type row, not
+        // `object.created_txn`: an object created in an explicit transaction gets its rows at the
+        // end of the transaction (`i3cm_tx_shift`). Rows of a request still open in a transaction
+        // (`valid_to = valid_from`) are not there yet. One row per change of the type, so this
+        // reads a handful of rows.
+        crate::read::trip();
+        Ok(c.query(
+            "SELECT t.type_name FROM object_type t WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.deleted_at IS NULL \
+                 AND t.valid_to IS DISTINCT FROM t.valid_from \
+                 AND t.valid_from = (SELECT min(f.valid_from) FROM object_type f WHERE f.tenant_id=$1 AND f.object_id=$2 \
+                   AND f.valid_to IS DISTINCT FROM f.valid_from) \
+                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=$1 AND d.object_id=$2 AND d.type_name=t.type_name \
+                   AND d.valid_from > t.valid_from AND d.valid_to IS DISTINCT FROM d.valid_from \
+                   AND (d.deleted_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM object_type p WHERE p.tenant_id=$1 \
+                     AND p.object_id=$2 AND p.type_name=t.type_name AND p.valid_to=d.valid_from)))",
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
+    /// The right to put object `id` into a room with places `at` (`Art::Place`) or to take it out
+    /// of one (`Art::Remove`), the one place every path asks it (an order's `place`, `remove` and
+    /// `move`, attaching an existing object as a part, placement rules for their carrier, and
+    /// `may(id, "remove")`). `None`: allowed; else the type a refusal names, as
+    /// [`Self::whole_right`] names it.
+    ///
+    /// The transition rule of deleting a whole: the right in that room on `*` or on one original
+    /// type of the object the caller may read; a type attached later, a facet and a failure type
+    /// never count, and they go along without a right of their own, as do the parts. `obj` is
+    /// what the caller already read of the object (see [`Placing`]). Blocks are checked by the
+    /// callers.
+    pub(crate) async fn placing_right<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        at: &Places,
+        obj: Placing<'_>,
+    ) -> Result<Option<String>> {
+        if ctx.subject.may(art, ANY, at) {
+            return Ok(None);
+        }
+        let read;
+        let places: &Places = match obj.places {
+            Some(p) => p,
+            None => {
+                let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
+                    return Ok(Some(ANY.to_string()));
+                };
+                read = st.places;
+                &read
+            }
+        };
+        let explicit: Vec<&String> = obj.types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let loaded;
+        let original: Option<&BTreeSet<String>> = match (obj.fresh, obj.original) {
+            // an object of the running order (or of the open transaction it was created in)
+            // carries only types of its first version
+            (Fresh::Created | Fresh::Own, _) => None,
+            (Fresh::No, Some(o)) => Some(o),
+            (Fresh::No, None) => {
+                loaded = Self::original_types(c, ctx.tenant, id).await?;
+                Some(&loaded)
+            }
+        };
+        let own = obj.fresh == Fresh::Own;
+        let counting: Vec<&String> = explicit
+            .iter()
+            .copied()
+            .filter(|t| original.is_none_or(|o| o.contains(*t)))
+            .filter(|t| !self.model.is_facet(t) && !self.model.is_failure_type(t) && t.as_str() != i3cm_core::catalog::FAILURE)
+            .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .collect();
+        // whether the caller reads the object as of a type, asked once per type
+        let mut shown: BTreeMap<&str, bool> = BTreeMap::new();
+        for t in &counting {
+            let ok = ctx.subject.may(art, t, at) || (art == Art::Place && own && ctx.subject.may(crate::order::create_art(t), t, at));
+            if !ok {
+                continue;
+            }
+            // the caller's own new object counts as readable
+            if own {
+                return Ok(None);
+            }
+            let s = self.type_shown(c, ctx, t, places, id).await?;
+            shown.insert(t.as_str(), s);
+            if s {
+                return Ok(None);
+            }
+        }
+        for t in counting.iter().chain(explicit.iter()) {
+            let s = match shown.get(t.as_str()) {
+                Some(s) => *s,
+                None => {
+                    let s = self.type_shown(c, ctx, t, places, id).await?;
+                    shown.insert(t.as_str(), s);
+                    s
+                }
+            };
+            if s {
                 return Ok(Some(t.to_string()));
             }
         }

@@ -70,6 +70,8 @@ struct State {
     clones: BTreeMap<Uuid, serde_json::Value>,
     /// What the kernel's ends of weak links left (holders, for `_written` and the park check).
     weak: crate::order::WeakEnded,
+    /// The original types of objects the order asked placing rights for.
+    originals: HashMap<Uuid, BTreeSet<String>>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -703,6 +705,7 @@ impl Session {
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
+            originals: std::sync::Mutex::new(st.originals),
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -753,6 +756,7 @@ impl Session {
             cloned: ex.cloned,
             clones: ex.clones,
             weak: ex.weak,
+            originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -1071,6 +1075,7 @@ impl Session {
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
+            originals: std::sync::Mutex::new(st.originals),
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1121,6 +1126,7 @@ impl Session {
             cloned: ex.cloned,
             clones: ex.clones,
             weak: ex.weak,
+            originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
         };
         res
     }
@@ -1198,6 +1204,7 @@ impl Session {
                 cloned: st.cloned,
                 clones: st.clones,
                 weak: st.weak,
+                originals: std::sync::Mutex::new(st.originals),
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
