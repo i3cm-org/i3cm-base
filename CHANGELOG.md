@@ -4,14 +4,20 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.2 (2026-12-26)
+
+Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where
+a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.2 is 0.13.0-beta.1 with the
+changes below; for an upgrade from 0.13.0-beta.1 only the upgrade notes below apply, from earlier
+versions also those of the releases since.
 
 - **Bundled tasks 0.8.0-alpha.5.** The image bundles tasks 0.8.0-alpha.5 from its signed release
   instead of 0.8.0-alpha.3: clone marks on its task types (a task stays with the original), a
   default view with icons, and subject, description and waiting reason searchable. It needs kernel
   0.13.0-beta.1 with the features `clone` and `blockers`.
-  Upgrade: tenants with the bundled tasks get the new version at the next start; the search index
-  is rebuilt by itself after the upgrade.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version; the search index is rebuilt by
+  itself after the upgrade.
 
 - **Drone accounts of drone forms act for their module.** The drone account the kernel makes for a
   module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
