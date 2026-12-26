@@ -967,3 +967,65 @@ async fn form_drones_are_registered() {
     assert_ne!(renewed, drone);
     assert_eq!(registered(&e, plain.tenant, renewed).await, (Some("dronemod:drone:worker".into()), Some(module)));
 }
+
+/// Give the drone account `id` the login `login` in every version, as a tenant could before drone
+/// names with a colon were refused.
+async fn forge_login(e: &Env, tenant: Uuid, id: Uuid, login: &str) {
+    let c = e.store.client().await.unwrap();
+    let n = c.execute("UPDATE t_base_account SET \"login\"=$3 WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id, &login]).await.unwrap();
+    assert!(n > 0);
+}
+
+/// Only a drone account the kernel made for a drone form is taken for the form's and registered:
+/// a tenant cannot name a drone like a form's login, an account a tenant made with such a login
+/// (before names with a colon were refused) is not taken for the deployment of the form, and a
+/// deployment that holds one does not get it registered.
+#[tokio::test]
+async fn forged_form_drones_are_not_registered() {
+    let e = env("hosts_forged").await;
+    let _ = e.host("h1").await;
+    let t = e.store.init_tenant("forge", "forge-admin").await.unwrap();
+    for name in ["dronemod:worker", "dronemod:worker:abcd1234", "a:b"] {
+        let (st, v) = e.req("POST", "/v1/drones", Some(json!({"name": name, "profiles": []})), &t.token).await;
+        assert_ne!(st, 200, "{v}");
+        assert_eq!(err(&v), "drone.bad_name", "{v}");
+    }
+
+    // an account of the tenant's with the form's login: the activation takes it not and asks for
+    // no deployment
+    let (st, v) = e.req("POST", "/v1/drones", Some(json!({"name": "x", "profiles": []})), &t.token).await;
+    assert_eq!(st, 200, "{v}");
+    let forged = id_of(&v["id"]);
+    forge_login(&e, t.tenant, forged, "drone:dronemod:worker").await;
+    let a = e.ok("POST", "/v1/modules/dronemod/activate", None, &t.token).await;
+    assert!(a["warnings"].to_string().contains("deployment.bad_drone"), "{a}");
+    let all = e.ok("GET", "/v1/operator/deployments", None, &e.ops.token).await;
+    assert!(!all.as_array().unwrap().iter().any(|d| d["tenant"] == json!(t.tenant)), "{all}");
+    e.store.sync_modules(t.tenant).await.unwrap();
+    assert_eq!(registered(&e, t.tenant, forged).await, (None, None));
+
+    // a deployment that holds an account the tenant made with a form's login (as the kernel took
+    // one before): the module sync leaves it unregistered; the kernel's own stays registered
+    let (plain, dep) = e.tenant_with_drone("plain").await;
+    let own = id_of(&dep["drone"]);
+    assert!(registered(&e, plain.tenant, own).await.0.is_some());
+    let (st, v) = e.req("POST", "/v1/drones", Some(json!({"name": "y", "profiles": []})), &plain.token).await;
+    assert_eq!(st, 200, "{v}");
+    let forged = id_of(&v["id"]);
+    forge_login(&e, plain.tenant, forged, "drone:dronemod:worker:abcd1234").await;
+    {
+        let c = e.store.client().await.unwrap();
+        let n = c
+            .execute(
+                "UPDATE t_base_deployment SET \"drone\"=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&e.ops.tenant, &id_of(&dep["id"]), &forged.to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    let s = e.store.sync_modules(plain.tenant).await.unwrap();
+    assert!(s.failed.is_empty(), "{:?}", s.failed);
+    assert_eq!(registered(&e, plain.tenant, forged).await, (None, None));
+    assert_eq!(registered(&e, plain.tenant, own).await.0.as_deref(), Some("dronemod:drone:worker"));
+}

@@ -10,12 +10,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
   `<module>:drone:<form>`, linked to the module's `base:Module`, as carriers and declared rooms do:
   from its creation on, and every module sync registers such an account that lacks it (also one made
-  by an earlier version; a second sync writes nothing). A drone account a tenant made itself
-  (`POST /v1/drones`, login `drone:<name>`) carries none, also when it is deployed. Unlike a
-  carrier, a registered drone account stays the tenant's to delete while no approved or running
-  deployment holds it; its deployment then gets a new account, registered again. Upgrade: module
-  code that tells a module's accounts by `base:Registered` now finds its drone accounts too; the
-  first module sync after the upgrade registers the existing ones, nothing else to do.
+  by an earlier version; a second sync writes nothing). Only an account the kernel created for the
+  form counts: the kernel is its creator and its first version carries the form's login. A drone
+  account a tenant made itself (`POST /v1/drones`, login `drone:<name>`) carries none, also when it
+  is deployed, and so does one a tenant gave a form's login; the kernel does not take such an
+  account for the form's deployment (`deployment.bad_drone` among the warnings of the activation).
+  `POST /v1/drones` refuses a name with a colon (`drone.bad_name`). Unlike a carrier, a registered
+  drone account stays the tenant's to delete while no approved or running deployment holds it; its
+  deployment then gets a new account, registered again. Upgrade: module code that tells a module's
+  accounts by `base:Registered` now finds its drone accounts too; the first module sync after the
+  upgrade registers the existing ones the kernel made, nothing else to do. A deployment that holds
+  an account the kernel did not make keeps it unregistered; delete the account while the
+  deployment is not running and the kernel makes its own at the next approval.
 
 - **Weak references.** A reference marked `@weak` (`"weak": true` in the catalog; feature
   `weak-references` in `GET /v1/version`) protects no target: a delete of the target is not

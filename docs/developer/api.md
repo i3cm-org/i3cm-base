@@ -431,8 +431,9 @@ module runtime (the normal server).
 A drone is a program that works for a tenant without a person: it waits for events, locks
 objects, reads their content and writes results. `POST /v1/drones {"name": "ocr-1", "profiles":
 ["dms:renderer"], "ttl": 90}` (needs the right to grant rights at the root room) creates the account
-`drone:<name>` (type `base:DroneAccount`) with the given profiles and answers its id and a token
-(`token.token`, shown once). The profiles are those of the active modules (`GET /v1/profiles`
+`drone:<name>` (type `base:DroneAccount`; a name has no colon, `drone.bad_name`, so that no name
+looks like the login of a module's drone form) with the given profiles and answers its id and a
+token (`token.token`, shown once). The profiles are those of the active modules (`GET /v1/profiles`
 lists them; `dms:renderer` is the one for text recognition and conversion). A drone account never grants rights or issues tokens for others, even
 with an administrator profile; it has no password and no interactive login. Deactivating a drone
 or deleting it releases its locks at once.
@@ -3032,11 +3033,14 @@ form's fixed outbound targets as `egress`, the only host if the instance has exa
 drone account the kernel creates in the tenant (`drone:<module>:<form>`, no profiles; the tenant's
 administrator gives it what it needs). The account acts for its module: it carries `base:Registered`
 with key `<module>:drone:<form>`, linked to the module's record, from its creation on; every module
-sync registers such an account that lacks it. Without an operator tenant the activation answers with
-a warning instead. Only a person with `base:operator` approves. A deployment that does not run and
-whose drone account was deleted gets a new account when it is approved, at the module sync or at the
-next activation (`drone:<module>:<form>:<suffix>` when the old login is still held; audited as
-`deployment.drone_renewed` in both tenants).
+sync registers such an account that lacks it. Only an account the kernel created for the form is
+taken and registered (the kernel is its creator, its first version carries the form's login): when
+an account of the tenant's holds the login, the activation answers the warning
+`deployment.bad_drone` and requests nothing for the form. Without an operator tenant the activation
+answers with a warning instead. Only a person with `base:operator` approves. A deployment that does
+not run and whose drone account was deleted gets a new account when it is approved, at the module
+sync or at the next activation (`drone:<module>:<form>:<suffix>` when the old login is still held;
+audited as `deployment.drone_renewed` in both tenants).
 
 Routes for people (as above: a person holding `base:operator` with an operator session or their own
 token, or the operator secret):

@@ -1614,6 +1614,11 @@ impl Store {
         if name.is_empty() || name.len() > 100 {
             return Err(BaseError::invalid("drone.bad_name", "a drone needs a name of 1 to 100 characters"));
         }
+        // `drone:<module>:<form>` is the kernel's login for a module's drone form: a name with a
+        // colon could look like one
+        if name.contains(':') {
+            return Err(BaseError::invalid("drone.bad_name", "a drone's name has no colon").with("name", name.to_string()));
+        }
         // checked before anything is written
         crate::tenant::check_ttl(ttl_days)?;
         {

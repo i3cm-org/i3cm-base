@@ -1770,7 +1770,8 @@ In the same order the kernel records the module as objects (see
 carrier's name, `<module>:<name>`) and on the drone account the kernel made for each of its drone
 forms (key `<module>:drone:<form>`); the park room carries none, `base:Module.park` names it. So
 module code tells the accounts that act for a module by this mark: a drone account the tenant made
-itself (`POST /v1/drones`, login `drone:<name>`) carries none, even when it is deployed; a
+itself (`POST /v1/drones`, login `drone:<name>`) carries none, even when it is deployed, nor does
+one a tenant gave a form's login (the kernel registers only an account it created for the form); a
 registered drone account is no carrier (it acts with the profiles the administrator gave it) and
 stays the tenant's to delete while no approved or running deployment holds it.
 Carriers and room paths share these keys: a carrier named like a declared room path is refused when
