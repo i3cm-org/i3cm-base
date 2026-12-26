@@ -68,6 +68,8 @@ struct State {
     cloned: BTreeSet<Uuid>,
     /// What each clone reports, by the id of the clone.
     clones: BTreeMap<Uuid, serde_json::Value>,
+    /// What the kernel's ends of weak links left (holders, for `_written` and the park check).
+    weak: crate::order::WeakEnded,
 }
 
 /// Work on the order's state outside a single operation.
@@ -700,6 +702,7 @@ impl Session {
             pre_checked,
             cloned: st.cloned,
             clones: st.clones,
+            weak: st.weak,
         };
         let mut res = ex.apply(op).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
@@ -748,6 +751,7 @@ impl Session {
             movements,
             cloned: ex.cloned,
             clones: ex.clones,
+            weak: ex.weak,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -1065,6 +1069,7 @@ impl Session {
             kernel_ends: false,
             cloned: st.cloned,
             clones: st.clones,
+            weak: st.weak,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1114,6 +1119,7 @@ impl Session {
             movements,
             cloned: ex.cloned,
             clones: ex.clones,
+            weak: ex.weak,
         };
         res
     }
@@ -1190,6 +1196,7 @@ impl Session {
                 kernel_ends: false,
                 cloned: st.cloned,
                 clones: st.clones,
+                weak: st.weak,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -1225,16 +1232,24 @@ impl Session {
             // what each clone of the order reports, under its `ref`
             let cloned: BTreeMap<String, serde_json::Value> =
                 ex.local.iter().filter_map(|(name, id)| ex.clones.get(id).map(|r| (name.clone(), r.clone()))).collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned))
+            let weak = ex.weak.holders.clone();
+            (
+                res,
+                ex.local.clone().into_iter().collect(),
+                ex.links.clone(),
+                (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned, weak),
+            )
         };
-        let (written, new_objects, unlinked, cloned) = written;
+        let (written, new_objects, unlinked, cloned, weak) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
         let (res, report) = match res {
-            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
-                Ok(w) => (Ok(()), Some(w)),
-                // a failed report ends the order like any other error: rolled back, uploads discarded
-                Err(e) => (Err(e), None),
-            },
+            Ok(()) => {
+                match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked, &weak).await {
+                    Ok(w) => (Ok(()), Some(w)),
+                    // a failed report ends the order like any other error: rolled back, uploads discarded
+                    Err(e) => (Err(e), None),
+                }
+            }
             Err(e) => (Err(e), None),
         };
         match res {

@@ -1676,16 +1676,30 @@ ends are data.
   * **Weak references** (`@weak` in the types, `"weak": true` in the catalog; feature
     `weak-references`) protect no target: they are not counted, `GET /v1/objects/{id}/blockers`
     and `blockers` in module code do not list them, and the delete ends their links in the same
-    order: each link pointing at a deleted object (with `@mutual`, at either end) whose other
-    object is live and not frozen. That object gets a version (kind `reference`, in its history
-    like an `unlink`) without the caller's right to write it, also in a park room: the module
-    declared the reference so. A write lock someone else holds on it refuses the delete with
-    `lock.held`, as for any object the order changes along. No `link` or
-    `unlink` hook runs for a link the kernel ends this way, and `_written.unlinked` lists it for
-    a caller who may read one of its ends. A link held by a frozen object stays, as do the links
-    between two deleted objects. `@weak` is refused on `@partOf` and on a reference whose end
-    needs a link (`weak.part_of`, `weak.required`; `reference.weak_not_allowed` for a catalog
-    built otherwise). A clone takes a weak link over like any other.
+    order. A module that marks a reference `@weak` accepts that whoever may delete the target
+    ends the link and gives its holder a new version. Once a delete has marked everything it
+    removes (the object, its parts, and the groups, memberships, assignments and personal rooms
+    that end with it), it ends each weak link pointing at one of them (with `@mutual`, at either
+    end) whose other object is live and not frozen: a channel elsewhere loses its weak link to a
+    group that ends with its room. That object gets a version (kind `reference`, in its history
+    like an `unlink`) without the caller's right to write it, also in a park room: this end is
+    the kernel's write, not the caller's, and a later operation of the same order that writes
+    the holder needs the rights and the park room's carrier as any write does. A write lock
+    someone else holds on the holder (or an open transaction that wrote it) refuses the delete
+    with `lock.held` until it ends, as for any object the order changes along. A caller who may
+    not read the holder learns nothing of it: `lock.held` and `order.retry` then name no `id`,
+    `mode` or `holder`, and `_written` counts the link in `hidden` only (`unlinked` and
+    `linkEnds` list it only for a caller who may read the holder). No `link` or `unlink` hook
+    runs for a link the kernel ends this way. A link held by a frozen object stays, as do the
+    links between objects the same delete removes (a part's weak link to its whole). Across the
+    operations of one order the earlier delete decides: deleting the target first ends the link
+    and gives the holder a version before it is deleted too; deleting the holder first leaves the
+    link between two deleted objects. A link another open transaction makes is pending and not
+    ended: that transaction holds the target with a lock, so the delete waits for its end
+    (`lock.held`); had the target gone, the end would refuse with `reference.target_deleted`.
+    `@weak` is refused on `@partOf` and on a reference whose end needs a link (`weak.part_of`,
+    `weak.required`; `reference.weak_not_allowed` for a catalog built otherwise). A clone takes a
+    weak link over like any other.
   * **Order of the end steps:** after the operations and their hooks come the filter hooks and
     placement rules, the `commit` hooks, then the freezing of what the order freezes (`freeze` and
     `@autoFreeze`), then the transaction hooks, and last the check of references: a holder the same

@@ -106,6 +106,9 @@ fn model() -> Model {
     };
     c.references.push(weak(r("p:Task.about", "p:Task", "about", "p:Topic", "tasks", false, false)));
     c.references.push(weak(r("p:Task.twin", "p:Task", "twin", "p:Mail", "twins", false, true)));
+    // weak: a task's team (a group, which ends with its room), an attachment's note on a mail
+    c.references.push(weak(r("p:Task.team", "p:Task", "team", "base:Group", "tasks", false, false)));
+    c.references.push(weak(r("p:Att.note", "p:Att", "note", "p:Mail", "notes", false, false)));
     for n in 1..=5 {
         c.references.push(r(&format!("p:L{n}.up"), &format!("p:L{n}"), "up", &format!("p:L{}", n - 1), "downs", true, false));
     }
@@ -138,7 +141,8 @@ fn model() -> Model {
             {"name": "p:freezer-blind", "rights": [plus(&["read", "write", "freeze"], &["p:Mail"]), block(&["read"], &["p:Att"])]},
             {"name": "p:freezer-both", "rights": [plus(&["read", "write", "freeze"], &["p:Mail", "p:Att"])]},
             {"name": "p:placer", "rights": [plus(&["read", "write"], &["p:Mail"]), plus(&["place"], &["p:Att"])]},
-            {"name": "p:topic-deleter", "rights": [plus(&["read", "delete"], &["p:Topic"]), plus(&["read"], &["p:Task"])]}
+            {"name": "p:topic-deleter", "rights": [plus(&["read", "delete"], &["p:Topic"]), plus(&["read"], &["p:Task"])]},
+            {"name": "p:topic-only", "rights": [plus(&["read", "delete"], &["p:Topic"])]}
         ]}))
         .unwrap(),
     );
@@ -1768,4 +1772,147 @@ async fn weak_references_end_with_their_target() {
     );
     let e = Model::new(cat).err().expect("refused");
     assert_eq!((e.error_id.as_str(), e.params.get("reason")), ("reference.weak_not_allowed", Some(&json!("required"))), "{e:?}");
+}
+
+/// Whether the link `id` of table `tb` is current.
+async fn link_live(env: &Env, tb: &str, id: Uuid) -> bool {
+    let c = env.store.client().await.unwrap();
+    c.query_one(&format!("SELECT count(*) FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&env.tenant, &id])
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        == 1
+}
+
+/// Weak links end with everything a delete removes, once all of it is marked: a group that ends
+/// with its room ends the link a task elsewhere holds to it; a part deleted with its whole keeps
+/// its weak link to the whole (links between deleted objects stay). Across operations of one
+/// order the earlier delete decides: the target first ends the link, the holder first keeps it.
+#[tokio::test]
+async fn weak_links_end_with_all_a_delete_removes() {
+    let env = env().await;
+    let room = env.room("teams").await;
+    let mut o = Order::new();
+    o.create("g", Some(room), json!({"base:Group": {"name": "g"}}));
+    let group = env.admin.order(&o).await.unwrap().created["g"];
+    let task = env.make("p:Task", None, "k").await;
+    let team = env.link("p:Task.team", task, group).await;
+    let before = env.admin.versions(task).await.unwrap().iter().map(|v| v.version).max().unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(room);
+        }))
+        .await
+        .unwrap();
+    assert!(env.admin.get_object(group, None).await.is_err(), "the group ended with its room");
+    assert!(!link_live(&env, "r_p_task_team", team).await, "the link to the group ended");
+    let after = env.admin.versions(task).await.unwrap().iter().map(|v| v.version).max().unwrap();
+    assert!(after > before);
+
+    // a part's weak link to its own whole: both go, the link stays between them
+    let mail = env.mail(None, "m").await;
+    let att = env.att(mail, "a").await;
+    let note = env.link("p:Att.note", att, mail).await;
+    env.admin
+        .order(&one(|o| {
+            o.delete(mail);
+        }))
+        .await
+        .unwrap();
+    assert!(env.admin.get_object(att, None).await.is_err());
+    assert!(link_live(&env, "r_p_att_note", note).await, "a part deleted along keeps its link");
+
+    // [target, holder]: the link ends with the target, then the holder goes
+    let (x, h) = (env.make("p:Topic", None, "x").await, env.make("p:Task", None, "h").await);
+    let l = env.link("p:Task.about", h, x).await;
+    env.admin
+        .order(&one(|o| {
+            o.delete(x);
+            o.delete(h);
+        }))
+        .await
+        .unwrap();
+    assert!(!link_live(&env, "r_p_task_about", l).await);
+    // [holder, target]: the holder is deleted first and keeps its link
+    let (x, h) = (env.make("p:Topic", None, "x2").await, env.make("p:Task", None, "h2").await);
+    let l = env.link("p:Task.about", h, x).await;
+    env.admin
+        .order(&one(|o| {
+            o.delete(h);
+            o.delete(x);
+        }))
+        .await
+        .unwrap();
+    assert!(link_live(&env, "r_p_task_about", l).await);
+    for id in [x, h] {
+        assert!(env.admin.get_object(id, None).await.is_err());
+    }
+}
+
+/// A caller who deletes the target but may not read the holder of its weak link learns nothing
+/// of the holder: `_written` counts the ended link in `hidden` only, and a write lock someone
+/// else holds on the holder refuses the delete with `lock.held` without id, mode or holder.
+#[tokio::test]
+async fn weak_ends_name_no_unreadable_holder() {
+    let env = env().await;
+    let topic = env.make("p:Topic", None, "t").await;
+    let task = env.make("p:Task", None, "k").await;
+    let link = env.link("p:Task.about", task, topic).await;
+    let (_, d) = env.user("p:topic-only").await;
+    assert!(d.get_object(task, None).await.is_err(), "the task is not readable for the deleter");
+
+    // a write lock of the administrator's on the holder: refused, naming nothing of it
+    env.admin.post_value("/locks", &json!({"objects": [task], "mode": "write", "ttl": 60})).await.unwrap();
+    let body = json!({"ops": [{"op": "delete", "id": topic.to_string()}]});
+    let e = d.post_value("/orders", &body).await.expect_err("the holder is locked");
+    let p = params(&e);
+    assert_eq!(err_id(e), "lock.held");
+    for k in ["id", "mode", "holder", "expires"] {
+        assert!(p.get(k).is_none(), "{k} in {p}");
+    }
+    assert!(!p.to_string().contains(&task.to_string()), "{p}");
+    let c = env.store.client().await.unwrap();
+    c.execute("DELETE FROM lease WHERE tenant_id=$1 AND object_id=$2", &[&env.tenant, &task]).await.unwrap();
+
+    let v = d.post_value("/orders", &body).await.unwrap();
+    let w = &v["_written"];
+    assert_eq!(w["unlinked"], json!([]), "{v}");
+    assert!(w["linkEnds"].as_array().is_none_or(|a| a.is_empty()), "{v}");
+    assert_eq!(w["deleted"], json!([topic]), "{v}");
+    assert!(w["hidden"].as_u64().unwrap() >= 2, "the link and the task count hidden: {v}");
+    assert!(!v.to_string().contains(&task.to_string()) && !v.to_string().contains(&link.to_string()), "{v}");
+    assert!(!link_live(&env, "r_p_task_about", link).await);
+
+    // who may read the holder sees the link
+    let topic = env.make("p:Topic", None, "t2").await;
+    let link = env.link("p:Task.about", task, topic).await;
+    let (_, r) = env.user("p:topic-deleter").await;
+    let v = r.post_value("/orders", &json!({"ops": [{"op": "delete", "id": topic.to_string()}]})).await.unwrap();
+    assert_eq!(v["_written"]["unlinked"], json!([link]), "{v}");
+}
+
+/// A weak link another open transaction makes to the target holds the target: the delete is
+/// refused with `lock.held` until that transaction ends, and the link is not ended under it.
+#[tokio::test]
+async fn weak_links_pending_in_another_transaction() {
+    let env = env().await;
+    let topic = env.make("p:Topic", None, "t").await;
+    let task = env.make("p:Task", None, "k").await;
+    let v = env.admin.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    env.admin
+        .post_value(
+            "/orders",
+            &json!({"transaction": t, "ops": [{"op": "link", "reference": "p:Task.about", "from": task.to_string(), "to": topic.to_string()}]}),
+        )
+        .await
+        .unwrap();
+    let (_, d) = env.user("p:topic-deleter").await;
+    let e = d.post_value("/orders", &json!({"ops": [{"op": "delete", "id": topic.to_string()}]})).await.expect_err("held");
+    assert_eq!(err_id(e), "lock.held");
+    env.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(env.admin.ends(task, "about", 10, 0).await.unwrap().len(), 1, "the link of the transaction holds");
+    // after the end the delete goes and ends the link
+    d.post_value("/orders", &json!({"ops": [{"op": "delete", "id": topic.to_string()}]})).await.unwrap();
+    assert!(env.admin.ends(task, "about", 10, 0).await.unwrap().is_empty());
 }

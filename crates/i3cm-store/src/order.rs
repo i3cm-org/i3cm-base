@@ -304,6 +304,16 @@ pub struct LinkEnds {
     pub ended: bool,
 }
 
+/// What the kernel's ends of `@weak` links ([`Exec::end_weak_links`]) left in an order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WeakEnded {
+    /// Each link ended so, with the object that held it (the live end).
+    pub(crate) holders: BTreeMap<Uuid, Uuid>,
+    /// Holders locked only for such an end (no park-room check): a later write of the order on
+    /// one is checked then.
+    pub(crate) locked: BTreeSet<Uuid>,
+}
+
 /// Objects reported one by one in `_written`; a larger order reports the first ones.
 pub const WRITTEN_MAX: usize = 1000;
 
@@ -320,10 +330,13 @@ pub(crate) async fn written_report(
     new_objects: &BTreeSet<Uuid>,
     links: &[Uuid],
     unlinked: &[Uuid],
+    weak: &BTreeMap<Uuid, Uuid>,
 ) -> Result<Written> {
     let mut w = Written { txn, ..Default::default() };
     // a link shows by id only to a caller who can read one of its ends (now, or before the order
-    // for an end it deleted); otherwise it counts in `hidden`, like an object
+    // for an end it deleted); otherwise it counts in `hidden`, like an object. A `@weak` link the
+    // kernel ended with its target shows only to a caller who can read its holder: the deleter
+    // read the target, and the link would tell what of the holder's they may not see
     // like objects, at most WRITTEN_MAX links are judged one by one; the rest cut the lists
     let (links, unlinked) = if links.len() + unlinked.len() > WRITTEN_MAX {
         w.truncated = true;
@@ -370,7 +383,11 @@ pub(crate) async fn written_report(
                             // both ends are judged: `linkEnds` names each end the caller can read
                             v |= ok;
                         }
-                        v
+                        // a weak link the kernel ended: its holder decides
+                        match weak.get(l).filter(|_| out == 1) {
+                            Some(h) => seen.get(h).copied().unwrap_or(false),
+                            None => v,
+                        }
                     }
                     None => false,
                 };
@@ -528,8 +545,11 @@ pub(crate) struct Exec<'a> {
     /// hooks of module code): it is not asked again.
     pub(crate) pre_checked: bool,
     /// The kernel ends `@weak` links of a deleted object ([`Exec::end_weak_links`]): the objects
-    /// it locks for that are no write of the caller's (no park-room check).
+    /// it locks for that are no write of the caller's (no park-room check), and a refusal on one
+    /// the caller may not read names nothing of it.
     pub(crate) kernel_ends: bool,
+    /// What the kernel's ends of `@weak` links left in this order.
+    pub(crate) weak: WeakEnded,
     pub(crate) links: Vec<Uuid>,
     /// Links ended in this order.
     pub(crate) unlinked: Vec<Uuid>,
@@ -1430,6 +1450,16 @@ impl Exec<'_> {
     /// lock of someone else on one still refuses the order.
     async fn lock_now(&mut self, ids: &[Uuid], bump: bool, wholes: &BTreeSet<Uuid>, part: Option<Uuid>) -> Result<Vec<Uuid>> {
         let mut versioned = vec![];
+        // a holder the kernel locked to end a weak link: a write of the caller's on it passes the
+        // park-room check now, as on any other object
+        if !self.ctx.subject.kernel() && !self.kernel_ends && !self.weak.locked.is_empty() {
+            let again: Vec<Uuid> = ids.iter().copied().filter(|i| self.weak.locked.contains(i) && !wholes.contains(i)).collect();
+            if !again.is_empty() {
+                let parks = self.parks_of_objects(&again).await?;
+                self.check_park_write(&parks).await?;
+                self.weak.locked.retain(|i| !again.contains(i));
+            }
+        }
         // locked earlier without a new version: the version follows now
         if bump {
             let late: Vec<Uuid> = ids
@@ -1479,9 +1509,14 @@ impl Exec<'_> {
         for r in &rows {
             let (id, version): (Uuid, i64) = (r.get(0), r.get(1));
             if version > self.txn && !wholes.contains(&id) {
-                return Err(BaseError::conflict("order.retry", "a later order changed this object first")
-                    .with("id", id.to_string())
-                    .hint("repeat the order (with the same Idempotency-Key)"));
+                let e = BaseError::conflict("order.retry", "a later order changed this object first");
+                // the holder of a weak link the kernel ends: named only to who may read it
+                let e = if self.kernel_ends && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                    e
+                } else {
+                    e.with("id", id.to_string())
+                };
+                return Err(e.hint("repeat the order (with the same Idempotency-Key)"));
             }
             // in an explicit transaction the expected versions are checked at its end
             if let Some(&expected) = self.ctx.order.expect.get(&id)
@@ -1545,9 +1580,10 @@ impl Exec<'_> {
             // objects an order names are readable (checked before the operation), so this is one
             // it locks along (a part of an object it deletes): a lock, not a missing right
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
-                return Err(BaseError::conflict("lock.held", "an object the order changes along with this one is locked by someone else")
-                    .with("mode", mode)
-                    .hint("wait until the lock expires or is released (an open transaction holds what it wrote until it ends)"));
+                let e = BaseError::conflict("lock.held", "an object the order changes along with this one is locked by someone else");
+                // the holder of a weak link the kernel ends: not even the kind of the lock
+                let e = if self.kernel_ends { e } else { e.with("mode", mode) };
+                return Err(e.hint("wait until the lock expires or is released (an open transaction holds what it wrote until it ends)"));
             }
             let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
             let lock: String = r.get(0);
@@ -2591,25 +2627,34 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The `@weak` links that end with deleted `x`: those pointing at it (with `@mutual`, at either
-    /// end) held by a live object that is not frozen. That object gets a version, as for an
-    /// `unlink`, but without the caller's right to write it: its module declared the reference
-    /// so. No `link` or `unlink` hook runs for it. Links to an object deleted as well stay, as all
-    /// links of deleted objects do; a frozen object keeps its link (it protects nothing either).
-    async fn end_weak_links(&mut self, x: Uuid) -> Result<()> {
+    /// The `@weak` links that end with the objects `gone` one delete removes (the named object,
+    /// its parts, what ends with it): those pointing at one of them (with `@mutual`, at either end)
+    /// held by a live object that is not frozen. Called once all of `gone` is marked deleted, so a
+    /// holder deleted along keeps its link, as all links of deleted objects do, whatever the order
+    /// of the objects. The holder gets a version, as for an `unlink`, but without the caller's
+    /// right to write it, also in a park room: its module declared the reference so (a later
+    /// write of the order on the holder is checked as any). No `link` or `unlink` hook runs for
+    /// it. A link pending in another open transaction is not current here (that transaction holds
+    /// the target with its lock; see `check_pending_targets_at_end`); one pending in this order's
+    /// own transaction ends like any. A frozen holder keeps its link (it protects nothing either).
+    async fn end_weak_links(&mut self, gone: &[Uuid]) -> Result<()> {
+        if gone.is_empty() {
+            return Ok(());
+        }
         let tenant = self.tenant();
+        let own_tx = self.ctx.order.transaction;
         let weak: Vec<(String, bool)> = self.m.catalog.references.iter().filter(|r| r.weak).map(|r| (ref_table(r), r.mutual)).collect();
         for (tb, mutual) in weak {
-            let at = if mutual { "(x.a_id=$2 OR x.b_id=$2)" } else { "x.b_id=$2" };
+            let at = if mutual { "(x.a_id = ANY($2) OR x.b_id = ANY($2))" } else { "x.b_id = ANY($2)" };
             let rows = self
                 .tx
                 .query(
                     &format!(
                         "SELECT x.id, s.object_id FROM {tb} x JOIN object_state s ON s.tenant_id=x.tenant_id \
-                         AND s.object_id = CASE WHEN x.b_id=$2 THEN x.a_id ELSE x.b_id END AND s.valid_to IS NULL AND s.deleted_at IS NULL AND NOT s.frozen \
-                         WHERE x.tenant_id=$1 AND {at} AND x.valid_to IS NULL"
+                         AND s.object_id = CASE WHEN x.b_id = ANY($2) THEN x.a_id ELSE x.b_id END AND s.valid_to IS NULL AND s.deleted_at IS NULL AND NOT s.frozen \
+                         WHERE x.tenant_id=$1 AND {at} AND x.valid_to IS NULL AND (x.pending_tx IS NULL OR x.pending_tx = $3) ORDER BY x.id"
                     ),
-                    &[&tenant, &x],
+                    &[&tenant, &gone, &own_tx],
                 )
                 .await
                 .map_err(db)?;
@@ -2618,10 +2663,12 @@ impl Exec<'_> {
             }
             let links: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
             let others: Vec<Uuid> = rows.iter().map(|r| r.get(1)).collect();
+            let fresh: Vec<Uuid> = others.iter().copied().filter(|o| !self.locked.contains(o)).collect();
             self.kernel_ends = true;
             let locked = self.lock(&others).await;
             self.kernel_ends = false;
             locked?;
+            self.weak.locked.extend(fresh);
             self.tx
                 .execute(
                     &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id = ANY($2) AND valid_to IS NULL"),
@@ -2629,6 +2676,9 @@ impl Exec<'_> {
                 )
                 .await
                 .map_err(db)?;
+            for r in &rows {
+                self.weak.holders.insert(r.get(0), r.get(1));
+            }
             self.unlinked.extend(links);
             self.touched.extend(others);
         }
@@ -3676,6 +3726,8 @@ impl Exec<'_> {
                     self.check_cascade(&cascade).await?;
                 }
                 let mut todo = vec![id];
+                // everything this delete removes: weak links to it end once all of it is marked
+                let mut gone: Vec<Uuid> = vec![];
                 while let Some(x) = todo.pop() {
                     self.version_state(x, true).await?;
                     self.mark_rows_deleted(x).await?;
@@ -3685,7 +3737,7 @@ impl Exec<'_> {
                     self.ends.extend(others);
                     todo.extend(self.parts_of(x).await?);
                     self.end_kernel_references(x).await?;
-                    self.end_weak_links(x).await?;
+                    gone.push(x);
                 }
                 // the row of the room stays: purging the account finds the room and its settings
                 // through it
@@ -3700,7 +3752,9 @@ impl Exec<'_> {
                     self.touched.extend(wholes);
                     self.ends.extend(others);
                     self.end_kernel_references(x).await?;
+                    gone.push(x);
                 }
+                self.end_weak_links(&gone).await?;
             }
             Op::Freeze { id } => {
                 let id = self.resolve(id)?;

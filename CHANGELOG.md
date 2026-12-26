@@ -28,9 +28,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refused with `object.referenced` for it, `GET /v1/objects/{id}/blockers` and `blockers` in
   module code do not list it, and the delete ends its links in the same order (with `@mutual`, a
   delete of either object). The live object at the other end gets a version, without the caller's
-  right to write it; a frozen object keeps its link. No `link` or `unlink` hook runs for a link
-  ended so. `typecat` refuses `@weak` on `@partOf` (`weak.part_of`) and where an end needs a link
-  (`weak.required`); the kernel refuses such a catalog with `reference.weak_not_allowed`. Upgrade:
+  right to write it; a frozen object keeps its link. The delete ends weak links to everything it
+  removes (parts, and groups and memberships that end with a room or account), once all of it is
+  marked: links between objects it removes stay. A caller who may not read the holder learns
+  nothing of it (`_written` counts the link in `hidden`; `lock.held` and `order.retry` name no
+  id). No `link` or `unlink` hook runs for a link ended so. `typecat` refuses `@weak` on
+  `@partOf` (`weak.part_of`) and where an end needs a link (`weak.required`); the kernel refuses
+  such a catalog with `reference.weak_not_allowed`. Upgrade:
   nothing changes for existing references; a module may mark references `@weak` with the
   `@i3cm/lib` of this release, and needs a kernel with `weak-references` for it (an older kernel
   ignores the mark: the reference protects its target there).
