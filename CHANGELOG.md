@@ -104,7 +104,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fix: group memberships in a transaction.** Creating, linking or deleting a
   `base:GroupMembership` inside an explicit transaction is now refused with 400 `tx.unsupported`
   (and aborts the transaction), as documented and as for rooms and assignments: a membership
-  changes rights, which cannot wait for the end of a transaction.
+  changes rights, which cannot wait for the end of a transaction. Upgrade: this also hits module
+  hooks that write memberships while they run in such a transaction (for example a hook that adds
+  a member when an account is attached): such orders now fail where 0.13.0-alpha.4 let them
+  through; run them outside a transaction.
 - **Fix: lock by filter without read.** `POST /v1/locks {"filter": …}` on a filter whose type
   the caller may read nowhere answered 200 with nothing locked; it now answers 404
   `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
