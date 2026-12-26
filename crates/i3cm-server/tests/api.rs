@@ -4629,6 +4629,10 @@ async fn refused_office_saves_are_kept_as_save_conflicts() {
     let (code, v) =
         sc_call(&env.admin, reqwest::Method::POST, "/locks", Some(json!({"objects": [doc3.to_string()], "ttl": 60})), &[]).await;
     assert_eq!(code, 200, "{v}");
+    // an autosave is answered as before save conflicts and keeps nothing
+    let r = office.put(doc3, &t3, "", b"api lock", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    assert_eq!(r.headers()["x-wopi-lockfailurereason"], "the file is not locked");
     let r = office.put(doc3, &t3, "", b"api lock", &[]).await;
     assert_eq!(r.status().as_u16(), 409);
     let api = case_of(&r).expect("kept apart");
@@ -4700,8 +4704,14 @@ async fn refused_office_saves_are_kept_as_save_conflicts() {
     assert_eq!(rest.len(), 5);
     let far = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     assert!(open_cases(&person, &format!("?since={far}")).await.is_empty());
-    // nobody else sees them
+    // nobody else sees them, nor pages after one of them (as after an unknown id)
     assert!(open_cases(&env.admin, "").await.is_empty());
+    let (oid, other) = env.person("sc-keep-other", &[]).await;
+    keep_case(&env, oid, doc, b"theirs").await;
+    for a in [hidden, Uuid::new_v4()] {
+        let (code, v) = sc_call(&other, reqwest::Method::GET, &format!("/save-conflicts?after={a}"), None, &[]).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.bad_after")), "{v}");
+    }
 }
 
 /// Decision 0049, tests 4 to 7: an expired pass still keeps a regular save apart (401, lock lost,
@@ -5087,6 +5097,31 @@ async fn accept_keeps_the_media_type_and_file_name_a_case_lacks() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(env.admin.get_content(doc).await.unwrap(), b"from an old pass");
     assert_eq!(meta(doc).await, before);
+}
+
+/// A person who holds their own lock on the original accepts with it (`I3cm-Lock`); without it
+/// the lock refuses the accept and the case stays open.
+#[tokio::test]
+async fn accept_under_the_persons_own_lock() {
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-own-lock", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"mine under my lock").await;
+    let (code, v) = sc_call(&person, reqwest::Method::POST, "/locks", Some(json!({"objects": [doc.to_string()], "ttl": 60})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    let lock = v["lock"].as_str().unwrap().to_string();
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let accept = async |headers: &[(&str, &str)]| {
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), headers)
+            .await
+    };
+    let (code, v) = accept(&[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    let (code, v) = accept(&[("I3cm-Lock", lock.as_str())]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"mine under my lock");
+    assert!(open_cases(&person, "").await.is_empty());
 }
 
 /// The limits of a person hold for refused saves of several passes at once: with room for one

@@ -531,10 +531,15 @@ impl Store {
         let anchor: Option<(chrono::DateTime<chrono::Utc>, Uuid)> = match after {
             Some(a) => {
                 let tb = self.case_table()?;
+                // only a case that lay in the caller's own room anchors a page (also one ended
+                // since): no other person's case is told apart from none
                 let r = c
                     .query_opt(
-                        &format!("SELECT {saved}, object_id FROM {tb} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
-                        &[&ctx.tenant, &a],
+                        &format!(
+                            "SELECT x.{saved}, x.object_id FROM {tb} x WHERE x.tenant_id=$1 AND x.object_id=$2 AND x.valid_to IS NULL \
+                             AND EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.room_id=$3)"
+                        ),
+                        &[&ctx.tenant, &a, &room],
                     )
                     .await
                     .map_err(db)?;

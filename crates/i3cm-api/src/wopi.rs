@@ -822,21 +822,25 @@ struct Save<'a> {
 }
 
 impl Save<'_> {
-    /// The save was refused for `reason`: kept apart or answered as the office knows it.
+    /// The save was refused for `reason`: kept apart, or (an autosave, a view pass) answered as
+    /// before save conflicts: a lock conflict with its own text, a stale state with 1010.
     async fn refused(&self, reason: Reason, text: &str, lock: &str) -> Response {
         let r = Refused { reason, text: text.to_string(), lock: lock.to_string() };
         if self.divert {
-            keep_apart(self.s, self.ctx, self.pass, r, self.body, self.expired).await
-        } else {
-            refused_answer(&r, self.expired)
+            return keep_apart(self.s, self.ctx, self.pass, r, self.body, self.expired).await;
+        }
+        match reason {
+            Reason::LockLost => conflict(lock, text),
+            _ => refused_answer(&r, self.expired),
         }
     }
 
-    /// The save failed with `e`: a refusal as [`Save::refused`], anything else as it is.
+    /// The save failed with `e`: a refusal of a diverted save as [`Save::refused`]; anything
+    /// else, and every error of a save that is not diverted, as it is.
     async fn error(&self, e: BaseError) -> Response {
         match refusal_of(&e) {
-            Some(r) => self.refused(r, &e.description, "").await,
-            None => wopi_error(e),
+            Some(r) if self.divert => self.refused(r, &e.description, "").await,
+            _ => wopi_error(e),
         }
     }
 }

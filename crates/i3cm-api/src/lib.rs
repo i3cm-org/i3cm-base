@@ -2245,7 +2245,10 @@ async fn save_conflict_accept(
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let b = body.map(|b| b.0).unwrap_or_default();
-    Ok(Json(s.save_conflict_accept(&r.ctx, id, b.expect_version).await?))
+    // the person's own lock on the original (`I3cm-Lock`), as on every writing request
+    let mut ctx = r.ctx.clone();
+    presented_locks(&h, &mut ctx);
+    Ok(Json(s.save_conflict_accept(&ctx, id, b.expect_version).await?))
 }
 
 #[derive(Deserialize)]
@@ -2258,7 +2261,9 @@ struct KeepBody {
 
 async fn save_conflict_keep(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<KeepBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(s.save_conflict_keep(&r.ctx, id, &b.room, &b.types, b.name.as_deref()).await?))
+    let mut ctx = r.ctx.clone();
+    presented_locks(&h, &mut ctx);
+    Ok(Json(s.save_conflict_keep(&ctx, id, &b.room, &b.types, b.name.as_deref()).await?))
 }
 
 async fn save_conflict_discard(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
