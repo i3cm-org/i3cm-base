@@ -31,14 +31,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   filter that does not exist, whose module is not active or whose type the caller may read
   nowhere with 404 `filter.unknown`, `params.filter` as `GET /v1/filters` lists the name
   (`ns:name`, without `@`) and the same hint, so neither tells whether the filter exists. A name
-  without its module (`@open`) is 400 `filter.unknown` with a hint on spelling on both routes.
+  without its module (`@open`) is 400 `filter.unknown` with a hint on spelling on both HTTP
+  routes; a `filter.unknown` that module code passes on answers 404 as before, either way.
   The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
   may know the filter; to anyone else they answer 404 `filter.unknown` as well.
   Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
   filter the caller may not read, a lock by a name without its module answered 404, and the
   events of a filter that carries none answered 400 with its name and reason to anyone.
   Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
-  by a name without its module answers 400 instead of 404.
+  by a name without its module (`POST /v1/locks`) answers 400 instead of 404.
 
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
