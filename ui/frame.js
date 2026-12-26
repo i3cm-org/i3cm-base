@@ -1457,7 +1457,8 @@ async function askDelete(id, here, slot, button, editButton = null) {
     // references in the way of the delete: which objects, as links (all of them on request)
     const view = referencedRefusal(e);
     if (view) paging = new AbortController();
-    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)),
+    // only the refusal is read out at once; the list of references is read when the person goes to it
+    slot.replaceChildren(el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
       view ? blockersList(id, view, paging.signal) : "", el("div", { class: "of-bar" }, cancel)));
     cancel.focus();
   };
