@@ -27,14 +27,15 @@ import { shownValues, moduleText, confirmText, hasDetails } from "./lib/template
 import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
 import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
-import { treeActivation } from "./lib/tree-activation.js";
+import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
+import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
-import { aspectTreeNav, treeAspects, treeDetail } from "./lib/aspect-tree.js";
+import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -80,6 +81,13 @@ const UI_DE = {
   "1 reference ends.": "1 Verweis endet.", "{n} references end.": "{n} Verweise enden.",
   "{n} further changes concern objects you cannot read.": "{n} weitere Änderungen betreffen Objekte, die du nicht lesen kannst.",
   "The server lists only the first of them.": "Der Server nennt nur die ersten davon.",
+  "1 reference stands in the way:": "1 Verweis steht im Weg:", "{n} references stand in the way:": "{n} Verweise stehen im Weg:",
+  "At least {n} references stand in the way:": "Mindestens {n} Verweise stehen im Weg:",
+  "References you cannot see stand in the way.": "Verweise, die du nicht sehen kannst, stehen im Weg.",
+  "Further references you cannot see stand in the way as well.": "Weitere Verweise, die du nicht sehen kannst, stehen ebenfalls im Weg.",
+  "People who chose this object in their settings have to choose something else first.": "Wer dieses Objekt in den eigenen Einstellungen gewählt hat, muss zuerst etwas anderes wählen.",
+  "References in the way": "Verweise im Weg", "Show all": "Alle zeigen", "object": "Objekt",
+  "field {field}": "Feld {field}", "points at {target}": "zeigt auf {target}", "pending in open transaction {tx}": "ausstehend in offener Transaktion {tx}",
   "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
   "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
   "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
@@ -998,7 +1006,7 @@ function markShownPage() {
  * new entry in the history (a click), else an address given stays as it is. `a` and `n`: the node
  * the page is opened for (its components get it as `context`).
  */
-async function openPage(key, { push = false, a = null, n = null } = {}) {
+async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
   current = null;
   barMessage("open", null);
   const view = await nav.resolve({ p: key, a, n }, { push });
@@ -1011,7 +1019,7 @@ async function openPage(key, { push = false, a = null, n = null } = {}) {
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
   else {
-    showPage(p.module, view.template.el, view.context);
+    showPage(p.module, view.template.el, view.context, { navigated });
     if (view.notice) pageNotice("#page-notice", T("This object is not available to you."));
     if (view.failure) barMessage("open", describeFailure(view.failure, T));
   }
@@ -1045,10 +1053,12 @@ function adminBar({ group, title }) {
     el("a", { href: pageAddress({ p: ADMIN_PAGE.key }) }, T("Administration")), ...(group ? [" › ", group] : []), " › ", title);
 }
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
-function showPage(ns, t, context = null) {
+function showPage(ns, t, context = null, { navigated = false } = {}) {
   const page = pageArea(ns);
   // the context of the node of the address, for a building block of the page (<base-aspect-tree>)
   page.i3cmContext = context;
+  // built by a navigation (a typed address, Back or Forward): the building block takes the focus
+  page.i3cmNavigated = navigated;
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
@@ -1125,8 +1135,17 @@ class BaseAspectTree extends HTMLElement {
         if (!i || i.more || !i.entry) return;
         this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
       });
-      // a gesture of the person: a selection the frame set on this entry earlier is forgotten
-      treeActivation(tree, { pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item) });
+      // a gesture of the person: a selection the frame set on this entry earlier is forgotten; a
+      // click or Enter on the entry selected already (no `change`) selects it again; a click on
+      // its expander only expands or collapses it (the search, `q`, stays)
+      treeActivation(tree, {
+        pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item), ignore: fromExpander,
+        entry: (item) => {
+          const i = info.get(item);
+          if (!item.selected || !i || i.more || !i.entry) return;
+          this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
+        },
+      });
       const t = { tree, root };
       trees.set(name, t);
       return t;
@@ -1175,7 +1194,40 @@ class BaseAspectTree extends HTMLElement {
     this.pane?.addEventListener("i3cm-changed", () => this.nav.again().catch(failed("reading the node")));
     // the address is read after the page's components were connected, so one of them may preset
     // `a` (replaceState) in its connectedCallback
-    queueMicrotask(() => { if (this.isConnected) this.nav.start().catch(failed("start")); });
+    const navigated = drives() && !!page()?.i3cmNavigated;
+    // taken once: a block connected later on the same page does not take the focus
+    if (navigated) page().i3cmNavigated = false;
+    queueMicrotask(() => {
+      if (!this.isConnected) return;
+      this.nav.start().then(() => { if (navigated && this.isConnected) this.focusTree(box); }, failed("start"));
+    });
+  }
+  /**
+   * After a page built by a navigation, the focus would be on the body: it goes to the entry
+   * selected, else to the tree. A focus elsewhere (an input) stays.
+   */
+  focusTree(box, frames = 5) {
+    // the entry expanded just now is drawn a frame later; focus() on an entry not drawn does nothing
+    const raf = globalThis.requestAnimationFrame ?? ((f) => setTimeout(f, 16));
+    raf(() => {
+      if (!this.isConnected) return;
+      const item = [...(box.querySelector("fluent-tree")?.querySelectorAll("fluent-tree-item") ?? [])].find((x) => x.selected);
+      if (item && !item.getClientRects().length && frames > 1) return this.focusTree(box, frames - 1);
+      this.focusNow(box);
+    });
+  }
+  focusNow(box) {
+    const tree = box.querySelector("fluent-tree");
+    if (!tree) return;
+    const item = [...tree.querySelectorAll("fluent-tree-item")].find((x) => x.selected) ?? null;
+    const a = document.activeElement;
+    const to = buildFocus({ navigated: true, idle: !a || a === document.body, selected: !!item });
+    if (to === "entry") item.focus();
+    else if (to === "tree") {
+      tree.focus();
+      // a tree that takes no focus itself: its first entry (the root)
+      if (!tree.contains(document.activeElement)) tree.querySelector("fluent-tree-item")?.focus();
+    }
   }
   /**
    * Select `target` in its tree: the chain of nodes above it (GET /v1/aspects/{a}/path) is expanded
@@ -1391,14 +1443,26 @@ function detailsView(detail, id) {
 async function askDelete(id, here, slot, button, editButton = null) {
   const path = `/v1/objects/${encodeURIComponent(id)}`;
   // the button takes the focus once it is enabled again (Fluent updates `disabled` after a frame)
-  const close = () => { slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
+  // `paging`: the reading of all blockers, aborted when the refusal closes or is replaced
+  let paging = null;
+  const stopPaging = () => { paging?.abort(); paging = null; };
+  const close = () => { stopPaging(); slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
   // `ran`: the delete itself was sent (a refusal of the mere check is dropped once the view is gone)
   const refused = (e, ran = false) => {
     cancel.disabled = false; if (editButton) editButton.disabled = false;
     // the view was shown again meanwhile: the refusal of a delete that was sent is not lost
     if (!slot.isConnected) { if (ran) barMessage("open", describeFailure(e, T)); return; }
-    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
+    stopPaging();
+    // references in the way of the delete: which objects, as links (all of them on request)
+    const view = referencedRefusal(e);
+    if (view) paging = new AbortController();
+    // only the refusal is read out at once; the list of references is read when the person goes to it
+    const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
+      view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
+    // Escape closes the refusal as it closes the confirmation
+    box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
+    slot.replaceChildren(box);
     cancel.focus();
   };
   button.disabled = true;
@@ -1438,6 +1502,71 @@ async function askDelete(id, here, slot, button, editButton = null) {
   cancel.focus();
 }
 let deleteSeq = 0;
+/**
+ * The references in the way of deleting `id` (`view` from lib/blockers.js): the count, a list of
+ * links to the referencing objects (type and id, the field beside), the hints on hidden ones and
+ * on settings, and "Show all" while the server counts more than shown: it reads the pages of
+ * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
+ */
+function blockersList(id, view, outer, cancel = null) {
+  // its own controller: the caller's, or the box being gone from the page, stops the reading
+  const reading = new AbortController(), signal = reading.signal;
+  if (outer.aborted) reading.abort(); else outer.addEventListener("abort", () => reading.abort(), { once: true });
+  const n = ++deleteSeq;
+  let items = view.items, last = view;
+  const count = el("div", { id: `blockers-h-${n}` });
+  const list = el("ul", { "aria-labelledby": count.id });
+  const hints = el("div");
+  const msg = el("div");
+  const more = el("fluent-button", { size: "small", onclick: () => showAll() }, T("Show all"));
+  const render = () => {
+    const tx = blockerTexts(last, T);
+    count.textContent = tx.count ?? T("References in the way");
+    count.hidden = !tx.count && items.length === 0;
+    list.hidden = items.length === 0;
+    list.replaceChildren(...items.map((b) => {
+      const detail = blockerDetail(b, id, T);
+      return el("li", {}, el("a", { class: "link", href: objectHref(b.object), title: b.object }, `${b.type ?? T("object")} ${b.object.slice(0, 8)}…`), detail ? ` — ${detail}` : "");
+    }));
+    hints.replaceChildren(...[tx.hidden, tx.settings].filter(Boolean).map((h) => el("div", { class: "error-hint" }, h)));
+    more.hidden = !hasMore(last, items.length);
+  };
+  const page = async (path) => {
+    const r = await api(path, { signal });
+    return { body: await r.json(), next: r.headers.get("I3cm-Next") };
+  };
+  const showAll = async () => {
+    more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
+    try {
+      const done = await readBlockers(id, page, { onPage: (v) => {
+        // the box was replaced from outside (the view changed): stop reading
+        if (!list.isConnected) reading.abort();
+        if (signal.aborted) return;
+        items = mergeBlockers(items, v.items);
+        // a hint once shown stays: the flags of all pages and the refusal together
+        last = { ...v, total: Math.max(v.total, items.length), moreHidden: last.moreHidden || v.moreHidden,
+          hiddenSettings: last.hiddenSettings || v.hiddenSettings, capped: last.capped || v.capped };
+        render();
+      } });
+      if (signal.aborted) return;
+      msg.replaceChildren();
+      // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
+      if (done.complete) {
+        // the button goes away: the focus moves to the list's count, else to Cancel
+        const had = document.activeElement === more;
+        more.hidden = true;
+        if (had) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
+      }
+      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); }
+    } catch (e) {
+      if (signal.aborted || aborted(e) || !msg.isConnected) return;
+      msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));
+      more.disabled = false;
+    }
+  };
+  render();
+  return el("div", {}, count, list, hints, el("div", { class: "of-bar" }, more), msg);
+}
 /** The JSON body of an answer, or undefined when there is none or it is not JSON. */
 async function readAnswer(r) {
   const v = await r.json().catch(() => undefined);
@@ -1735,7 +1864,7 @@ window.addEventListener("hashchange", () => {
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
   if (pageTree()?.owns()) return;
   const h = readAddress(location.hash);
-  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
+  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
   if (sh) return showSearch(sh.query, { keep: true, all: sh.all });
   // the page gives way: an entry of a page selected in the tree is no longer what is shown (the

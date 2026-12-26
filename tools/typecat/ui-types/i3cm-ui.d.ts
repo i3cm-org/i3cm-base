@@ -136,6 +136,8 @@ export function referenceSnippet(targetLocal: string, ownEnd?: string, oppositeE
  *  CSS variable `--ce-bg` on the element; a page sets it to give its own modes their background.
  *  Events: `change` (after typing, debounced), `save` (Ctrl+S / Cmd+S). */
 export interface BaseCodeEditor extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   value: string;
   markers: Array<{ line: number; severity: "error" | "warning" | "info"; message: string }>;
   /** Changed since `value` was last set or `markSaved()` was called. */
@@ -150,6 +152,8 @@ export interface BaseCodeEditor extends HTMLElement {
  *  keeps shown types and moved boxes in localStorage. Events: `open-type` (`detail: { name }`),
  *  `change` when the shown set changes. */
 export interface BaseDiagram extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   /** The catalog to draw from (as from `GET /v1/catalog`). */
   catalog: unknown;
   readonly shown: string[];
@@ -190,9 +194,18 @@ export interface BaseSearchSlot extends HTMLElement {
 /** `<base-issue-list>`: issues sorted by severity, file and line, with a summary. Event `reveal`
  *  (`detail`: the chosen {@link Issue}). */
 export interface BaseIssueList extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   issues: Issue[];
   /** A line shown instead of the list (e.g. while a check runs); cleared by setting `issues`. */
   note: string;
+}
+/** `<base-source-workbench>`: edit source files stored as objects, check them with the server,
+ *  show the catalog as packages and as a diagram; built from `<base-diagram>`,
+ *  `<base-code-editor>` and `<base-issue-list>`. Configured by attributes (see the UI guide). */
+export interface BaseSourceWorkbench extends HTMLElement {
+  /** The texts, handed on to its parts; without it the frame's texts. */
+  t: ((key: string) => string) | null;
 }
 declare global {
   interface HTMLElementTagNameMap {
@@ -200,5 +213,6 @@ declare global {
     "base-diagram": BaseDiagram;
     "base-issue-list": BaseIssueList;
     "base-search-slot": BaseSearchSlot;
+    "base-source-workbench": BaseSourceWorkbench;
   }
 }

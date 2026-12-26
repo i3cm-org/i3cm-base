@@ -793,7 +793,17 @@ In the frame (`ui/frame.js`):
   the object, the references that end and the changes the caller cannot read. "Delete" sends the
   delete; the focus starts on "Cancel", Escape cancels, and "Cancel" is disabled while the delete
   runs. A refusal, in the dry run or in the delete, shows the error with its `hint` (a module that
-  still holds the object says so there, e.g. with 409). After the delete the frame reads the tree
+  still holds the object says so there, e.g. with 409). A refusal `object.referenced` (live
+  references point at the object, see [api](api.md)) also shows what stands in the way
+  (`ui/lib/blockers.js`): the count from `params.total` ("At least …" with `total_capped`), a
+  list of links to the referencing objects (type and short id, with the field, the target when it is a
+  part, and an open transaction), a hint when references the caller cannot see stand in the way
+  as well (`more_hidden`, without number) and one when people chose the object in their settings
+  (`hidden_settings`: they have to choose something else). The objects are not read for the
+  list. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
+  by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
+  stay. Closing the refusal, or leaving the view, aborts that, and a failure is shown below the
+  list. After the delete the frame reads the tree
   again; while the object is still shown, it shows the entry above it in the tree with the note
   "Deleted." and the focus there. An object opened from elsewhere (a list, a link, the address)
   that has no entry in the tree keeps only its title, the name of the object, with the note
@@ -1822,14 +1832,18 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   person may not read is left out. `*` shows every readable aspect in the order of
   `GET /v1/aspects`. Without an aspect to show the building block says "No entries.".
 * **Several aspects:** a selector ("View", German "Sicht") above the tree, a labelled `<select>`. Choosing an
-  aspect shows its tree as it was left, selects nothing, sets `context` to null, dispatches
-  `select` with null and adds a history entry `&a=<aspect>` without `n`.
+  aspect shows its tree as it was left with its root marked as selected, sets `context` to null,
+  dispatches `select` with null and adds a history entry `&a=<aspect>` without `n`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every
   module element of the page outside the building block, and `<base-action>` its `id` and
   `attrs`) and dispatches the event `select` on the building block, with the context as
-  `detail` (a `CustomEvent` that does not bubble; listen on the element). The page is not built
-  anew.
+  `detail` (a `CustomEvent` that does not bubble; listen on the element). When `select` is
+  dispatched, the new address is in `location.hash` already. The page is not built anew.
+* **The entry selected, chosen again:** a click or Enter on it dispatches `select` again with
+  its context read anew, and drops `q` (the search) from the address, so that a list of hits
+  shown for it closes. This replaces the history entry (`replaceState`, no second entry for the
+  same node); without `q` nothing is written.
 * **Context:** `{id, aspect, type, node, attrs}`. For an object or a group the frame reads
   `GET /v1/aspects/{aspect}/node`, as for a page opened for a node: `node` is the node of that
   answer. The root of a shown aspect, a folder and a file have no details (the kernel answers
@@ -1849,18 +1863,34 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   its place. Selecting the node of the address writes nothing.
 * **Back and Forward:** the building block marks the history entries it writes and the one it
   starts on (`history.state`, the address is unchanged). Going to such an entry of the page shown
-  selects the node of its address (or nothing), sets `context` anew from it and dispatches
-  `select`; it writes no address and the page is not built anew. The context is set also when
+  selects the node of its address (an address with `a` and without `n`: the root of that aspect
+  marked, `context` null), sets `context` anew from it and dispatches `select`; it writes no address and the page is not built anew. The context is set also when
   the tree cannot be opened to the node. Any other change of the address, a link among them,
   builds the page anew, as before. An entry that other code rewrites with `replaceState` and a
   state of its own (or null) loses the mark; Back to it builds the page anew.
 * **The start:** the building block reads the address in a microtask after it is connected,
   so a component of the page may preset `a` (or `a` and `n`) with `history.replaceState` in its
-  `connectedCallback`. Without `a` the first aspect is shown, collapsed, nothing selected,
-  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (none without `n`); the
+  `connectedCallback`. Without `a` the first aspect is shown, collapsed, its root marked,
+  `context` null. With `a` of an aspect shown, its tree opens to the node of `n` (without `n` its
+  root is marked, `context` null); the
   frame has read the context for the page already, and no `select` is dispatched. An address
   naming an aspect the building block does not show selects nothing; the page's context holds
   all the same.
+* **The stable object address** `a=_id&n=o:<id>` (an object opened directly): the tree of `_id`
+  is not searched for the object (its root lists every object); nothing is selected in it, and
+  the node is read and its context set as for any other node. This holds at the start, for Back
+  and Forward and for `select()` (which resolves to false). Other aspects are opened to the node
+  as below.
+* **The root marked:** an address with `a` and without `n` marks the root of that aspect, the
+  same way after a switch in the selector, after Back or Forward to such an entry and at the
+  start (a reload); `context` is null then, the root is not taken as the node selected.
+* **Focus:** when a page with the building block is built anew by a navigation (an address
+  typed, a link followed, Back from the object page), the focus goes to the entry selected, else
+  to the tree, once the tree is opened to the node; only if the focus is on the body then, so an
+  input that has it keeps it. This happens once per navigation: a building block connected later
+  to the same page does not take the focus.
+* **The expander:** a click on the chevron of the entry selected only expands or collapses it:
+  no `select` again, and `q` stays in the address.
 * **Opening a node:** the tree expands the chain of nodes above it
   (`GET /v1/aspects/{aspect}/path`) entry by entry and reads on with "Load more", at most 20
   pages per level. A node it does not find is not selected; the context is set all the same. A
@@ -1879,9 +1909,18 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   tabs of the detail pane (Details, Contents, Index, Files, Versions) are not shown yet.
 * **Detail `page`:** an object node opens its object, with an entry of its own in the history.
   Until the object page exists this is the stable object address `#a=_id&n=o:<id>`; with 0.13 it
-  is `#o=<id>`. Other nodes are selected as with `none`.
+  is `#o=<id>`. Other nodes are selected as with `none`, but `select` follows the reading of the
+  node, with its context.
 * **Detail `none`:** the building block draws only the tree. A component of the page shows the
-  node, from `context` or from the `select` event.
+  node, from `context` or from the `select` event. `select` is dispatched as soon as the address
+  is written, before the node is read (`GET /v1/aspects/{aspect}/node`): its `detail` is the
+  context of a node without details (the root, a folder, a file) and null for a node that is
+  read; `context` follows when the answer is there, as for the other details. The order is
+  thus: the address, `select`, then `context`, for every node, the root, a folder and a file
+  included, and for Back and Forward: in a `select` listener `context` of the page's components
+  is still the one before. With `pane` and `page` `select` follows `context`. When a newer choice
+  overtakes the reading of a node, only the newer context is set (with `none` each choice dispatched its
+  `select`); when the reading fails, the failure is shown and `context` is null.
 * **One per page:** only the first building block of a page reads and writes the address, marks
   history entries and sets the page's `context`. A further one logs a warning in the console and
   works on its own: it shows its first aspect, selects without an address, keeps its selection in
@@ -2259,7 +2298,7 @@ when the answer has a further page, "No hits for “…”") or why the search f
 | `label`, `placeholder` (attributes) | the accessible name (default "Search") and the placeholder (default "Search…"), through `t` |
 
 Events: `query` (detail: the trimmed text, when it is asked), `results` (detail:
-`{text, items, more}`), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
+`{text, items, more, total}`, `total` when the route says how many rows it holds), `error` (detail: `{text, error}`), `clear` (the text was cleared or is
 too short again: show everything), `leave` (Escape on an empty slot: a picker closes). The first
 Escape clears the text and goes no further, so a surrounding dialog stays open; the second leaves
 the slot and is left to the dialog, which closes as usual. A text too short, typed or set, fires
@@ -2296,7 +2335,9 @@ The lists of devices, drones and modules and the version history have no slot: t
 (`/v1/devices`, `/v1/drones`, `/v1/modules`, `/v1/objects/{id}/versions`) take no `q`.
 
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
-searched. The frame therefore asks once per page (`listSearch(api)`): it sends `prefix=probe` to
+searched. The frame therefore asks once per page (`listSearch(api)`). A kernel that names the
+feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked. Otherwise
+(an older kernel, or no answer to that route) the frame sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
 decides by the error id, never by the status alone: the older server answers 400 too, for the

@@ -390,18 +390,40 @@ test("probeVerdict: a refused query string means the lists take q; the list or a
 
 test("listSearch probes once per api and keeps the answer; an unknown answer is asked again", async () => {
   assert.equal(PROBE_PATH.includes("prefix=probe"), true);
+  // a kernel that does not name the feature (its version answer without it) is probed
+  const version = (features) => ({ ok: true, json: async () => ({ version: "0.13.0", features }) });
   let n = 0;
-  const newer = async (path, init) => { n++; assert.equal(path, PROBE_PATH); assert.equal(init.retry, false); throw new ApiError(400, { error_id: "request.invalid" }); };
+  const newer = async (path, init) => {
+    assert.equal(init.retry, false);
+    if (path === "/v1/version") return version(["blockers"]);
+    n++; assert.equal(path, PROBE_PATH); throw new ApiError(400, { error_id: "request.invalid" });
+  };
   assert.equal(await listSearch(newer), true);
   assert.equal(await listSearch(newer), true);
   assert.equal(n, 1);
-  const older = async () => ({ ok: true, json: async () => [] });
+  const older = async (path) => path === "/v1/version" ? version(undefined) : ({ ok: true, json: async () => [] });
   assert.equal(await listSearch(older), false);
   let m = 0;
-  const flaky = async () => { m++; if (m === 1) throw new NetworkError(new Error("offline")); throw new ApiError(400, { error_id: "request.invalid" }); };
+  const flaky = async (path) => {
+    if (path === "/v1/version") throw new NetworkError(new Error("offline"));
+    m++; if (m === 1) throw new NetworkError(new Error("offline")); throw new ApiError(400, { error_id: "request.invalid" });
+  };
   assert.equal(await listSearch(flaky), false, "no answer: not this time");
   assert.equal(await listSearch(flaky), true, "asked again");
   assert.equal(await listSearch(null), false);
+});
+
+test("listSearch: a kernel that names list-search in its version is not probed", async () => {
+  const asked = [];
+  const named = async (path) => { asked.push(path); return { ok: true, json: async () => ({ features: ["list-search"] }) }; };
+  assert.equal(await listSearch(named), true);
+  assert.equal(await listSearch(named), true);
+  assert.deepEqual(asked, ["/v1/version"], "asked once, no probe");
+  // a refused or unreadable version answer leaves the probe to decide
+  const refused = async (path) => { if (path === "/v1/version") throw new ApiError(503, {}); throw new ApiError(400, { error_id: "request.invalid" }); };
+  assert.equal(await listSearch(refused), true);
+  const html = async (path) => path === "/v1/version" ? { ok: true, json: async () => { throw new SyntaxError("<html>"); } } : { ok: true, json: async () => [] };
+  assert.equal(await listSearch(html), false);
 });
 
 test("aborted: an abort, also wrapped as a network error; not other errors", () => {
