@@ -109,6 +109,8 @@ export const operations: OperationDef[] = [
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */
   { name: "checkScheme", hookOnly: true },
+  /** After-hook on deleting a note titled "release …": its children let go of it. */
+  { name: "releaseChildren", hookOnly: true },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -141,6 +143,8 @@ export const hooks: HookDef[] = [
   { type: "example:Doc", on: "create", phase: "after", op: "onAttached" },
   /** Detaching a type runs the delete hooks of that type only. */
   { type: "example:Note", on: "delete", phase: "before", op: "onNoteDelete" },
+  /** An after-hook of a delete reads the deleted note and its ends in the same order. */
+  { type: "example:Note", on: "delete", phase: "after", op: "releaseChildren" },
   { type: "example:Doc", on: "delete", phase: "before", op: "onDocDelete" },
   /** A hook handler may impersonate a carrier its operation lists. */
   { filter: "@stampMe", on: "enter", op: "stampHook" },

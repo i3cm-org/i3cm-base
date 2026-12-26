@@ -8990,6 +8990,53 @@ fn leave_hooks_release_references_at_the_end_of_a_long_transaction() {
     });
 }
 
+/// An `after` hook of a delete reads the deleted object in the same order (`get` with its
+/// `references`, `ends`), as the caller could read it just before, and unlinks the references
+/// that point at it: the delete goes through. Over HTTP, and in a later order, the object is gone.
+#[test]
+fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release me"}}},
+                    {"op": "create", "ref": "c1", "types": {"example:Note": {"title": "kid one"}}},
+                    {"op": "create", "ref": "c2", "types": {"example:Note": {"title": "kid two"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c1", "to": "p"},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c2", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c1) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c1"].as_str().unwrap().to_string());
+        // a note without the hook's title keeps its children: they protect it
+        let (_, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "keep me"}}},
+                    {"op": "create", "ref": "k", "types": {"example:Note": {"title": "kid"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "q"}]}),
+            )
+            .await;
+        let q = v["created"]["q"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": q}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "the hook read the note and unlinked its children: {v}");
+        let (code, kid) = e.op("refs", json!({"id": c1})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+        // not over HTTP, and not in another order
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_ne!(code, 200, "{v}");
+    });
+}
+
 /// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();

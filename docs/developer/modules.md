@@ -982,10 +982,28 @@ export const filters: Record<string, FilterDef> = {
   of the caller, so it needs write on the referencing object. Name the live object as `id` of the
   `unlink` (`{"op": "unlink", "id": <live>, "end": …, "target": <deleted>}`), whichever side holds
   the reference; `unlink` hooks run for the live end only. A hook releases only references of its
-  own module; references of other modules stay and refuse the delete. Links have their own events
-  (below). Content and text hooks run on every way of writing: orders, `PUT …/content`, `PUT
-  …/texts/…`, files written through views and the tools. A `textType` must be a text an object of
-  the type can carry (`text.wrong_type`). Hooks of a module not active in a tenant do not run there.
+  own module; references of other modules stay and refuse the delete. In the same order, module
+  code still reads the object it deleted: `get` answers it as it was just before the delete, with
+  its `references` as its links are now, and `ends` lists them, with the rights the caller had
+  before the delete (never over HTTP, never in another order; an object the same order or its
+  transaction created is not read after its delete). An `after` hook on `delete` can so release
+  the references of its own module:
+
+  ```rust
+  // after delete of a note: its children (they hold `parent`) let go of it
+  let id = args["id"].as_str().unwrap_or_default();
+  let kids: Value = serde_json::from_str(&conn.ends(id, "children", 0, 500)?)
+      .map_err(|e| e.to_string())?;
+  let ops: Vec<Value> = kids.as_array().into_iter().flatten()
+      .map(|c| json!({"op": "unlink", "id": c, "end": "parent", "target": id})).collect();
+  if !ops.is_empty() { conn.order(&Value::Array(ops).to_string())?; }
+  ```
+
+  A reference that should never keep its target from being deleted is better marked `@weak`
+  ([types](types.md)): the kernel ends its links itself. Links have their own events (below).
+  Content and text hooks run on every way of writing: orders, `PUT …/content`, `PUT …/texts/…`,
+  files written through views and the tools. A `textType` must be a text an object of the type can
+  carry (`text.wrong_type`). Hooks of a module not active in a tenant do not run there.
 * Hooks on `attach` and `detach` (`type` only, no `end` or `textType`, any phase, default `after`)
   run when a type is attached to or detached from an object, for every type of the object: the
   types it carries before the operation and the type named. A module thus sees a type of another

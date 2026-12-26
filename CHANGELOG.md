@@ -28,6 +28,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   nothing changes for existing references; a module may mark references `@weak` with the
   `@i3cm/lib` of this release, and needs a kernel with `weak-references` for it (an older kernel
   ignores the mark: the reference protects its target there).
+- **Module code reads an object its order deleted.** In the order that deleted an object (that
+  existed before the order), module code's `get` answers the object as it was just before the
+  delete, with its `references` as its links are now, and `ends` lists those links, with the
+  rights the caller had before the delete; before, both answered `object.not_found`. So an `after`
+  hook on `delete` finds the references of its own module that point at the object and unlinks
+  them. Over HTTP, in other orders and for an object the same order (or its transaction) created,
+  the object stays not found. Upgrade: module code that took `object.not_found` in such a hook as
+  the sign of a delete now reads the object; tell a delete by the hook's `op` instead.
 - **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
   deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
   an object created by an earlier request of the transaction and deleted by a later one did not

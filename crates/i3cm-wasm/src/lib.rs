@@ -3059,18 +3059,38 @@ impl HostState {
     }
 }
 
+/// Whether module code reads object `id` that its own order deleted (and could read just
+/// before): then `ctx` reads its ends with the types of the version before the delete, which is
+/// returned.
+async fn deleted_here(store: &Store, sess: &Session, ctx: &mut Ctx, id: Uuid) -> IResult<Option<i64>> {
+    let at = store.deleted_in_order(sess.client(), ctx, id, sess.txn).await?;
+    if let Some(at) = at {
+        ctx.order.read_deleted = Some((id, at));
+    }
+    Ok(at)
+}
+
 impl HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
         Ok(self.conn(&s)?.ctx.me().to_string())
     }
 
     async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let mut ctx = self.conn(&s)?.ctx.clone();
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
         let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
             Ok(v) => v,
+            // an object this order deleted: as it was just before, with its links as they are now
+            Err(e) if e.error_id == "object.not_found" => match deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+                Ok(Some(at)) => match self.order.store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(err(e))),
+                },
+                Ok(None) => return Ok(Err(err(e))),
+                Err(e) => return Ok(Err(err(e))),
+            },
             Err(e) => return Ok(Err(err(e))),
         };
         let refs = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
@@ -3092,10 +3112,14 @@ impl HostConnection for HostState {
         offset: u32,
         limit: u32,
     ) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let mut ctx = self.conn(&s)?.ctx.clone();
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        // an object this order deleted: its links as they are now, with the rights from before
+        if let Err(e) = deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+            return Ok(Err(err(e)));
+        }
         Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
             Ok(ids) => Ok(json!(ids).to_string()),
             Err(e) => Err(err(e)),
