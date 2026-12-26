@@ -726,7 +726,9 @@ impl Store {
 
     /// Why a save of `ctx` on object `id` is refused beside `fallback`: the first of `unreadable`,
     /// `denied`, `frozen` that holds (in that order), else `fallback`; with the object's version
-    /// when it may be read. Nothing of an unreadable object is read.
+    /// when it may be read. Nothing of an unreadable object is read. When the object may be read
+    /// and written, a `fallback` of `unreadable` or `denied` (an `object.not_found` or
+    /// `rights.denied` of the save's order) came from module code, about another object: `hook`.
     pub async fn refusal_reason(&self, ctx: &Ctx, id: Uuid, fallback: Reason) -> Result<(Reason, Option<i64>)> {
         let c = self.client().await?;
         let has_content = |t: &str| self.model.type_def(t).map(|d| d.content.is_some()).unwrap_or(false);
@@ -746,6 +748,10 @@ impl Store {
         if !self.may_obj(&**c, ctx, Art::Write, &t, &path, id).await? {
             return Ok((Reason::first(Reason::Denied, fallback), version));
         }
+        let fallback = match fallback {
+            Reason::Unreadable | Reason::Denied => Reason::Hook,
+            r => r,
+        };
         if crate::read::frozen_version(&**c, ctx.tenant, id).await?.is_some() {
             return Ok((Reason::first(Reason::Frozen, fallback), version));
         }

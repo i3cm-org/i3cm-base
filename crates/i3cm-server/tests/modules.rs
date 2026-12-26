@@ -3837,6 +3837,18 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
         assert_eq!(c["reason"], "hook", "{c}");
         assert!(c["text"].as_str().is_some_and(|t| t.contains("no new content")), "{c}");
+        // a hook refusing with object.not_found about another object: still `hook`, not
+        // `unreadable` (the kernel reads and writes the document), and the office is told 500
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusefound now"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused again", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (_, v) = e.get("/v1/save-conflicts").await;
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
     });
 }
 
