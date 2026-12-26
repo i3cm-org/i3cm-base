@@ -190,6 +190,7 @@ impl Store {
                 requested: false,
                 delegated: None,
                 pane_op: None,
+                module_code: None,
                 session: false,
                 token: None,
             };
@@ -1642,6 +1643,7 @@ impl Store {
             requested: false,
             delegated: None,
             pane_op: None,
+            module_code: None,
             session: false,
             token: None,
         };

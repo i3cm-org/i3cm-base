@@ -6,6 +6,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Fix: names shared across modules.** A bare attribute or reference end name that several
+  types at an object declare now means the one of the module that writes it: its own types (and
+  the types they extend), then the base's, else `path.ambiguous`. A module's named filter on an
+  attribute no longer fails to load (`path.ambiguous`) because another module, installed later,
+  attaches a type with an attribute of that name; nor does a link hook on an end another module
+  also declares, and such a hook no longer fires for the other module's reference. Module code
+  (`get`, `ends`, queries) reads the end of its module's own types: before, a foreign type attached
+  to an object could hide it silently, and the first end was used. Over HTTP the name is no longer
+  picked silently either: `GET /v1/objects/{id}/ends/{end}` answers 400 `path.ambiguous` (params
+  `end`, `references`), and the references of `POST /v1/objects/batch` leave such an end out and
+  list it in `referencesAmbiguous`. A bare end in a write where the object carries several ends of
+  the name answers `path.ambiguous` instead of `reference.unknown_end`. Upgrade: a client that read
+  such an end over HTTP gets the error now; the module that owns the end reads it in its code.
+  See [modules.md](docs/developer/modules.md#names-shared-with-other-modules).
 - **The server stops on SIGTERM.** `i3cm-server serve` (PID 1 of the kernel image) ignored SIGTERM,
   so `docker stop` or `podman stop` waited for its timeout and killed it (exit code 137). It now
   stops on SIGTERM and SIGINT: no new connections, open event streams and long polls of named

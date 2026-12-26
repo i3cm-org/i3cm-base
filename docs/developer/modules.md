@@ -361,6 +361,32 @@ Besides `@i3cm/lib` and `@i3cm/base`, the types of every module given in the sam
 importable as `@i3cm/<module>` if the module has an `i3cm/index.ts` (or `i3cm/types/index.ts`)
 that re-exports them, e.g. `import { Document } from "@i3cm/dms"`.
 
+## Names shared with other modules
+
+A filter, a hook or module code names attributes and reference ends without their type. Several
+types an object can carry may declare the same name: a module's facet and a type another module
+attaches to the same host may both have an attribute `outcome` or an end `account`. Such a bare
+name means the one of the module that writes it:
+
+1. the module's own types (those it declares, and the types they extend), else
+2. the types of the base, else
+3. it is ambiguous: `path.ambiguous` (400).
+
+Who writes it: for a named filter, an aspect `where`, a rights condition or a link hook of the
+catalog the module that declares it; for module code (`get`, `ends`, `query` and its paths) the
+module whose code runs; for a query over HTTP the module of its entry type. So a module loads and
+its names keep their meaning when another module, installed later, brings a type with the same
+name. A module's own types that clash among themselves stay ambiguous (`path.ambiguous` at
+load). A link hook fires only for the reference its end resolves to, not for another module's end
+of the same name.
+
+Reads over HTTP name no module: where several references of an object have an end of the name,
+`GET /v1/objects/{id}/ends/{end}` answers 400 `path.ambiguous` (params `end`, `references`), and
+the references of the object (`POST /v1/objects/batch` with `references`) leave that end out and
+list it in `referencesAmbiguous`. Writing names the reference (`"reference":
+"<module>:<Type>.<end>"`); a bare end there is `path.ambiguous` as before. A module end named like
+an end of `base:clonedFrom` still hides the kernel's at its own type.
+
 ## Pages
 
 A module declares its browser pages in `module.ts`, each for one level. The server lists the pages
@@ -464,7 +490,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 
 | Function | What it does |
 |---|---|
-| `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated` |
+| `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated`. An end name several types of the object declare is the module's own ([Names shared with other modules](#names-shared-with-other-modules)); one still ambiguous is left out and listed in `referencesAmbiguous` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order (the object form `{"ops", "expectVersions", "transaction"}` names an explicit transaction instead, 0.13.0: see [Explicit transactions in module code](#explicit-transactions-in-module-code)); returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`); an order with a `clone` adds `"cloned": {local name: {"from", "parts", "omitted"}}` beside `conflicts` (as `cloned` of `POST /v1/orders`), and only there the local name `cloned` is refused with `order.bad_local`. A clone's own `ref` names the clone like the `ref` of a create. Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
@@ -979,7 +1005,9 @@ export const filters: Record<string, FilterDef> = {
   its supertypes and subtypes, the types it requires, brings or imprints on, and the types that
   require, bring or imprint on it. A facet with `@requires(Host)` that declares `room` while the
   host declares `room` too makes `end: "room"` ambiguous for hooks on either type, and the catalog
-  is refused when it is loaded (`path.ambiguous`). Rename one of the ends, or hook the opposite end
+  is refused when it is loaded (`path.ambiguous`); an end of the same name that another module
+  brings does not count ([Names shared with other modules](#names-shared-with-other-modules)).
+  Rename one of the ends, or hook the opposite end
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.

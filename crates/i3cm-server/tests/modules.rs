@@ -1630,6 +1630,62 @@ fn filter_hooks_fire_on_enter_and_leave_and_content_hooks_on_every_write_path() 
     });
 }
 
+/// A type of another module attached to an object brings an end named like one of the
+/// module's own (`children`): module code still reads its own end, over HTTP the name is
+/// ambiguous (`referencesAmbiguous`, `GET …/ends/{end}` 400 `path.ambiguous`), never silently one.
+#[test]
+fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "clash", "requires": ["base", "example"], "rooms": [],
+            "profiles": [], "i18n": {}, "mandatory": true}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Tag", "ns": "clash", "local": "Tag", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": ["example:Note"]}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["references"].as_array_mut().unwrap().push(json!({"name": "clash:Tag.children",
+            "holder": {"type": "clash:Tag", "end": "children", "min": 0, "max": null},
+            "target": {"type": "example:Note", "end": "clashTags", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let p = model.with_file_name("catalog-end-clash.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        // `clash` is mandatory and requires `example`: both are active
+        let e = Env::with_catalog(&p, &db_named("end_clash")).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent"}, "clash:Tag": {}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "child"}}},
+                    {"op": "create", "ref": "f", "types": {"example:Note": {"title": "foreign"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"},
+                    {"op": "link", "reference": "clash:Tag.children", "from": "p", "to": "f"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        // module code: its own end, from get and from ends
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"]["children"], json!([c]), "{v}");
+        assert_eq!(v["children"], json!([c]), "{v}");
+        // HTTP: the name is ambiguous at this object, and the answer says so
+        let (code, v) = e.post("/v1/objects/batch", json!({"ids": [p], "references": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let o = &v["objects"][0];
+        assert_eq!(o["referencesAmbiguous"], json!(["children"]), "{o}");
+        assert!(o["references"].get("children").is_none(), "{o}");
+        let (code, v) = e.get(&format!("/v1/objects/{p}/ends/children")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // writing names the reference, as before
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // where the name is not ambiguous, nothing changes
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// Hooks of a module not active in the tenant do not run there; parts deleted with their whole
 /// leave the filters they were in.
 #[test]

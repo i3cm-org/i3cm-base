@@ -55,6 +55,11 @@ pub struct Ctx {
     /// operation they resolved. The operations a module names in its `pane` declaration run only
     /// with it (`operation.pane_only` otherwise).
     pub pane_op: Option<(String, String)>,
+    /// The module whose code reads with this context (its handle; set by the module runtime):
+    /// a bare reference end name that several types of an object declare means the end of the
+    /// module's own types ([`i3cm_core::Model::read_end`]), as do bare names in its queries.
+    /// `None` for requests over HTTP, where such a name is ambiguous.
+    pub module_code: Option<String>,
     /// The token the request came with (its id), if any: every transaction the order writes
     /// names it and its label (`txn.token_id`, `txn.token_label`). `None` for the kernel's own
     /// work (schedules, the command line, module syncs).
@@ -529,6 +534,7 @@ impl Store {
             requested: false,
             session: false,
             pane_op: None,
+            module_code: None,
             delegated,
             token: None,
         })

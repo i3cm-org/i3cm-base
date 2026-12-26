@@ -1410,6 +1410,82 @@ impl Model {
         found.iter().find(|(r, _)| r.name != CLONED_FROM).or(found.first()).copied()
     }
 
+    /// The end `name` of an object carrying `set` as a read names it (`GET …/ends/{end}`, the
+    /// references of an object, module code): `None` when the object has no end of this name. When
+    /// several references have an end of this name there, a module end named like an end of
+    /// `base:clonedFrom` hides the kernel's (as in [`Model::end_by_name`]); then, for module code
+    /// (`prefer`: the module whose code reads), the ends of the module's own types win, else those
+    /// of the base (see [`Model::prefer_module`]). Still several: 400 `path.ambiguous`, as a write
+    /// naming the bare end answers.
+    pub fn read_end(&self, set: &BTreeSet<String>, name: &str, prefer: Option<&str>) -> Result<Option<(&RefDef, Side)>> {
+        let mut found: Vec<(&RefDef, Side)> = self
+            .ends_for(set)
+            .into_iter()
+            .filter(|(r, side)| match side {
+                Side::Holder => r.holder.end == name,
+                Side::Target => r.target.end == name,
+            })
+            .collect();
+        if found.len() > 1 && found.iter().any(|(r, _)| r.name == CLONED_FROM) {
+            found.retain(|(r, _)| r.name != CLONED_FROM);
+        }
+        if found.len() > 1
+            && let Some(ns) = prefer
+        {
+            found = self.prefer_module(ns, found, |(r, side)| {
+                let at = match side {
+                    Side::Holder => r.holder.type_name.as_str(),
+                    Side::Target => r.target.type_name.as_str(),
+                };
+                (at, Some(r.name.as_str()))
+            });
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => Err(BaseError::invalid("path.ambiguous", "several references of the object have an end with this name")
+                .with("end", name)
+                .with("references", found.iter().map(|(r, _)| r.name.clone()).collect::<Vec<_>>())
+                .hint("the end is named by several types the object carries; module code reads the end of its own types")),
+        }
+    }
+
+    /// Whether type `t` is one of module `ns`'s own for name resolution: declared by it, or a type
+    /// one of its types extends (a supertype).
+    pub fn owned_by(&self, ns: &str, t: &str) -> bool {
+        Self::module_of(t) == ns
+            || self.catalog.types.iter().any(|d| Self::module_of(&d.name) == ns && d.name != t && self.is_a(&d.name, t))
+    }
+
+    /// Of several candidates for a bare name (an attribute or reference end that more than one
+    /// type at an object declares), those module `ns` means: the ones of its own types (or
+    /// references), else the ones of the base, else all of them (still ambiguous). `of` gives a
+    /// candidate's type and, for an end, its reference. A name thus never changes its meaning for
+    /// a module because another module brings a type with the same name.
+    pub fn prefer_module<T>(&self, ns: &str, items: Vec<T>, of: impl Fn(&T) -> (&str, Option<&str>)) -> Vec<T> {
+        if items.len() < 2 {
+            return items;
+        }
+        let module = |x: &T| {
+            let (t, r) = of(x);
+            r.map(Self::module_of).unwrap_or_else(|| Self::module_of(t)).to_string()
+        };
+        let own: Vec<bool> = items
+            .iter()
+            .map(|x| {
+                let (t, r) = of(x);
+                r.is_some_and(|r| Self::module_of(r) == ns) || self.owned_by(ns, t)
+            })
+            .collect();
+        if own.iter().any(|o| *o) {
+            return items.into_iter().zip(own).filter(|(_, o)| *o).map(|(x, _)| x).collect();
+        }
+        if items.iter().any(|x| module(x) == "base") {
+            return items.into_iter().filter(|x| module(x) == "base").collect();
+        }
+        items
+    }
+
     /// The type and all its subtypes, transitively.
     pub fn subtypes_closure(&self, name: &str) -> Vec<String> {
         let mut out = vec![name.to_string()];

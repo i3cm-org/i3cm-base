@@ -1327,12 +1327,9 @@ async fn objects_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json<Batch
     let mut out = Vec::with_capacity(objects.len());
     for v in &objects {
         let mut o = serde_json::to_value(v).unwrap_or(Value::Null);
-        let (refs, truncated) = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
+        let refs = s.references_in(&c, &r.ctx, v.id, REFS_PER_END).await?;
         if let Some(m) = o.as_object_mut() {
-            m.insert("references".into(), json!(refs));
-            if !truncated.is_empty() {
-                m.insert("referencesTruncated".into(), json!(truncated));
-            }
+            refs.put(m);
         }
         out.push(o);
     }
