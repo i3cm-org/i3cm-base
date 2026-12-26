@@ -155,8 +155,9 @@ export function probeVerdict(outcome) {
 
 const support = new WeakMap();
 /**
- * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. It
- * sends the probe once per `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
+ * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
+ * when `GET /v1/version` names the feature `list-search`; otherwise it sends the probe, once per
+ * `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
  * one (no answer, a server error) is false this time and asked again next time. An older server
  * ignores `q`, so a list "searched" there would show everything: without support no slot is shown.
  */
@@ -164,7 +165,7 @@ export function listSearch(api) {
   if (typeof api !== "function") return Promise.resolve(false);
   let p = support.get(api);
   if (!p) {
-    p = Promise.resolve()
+    const probe = () => Promise.resolve()
       .then(() => api(PROBE_PATH, { retry: false }))
       .then(() => ({ ok: true }), (e) => e ?? {})
       .then((o) => {
@@ -172,6 +173,13 @@ export function listSearch(api) {
         if (v == null) support.delete(api);
         return v === true;
       });
+    // a kernel that names the feature is asked nothing more; one that does not (older, or no
+    // answer) is probed, since kernels took the slot before they named it
+    p = Promise.resolve()
+      .then(() => api("/v1/version", { retry: false }))
+      .then((r) => r.json())
+      .then((v) => Array.isArray(v?.features) && v.features.includes("list-search"), () => false)
+      .then((named) => named || probe());
     support.set(api, p);
   }
   return p;
