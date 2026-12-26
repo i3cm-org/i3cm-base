@@ -1081,7 +1081,7 @@ impl Store {
     /// `@imprintsOn`) and a failure type never count. The right on a type attached later only
     /// detaches that type. Blocks, `@noFreeze`, frozen wholes and locks are checked by the
     /// callers, as before. `fresh`: the object was created in the running order (its types count
-    /// as readable). `except_own`: the explicit types of that module do not count (see
+    /// as readable for the right; a refusal still names only a type the caller reads). `except_own`: the explicit types of that module do not count (see
     /// [`Self::may_on_except`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn whole_right<C: GenericClient>(
@@ -1107,15 +1107,24 @@ impl Store {
             .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
             .map(|(t, _)| t)
             .collect();
-        // carried since the first version and never detached (a detach writes a row with
-        // `deleted_at`; one row per change of the type, so this reads a handful of rows)
+        // carried since the first version without a break: a row from the object's first version
+        // on, never detached (a detach writes a row with `deleted_at`), and no later row that does
+        // not continue an earlier one. The first version is the first type row, not
+        // `object.created_txn`: an object created in an explicit transaction gets its rows at the
+        // end of the transaction (`i3cm_tx_shift`). Rows of a request still open in a transaction
+        // (`valid_to = valid_from`) are not there yet. One row per change of the type, so this
+        // reads a handful of rows.
         crate::read::trip();
         let original: BTreeSet<String> = c
             .query(
-                "SELECT t.type_name FROM object_type t JOIN object o ON o.tenant_id=t.tenant_id AND o.id=t.object_id \
-                 WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.valid_from=o.created_txn AND t.deleted_at IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=t.tenant_id AND d.object_id=t.object_id \
-                 AND d.type_name=t.type_name AND d.deleted_at IS NOT NULL)",
+                "SELECT t.type_name FROM object_type t WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.deleted_at IS NULL \
+                 AND t.valid_to IS DISTINCT FROM t.valid_from \
+                 AND t.valid_from = (SELECT min(f.valid_from) FROM object_type f WHERE f.tenant_id=$1 AND f.object_id=$2 \
+                   AND f.valid_to IS DISTINCT FROM f.valid_from) \
+                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=$1 AND d.object_id=$2 AND d.type_name=t.type_name \
+                   AND d.valid_from > t.valid_from AND d.valid_to IS DISTINCT FROM d.valid_from \
+                   AND (d.deleted_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM object_type p WHERE p.tenant_id=$1 \
+                     AND p.object_id=$2 AND p.type_name=t.type_name AND p.valid_to=d.valid_from)))",
                 &[&ctx.tenant, &id],
             )
             .await
@@ -1134,28 +1143,34 @@ impl Store {
             if !self.may_obj(c, ctx, art, t, &st.places, id).await? {
                 continue;
             }
-            if fresh {
+            if fresh || self.type_shown(c, ctx, t, &st.places, id).await? {
                 return Ok(None);
             }
-            for a in self.model.ancestors(t) {
-                if self.may_obj_raw(c, ctx, Art::Read, &a.name, &st.places, id).await? {
-                    return Ok(None);
-                }
-            }
         }
-        // the refusal names only a type the caller may read (one of another module it cannot
-        // read stays unnamed: `*`)
+        // the refusal names only a type the caller reads at the object (as its view shows it:
+        // its own part or a supertype part readable), also for an object of the running order;
+        // one of an inactive module or one the caller cannot read stays unnamed: `*`
         for t in counting.iter().chain(explicit.iter()) {
-            if fresh {
+            if self.type_shown(c, ctx, t, &st.places, id).await? {
                 return Ok(Some(t.to_string()));
-            }
-            for a in self.model.ancestors(t) {
-                if self.may_obj_raw(c, ctx, Art::Read, &a.name, &st.places, id).await? {
-                    return Ok(Some(t.to_string()));
-                }
             }
         }
         Ok(Some(ANY.to_string()))
+    }
+
+    /// Whether the object `id` (lying at `places`) shows to the caller as of type `t`, as its view
+    /// decides it ([`Store::shows_as`]): the part of `t` or of a supertype is readable; never a type
+    /// of a module inactive in the tenant.
+    pub(crate) async fn type_shown<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            return Ok(false);
+        }
+        for a in self.model.ancestors(t) {
+            if self.may_obj_raw(c, ctx, Art::Read, &a.name, places, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The parts of an object, transitively ("part of"), without the object itself.

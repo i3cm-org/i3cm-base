@@ -103,6 +103,11 @@ fn test_cat() -> Catalog {
     todo["noFreeze"] = json!(true);
     c.types.push(serde_json::from_value(todo).unwrap());
     c.types.push(ty("t:CaseMark", json!([at("mark", "string")]), &["t:Case"]));
+    // a kit that brings a case along (implied)
+    let mut kit: serde_json::Value =
+        serde_json::to_value(ty("t:CaseKit", json!([at("kit", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
+    kit["brings"] = json!(["t:Case"]);
+    c.types.push(serde_json::from_value(kit).unwrap());
     // a project with a room of its own and members; deadlines with a due date (today())
     c.types.push(ty("t:Project", json!([at("name", "string")]), &[]));
     c.types.push(ty("t:Deadline", json!([at("label", "string"), at("due", "date"), at("at", "datetime")]), &[]));
@@ -262,6 +267,11 @@ fn test_cat() -> Catalog {
                 {"name": "t:mark-ender", "rights": [{"sign": "+", "art": ["read", "delete", "freeze"], "types": ["t:CaseMark"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
                 {"name": "t:case-ender-blind", "rights": [{"sign": "+", "art": ["delete"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // creates, deletes and freezes cases (not `*`)
+                {"name": "t:case-maker", "rights": [{"sign": "+", "art": ["create", "read", "write", "delete", "freeze"], "types": ["t:Case"], "room": "root"}]},
+                // creates cases with tags, reads only the tags
+                {"name": "t:case-maker-blind", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Case", "t:Tag"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
                 // deletes pages where it is assigned (a page may lie there only through its scan)
                 {"name": "t:page-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Page"]}]},
@@ -3582,6 +3592,100 @@ async fn delete_and_freeze_a_whole_by_its_original_type() {
     let e = blind.post_value("/orders", &json!({"ops": [{"op": "delete", "id": v.to_string()}]})).await.unwrap_err();
     let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
     assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+    // also for an object created in the same order
+    let (d, maker) = env.person("case-maker-blind", &[]).await;
+    env.admin.assign("t:case-maker-blind", d).await.unwrap();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "new"}, "t:Tag": {"word": "w"}}},
+        {"op": "delete", "id": "c"}]);
+    let e = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+}
+
+/// An object created in an explicit transaction of several requests gets its first version at
+/// the end of the transaction: the types it is created with there are its original types, and
+/// the right on one of them deletes or freezes it (also `_may`).
+#[tokio::test]
+async fn a_whole_created_in_a_transaction_keeps_its_original_types() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let mut ids = vec![];
+    for title in ["deleted", "frozen"] {
+        let v = env.admin.post_value("/transactions", &json!({})).await.unwrap();
+        let t = v["id"].as_str().unwrap().to_string();
+        let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": title}}}]);
+        let v = env.admin.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+        let id: Uuid = v["created"]["c"].as_str().unwrap().parse().unwrap();
+        let ops = json!([{"op": "update", "id": id, "types": {"t:Case": {"title": format!("{title}!")}}}]);
+        env.admin.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+        env.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+        let m = case_ender.get_object(id, None).await.unwrap().may.unwrap();
+        assert!(m.delete && m.freeze, "{m:?}");
+        ids.push(id);
+    }
+    end_whole(&case_ender, ids[0], "delete").await.unwrap();
+    end_whole(&case_ender, ids[1], "freeze").await.unwrap();
+    // in a later request of the same transaction, before its end
+    let (b, maker) = env.person("case-maker", &[]).await;
+    env.admin.assign("t:case-maker", b).await.unwrap();
+    let v = maker.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "create", "ref": "a", "types": {"t:Case": {"title": "a"}}},
+        {"op": "create", "ref": "b", "types": {"t:Case": {"title": "b"}}}]);
+    let v = maker.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let (x, y) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
+    let ops = json!([{"op": "delete", "id": x}, {"op": "freeze", "id": y}]);
+    maker.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    maker.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+}
+
+/// A type implied at creation (brought by another) is carried since the creation: attached
+/// explicitly later, without a break, it counts as an original type. Gone with the type that
+/// brought it and attached again, it is a later type; so is one whose rows have a gap.
+#[tokio::test]
+async fn an_implied_type_counts_only_while_carried_without_a_break() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let admin = &env.admin;
+    let may_delete = async |id: Uuid| case_ender.get_object(id, None).await.unwrap().may.unwrap().delete;
+    let create = async |types: Value| {
+        let mut o = Order::new();
+        o.create("s", None, types);
+        admin.order(&o).await.unwrap().created["s"]
+    };
+    let attach_case = async |id: Uuid| {
+        let mut o = Order::new();
+        o.attach(id, "t:Case", json!({"title": "c"}));
+        admin.order(&o).await.unwrap();
+    };
+    // implied at creation, explicit later: carried since the creation
+    let x = create(json!({"t:CaseKit": {"kit": "k"}})).await;
+    assert!(!may_delete(x).await, "the right on an implied type alone does not count");
+    attach_case(x).await;
+    assert!(may_delete(x).await);
+    end_whole(&case_ender, x, "delete").await.unwrap();
+    // gone with the kit, attached again: a later type
+    let y = create(json!({"t:CaseKit": {"kit": "k"}, "t:Tag": {"word": "w"}})).await;
+    let mut o = Order::new();
+    o.detach(y, "t:CaseKit");
+    admin.order(&o).await.unwrap();
+    attach_case(y).await;
+    assert!(!may_delete(y).await);
+    assert_eq!(end_whole(&case_ender, y, "delete").await, Err(Some("rights.denied".into())));
+    // rows with a gap (no detach recorded): a later type as well
+    let z = create(json!({"t:Case": {"title": "c"}})).await;
+    assert!(may_delete(z).await);
+    let c = env.store.client().await.unwrap();
+    c.batch_execute(&format!(
+        "UPDATE object_type SET valid_to = valid_from + 1 WHERE object_id = '{z}' AND type_name = 't:Case'; \
+         INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT tenant_id, object_id, type_name, false, \
+         valid_from + 2 FROM object_type WHERE object_id = '{z}' AND type_name = 't:Case'"
+    ))
+    .await
+    .unwrap();
+    assert!(!may_delete(z).await);
 }
 
 /// The rooms that count for deleting a whole are all of its live placements, as before the

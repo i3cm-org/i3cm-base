@@ -105,12 +105,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Deleting or freezing a whole through its original type (transition rule).** Deleting or
   freezing a whole object needs `delete` (`freeze`) in one of its rooms (as before: its own
   placements and those through its whole or a placement rule) on `*` or on one type the object
-  has carried without a break since its creation and that the caller may read. Types attached later, facets
-  (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a right on them
-  only detaches them. The rights on the other types are no longer needed. Blocks, `@noFreeze`,
-  locks and the `delete` hooks of all types of the object stop it as before. The same rule
-  answers `_may.delete`, `_may.freeze`, `may(id, "delete")`, `may(id, "freeze")` and
+  has carried without a break since its creation and that the caller may read. Types attached
+  later, facets (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a
+  right on them only detaches them. The rights on the other types are no longer needed. Blocks,
+  `@noFreeze`, locks and the `delete` hooks of all types of the object stop it as before. The
+  same rule answers `_may.delete`, `_may.freeze`, `may(id, "delete")`, `may(id, "freeze")` and
   `GET /v1/objects/{id}/blockers`. The rule holds until profiles name no types for deleting.
+  An object created in an explicit transaction has its original types also in the later
+  requests of the transaction. A refusal names in `params.type` only a type the caller reads at
+  the object, else `*`.
 - **`_may.writeTypes`.** `_may` of `GET /v1/objects/{id}` names, per explicit type the caller
   can see, whether the caller may write that type part, so a client offers writing where a type
   of another module hangs that the caller may not write (`_may.write` stays `false` there). The

@@ -2155,7 +2155,13 @@ is a transition rule until profiles name no types for it (a later release):
   own ones and those through its whole or a placement rule, as before) on `*`, or on one
   **original type**: an explicit type the object has carried without a break since its creation
   (its type from the object's first version on, never detached) and that the caller may read.
-  A refusal (`rights.denied`) names in `params.type` only a type the caller may read, else `*`.
+  An object created in an [explicit transaction](transactions.md) has its first version at the
+  end of the transaction, also in its later requests: the types it carries then are original.
+  A type brought along at creation (`@brings`) and attached explicitly later counts, as it was
+  never gone; one that went with the type that brought it and came back is a later type.
+  A refusal (`rights.denied`) names in `params.type` only a type the caller reads at the object
+  (its part or a supertype's part is readable), also for an object created in the same order,
+  and never a type of a module inactive in the tenant; else `*`.
 * A type attached later never counts: the right on it detaches that type, nothing more. So nobody
   gains the right to delete an object by attaching a type of their own to it first. Facets
   (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count either, also when
