@@ -53,7 +53,7 @@ Routes that do not exist yet are written relative to `/v1` in this record
    export class SaveConflict {
      @indexed original!: string;      // id of the object the save was meant for (no reference)
      originalName?: string;           // its display name as the person last saw it
-     session!: string;                // id of the office pass or the edit ticket (point 8)
+     session!: string;                // public id of the office pass or edit ticket, not its token
      versionAtOpen?: number;          // what the editor last stood on; empty if unknown
      versionAtSave?: number;          // the object's version when the save was refused
      reason!: Enum<"frozen" | "lock_lost" | "denied" | "outdated" | "hook" | "unreadable">;
@@ -68,6 +68,8 @@ Routes that do not exist yet are written relative to `/v1` in this record
    `original` is a plain id, not a reference: a reference would protect the original from
    deletion (`object.referenced`) and would let the case reveal objects the person can no longer
    read. Redacting or purging the original leaves the case as it is. It is no failure record.
+   `session` is an id the pass or ticket carries beside its token; the token and its hash stay
+   out of the case.
 
    When several reasons hold, the first of `unreadable`, `denied`, `frozen`, `lock_lost`,
    `outdated`, `hook` is recorded, so a case tells nothing about an object the person may not
@@ -75,28 +77,40 @@ Routes that do not exist yet are written relative to `/v1` in this record
    `versionAtSave` stays empty, and `originalName`, the file name and the media type are those
    the person last saw (recorded with the pass or ticket), never the current ones. The bytes are
    the caller's alone; the kernel copies no content of the original into the case.
-3. **Rights.** `base:self` grows by `read`, `history`, `write` (content and texts) and `delete`
-   on `base:SavedDocument` and `read` on `base:SaveConflict`, in the personal room only. Only the
-   kernel attaches, changes or detaches `base:SaveConflict` (`saveconflict.kernel_only`) and
-   creates `base:SavedDocument`. An order of anyone that would delete an object with an open
-   case is refused with 409 `saveconflict.use_discard`; only `discard` (point 7) and the kernel
-   delete it. Nobody else reads the case, with the exception of point 9. The personal room holds
-   the person's settings and open cases, and nothing else: nothing kept stays there (point 7),
-   so the limits (point 12) and the administrator's list (point 9) cover all of it.
+3. **Rights: the case is read-only for the person.** `base:self` grows by `read` and `history`
+   on `base:SavedDocument` and `read` on `base:SaveConflict`, in the personal room only; it
+   gets no `write`, `create` or `delete` there. The person reads and downloads the case and its
+   earlier versions and changes nothing in it. Only the kernel writes a case: through the
+   refused saves of its session (point 6) and through the three operations (point 7). So an
+   order of the person that writes the case's content, texts or fields is `rights.denied`, the
+   office opens a case with a view pass only, and an edit ticket for a case is refused. Only
+   the kernel creates either type and attaches, changes or detaches `base:SaveConflict`,
+   whatever a profile grants (409 `saveconflict.kernel_only`). The person's order to delete an
+   open case is refused with 409 `saveconflict.use_discard`; only `discard` (point 7) and the
+   kernel delete it. Nobody else reads the case, with the exception of point 9. The personal
+   room holds the person's settings and open cases, and nothing else: nothing kept stays there
+   (point 7), so the limits (point 12) and the administrator's list (point 9) cover all of it.
 4. **The task.** The case is created alone, with `taskPending: true`. When `tasks:Task` is in
-   the tenant's catalog, a second order attaches it (`subject` "Not saved: {originalName}" from
-   the kernel's texts, `status: open`, `assignees` the person; the tasks module's hooks run) and
-   clears `taskPending`. If that fails or tasks is not active, the case stays; the kernel's
-   minute sweep (the one that adopts expired office buffers) retries while `tasks:Task` is in the
-   catalog. The case is the guarantee, the task the notice. Without tasks the case still appears
-   on the kernel's own list of the person's open cases (a frame page over `GET save-conflicts`).
-   The base does not require `tasks`, and nothing in the base catalog names a tasks type: kernel
-   code looks up `tasks:Task` at runtime, and the task, the person's right to read it (granted
-   by the kernel with the task, not in `base:self`) and the row action exist only then.
-   **Inbox row.** Record 0048 gives a row at most one action, a page. A row whose object carries
-   `base:SaveConflict` gets one, added by the kernel when it lists the display kind: it opens the
-   kernel's page for the case, which offers `accept`, `keep` and `discard`. A row with an action
-   cannot be completed in the list, so nobody ticks it off; the task ends with the case.
+   the tenant's catalog, a second order of the kernel attaches it to the case (`subject`
+   "Not saved: {originalName}" from the kernel's texts, `status: open`, `assignees` the person,
+   no `role`; the tasks module's hooks run) and clears `taskPending`. If that fails or tasks is
+   not active, the case stays; the kernel's minute sweep (the one that adopts expired office
+   buffers) retries while `tasks:Task` is in the catalog. The case is the guarantee, the task
+   the notice. Without tasks the case still appears on the kernel's own list of the person's
+   open cases (a frame page over `GET save-conflicts`). The base does not require `tasks`, and
+   nothing in the base catalog names a tasks type, neither a type nor `base:self`: kernel code
+   looks up `tasks:Task` at runtime. `check_personal` admits that one part on a case, and the
+   kernel's rights check lets the person read (never write) the task part of their own case, by
+   a rule in kernel code and not by a profile or a grant.
+   **Inbox row.** Record 0048 lets a module's type declare `@displays(X, { action })`. The
+   kernel type cannot declare that for `tasks:Task` without naming it in the base catalog, so
+   kernel code stands in for the declaration: for the list of a display kind, an object that
+   carries `base:SaveConflict` counts as declaring one action, the kernel's page for the case,
+   offered when the caller may read the case. The row has the shape of any row with a declared
+   action, so the frame and the Inbox page need no special case, and the rules of record 0048
+   hold unchanged: at most one action per row, and a row with an action cannot be completed in
+   the list. The person has no write right on the task either, so nobody ticks it off; the
+   task ends with the case. The page offers `accept`, `keep` and `discard`.
 5. **WOPI PutFile.** The body is read after pass and proof, and also when the right to write
    fails, within the same byte budget (`IN_FLIGHT`). A `view` pass, an unknown token, a
    deactivated account, a failed proof, a body over `MAX_FILE_BYTES` and errors that are not
@@ -123,7 +137,8 @@ Routes that do not exist yet are written relative to `/v1` in this record
    names the account and the object, and a session of more than 10 hours is exactly where work
    gets lost. The proof is checked and the account must be active as for any call, nothing is
    written to the original, and the answer stays 401 `wopi.session_expired`, for one day after
-   the pass's end (then the token is unknown).
+   the pass's end (then the token is unknown). If `unreadable`, `denied` or `frozen` holds as
+   well, that reason is recorded instead (the order of point 2).
 6. **One case per session.** A case belongs to an account, an original and a session: the
    office pass or the edit ticket. `saveKey` is the hex SHA-256 of these three ids, each with
    its length so that no two inputs run together; it is unique among open cases of a tenant
@@ -136,7 +151,9 @@ Routes that do not exist yet are written relative to `/v1` in this record
    same time make one case: the second meets the unique index and becomes a version of the
    first's. When a later save with the same key succeeds (the user chose "overwrite" in the
    office) and its bytes are exactly the case's current content, the kernel ends the case as
-   `accept` would (point 7), without a second write; otherwise the case stays.
+   `accept` would (point 7, recorded as `accept`), without a second write; otherwise the case
+   stays. The person cannot change a case (point 3), so its current content is always the
+   latest refused save of the session.
 7. **Accept, keep, discard.** Kernel operations on an open case, run by the person in whose room
    it lies (`saveconflict.not_found` for anyone else), from the case page or the routes below.
    - `accept {expectVersion}`: one order of the person that writes the case's content as a new
@@ -153,21 +170,35 @@ Routes that do not exist yet are written relative to `/v1` in this record
      create; a refusal leaves the case open. `types` must hold content
      (`saveconflict.no_content_type`); a personal room is refused (`personal.type_not_allowed`).
    - `discard`: deletes the case with its task.
-   A case someone has open in the office (a content lock) refuses all three with `lock.held`.
-8. **Generic save route** for other editors: `POST objects/{id}/edit-ticket` opens an object for
-   editing. It issues a ticket only to a person who may write the object at that time; the
-   ticket names the account and the object, records `versionAtOpen` (updated on each successful
-   save with it) and the name, file name and media type the person sees, and expires 10 hours
-   after it was issued or last used (the kernel forgets it one day later). Then
+   A case is never locked: nobody holds a right to write it, so the office shows it with a
+   view pass. `types` of `keep` may name neither kernel type (`saveconflict.kernel_only`).
+8. **Generic save route** for other editors, in two calls.
+   `POST objects/{id}/edit-ticket` with `{"versionAtOpen"?}` opens an object for editing. It
+   issues a ticket only to a person (an agent or drone gets 403 `save.ticket_persons_only`)
+   who may write the object at that time (else the usual `rights.denied` or
+   `object.not_found`), and answers `{"ticket", "id", "versionAtOpen", "expiresAt"}`. The
+   ticket names the account and the object and records `versionAtOpen`: the version the editor
+   stands on as the client states it, else the current one, updated on each successful save
+   with the ticket. A client that renews a ticket states the version it loaded, so a renewed
+   ticket never hides somebody else's change. The ticket also records the name, file name and
+   media type the person sees. It expires 10 hours after it was issued or last used, and the
+   kernel forgets it one day later. A ticket is no credential: it grants no right, every save
+   checks the caller's rights anew, and it counts only with the sign-in of its own account for
+   its own object, so a stolen ticket is worth nothing without that sign-in. The kernel stores
+   its hash, not the ticket. An account holds at most 1 000 unexpired tickets
+   (`MAX_EDIT_TICKETS`, 409 `save.too_many_tickets`).
    `POST objects/{id}/save` with `{"ticket"?, "versionAtOpen"?, "mediaType"?, "filename"?}`, an
    optional presented lock (`I3cm-Lock`) and `Idempotency-Key` writes like the `content`
-   operation with `expectVersions: {id: versionAtOpen}` (the ticket's, else the body's). A lock
-   that expired while the client was idle does not count: only another holder's running lock is
-   `lock_lost`, and only a changed version is `outdated`. Only a valid ticket diverts: a
-   refusal for one of the six reasons answers 409 `save.kept_apart` (`params.conflict`,
-   `params.reason`). Without a ticket a refusal is the plain error; an unknown, expired or
-   foreign ticket (another account or object) answers 403 `save.ticket_invalid`, writing
-   nothing; neither makes a case. Orders, `PUT …/content` and the mount do not divert.
+   operation with `expectVersions: {id: versionAtOpen}`: the ticket's value, and without a
+   ticket the body's (with a ticket the body's is ignored; with neither there is no version
+   check, as for `content`). A lock that expired while the client was idle does not count:
+   only another holder's running lock is `lock_lost`, and only a changed version is
+   `outdated`. Only a valid ticket diverts: a refusal for one of the six reasons answers 409
+   `save.kept_apart` (`params.conflict`, `params.reason`). Without a ticket a refusal is the
+   plain error; an unknown, expired or foreign ticket (another account or object) answers 403
+   `save.ticket_invalid` with the hint to open for editing again, writing nothing; neither
+   makes a case, and the client still holds the bytes. Orders, `PUT …/content` and the mount do
+   not divert.
 9. **Tenant administrators** list every open case of the tenant without content
    (`GET save-conflicts?all=true`: id, account, reason, `savedAt`, size, and `original` only
    when the administrator may read it; no `text`, no `originalName`) and may discard one
@@ -192,13 +223,40 @@ Routes that do not exist yet are written relative to `/v1` in this record
     (`MAX_SAVE_CONFLICTS`, `MAX_SAVE_CONFLICT_BYTES`); beyond that nothing is kept, which is
     loud, not silent: the office gets the status of the table in point 5 without
     `X-I3cm-Save-Conflict`, the route answers 409 `saveconflict.too_many` with `params.reason`.
-    The count is checked before the body of a PutFile is read.
+    The count is checked before the body of a PutFile is read; it limits new cases, a new
+    version of an existing case meets only the byte limit. Both limits are per person and not
+    per session, so opening many passes or tickets raises neither; tickets have their own
+    limit (point 8).
 13. **Office buffers, first step.** An autosave buffer that would be removed after `BUFFER_DAYS`
-    unseen becomes a case for its writer (`source: "wopi"`, the writer's pass as session) when
-    the writer is an active person, and the buffer goes. Until then everyone who may write the
-    object keeps today's access to it. A fuller design (cases at the first refused adopt,
-    deactivated writers, co-editors) is later work.
-14. **Feature** `save-conflicts` in `GET /v1/version` `features`, for `kernelFeatures`.
+    unseen is tried once more; if the adoption is refused and the writer is an active person,
+    it becomes a case for the writer (`source: "wopi"`, `reason` that of the refusal, no
+    `versionAtOpen`) and the buffer goes. `session` is the pass that last wrote the buffer,
+    which the buffer now records, so the case joins an open case of the same session as a new
+    version. Name and file name are the original's when the writer may still read it, else
+    those of the pass while the kernel has it, else none. Until then everyone who may write the
+    object keeps today's access to the buffer. A fuller design (cases at the first refused
+    adopt, deactivated writers, co-editors) is later work.
+14. **Feature** `save-conflicts` in `GET /v1/version` `features`, for `kernelFeatures`. It is
+    listed once all of this record is built (after the second build step).
+15. **Errors.** All new ids with their status:
+
+    | Error | Status | When |
+    |---|---|---|
+    | `save.kept_apart` | 409 | a save with a ticket was refused and kept as a case |
+    | `save.ticket_invalid` | 403 | unknown, expired or foreign ticket |
+    | `save.ticket_persons_only` | 403 | an agent or drone asks for an edit ticket |
+    | `save.too_many_tickets` | 409 | more than 1 000 unexpired tickets of the account |
+    | `saveconflict.not_found` | 404 | no such case, or a case of somebody else |
+    | `saveconflict.kernel_only` | 409 | an order creates or changes a kernel type of the case |
+    | `saveconflict.use_discard` | 409 | the person's order would delete an open case |
+    | `saveconflict.expect_version_required` | 400 | `accept` without `expectVersion` |
+    | `saveconflict.no_content_type` | 400 | `keep` with `types` that hold no content |
+    | `saveconflict.too_many` | 409 | a limit of point 12 is reached; nothing was kept |
+    | `saveconflict.too_recent` | 409 | `admin-discard` before point 9 allows it |
+    | `account.open_save_conflicts` | 409 | account delete without the confirmation |
+
+    Existing ids keep their status (`rights.denied`, `object.not_found`, `lock.held`,
+    `version.changed`, `personal.type_not_allowed`, `wopi.*`).
 
 ## Planned text for api.md
 
@@ -210,13 +268,18 @@ New section after "Online office (WOPI)":
 > `unreadable` is not lost: the kernel keeps the bytes as an open case in the person's personal
 > room (`base:SavedDocument` with the part `base:SaveConflict`), one per account, object and
 > office pass or edit ticket; further refused saves of that session become versions of it.
-> With the tasks module active, a `tasks:Task` points to it. Agents' saves are not kept.
+> The person reads a case and cannot change it; it ends by one of the three operations below.
+> With the tasks module active, the case carries a `tasks:Task` and shows in the Inbox.
+> Agents' saves are not kept.
 >
-> - `POST objects/{id}/edit-ticket`: open for editing (needs write); returns a ticket.
+> - `POST objects/{id}/edit-ticket` `{"versionAtOpen"?}`: open for editing (a person who may
+>   write); returns `{"ticket", "id", "versionAtOpen", "expiresAt"}`. The ticket lasts 10
+>   hours from its last use, grants nothing and counts only for its account and object.
 > - `POST objects/{id}/save`: `{"ticket"?, "versionAtOpen"?, "mediaType"?, "filename"?}`,
->   optional `I3cm-Lock`; written like `content` with `expectVersions`; with a valid ticket a
->   refusal for one of the reasons answers 409 `save.kept_apart` (`params.conflict`,
->   `params.reason`); a bad ticket answers 403 `save.ticket_invalid`.
+>   optional `I3cm-Lock`; written like `content` with `expectVersions` (the ticket's version,
+>   without a ticket the body's); with a valid ticket a refusal for one of the reasons answers
+>   409 `save.kept_apart` (`params.conflict`, `params.reason`); a bad ticket answers 403
+>   `save.ticket_invalid`; without a ticket a refusal is the plain error and nothing is kept.
 > - `GET save-conflicts`: the caller's open cases (`original`, `since`, `limit`, `after`);
 >   `?all=true` for tenant administrators: every open case, without content.
 > - `POST save-conflicts/{id}/accept` `{"expectVersion"}`: the content becomes the original's
@@ -227,10 +290,14 @@ New section after "Online office (WOPI)":
 >   (deactivated account or case older than 30 days, audit line): the case ends.
 >
 > The office gets its usual answer (401, 404, 409, 500) with `X-I3cm-Save-Conflict`. Per
-> person at most 100 open cases and 2 GiB. Deleting an account with open cases needs
-> `"confirm": ["save-conflicts"]`. Errors: `saveconflict.*` (`kernel_only`, `use_discard`,
-> `not_found` also for another's case, `too_many`, `too_recent`, `expect_version_required`,
-> `no_content_type`), `account.open_save_conflicts`.
+> person at most 100 open cases and 2 GiB, and 1 000 unexpired edit tickets. Deleting an
+> account with open cases needs `"confirm": ["save-conflicts"]`. Errors: 409
+> `save.kept_apart`, 403 `save.ticket_invalid`, 403 `save.ticket_persons_only`, 409
+> `save.too_many_tickets`; `saveconflict.*`: 404 `not_found` (also for another's case), 409
+> `kernel_only`, 409 `use_discard`, 409 `too_many`, 409 `too_recent`, 400
+> `expect_version_required`, 400 `no_content_type`; 409 `account.open_save_conflicts`.
+
+The three limits also get rows in the limits table of api.md.
 
 In "Settings of a person", the paragraph "Nobody else reaches the settings …" gets:
 
@@ -255,6 +322,8 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
 ## Consequences
 
 - The personal room holds settings and open cases; its boundary stays closed in both directions.
+- A case cannot be edited, not even by its person. To go on working, the person keeps it as a
+  new object (or accepts it) and edits that; the case page says so.
 - A case holds the whole file as the editor had it, not only the person's changes. For `denied`
   and `unreadable` the person keeps a copy of content they may no longer read in the original's
   room; they had it on screen, but the copy is outside that room's rights, freeze and
@@ -264,8 +333,11 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
 - PutFile reads bodies of callers who no longer may write. The pass and the proof are still
   checked first, and the byte budget applies, so the cost stays bounded.
 - **Upgrade:** two new kernel types; `base:self` grows (existing personal rooms get the rights
-  through the profile, no migration); `wopi_session` gets `version_at_open` (empty for passes
-  issued before the upgrade); a table of edit tickets; a partial unique index on `saveKey`.
+  through the profile, no migration); `wopi_session` gets a public id, `version_at_open` and
+  the name, file name and media type shown (passes issued before the upgrade get an id and
+  leave the rest empty: their cases have no `versionAtOpen` and, when `unreadable`, no name);
+  `wopi_buffer` gets the id of the pass that wrote it (empty before the upgrade: such a buffer
+  makes a case of its own); a table of edit tickets; a partial unique index on `saveKey`.
   An older office module keeps working (its own message, the task in the Inbox). Texts that
   change: the hint of `personal.type_not_allowed`, and in api.md the buffer's removal after
   7 days. An office that told a hook's refusal by its status (4xx today) now gets 500.
@@ -287,47 +359,68 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
 6. Repeated refused saves with new bytes in one pass, and in one ticket: one case with a
    version per save, history keeps them; a new pass makes a second case.
 7. "Overwrite" afterwards succeeds with the case's current bytes: the case ends, no second
-   version; with earlier bytes of the case, or after the person edited it: the case stays.
+   version; with earlier bytes of the case, or with other bytes: the case stays.
 8. `POST …/save` with a valid ticket and a stale version: 409 `save.kept_apart`, `outdated`;
    with an expired own lock and an unchanged version: saved, no case.
 9. `POST …/save` without a ticket: plain refusal, no case; with an expired ticket, one of
    another account and one of another object: 403 `save.ticket_invalid`, nothing written, no
-   case. An edit ticket for a caller without write: `rights.denied`; for an agent: no ticket,
-   plain error, no case.
+   case. An edit ticket for a caller without write: `rights.denied`; for an agent:
+   `save.ticket_persons_only`; the 1 001st: `save.too_many_tickets`. A ticket renewed with the
+   old `versionAtOpen` after someone else saved: `save.kept_apart`, `outdated`, original
+   untouched. The stored ticket is a hash; the case's `session` is the ticket's id.
 10. `accept` when possible: new version of the original by the person, case and task gone;
     without `expectVersion`: 400; while an office lock runs or with a wrong `expectVersion`:
     refused, case open.
 11. `keep` into a room with `create`: new object with the bytes by hash, the hooks of the
     modules of its types run on it, case and task gone; without `create`, into a personal room
-    or without a content type: refused, case open; `discard`: gone. All three refused with
-    `lock.held` while the case is open in the office.
-12. Another person, an admin and module code cannot read the case (`object.not_found`); an
-    order attaching `base:SaveConflict` is `saveconflict.kernel_only`; a plain order deleting
-    the case is `saveconflict.use_discard`.
+    or without a content type: refused, case open; with a kernel type in `types`:
+    `saveconflict.kernel_only`; `discard`: gone.
+12. Read-only: the person reads the case, its content and its earlier versions; the person's
+    order writing its content, a text or a field: `rights.denied`; `POST …/wopi-session` for
+    the case in mode `edit` gives a view pass; an edit ticket for it: `rights.denied`; the
+    person's order deleting it: `saveconflict.use_discard`. Another person, an admin and module
+    code cannot read the case (`object.not_found`); an order attaching `base:SaveConflict`
+    anywhere, also under a profile that grants it: `saveconflict.kernel_only`.
 13. Redaction and purge of the original with an open case: the case is untouched; `accept`
     then answers `object.not_found`, `keep` and `discard` still work.
 14. Admin list hides `text`, `originalName` and an unreadable `original`; `admin-discard` of a
     recent case of an active account: `saveconflict.too_recent`; of a deactivated account or
     after 30 days: done, audit line; a non-admin gets `rights.denied`.
 15. Account delete with open cases: 409 listing them; with confirm, and on purge: cases gone.
-16. Inbox: the case's row has one action that opens the case page; the row cannot be completed.
+16. Inbox: the case's row has one action that opens the case page, in the shape of a declared
+    action; the row cannot be completed, and the person's order closing the task is refused.
 17. Tenant without tasks: case with `taskPending`, listed on the kernel's page; after tasks is
     activated the sweep attaches the task. Tenant without the office: the route, the cases and
     the three operations work.
 18. 101st case and 2 GiB: `saveconflict.too_many` on the route, the usual status without the
     header for the office, nothing kept, the body of the PutFile not read.
-19. Office buffer reaching `BUFFER_DAYS` unseen: case for its active writer, buffer gone; before
-    that a co-editor still adopts it.
+19. Office buffer reaching `BUFFER_DAYS` unseen with a refused adoption: case for its active
+    writer with that reason, buffer gone, joined to the open case of the same pass if there is
+    one; an adoption that now succeeds: no case; before that a co-editor still adopts it.
 20. Backup and restore keep cases, tasks and tickets; `features` lists `save-conflicts`.
 
-## Open questions
+## Build steps
 
-1. **Should the task set `role`** so that `tasks.status_reserved` refuses closing it by hand?
-   Recommendation: no role; the row's action already keeps it from being ticked off, and a role
-   would need a profile the person holds.
-2. **WOPI lock expired while idle, version unchanged:** write instead of diverting, as the
-   generic route does? Recommendation: yes, after the office tests show Collabora and
-   ONLYOFFICE take the answer; until then divert with `lock_lost`.
-3. **Hook refusals as 500:** the office then shows "saving failed". Recommendation: keep it,
-   with `X-WOPI-ServerError`: WOPI knows 409 only as a lock mismatch, so a hook's 409 without a
-   lock would be read as a lock or document conflict. To confirm in the office tests.
+Two steps, each one pull request; the feature is listed with the second.
+
+1. **The case and its life from the office.** Points 1 to 3, 5, 6, 7 and 10 to 12, the errors
+   they use, `GET save-conflicts` for the caller and the kernel's list and case page. After
+   this step no refused office save is lost and every case can be read and ended. Tests 1 to
+   7, 10 to 13, 15, 18 and 20 (without tickets and tasks).
+2. **The rest.** Edit tickets and the save route (point 8), the task, its sweep and the Inbox
+   row (point 4), the administrator's list and discard (point 9), office buffers (point 13),
+   the feature (point 14) and the texts of api.md. Tests 8, 9, 14, 16, 17 and 19. The Inbox
+   row needs the display kinds of record 0048; if they are not built by then, the row action
+   and test 16 follow with them, and the task shows as a plain row that cannot be ticked off.
+
+## To confirm in the office tests
+
+The build follows the decision above; these two points are checked against Collabora and
+ONLYOFFICE and changed only if the tests say so.
+
+1. **WOPI lock expired while idle, version unchanged:** the decision diverts with `lock_lost`.
+   Writing instead, as the generic route does, is better for the user if both offices take the
+   answer.
+2. **Hook refusals as 500** with `X-WOPI-ServerError`: the office then shows "saving failed".
+   WOPI knows 409 only as a lock mismatch, so a hook's 409 without a lock would be read as a
+   lock or document conflict.
