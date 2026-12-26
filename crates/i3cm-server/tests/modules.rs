@@ -7486,6 +7486,38 @@ fn settings_brought_or_imprinted_are_refused_at_load() {
     }
 }
 
+/// A module may hook neither the types of a save conflict nor a filter over them, in no phase,
+/// and imprint no type on them: the kernel writes and ends every person's cases.
+#[test]
+fn hooks_on_save_conflicts_are_refused_at_load() {
+    for (tag, t, on, phase) in [
+        ("content", "base:SavedDocument", "content", "after"),
+        ("update", "base:SaveConflict", "update", "before"),
+        ("delete", "base:SaveConflict", "delete", "commit"),
+        ("transaction", "base:SaveConflict", "delete", "transaction"),
+    ] {
+        let p = example_catalog_variant(&format!("case-hook-{tag}"), |ex| {
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": t, "on": on, "phase": phase, "op": "onEnter"}));
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("hook.save_conflict"), "{tag}: {e}");
+    }
+    let p = example_catalog_variant("case-filter-hook", |ex| {
+        let mut f = ex["filters"].as_array().cloned().unwrap_or_default();
+        f.push(json!({"name": "example:cases", "type": "base:SaveConflict", "where": "reason = 'hook'"}));
+        ex["filters"] = json!(f);
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@example:cases", "on": "enter", "phase": "after", "op": "onEnter"}));
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("hook.save_conflict"), "filter: {e}");
+    let p = catalog_variant("case-imprint", |cat| {
+        let def = cat["types"].as_array_mut().unwrap().iter_mut().find(|x| x["name"] == "example:Note").unwrap();
+        def["imprintsOn"] = json!(["base:SaveConflict"]);
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("type.imprints_on_save_conflict"), "imprint: {e}");
+}
+
 /// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
 fn v10_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();

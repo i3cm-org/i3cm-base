@@ -1780,8 +1780,11 @@ fn foreign_settings(model: &Model, t: &str, module: &str) -> bool {
 /// extends `hook_type`, not counting the settings of other modules (a person's settings reach
 /// module code only of their own module). Only that facet is left out: the object's other types
 /// keep the hooks of their modules, whatever else the object carries.
+///
+/// A hook on a type of a save conflict never runs (the module check refuses one as well).
 fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, module: &str, hook_type: &str) -> bool {
-    types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
+    !i3cm_core::checker::is_save_conflict_type(hook_type)
+        && types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
 }
 
 /// Whether a hook of `module` on a filter over `filter_type` sees an object of `types` (as it is
@@ -1790,7 +1793,7 @@ fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, mod
 /// settings; an object without a type of the filter's (its state before is unknown: a delete in
 /// a long transaction) is left out only when all that is known of it are such settings.
 fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: &str) -> bool {
-    if foreign_settings(model, filter_type, module) {
+    if foreign_settings(model, filter_type, module) || i3cm_core::checker::is_save_conflict_type(filter_type) {
         return false;
     }
     let matching: Vec<&String> = types.iter().filter(|t| *t == filter_type || model.is_a(t, filter_type)).collect();

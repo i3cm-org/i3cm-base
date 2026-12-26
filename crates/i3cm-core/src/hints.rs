@@ -614,6 +614,11 @@ pub const HINTS: &[(&str, &str)] = &[
     ("settings.exists", "update the existing settings object of this module (GET /v1/settings/{module} names it)"),
     ("settings.multiple", "declare one subtype of base:PersonSettings in the module and put every setting there"),
     ("type.settings_implied", "drop the @brings or @imprintsOn that joins settings of a person to another type"),
+    (
+        "hook.save_conflict",
+        "drop the hook: no module code runs on base:SavedDocument or base:SaveConflict; hook the type of the original instead",
+    ),
+    ("type.imprints_on_save_conflict", "drop the @imprintsOn that names base:SavedDocument or base:SaveConflict"),
     ("settings.not_personal", "settings of a person lie only in the person's own room: write them with PUT /v1/settings/{module}"),
     (
         "personal.type_not_allowed",

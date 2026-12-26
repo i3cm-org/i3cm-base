@@ -76,6 +76,12 @@ pub fn check(m: &Model) -> Result<()> {
             .hint("attach an own type with @requires to the base type instead of deriving from it"));
         }
         check_failure_type(m, t)?;
+        // a type imprinted on a save conflict would carry its module's hooks onto every case
+        if let Some(x) = t.imprints_on.iter().find(|x| is_save_conflict_type(x)) {
+            return Err(err("type.imprints_on_save_conflict", "no type imprints on the types of a save conflict")
+                .with("type", t.name.clone())
+                .with("other", x.clone()));
+        }
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
                 return Err(err("type.unknown_rule_type", "query rule names an unknown type")
@@ -537,8 +543,27 @@ pub fn check(m: &Model) -> Result<()> {
 /// gives the same hint).
 pub const HOOK_END_AMBIGUOUS: &str = "rename the end so that it is unique over the type, its supertypes and subtypes and the types joined to it by requires, brings or imprintsOn (either way), or hook the opposite end of the reference at the other type (create and update hooks do not run on a link)";
 
+/// Whether `t` is one of the kernel's types of a save conflict (`base:SavedDocument`,
+/// `base:SaveConflict`).
+pub fn is_save_conflict_type(t: &str) -> bool {
+    t == crate::catalog::SAVED_DOCUMENT || t == crate::catalog::SAVE_CONFLICT
+}
+
+/// A hook on a type of a save conflict: refused. The kernel writes and ends the cases of every
+/// person; module code would see them all and act in the kernel's name.
+fn save_conflict_hook(module: &str, h: &crate::catalog::HookDef, t: &str) -> BaseError {
+    err("hook.save_conflict", "no hook runs on the types of a save conflict; only the kernel writes and ends them")
+        .with("module", module)
+        .with("op", h.op.clone())
+        .with("type", t)
+        .hint("hook the type of the original; the person ends a save conflict through /v1/save-conflicts")
+}
+
 fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()> {
     let bad = |d: &str| err("hook.invalid", d).with("module", module).with("op", h.op.clone());
+    if is_save_conflict_type(&h.type_name) {
+        return Err(save_conflict_hook(module, h, &h.type_name));
+    }
     if h.phase == crate::catalog::TRANSACTION_PHASE {
         return check_transaction_hook(m, module, h);
     }
@@ -591,6 +616,9 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
             let def = m
                 .named_filter(n, module)
                 .ok_or_else(|| err("filter.unknown", "unknown named filter").with("module", module).with("filter", name.clone()))?;
+            if is_save_conflict_type(&def.type_name) {
+                return Err(save_conflict_hook(module, h, &def.type_name).with("filter", def.name.clone()));
+            }
             let ns = def.name.split(':').next().unwrap_or(module);
             let required = m.catalog.modules.iter().find(|x| x.name == module).map(|x| x.requires.iter().any(|r| r == ns)).unwrap_or(false);
             if ns != module && !required {

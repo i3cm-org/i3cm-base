@@ -114,7 +114,7 @@ pub enum Kept {
 
 /// Whether `t` is one of the kernel's types of a case.
 pub fn is_case_type(t: &str) -> bool {
-    t == SAVED_DOCUMENT || t == SAVE_CONFLICT
+    i3cm_core::checker::is_save_conflict_type(t)
 }
 
 pub fn kernel_only(t: &str) -> BaseError {
@@ -432,8 +432,9 @@ impl Store {
         .await;
         match prepared {
             Ok(Step::Write(order)) => {
+                // the kernel's write, without module code: no hook runs on the types of a case
                 let mut k = kernel_of(ctx);
-                let res = self.execute_in_session(sess, &mut k, &order).await;
+                let res = self.execute_plain_in(sess, &mut k, &order).await;
                 let ok = res.is_ok();
                 let kept = res
                     .map(|r| Kept::Case(r.created.get("case").copied().or_else(|| order.ops.iter().find_map(op_id)).unwrap_or_default()));
@@ -468,14 +469,28 @@ impl Store {
         Ok(true)
     }
 
-    /// End case `id` (the kernel deletes it) in a transaction of the person with `function`.
+    /// End case `id` (the kernel deletes it) in a transaction of the person with `function`,
+    /// as [`Store::person_order_ending_case`] does, with no order of the person after it.
     async fn end_case(&self, ctx: &Ctx, id: Uuid, function: &str) -> Result<i64> {
-        let sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
+        let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
         let mut k = kernel_of(ctx);
-        let res =
-            self.execute_in_session(sess, &mut k, &Order { ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await?;
+        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id).await {
+            sess.discard_staged(self);
+            sess.abort().await;
+            return Err(e);
+        }
+        let res = sess.finish(self, &mut k, true).await?;
         tracing::info!(case = %id, account = %ctx.me(), function, "a save conflict ended");
         Ok(res.txn)
+    }
+
+    /// In the person's transaction `sess`: case `id`, still the caller's open case there, is
+    /// deleted by the kernel (`k`). No hook of module code runs on the types of a case.
+    async fn delete_case_in(&self, sess: &mut crate::session::Session, ctx: &Ctx, k: &mut Ctx, id: Uuid) -> Result<()> {
+        if self.own_case(sess.client(), ctx, id).await.is_err() {
+            return Err(not_found(id));
+        }
+        sess.apply(self, k, &Op::Delete { id: id.to_string() }).await.map(|_| ())
     }
 
     /// `GET /v1/save-conflicts`: the caller's open cases, newest first: of one original, saved
@@ -654,16 +669,8 @@ impl Store {
     async fn person_order_ending_case(&self, ctx: &Ctx, id: Uuid, function: &str, order: &Order) -> Result<crate::OrderResult> {
         let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
         let mut k = kernel_of(ctx);
-        let gone = async {
-            // still the caller's open case in this transaction
-            let still = self.own_case(sess.client(), ctx, id).await.is_ok();
-            if !still {
-                return Err(not_found(id));
-            }
-            sess.apply(self, &mut k, &Op::Delete { id: id.to_string() }).await.map(|_| ())
-        }
-        .await;
-        if let Err(e) = gone {
+        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id).await {
+            sess.discard_staged(self);
             sess.abort().await;
             return Err(e);
         }
