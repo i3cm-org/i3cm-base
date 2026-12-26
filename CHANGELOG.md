@@ -4,6 +4,38 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Moving an object needs the right on one original type, as deleting it does.** `place`,
+  `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
+  right in the room by the transition rule that already decides deleting and freezing a whole:
+  `place` (`remove`) on `*` or on one type the object has carried since its creation and that the
+  caller (for a rule: the module's carrier) may read. Types attached later, facets and failure
+  types never count and go along without a right of their own, as do the parts. Before, the right
+  was needed on every explicit type, so a type another module attached later (a task on an
+  accounting draft) made a placement rule fail with `placement.denied`. Attaching a type gives
+  nobody the right to move the object. A refusal (`rights.denied`) names in `params.type` only a
+  type the caller reads, else `*`. Blocks on any type, park rooms, managed objects and locks
+  count as before; `may(id, "remove")` in module code answers by the same rule. The section
+  "Deleting a whole" of the API reference is now "Deleting, freezing and moving a whole".
+  Upgrade: nothing to do. Profiles that give `place` or `remove` on a type attached later (or on
+  a facet) move no objects by it any more; give the right on an original type or on `*`. A
+  module that relied on its own type stopping a move protects the object with a lock. Links to
+  the old anchor `#deleting-a-whole` lead to the top of the page.
+
+- **Weak links in transactions, documented.** The developer docs now say that no transaction hook
+  sees the holder of a weak link the kernel ends at a delete (no `unlink` or other kind in
+  `changed`), and that a pending weak link of an open transaction holds its target with the
+  transaction's delete lock: a delete by someone else is refused with `lock.held` and `holders`.
+  Upgrade: nothing to do; a module that must react to the end of a weak link uses a `delete` hook
+  on the target's type or a `leave` hook of a filter.
+
+- **`may(id, "write")` and attached parts, documented.** The module docs now say that
+  `may(id, "write")` without a type asks for every explicit type of the object, so it answers
+  `false` once another module attaches a part the identity may not write.
+  Upgrade: module code that checks before it changes its own part asks
+  `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
+
 ## 0.13.0-beta.2 (2026-12-26)
 
 Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where

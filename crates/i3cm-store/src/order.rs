@@ -452,7 +452,7 @@ pub fn normalize_media_type(m: &str) -> String {
 
 /// Art needed to create objects of a type: groups, memberships and assignments decide who holds
 /// which rights and are written only with `grant`.
-fn create_art(t: &str) -> Art {
+pub(crate) fn create_art(t: &str) -> Art {
     if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Create }
 }
 
@@ -1042,14 +1042,13 @@ impl Exec<'_> {
     }
 
     /// Rights to put object `x` into a room with ancestors `path` (`Art::Place`) or take it out
-    /// of one (`Art::Remove`): the art per explicit type of the object (a right on `*` covers
-    /// every type; a right on a supertype does not move a subtype object; a facet marked
-    /// `@movesWithHost` goes with its host like an implied type; a block on any type of the
-    /// object, implied ones and supertypes included, stops it). An object created in this order
-    /// is placed with create in the room as well.
+    /// of one (`Art::Remove`): the art in that room on `*` or on one original type of the object
+    /// the caller may read, as [`Store::placing_right`] decides it (types attached later, facets
+    /// and parts go along); a block on any type of the object, implied ones and supertypes
+    /// included, stops it. An object created in this order is placed with create in the room as
+    /// well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
         let types = types_of(self.tx, self.tenant(), x, None).await?;
-        let explicit = self.m.placing_types(&types);
         let places = one(path);
         let new = self.new_objects.contains(&x);
         if let Some(t) = types
@@ -1059,12 +1058,8 @@ impl Exec<'_> {
         {
             return Err(denied(art, &t));
         }
-        for t in explicit {
-            let ok = self.ctx.subject.may(art, t, &places)
-                || (art == Art::Place && new && t != ANY && self.ctx.subject.may(create_art(t), t, &places));
-            if !ok {
-                return Err(denied(art, t));
-            }
+        if let Some(t) = self.store.placing_right(self.tx, self.ctx, art, x, &places, new).await? {
+            return Err(denied(art, &t));
         }
         Ok(())
     }

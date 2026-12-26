@@ -199,11 +199,12 @@ headers); that needs a right on mails.
 - A block on `read` or `write` of a supertype stops that supertype's part of an object. A block on
   `delete`, `place` or `remove` stops the whole object, whichever of its types or supertypes it
   names, and a block on a part stops deleting its whole.
-- `place` and `remove` are needed on each explicit type of the object (or on `*`). A right on a
-  supertype does not place or remove an object of a subtype. A facet (a type attached to objects
-  of another type) that its module marked `@movesWithHost` needs no `place` or `remove` of its
-  own on an object that carries its host: it goes with the host, like an implied type. A block
-  on the facet's type still stops the move.
+- `place` and `remove` are needed in the room the object goes into or leaves, on `*` or on one
+  type the object has carried since its creation and that the holder may read (the same
+  transition rule as for deleting, below). Types attached later (by another module), facets and
+  failure types need no right of their own: they go with the object, and a right on them moves
+  nothing. A right on a supertype does not place or remove an object of a subtype. A block on
+  any type of the object still stops the move.
 - Attaching an existing object as a part needs read on it and `place` in each room of the whole
   where the object does not lie yet. A part created in the same order needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
@@ -224,7 +225,7 @@ headers); that needs a right on mails.
   detaches them, and they need no right of their own to go with the whole. A profile that
   gives `delete` on such a type at `root` (to clear marks or work) therefore deletes no
   objects. Blocks, `@noFreeze` and the modules' `delete` hooks still stop it. See
-  [Deleting a whole](../developer/api.md#deleting-a-whole).
+  [Deleting, freezing and moving a whole](../developer/api.md#deleting-freezing-and-moving-a-whole).
 
 ## Rooms and the people who move them
 

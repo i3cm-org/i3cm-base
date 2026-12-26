@@ -250,8 +250,8 @@ impl Exec<'_> {
     /// The carrier of a rule's module (its first) may put object `id` with types `types` into
     /// `room`: the room exists, lies on the object's side of the boundary of park and personal
     /// rooms (settings never leave the person's own room), and the carrier
-    /// has `place` there for each explicit type (a facet marked `@movesWithHost` goes with its
-    /// host), without a block.
+    /// has `place` there on `*` or on one original type of the object it reads (as
+    /// [`crate::Store::placing_right`] decides it), without a block on any type.
     async fn rule_may_place(&self, rule: &Rule, id: Uuid, room: Uuid, carrier: &Ctx, types: &BTreeMap<String, bool>) -> Result<()> {
         let tenant = self.tenant();
         self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
@@ -292,10 +292,10 @@ impl Exec<'_> {
                 }
             }
         }
-        for t in self.m.placing_types(types) {
-            if !carrier.subject.may(Art::Place, t, &places) {
-                return Err(placement_denied(rule, Art::Place, room));
-            }
+        // `place` there on `*` or on one original type of the object the carrier reads; types
+        // attached later (by other modules) and facets go along
+        if self.store.placing_right(self.tx, carrier, Art::Place, id, &places, false).await?.is_some() {
+            return Err(placement_denied(rule, Art::Place, room));
         }
         Ok(())
     }
@@ -373,21 +373,17 @@ impl Exec<'_> {
         for room in &leave {
             let path = anc_path(self.tx, self.tenant(), *room).await?;
             let places = one(&path);
-            // a facet that moves with its host needs no `remove` of its own, but a block on it
-            // (or on any other type of the object) still stops it
-            if types.keys().any(|t| self.m.moves_with_host(t, types.keys())) {
-                for t in types.keys() {
-                    for a in self.m.ancestors(t) {
-                        if matches!(carrier.subject.decide(Art::Remove, &a.name, &places), Decision::Blocked { .. }) {
-                            return Err(placement_denied(rule, Art::Remove, *room));
-                        }
+            // `remove` there on `*` or on one original type of the object the carrier reads (types
+            // attached later and facets go along); a block on any type of the object still stops it
+            for t in types.keys() {
+                for a in self.m.ancestors(t) {
+                    if matches!(carrier.subject.decide(Art::Remove, &a.name, &places), Decision::Blocked { .. }) {
+                        return Err(placement_denied(rule, Art::Remove, *room));
                     }
                 }
             }
-            for t in self.m.placing_types(&types).into_iter().filter(|t| *t != i3cm_core::catalog::ANY) {
-                if !carrier.subject.may(Art::Remove, t, &places) {
-                    return Err(placement_denied(rule, Art::Remove, *room));
-                }
+            if self.store.placing_right(self.tx, carrier, Art::Remove, id, &places, false).await?.is_some() {
+                return Err(placement_denied(rule, Art::Remove, *room));
             }
             if self.close_placement(id, *room, "").await? {
                 moved += 1;

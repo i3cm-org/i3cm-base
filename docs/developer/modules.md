@@ -175,9 +175,12 @@ export const placements = [
   fallback the order fails with `placement.last_room`.
 * A reached object without the type of `end2` is passed over; one with it but without a room
   there fails the order with `placement.no_target`.
-* The carrier needs `place` in the target room for the object's types (its explicit types, without
-  facets marked `@movesWithHost` whose host the object carries) and read on the object; for
-  `leave` also `remove` there; for `reparent` read on the object and `remove` and `place` on
+* The carrier needs `place` in the target room on `*` or on one original type of the object it may
+  read (a type the object has carried since its creation; types another module attached later,
+  facets and failure types go along without a right, see
+  [Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)) and read
+  on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the object
+  and `remove` and `place` on
   `base:Room`. A missing right fails the order with `placement.denied` (`rule`, `art`, `room`).
   Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
   (`room.cycle`). A target in a park room whose module does not keep the type fails with
@@ -686,7 +689,14 @@ identity read, write, remove or delete the object now; `false` for objects it ca
 for `expectVersions` in `order` and `status` in errors, `0.6.6` for `room-children` (a module
 clears and deletes rooms it no longer needs). Since 0.6.5 `may(id, "write")` asks for
 every explicit type of the object (`"write@ns:Type"` for one of them) and `may(id, "remove")`
-checks what a move checks, the object's parts included.
+checks what a move checks (`remove` on `*` or on one original type the identity reads, as in
+[Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)), and no
+block on the object or its parts.
+`may(id, "write")` without a type asks for the right to write the whole object, that is every
+explicit type it carries. Once another module attaches a part the identity may not write (a task
+on a document), the answer is `false`, although the identity may still write its own part.
+Module code that checks before it changes its own part asks for its own type,
+`may(id, "write@<module>:<Type>")`; a client reads `_may.writeTypes`.
 `examples/example-module` is a complete module (types, profiles, carrier, operations, a hook, a
 schedule) with its code in Rust (`wit-bindgen`). `may(id, "create@ns:A+ns:B")` asks whether one object
 carrying all the types named may be created at once, in the room asked for or beside the object asked
@@ -724,7 +734,8 @@ object may be deleted, which needs the rule below). `may(id, "delete")` answers 
 whole checks it:
 `delete` in one of the object's rooms on `*` or on a type it has carried since its creation,
 not on a type attached later, a facet or a failure type (a transition rule, see
-[Deleting a whole](api.md#deleting-a-whole)). `may` also knows
+[Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)). `may` also
+knows
 `freeze` (as the operation `freeze` needs it, by the same rule; `false` when the object or a part
 cannot be frozen),
 `derive` (write derived texts, also on a frozen object), `hide` (as the operations `hide` and
