@@ -156,7 +156,8 @@ export function probeVerdict(outcome) {
 const support = new WeakMap();
 /**
  * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
- * when `GET /v1/version` names the feature `list-search`; otherwise it sends the probe, once per `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
+ * when `GET /v1/version` names the feature `list-search`; otherwise it sends the probe, once per
+ * `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
  * one (no answer, a server error) is false this time and asked again next time. An older server
  * ignores `q`, so a list "searched" there would show everything: without support no slot is shown.
  */

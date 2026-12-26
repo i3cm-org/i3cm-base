@@ -419,6 +419,11 @@ test("listSearch: a kernel that names list-search in its version is not probed",
   assert.equal(await listSearch(named), true);
   assert.equal(await listSearch(named), true);
   assert.deepEqual(asked, ["/v1/version"], "asked once, no probe");
+  // a refused or unreadable version answer leaves the probe to decide
+  const refused = async (path) => { if (path === "/v1/version") throw new ApiError(503, {}); throw new ApiError(400, { error_id: "request.invalid" }); };
+  assert.equal(await listSearch(refused), true);
+  const html = async (path) => path === "/v1/version" ? { ok: true, json: async () => { throw new SyntaxError("<html>"); } } : { ok: true, json: async () => [] };
+  assert.equal(await listSearch(html), false);
 });
 
 test("aborted: an abort, also wrapped as a network error; not other errors", () => {
