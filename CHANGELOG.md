@@ -29,13 +29,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `@i3cm/lib` of this release, and needs a kernel with `weak-references` for it (an older kernel
   ignores the mark: the reference protects its target there).
 - **Module code reads an object its order deleted.** In the order that deleted an object (that
-  existed before the order), module code's `get` answers the object as it was just before the
-  delete, with its `references` as its links are now, and `ends` lists those links, with the
-  rights the caller had before the delete; before, both answered `object.not_found`. So an `after`
-  hook on `delete` finds the references of its own module that point at the object and unlinks
-  them. Over HTTP, in other orders and for an object the same order (or its transaction) created,
-  the object stays not found. Upgrade: module code that took `object.not_found` in such a hook as
-  the sign of a delete now reads the object; tell a delete by the hook's `op` instead.
+  existed before the order), module code's `get` answers the object as it was before the order,
+  marked `"deleted": true` at the top level (also when the order changed it before the delete),
+  with its `references` as its links are now, and `ends` lists those links, with the rights the
+  caller had before the order; before, both answered `object.not_found`. So an `after` hook on
+  `delete` finds the references of its own module that point at the object and unlinks them.
+  Over HTTP, in other orders and for an object the same order (or its transaction) created, the
+  object stays not found. Upgrade: hooks that took `object.not_found` as "deleted" (a `commit`
+  hook of an order that updated and then deleted the object, say) now check `deleted` in the
+  answer of `get`.
 - **Fix: the blocker of a clone's link names the clone's type.** An entry for `base:clonedFrom`
   in `object.referenced`, `GET /v1/objects/{id}/blockers` and `blockers` in module code named
   `type: "*"`, since any object may hold that link; it now names the clone's own type (the first

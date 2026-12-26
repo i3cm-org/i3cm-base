@@ -1318,9 +1318,9 @@ impl Store {
     }
 
     /// Whether object `id` was deleted by order `txn` (the open order of module code) and the
-    /// caller could read it just before: the version before the delete. Module code reads such an
-    /// object as it was then (`get`), and its ends as its links are now (`ends`, `references`),
-    /// with the rights it had before the delete, so an `after` hook of the delete finds the
+    /// caller could read it before the order: the version before the order. Module code reads such
+    /// an object as it was then, marked `deleted` (`get`), and its ends as its links are now
+    /// (`ends`, `references`), with the rights it had before the order, so an `after` hook of the delete finds the
     /// references of its own module and unlinks them. Never over HTTP, never for other orders.
     pub async fn deleted_in_order(&self, c: &tokio_postgres::Client, ctx: &Ctx, id: Uuid, txn: i64) -> Result<Option<i64>> {
         let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(None) };

@@ -983,9 +983,10 @@ export const filters: Record<string, FilterDef> = {
   `unlink` (`{"op": "unlink", "id": <live>, "end": …, "target": <deleted>}`), whichever side holds
   the reference; `unlink` hooks run for the live end only. A hook releases only references of its
   own module; references of other modules stay and refuse the delete. In the same order, module
-  code still reads the object it deleted: `get` answers it as it was just before the delete, with
-  its `references` as its links are now, and `ends` lists them, with the rights the caller had
-  before the delete (never over HTTP, never in another order; an object the same order or its
+  code still reads the object it deleted: `get` answers it as it was before the order, marked
+  `"deleted": true` at the top level (also when the order changed it before the delete), with its
+  `references` as its links are now, and `ends` lists them, with the rights the caller had before
+  the order (never over HTTP, never in another order; an object the same order or its
   transaction created is not read after its delete). An `after` hook on `delete` can so release
   the references of its own module:
 

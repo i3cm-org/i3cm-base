@@ -9034,6 +9034,29 @@ fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
         assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
         let (code, v) = e.op("refs", json!({"id": p})).await;
         assert_ne!(code, 200, "{v}");
+        // updated and deleted in one order: the hook reads the state before the order, marked
+        // `deleted` (it refuses otherwise)
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release two"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "kid three"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": p, "types": {"example:Note": {"title": "release two, changed"}}},
+                    {"op": "delete", "id": p}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
     });
 }
 

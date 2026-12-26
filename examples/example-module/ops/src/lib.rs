@@ -586,6 +586,10 @@ impl Guest for Example {
             // after the delete of a note titled "release …": the note is read as it was, and its
             // children let go of it (they point at it, so the delete would be refused otherwise)
             "releaseChildren" => {
+                // a detach of the note type runs delete hooks too: the object stays
+                if args["op"]["op"] == "detach" {
+                    return Ok("{}".into());
+                }
                 let id = args["id"].as_str().unwrap_or_default();
                 // a note the same order created is not read after its delete
                 let v: Value = match conn.get(id) {
@@ -593,6 +597,9 @@ impl Guest for Example {
                     Err(e) if e.contains("object.not_found") => return Ok("{}".into()),
                     Err(e) => return Err(e),
                 };
+                if v["deleted"] != true {
+                    return Err(format!("a deleted note read without `deleted`: {v}"));
+                }
                 let title = v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).and_then(|p| p["attributes"]["title"].as_str()).unwrap_or("");
                 if !title.starts_with("release") {
                     return Ok("{}".into());

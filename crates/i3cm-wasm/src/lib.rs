@@ -3082,10 +3082,12 @@ impl HostConnection for HostState {
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
         let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
             Ok(v) => v,
-            // an object this order deleted: as it was just before, with its links as they are now
+            // an object this order deleted: as it was before the order, marked `deleted`, with its
+            // links as they are now
             Err(e) if e.error_id == "object.not_found" => match deleted_here(&self.order.store, sess, &mut ctx, uid).await {
                 Ok(Some(at)) => match self.order.store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
-                    Ok(v) => v,
+                    // marked: the state is from before the order, the object is gone
+                    Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
                     Err(e) => return Ok(Err(err(e))),
                 },
                 Ok(None) => return Ok(Err(err(e))),
