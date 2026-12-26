@@ -2325,7 +2325,9 @@ The lists of devices, drones and modules and the version history have no slot: t
 (`/v1/devices`, `/v1/drones`, `/v1/modules`, `/v1/objects/{id}/versions`) take no `q`.
 
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
-searched. The frame therefore asks once per page (`listSearch(api)`): it sends `prefix=probe` to
+searched. The frame therefore asks once per page (`listSearch(api)`). A kernel that names the
+feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked. Otherwise
+(an older kernel, or no answer to that route) the frame sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
 decides by the error id, never by the status alone: the older server answers 400 too, for the
