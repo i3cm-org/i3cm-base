@@ -13,8 +13,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
   (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
   and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
-  Upgrade: a module that wants to read an object its order deleted declares `minKernel` of
-  0.13.0-beta.2 or later in its `module.ts`; other modules need nothing.
+  Upgrade: a module whose code reads an object its order deleted (written for 0.13.0-beta.2,
+  for example an `after` hook on `delete` that releases references with `get` or `ends`) sets
+  `minKernel: "0.13.0-beta.2"` or later in its `module.ts` and is built again; without it that
+  code gets `object.not_found` again. Such a module no longer installs on older kernels
+  (`module.kernel_too_old`). A module that names such a `minKernel` already, for another reason,
+  keeps the answer of 0.13.0-beta.2: where it takes `object.not_found` as "gone", it checks for
+  `"deleted": true` as well. Other modules need nothing.
 
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
@@ -79,7 +84,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   reference targets is left out; before, the clone failed with `reference.wrong_type`. Both are
   reported by the type that went (`noClone`, `prerequisite`, or counted in `unreadable` for a
   type the caller cannot read). A part all of whose types are left out no longer counts in
-  `omitted.unreadable` when the caller reads one of them: its types are listed instead.
+  `omitted.unreadable` when the caller reads one of them: its types are listed instead. When the
+  source is itself a part and its clone loses the type that holds the link to its whole, the
+  clone is made without a whole, in the rooms of the whole, and the type is reported the same
+  way.
   Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
   see a lower `unreadable` count.
 
@@ -103,7 +111,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   documented, but a block on `remove` in the room left or on `place` in the room entered, on any
   type of the object, implied ones and supertypes included, now refuses them with 404
   `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
-  block and behaves as before.
+  block and behaves as before. As for any object, the block is checked on the object that is
+  placed, taken out or attached, not on the parts that follow it: a new part linked to a new
+  whole follows the whole into a room it is placed in later, whatever blocks `place` on the
+  part's type there.
   Upgrade: no migration; an order that creates an object or a room and takes it out of a room
   where a block on `remove` covers one of its types, or into one where a block on `place` does,
   now fails; create it in the rooms it should stay in.

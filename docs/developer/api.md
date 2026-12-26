@@ -1557,6 +1557,12 @@ They keep their own placements in addition.
   `place` in each room of the whole where the object does not lie yet. A part created in the same
   order needs only `create`; a block on `place` in such a room on any type of the part, implied
   ones and supertypes included, still refuses it (`rights.denied`).
+* `place`, `remove` and their blocks are checked on the object that is placed, taken out or
+  attached, not on its parts: when a whole is placed in a further room or leaves one, its parts
+  follow without a check of their own, also where a block on `place` or `remove` covers a type
+  of the part there. So a part attached to its whole first (a new part linked to a new whole,
+  say) follows the whole into a room it is placed in afterwards; the block stops only attaching
+  the part to a whole that lies there already.
 * A placement that comes from the whole is not removed on its own (`placement.owned`). It ends when
   the whole leaves the room or the part is detached.
 * A part that would then lie in no room refuses the order (`object.last_room`), also when it is
@@ -1915,7 +1921,12 @@ count on the end state as well, as for `link`.
 **A clone of a part** hangs at the same whole and lies in its rooms: `room` and `sameRoomsAs` are
 400 `clone.room_at_part`. Hanging at the whole needs write on the whole, as linking any `@partOf`
 reference does (see [References, rights and deletion](#references-rights-and-deletion)); a frozen
-whole is 409 `object.frozen`.
+whole is 409 `object.frozen`. When the clone leaves out the type that holds the link to the whole
+(see above: a `@noClone` facet, a type left out for its prerequisite, a type the caller cannot
+read), the clone stands on its own: it hangs at no whole and lies in the rooms of the source's
+whole with placements of its own. `room` and `sameRoomsAs` are refused all the same. The type is
+reported in `omitted.noClone` or `omitted.prerequisite`, or counted in `omitted.unreadable`. A
+source with several wholes loses only the links whose type went.
 
 **Checks, in this order.** First everything the kernel checks while it reads the source, before
 any hook runs:

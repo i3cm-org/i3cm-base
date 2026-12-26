@@ -1758,6 +1758,12 @@ when the module needs something that came with a particular pre-release. Kernels
 not know the field and ignore it; kernels from 0.12.2 to 0.13.0-alpha.1 refuse a pre-release in
 it as `module.bad_part` (on install and at start).
 
+`minKernel` also decides one answer to the module's code: `get` and `ends` answer an object the
+running order deleted (marked `"deleted": true`) only for a module that names `minKernel`
+0.13.0-beta.2 or later; a module that names an older version or none gets `object.not_found`
+there, as on kernels before 0.13.0-beta.2. See "Deleting and references" under
+[Errors of module code](#errors-of-module-code).
+
 `kernelFeatures` (from 0.13.0-alpha.2 on) lists features the module needs, by the names the
 kernel lists under `features` in `GET /v1/version` (for instance `["module-transactions"]`;
 `typecat.kernel_features` for anything but a list of such names). A kernel that does not list
