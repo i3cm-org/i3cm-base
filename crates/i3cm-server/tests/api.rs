@@ -268,6 +268,9 @@ fn test_cat() -> Catalog {
                     {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
                 {"name": "t:case-ender-blind", "rights": [{"sign": "+", "art": ["delete"], "types": ["t:Case"], "room": "root"},
                     {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // deletes scans, may not read their pages
+                {"name": "t:scan-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Scan"], "room": "root"},
+                    {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
                 // creates, deletes and freezes cases (not `*`)
                 {"name": "t:case-maker", "rights": [{"sign": "+", "art": ["create", "read", "write", "delete", "freeze"], "types": ["t:Case"], "room": "root"}]},
                 // creates cases with tags, reads only the tags
@@ -3686,6 +3689,28 @@ async fn an_implied_type_counts_only_while_carried_without_a_break() {
     .await
     .unwrap();
     assert!(!may_delete(z).await);
+}
+
+/// A part the caller cannot read, locked by someone else (an open transaction that wrote it, a
+/// lock), stops the delete of its whole with 409 `lock.held`, naming neither the part nor the
+/// holder; not with `rights.denied` as if the whole were unknown.
+#[tokio::test]
+async fn a_locked_part_the_caller_cannot_read_stops_the_delete_as_a_lock() {
+    let env = env().await;
+    let ops = json!([
+        {"op": "create", "ref": "s", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"}
+    ]);
+    let v = env.admin.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let (scan, page) = (v["created"]["s"].as_str().unwrap().to_string(), v["created"]["p"].as_str().unwrap().to_string());
+    env.admin.post_value("/locks", &json!({"objects": [page], "mode": "write", "ttl": 60})).await.unwrap();
+    let (a, ender) = env.person("scan-ender", &[]).await;
+    env.admin.assign("t:scan-ender", a).await.unwrap();
+    let e = ender.post_value("/orders", &json!({"ops": [{"op": "delete", "id": scan}]})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { status, params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!((*status, e.error_id()), (409, Some("lock.held")), "{e:?}");
+    assert!(params.get("id").is_none() && params.get("holder").is_none(), "{e:?}");
 }
 
 /// The rooms that count for deleting a whole are all of its live placements, as before the

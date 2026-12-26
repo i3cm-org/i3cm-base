@@ -1538,9 +1538,13 @@ impl Exec<'_> {
                 }
                 return Err(e.hint("writing a part changes its whole: wait until the lock on the whole expires or is released, or ask its holder"));
             }
-            // only a caller who may read the object learns who holds it
+            // only a caller who may read the object learns which it is and who holds it; the
+            // objects an order names are readable (checked before the operation), so this is one
+            // it locks along (a part of an object it deletes): a lock, not a missing right
             if !self.store.readable_on(self.tx, self.ctx, oid).await? {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found"));
+                return Err(BaseError::conflict("lock.held", "an object the order changes along with this one is locked by someone else")
+                    .with("mode", mode)
+                    .hint("wait until the lock expires or is released (an open transaction holds what it wrote until it ends)"));
             }
             let mine = holder == self.ctx.order.holder.unwrap_or(self.ctx.me());
             let lock: String = r.get(0);
