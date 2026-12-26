@@ -57,8 +57,10 @@ New records start from [the template](0000-template.md).
 | [0046](0046-facets-move-with-their-host-by-consent.md) | Facets move with their host when their module consents (`@movesWithHost`) | superseded: moving needs the right on `*` or on one original type, every other type goes along |
 | [0047](0047-accept-then-attach-a-part-type-drones-finish.md) | Accept, attach a part type, let drones finish; no queue, clients stay simple | proposed |
 | [0048](0048-modules-register-entries-the-frame-decides-how-they-behave.md) | Modules register apps, work views, administration views, settings and object tabs; the frame decides how they behave | accepted |
+| [0049](0049-a-refused-save-becomes-a-save-conflict-document.md) | A refused save becomes a document of its own with a save conflict and a task | proposed |
 
 Records 0014 to 0022 and 0024 to 0046 belong to milestone 0.12, which is in progress: what they decide is built on the
 development line, not yet in a release. "Proposed" means built that way but not settled. Record 0023 writes down an earlier decision
 that the frame has followed since before 0.12. Record 0048 is decided and not built yet: its
-additive parts are planned from 0.12.x, the switch of the frame for 0.13.
+additive parts are planned from 0.12.x, the switch of the frame for 0.13. Record 0049 is a
+draft for 0.13; nothing of it is built yet.
