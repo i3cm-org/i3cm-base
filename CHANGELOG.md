@@ -10,60 +10,10 @@ Pre-release of milestone 0.13, the third beta: the interfaces of 0.13 should now
 a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.3 is 0.13.0-beta.2 with the
 changes below; for an upgrade from 0.13.0-beta.2 only the upgrade notes below apply, from earlier
 versions also those of the releases since. Moving, placing and removing now need the room right on
-one original type of the object; read that entry before the upgrade.
-
-- **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
-  instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
-  editor, so a task no longer keeps what it points at from being deleted (the link ends);
-  `@noClone` on `tasks:Deadline` (a clone does not take the deadline over); an icon for the work
-  page, which is now listed only for accounts that see the module. It needs kernel 0.13.0-beta.2
-  with the features `clone`, `blockers` and `weak-references`.
-  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
-  operator installed a tasks of the same or a higher version.
-
-- **The history of a holder shows its links to objects deleted since.** In
-  `GET /v1/objects/{id}/versions`, a version that made or ended a link to an object deleted
-  since showed as `kinds: ["hidden"]` without account, even to a tenant administrator: the
-  other end counted only while it could be read now. That included the version a delete gives
-  the holder of a `@weak` link. Such versions now show as `reference` with the account of their
-  order to a caller who could read the deleted object: one who may read a type it carried when
-  it was deleted, in a room it lay in (of its own or through its whole), checked as a read of
-  the live object there (a hidden object counts only for a caller who may hide it). A type
-  detached before the order that deleted the object does not count; a type that the deleting
-  order itself detached does. Any other caller still sees `hidden`, as for every link to an
-  object it cannot read. Versions still name no other end.
-  Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
-
-- **A lock by filter and the events of a filter name an unknown filter alike.** `POST /v1/locks`
-  with `filter` and `GET /v1/filters/{name}/events` answer a filter that does not exist, whose
-  module is not active or whose type the caller may read nowhere with 404 `filter.unknown`,
-  `params.filter` as `GET /v1/filters` lists the name (`ns:name`, without `@`) and the same
-  hint, so neither tells whether the filter exists. A name without its module (`@open`) is 400
-  `filter.unknown` with a hint on spelling on both routes. Module code is not affected: a
-  `filter.unknown` it passes on answers 404 as before, with or without the module in the name.
-  The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
-  may know the filter; to anyone else they answer 404 `filter.unknown` as well.
-  Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
-  filter the caller may not read, a lock by a name without its module answered 404, and the
-  events of a filter that carries none answered 400 with its name and reason to anyone.
-  Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
-  by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
-  filter that carries none answer 404 instead of 400 to a caller who may not read its type or
-  whose tenant has its module inactive.
-- **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
-  deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
-  with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That
-  broke modules written for that answer, such as a `commit` hook that took `object.not_found` as
-  "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
-  (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
-  and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
-  Upgrade: a module whose code reads an object its order deleted (written for 0.13.0-beta.2,
-  for example an `after` hook on `delete` that releases references with `get` or `ends`) sets
-  `minKernel: "0.13.0-beta.2"` or later in its `module.ts` and is built again; without it that
-  code gets `object.not_found` again. Such a module no longer installs on older kernels
-  (`module.kernel_too_old`). A module that names such a `minKernel` already, for another reason,
-  keeps the answer of 0.13.0-beta.2: where it takes `object.not_found` as "gone", it checks for
-  `"deleted": true` as well. Other modules need nothing.
+one original type of the object; read that entry before the upgrade. Module code that reads an
+object its order deleted needs `minKernel` 0.13.0-beta.2 or later. Locks by filter and the events
+of a filter changed some status codes, and module code acting for an invited agent gets
+`grant.reserved` where it got `rights.denied`.
 
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
@@ -98,21 +48,68 @@ one original type of the object; read that entry before the upgrade.
   type, and every other type, facets included, goes along, so the mark has nothing left to do.
   typecat and the kernel still accept it (only on a facet, as before), so catalogs that carry it
   keep loading; `typecat check` warns `movesWithHost.no_effect`. Decision record 0046 is
-  superseded. Upgrade: nothing to do; the mark can stay, or be removed at the next change of the
-  module.
+  superseded.
+  Upgrade: nothing to do; the mark can stay, or be removed at the next change of the module.
 
-- **Weak links in transactions, documented.** The developer docs now say that no transaction hook
-  sees the holder of a weak link the kernel ends at a delete (no `unlink` or other kind in
-  `changed`), and that a pending weak link of an open transaction holds its target with the
-  transaction's delete lock: a delete by someone else is refused with `lock.held` and `holders`.
-  Upgrade: nothing to do; a module that must react to the end of a weak link uses a `delete` hook
-  on the target's type or a `leave` hook of a filter.
+- **Blocks on `remove` and `place` stop moving an object created in the same order.** `remove`
+  (and the leaving half of `move`) of an object the order created skipped every check in the room
+  it leaves, blocks included; so did moving a room of the same order out of its parent. Hanging
+  such a room under a new parent took `create` there for `place` even where a block on `place`
+  covered rooms, and a new object attached as a part followed its whole into the whole's rooms
+  past a block on `place` on its type. These still need no `remove` or `place` right, as
+  documented, but a block on `remove` in the room left or on `place` in the room entered, on any
+  type of the object, implied ones and supertypes included, now refuses them with 404
+  `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
+  block and behaves as before. As for any object, the block is checked on the object that is
+  placed, taken out or attached, not on the parts that follow it: a new part linked to a new
+  whole follows the whole into a room it is placed in later, whatever blocks `place` on the
+  part's type there.
+  Upgrade: no migration; an order that creates an object or a room and takes it out of a room
+  where a block on `remove` covers one of its types, or into one where a block on `place` does,
+  now fails; create it in the rooms it should stay in.
 
-- **`may(id, "write")` and attached parts, documented.** The module docs now say that
-  `may(id, "write")` without a type asks for every explicit type of the object, so it answers
-  `false` once another module attaches a part the identity may not write.
-  Upgrade: module code that checks before it changes its own part asks
-  `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
+- **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
+  deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
+  with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That
+  broke modules written for that answer, such as a `commit` hook that took `object.not_found` as
+  "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
+  (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
+  and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
+  Upgrade: a module whose code reads an object its order deleted (written for 0.13.0-beta.2,
+  for example an `after` hook on `delete` that releases references with `get` or `ends`) sets
+  `minKernel: "0.13.0-beta.2"` or later in its `module.ts` and is built again; without it that
+  code gets `object.not_found` again. Such a module no longer installs on older kernels
+  (`module.kernel_too_old`). A module that names such a `minKernel` already, for another reason,
+  keeps the answer of 0.13.0-beta.2: where it takes `object.not_found` as "gone", it checks for
+  `"deleted": true` as well. Other modules need nothing.
+
+- **A lock by filter and the events of a filter name an unknown filter alike.** `POST /v1/locks`
+  with `filter` and `GET /v1/filters/{name}/events` answer a filter that does not exist, whose
+  module is not active or whose type the caller may read nowhere with 404 `filter.unknown`,
+  `params.filter` as `GET /v1/filters` lists the name (`ns:name`, without `@`) and the same
+  hint, so neither tells whether the filter exists. A name without its module (`@open`) is 400
+  `filter.unknown` with a hint on spelling on both routes. Module code is not affected: a
+  `filter.unknown` it passes on answers 404 as before, with or without the module in the name.
+  The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
+  may know the filter; to anyone else they answer 404 `filter.unknown` as well.
+  Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
+  filter the caller may not read, a lock by a name without its module answered 404, and the
+  events of a filter that carries none answered 400 with its name and reason to anyone.
+  Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
+  by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
+  filter that carries none answer 404 instead of 400 to a caller who may not read its type or
+  whose tenant has its module inactive.
+
+- **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
+  handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,
+  group, membership or token) or moving a room is refused. Module code that did so on the
+  caller's handle, and `blockers()` asked on the caller's handle before such a delete, got 404
+  `rights.denied` (`reason: delegated`), the answer meant for the agent's own request; only a
+  carrier's handle got the documented 404 `grant.reserved`. Now all module code gets
+  `grant.reserved` (`reason: delegated`, `type`; `op_index` from an order, none from
+  `blockers()`). The agent's own request still gets `rights.denied`.
+  Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
+  with `reason: delegated` instead.
 
 - **A clone leaves out types whose prerequisite it leaves out.** When a clone left out a type
   (`@noClone`, a facet marked `@noFreeze`, a type the caller cannot read, ...) that another type
@@ -135,33 +132,40 @@ one original type of the object; read that entry before the upgrade.
   Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
   see a lower `unreadable` count.
 
-- **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
-  handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,
-  group, membership or token) or moving a room is refused. Module code that did so on the
-  caller's handle, and `blockers()` asked on the caller's handle before such a delete, got 404
-  `rights.denied` (`reason: delegated`), the answer meant for the agent's own request; only a
-  carrier's handle got the documented 404 `grant.reserved`. Now all module code gets
-  `grant.reserved` (`reason: delegated`, `type`; `op_index` from an order, none from
-  `blockers()`). The agent's own request still gets `rights.denied`.
-  Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
-  with `reason: delegated` instead.
+- **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
+  instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
+  editor, so a task no longer keeps what it points at from being deleted (the link ends);
+  `@noClone` on `tasks:Deadline` (a clone does not take the deadline over); an icon for the work
+  page, which is now listed only for accounts that see the module. It needs kernel 0.13.0-beta.2
+  with the features `clone`, `blockers` and `weak-references`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version.
 
-- **Blocks on `remove` and `place` stop moving an object created in the same order.** `remove`
-  (and the leaving half of `move`) of an object the order created skipped every check in the room
-  it leaves, blocks included; so did moving a room of the same order out of its parent. Hanging
-  such a room under a new parent took `create` there for `place` even where a block on `place`
-  covered rooms, and a new object attached as a part followed its whole into the whole's rooms
-  past a block on `place` on its type. These still need no `remove` or `place` right, as
-  documented, but a block on `remove` in the room left or on `place` in the room entered, on any
-  type of the object, implied ones and supertypes included, now refuses them with 404
-  `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
-  block and behaves as before. As for any object, the block is checked on the object that is
-  placed, taken out or attached, not on the parts that follow it: a new part linked to a new
-  whole follows the whole into a room it is placed in later, whatever blocks `place` on the
-  part's type there.
-  Upgrade: no migration; an order that creates an object or a room and takes it out of a room
-  where a block on `remove` covers one of its types, or into one where a block on `place` does,
-  now fails; create it in the rooms it should stay in.
+- **The history of a holder shows its links to objects deleted since.** In
+  `GET /v1/objects/{id}/versions`, a version that made or ended a link to an object deleted
+  since showed as `kinds: ["hidden"]` without account, even to a tenant administrator: the
+  other end counted only while it could be read now. That included the version a delete gives
+  the holder of a `@weak` link. Such versions now show as `reference` with the account of their
+  order to a caller who could read the deleted object: one who may read a type it carried when
+  it was deleted, in a room it lay in (of its own or through its whole), checked as a read of
+  the live object there (a hidden object counts only for a caller who may hide it). A type
+  detached before the order that deleted the object does not count; a type that the deleting
+  order itself detached does. Any other caller still sees `hidden`, as for every link to an
+  object it cannot read. Versions still name no other end.
+  Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
+
+- **`may(id, "write")` and attached parts, documented.** The module docs now say that
+  `may(id, "write")` without a type asks for every explicit type of the object, so it answers
+  `false` once another module attaches a part the identity may not write.
+  Upgrade: module code that checks before it changes its own part asks
+  `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
+
+- **Weak links in transactions, documented.** The developer docs now say that no transaction hook
+  sees the holder of a weak link the kernel ends at a delete (no `unlink` or other kind in
+  `changed`), and that a pending weak link of an open transaction holds its target with the
+  transaction's delete lock: a delete by someone else is refused with `lock.held` and `holders`.
+  Upgrade: nothing to do; a module that must react to the end of a weak link uses a `delete` hook
+  on the target's type or a `leave` hook of a filter.
 
 ## 0.13.0-beta.2 (2026-12-26)
 
