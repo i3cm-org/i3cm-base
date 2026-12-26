@@ -576,6 +576,9 @@ pub(crate) struct Exec<'a> {
     pub(crate) cloned: BTreeSet<Uuid>,
     /// What each clone of the order reports, by the id of the clone.
     pub(crate) clones: BTreeMap<Uuid, Value>,
+    /// The original types of objects this order asked placing rights for
+    /// ([`Exec::placing_right`]); an entry goes when the order changes the object's types.
+    pub(crate) originals: std::sync::Mutex<HashMap<Uuid, BTreeSet<String>>>,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -1058,10 +1061,44 @@ impl Exec<'_> {
         {
             return Err(denied(art, &t));
         }
-        if let Some(t) = self.store.placing_right(self.tx, self.ctx, art, x, &places, new).await? {
+        let fresh = if new { crate::drones::Fresh::Own } else { crate::drones::Fresh::No };
+        if let Some(t) = self.placing_right(self.ctx, art, x, &places, &types, fresh).await? {
             return Err(denied(art, &t));
         }
         Ok(())
+    }
+
+    /// [`Store::placing_right`] for `ctx` (the caller, or a rule's carrier) on object `x` with
+    /// the types `types`, as this order read them: the original types of an object from before
+    /// the order are read once per order and object (until the order changes its types).
+    pub(crate) async fn placing_right(
+        &self,
+        ctx: &Ctx,
+        art: Art,
+        x: Uuid,
+        at: &Places,
+        types: &BTreeMap<String, bool>,
+        fresh: crate::drones::Fresh,
+    ) -> Result<Option<String>> {
+        if ctx.subject.may(art, ANY, at) {
+            return Ok(None);
+        }
+        let original = match fresh {
+            crate::drones::Fresh::No => Some(self.original_types(x).await?),
+            _ => None,
+        };
+        let obj = crate::drones::Placing { types, places: None, original: original.as_ref(), fresh };
+        self.store.placing_right(self.tx, ctx, art, x, at, obj).await
+    }
+
+    /// The original types of object `x` ([`Store::original_types`]), read once per order.
+    async fn original_types(&self, x: Uuid) -> Result<BTreeSet<String>> {
+        if let Some(o) = self.originals.lock().unwrap_or_else(|e| e.into_inner()).get(&x) {
+            return Ok(o.clone());
+        }
+        let o = Store::original_types(self.tx, self.tenant(), x).await?;
+        self.originals.lock().unwrap_or_else(|e| e.into_inner()).insert(x, o.clone());
+        Ok(o)
     }
 
     /// The current placements of `id`: (room, origin).
@@ -2586,6 +2623,8 @@ impl Exec<'_> {
 
     async fn set_type_entry(&self, id: Uuid, t: &str, implied: bool, deleted: bool) -> Result<()> {
         let tenant = self.tenant();
+        // the original types of the object may change with it
+        self.originals.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.tx
             .execute("UPDATE object_type SET valid_to=$4 WHERE tenant_id=$1 AND object_id=$2 AND type_name=$3 AND valid_to IS NULL AND valid_from<$4", &[&tenant, &id, &t, &self.txn])
             .await

@@ -2234,6 +2234,9 @@ leaves. This is a transition rule until profiles name no types for it (a later r
   (its type from the object's first version on, never detached) and that the caller may read.
   `place` and `remove` are needed in the room the object goes into or leaves, on `*` or on one
   original type the caller may read; a placement rule asks the same of its module's carrier.
+  Inside the order that creates an object, and the explicit transaction that creates it, every
+  type it carries counts as original; in that order `create` on a type in the room serves the
+  caller (not a rule's carrier) as `place` on it.
   An object created in an [explicit transaction](transactions.md) has its first version at the
   end of the transaction, also in its later requests: the types it carries then are original.
   All its types date from that one version, so a type detached and attached again inside that

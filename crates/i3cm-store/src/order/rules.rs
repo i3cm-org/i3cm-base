@@ -294,10 +294,16 @@ impl Exec<'_> {
         }
         // `place` there on `*` or on one original type of the object the carrier reads; types
         // attached later (by other modules) and facets go along
-        if self.store.placing_right(self.tx, carrier, Art::Place, id, &places, false).await?.is_some() {
+        if self.placing_right(carrier, Art::Place, id, &places, types, self.fresh_for_rule(id)).await?.is_some() {
             return Err(placement_denied(rule, Art::Place, room));
         }
         Ok(())
+    }
+
+    /// How an object stands to this order when a rule's carrier moves it: one created in it
+    /// carries only types of its first version, but `create` never serves the carrier as `place`.
+    fn fresh_for_rule(&self, id: Uuid) -> crate::drones::Fresh {
+        if self.new_objects.contains(&id) { crate::drones::Fresh::Created } else { crate::drones::Fresh::No }
     }
 
     /// Bring the placements of rule `rule` for object `id` to what it asks for now.
@@ -382,7 +388,7 @@ impl Exec<'_> {
                     }
                 }
             }
-            if self.store.placing_right(self.tx, carrier, Art::Remove, id, &places, false).await?.is_some() {
+            if self.placing_right(carrier, Art::Remove, id, &places, &types, self.fresh_for_rule(id)).await?.is_some() {
                 return Err(placement_denied(rule, Art::Remove, *room));
             }
             if self.close_placement(id, *room, "").await? {
