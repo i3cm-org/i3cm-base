@@ -2244,8 +2244,9 @@ leaves. This is a transition rule until profiles name no types for it (a later r
   In the order that creates an object, every explicit type it carries is original (facets and
   failure types still never count). For the caller of that order the type also counts as
   readable, `create` on it in the target room serves as `place` on it, and taking the object
-  out of a room needs no `remove`. A rule's carrier has none of these three: it must read the
-  type and needs `place` or `remove` on it.
+  out of a room needs no `remove`; a block on `remove` there on any type of the object, implied
+  ones and supertypes included, still stops it (`rights.denied`). A rule's carrier has none of
+  these three: it must read the type and needs `place` or `remove` on it; blocks stop it too.
   An object created in an [explicit transaction](transactions.md) has its first version at the
   end of the transaction, also in its later requests: the types it carries then are original.
   All its types date from that one version, so a type detached and attached again inside that

@@ -74,6 +74,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
   with `reason: delegated` instead.
 
+- **Blocks on `remove` stop taking out an object created in the same order.** `remove` (and the
+  leaving half of `move`) of an object the order created skipped every check in the room it
+  leaves, blocks included. It still needs no `remove` right, as documented, but a block on
+  `remove` on any type of the object, implied ones and supertypes included, now refuses it with
+  404 `rights.denied`, as for any other object. A placement rule's `leave` already stopped at
+  such a block and behaves as before.
+  Upgrade: no migration; an order that creates an object and takes it out of a room where a
+  block on `remove` covers one of its types now fails; create it only in the rooms it should
+  stay in.
+
 ## 0.13.0-beta.2 (2026-12-26)
 
 Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where

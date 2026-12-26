@@ -1052,9 +1052,22 @@ impl Exec<'_> {
     /// included, stops it. An object created in this order is placed with create in the room as
     /// well.
     async fn check_placing(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<()> {
-        let types = types_of(self.tx, self.tenant(), x, None).await?;
+        let types = self.check_placing_blocks(x, art, path).await?;
         let places = one(path);
         let new = self.new_objects.contains(&x);
+        let fresh = if new { crate::drones::Fresh::Own } else { crate::drones::Fresh::No };
+        if let Some(t) = self.placing_right(self.ctx, art, x, &places, &types, fresh).await? {
+            return Err(denied(art, &t));
+        }
+        Ok(())
+    }
+
+    /// The blocks of [`Self::check_placing`] alone: a block of `art` in the room with ancestors
+    /// `path` on any type of object `x`, implied ones and supertypes included, refuses
+    /// (`rights.denied`). Answers the object's types.
+    async fn check_placing_blocks(&self, x: Uuid, art: Art, path: &[Uuid]) -> Result<BTreeMap<String, bool>> {
+        let types = types_of(self.tx, self.tenant(), x, None).await?;
+        let places = one(path);
         if let Some(t) = types
             .keys()
             .flat_map(|t| self.m.ancestors(t).into_iter().map(|d| d.name.clone()).chain(std::iter::once(t.clone())))
@@ -1062,11 +1075,7 @@ impl Exec<'_> {
         {
             return Err(denied(art, &t));
         }
-        let fresh = if new { crate::drones::Fresh::Own } else { crate::drones::Fresh::No };
-        if let Some(t) = self.placing_right(self.ctx, art, x, &places, &types, fresh).await? {
-            return Err(denied(art, &t));
-        }
-        Ok(())
+        Ok(types)
     }
 
     /// [`Store::placing_right`] for `ctx` (the caller, or a rule's carrier) on object `x` with
@@ -4467,7 +4476,10 @@ impl Exec<'_> {
         self.lock_placing(&parts).await?;
         self.check_content_lease(&parts).await?;
         let path = anc_path(self.tx, tenant, room).await?;
-        if !self.new_objects.contains(&id) {
+        // an object this order created needs no `remove` to be taken out again; blocks still count
+        if self.new_objects.contains(&id) {
+            self.check_placing_blocks(id, Art::Remove, &path).await?;
+        } else {
             self.check_placing(id, Art::Remove, &path).await?;
         }
         let here = self.placements(id).await?;
