@@ -23,8 +23,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   versions but cannot write or delete it (`saveconflict.use_discard`). Deleting an account with
   open cases answers 409 `account.open_save_conflicts` unless confirmed: an order takes
   `"confirm": ["save-conflicts"]`, `DELETE /v1/objects/{id}` the header
-  `I3cm-Confirm: save-conflicts`. This is the first of two steps; the feature is not listed in
-  `features` yet.
+  `I3cm-Confirm: save-conflicts`; only a caller who may delete the account is told about the
+  cases. `accept` and `keep` take `I3cm-Lock`. No module code runs on the two types: the module
+  check refuses a hook or filter hook on them (`hook.save_conflict`) and a type imprinted on
+  them (`type.imprints_on_save_conflict`). This is the first of two steps; the feature is not
+  listed in `features` yet.
   Upgrade: the database gains columns on `wopi_session` (`id`, `version_at_open`, `name`,
   `filename`, `media_type`) and `wopi_buffer` (`session`), added at start; passes issued before
   have no recorded version or name. The catalog gains the two kernel types (their tables and a

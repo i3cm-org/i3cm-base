@@ -2,7 +2,7 @@
 
 - Status: proposed
 - Date: 2026-12-26
-- Planned for: 0.13 (nothing of it is built yet)
+- Planned for: 0.13 (step 1 built; step 2 not yet)
 
 ## Context
 
@@ -434,6 +434,20 @@ Where the first build step differs from or adds to the text above:
   sees it (point 12).
 - The kernel's list and case page are one frame page, `save-conflicts`; a link to one case for
   the Inbox row comes with step 2.
+- No module code runs on the types of a case: the module check refuses hooks and filter hooks
+  on `base:SavedDocument` and `base:SaveConflict` (`hook.save_conflict`) and types imprinted on
+  them (`type.imprints_on_save_conflict`). The kernel writes a case without module code; the
+  ends delete it the same way inside the person's transaction.
+- `account.open_save_conflicts` is checked after every right and block of the account's
+  delete, so it names cases only to a caller who may delete the account.
+- A case is kept under the person's lock, so the limits hold for saves of several passes at
+  once.
+- An `object.not_found` or `rights.denied` of the save's order counts as `hook` when the kernel
+  finds the document readable and writable (a hook raised it about another object).
+- `accept` and `keep` take `I3cm-Lock` like any writing request. `accept` leaves the original's
+  media type and file name where the case has none (a pass made before the upgrade).
+- Autosaves and saves of a view pass keep the answers they had before save conflicts.
+- The routes, errors and the order field `confirm` are in api.md with step 1 already.
 
 ## To confirm in the office tests
 
