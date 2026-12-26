@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
+  deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
+  with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That
+  broke modules written for that answer, such as a `commit` hook that took `object.not_found` as
+  "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
+  (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
+  and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
+  Upgrade: a module that wants to read an object its order deleted declares `minKernel` of
+  0.13.0-beta.2 or later in its `module.ts`; other modules need nothing.
+
 - **Moving an object needs the right on one original type, as deleting it does.** `place`,
   `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
   right in the room by the transition rule that already decides deleting and freezing a whole:

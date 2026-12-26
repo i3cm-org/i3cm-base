@@ -3076,6 +3076,24 @@ impl HostState {
     }
 }
 
+/// The first kernel version whose module code reads an object its own order deleted.
+const READS_DELETED_SINCE: &str = "0.13.0-beta.2";
+
+/// Whether the code of `module` reads an object its own order deleted: only a module that names
+/// `minKernel` 0.13.0-beta.2 or later (ordered as SemVer); for any other such an object stays
+/// `object.not_found`, as older kernels answered.
+fn reads_deleted(store: &Store, module: &str) -> bool {
+    store
+        .model
+        .catalog
+        .modules
+        .iter()
+        .find(|m| m.name == module)
+        .and_then(|m| m.min_kernel.as_deref())
+        .and_then(|v| i3cm_store::tenant::version_order(Some(v), Some(READS_DELETED_SINCE)))
+        .is_some_and(|o| o != std::cmp::Ordering::Less)
+}
+
 /// Whether module code reads object `id` that its own order deleted (and could read just
 /// before): then `ctx` reads its ends with the types of the version before the delete, which is
 /// returned.
@@ -3093,7 +3111,9 @@ impl HostConnection for HostState {
     }
 
     async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let mut ctx = self.conn(&s)?.ctx.clone();
+        let c = self.conn(&s)?;
+        let reads_deleted = reads_deleted(&self.order.store, &c.module);
+        let mut ctx = c.ctx;
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
@@ -3101,7 +3121,8 @@ impl HostConnection for HostState {
             Ok(v) => v,
             // an object this order deleted: as it was before the order, marked `deleted`, with its
             // links as they are now
-            Err(e) if e.error_id == "object.not_found" => match deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+            Err(e) if e.error_id == "object.not_found" && reads_deleted => match deleted_here(&self.order.store, sess, &mut ctx, uid).await
+            {
                 Ok(Some(at)) => match self.order.store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
                     // marked: the state is from before the order, the object is gone
                     Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
@@ -3131,12 +3152,14 @@ impl HostConnection for HostState {
         offset: u32,
         limit: u32,
     ) -> wasmtime::Result<std::result::Result<String, String>> {
-        let mut ctx = self.conn(&s)?.ctx.clone();
+        let c = self.conn(&s)?;
+        let reads_deleted = reads_deleted(&self.order.store, &c.module);
+        let mut ctx = c.ctx;
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
         // an object this order deleted: its links as they are now, with the rights from before
-        if let Err(e) = deleted_here(&self.order.store, sess, &mut ctx, uid).await {
+        if reads_deleted && let Err(e) = deleted_here(&self.order.store, sess, &mut ctx, uid).await {
             return Ok(Err(err(e)));
         }
         Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
