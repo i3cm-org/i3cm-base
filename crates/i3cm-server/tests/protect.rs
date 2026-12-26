@@ -125,6 +125,8 @@ fn model() -> Model {
             "profiles": [
             {"name": "p:reader", "rights": [plus(&["read"], &["p:Mail", "p:Task", "p:Topic"])]},
             {"name": "p:historian", "rights": [plus(&["read", "history"], &["p:Mail"]), plus(&["read"], &["p:Task", "p:Topic"])]},
+            {"name": "p:task-historian", "rights": [plus(&["read", "history"], &["p:Task"]), plus(&["read"], &["p:Topic"])]},
+            {"name": "p:task-only-historian", "rights": [plus(&["read", "history"], &["p:Task"])]},
             {"name": "p:writer", "rights": [plus(&["read", "write"], &["p:Mail", "p:Task", "p:Topic"])]},
             {"name": "p:deriver", "rights": [plus(&["read", "derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
             {"name": "p:blind", "rights": [plus(&["derive"], &["p:Mail"]), plus(&["read"], &["p:Topic"])]},
@@ -1723,6 +1725,41 @@ async fn weak_references_end_with_their_target() {
         .unwrap()
         .get(0);
     assert_eq!(txn_account, Some(did), "the deleter's order wrote it");
+    // the end shows as a change of the reference with the deleter's account, as the link
+    // itself: a target deleted since counts as it could be read before; who could not read it
+    // sees both versions as `hidden`, as any link to an object it cannot read
+    let reference = (vec!["reference".to_string()], Some(did));
+    assert_eq!((last.kinds.clone(), last.account), reference, "{vs:?}");
+    assert_eq!(linked.kinds, vec!["reference".to_string()], "{vs:?}");
+    for (profile, seen) in [("p:task-historian", true), ("p:task-only-historian", false)] {
+        let (_, h) = env.user(profile).await;
+        let vs = h.versions(task).await.unwrap();
+        let last = vs.iter().max_by_key(|v| v.version).unwrap();
+        let linked = vs.iter().find(|v| v.version == before).unwrap();
+        let want = if seen { reference.clone() } else { (vec!["hidden".to_string()], None) };
+        assert_eq!((last.kinds.clone(), last.account), want, "{profile}: {vs:?}");
+        assert_eq!(last.kinds, linked.kinds, "{profile}: {vs:?}");
+    }
+    // the same for an unlink by hand of a target deleted later
+    let topic3 = env.make("p:Topic", None, "t3").await;
+    let task3 = env.make("p:Task", None, "k3").await;
+    let l3 = env.link("p:Task.about", task3, topic3).await;
+    env.admin
+        .order(&one(|o| {
+            o.unlink("p:Task.about", l3);
+        }))
+        .await
+        .unwrap();
+    let unlinked = env.admin.versions(task3).await.unwrap().into_iter().max_by_key(|v| v.version).unwrap();
+    env.admin
+        .order(&one(|o| {
+            o.delete(topic3);
+        }))
+        .await
+        .unwrap();
+    let vs = env.admin.versions(task3).await.unwrap();
+    let after = vs.iter().find(|v| v.version == unlinked.version).unwrap();
+    assert_eq!(after.kinds, vec!["reference".to_string()], "{vs:?}");
 
     // mutual: deleting the task, the holder, ends the twin link, and the mail gets a version
     let mail = env.mail(None, "m").await;

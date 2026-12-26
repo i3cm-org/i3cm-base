@@ -287,6 +287,38 @@ impl Store {
         self.readable_at(c, ctx, id, &path).await
     }
 
+    /// Whether the caller may read object `id` now or, for an object deleted since, could read
+    /// it where it lay when it was deleted: read on one of the types it carried then, in one of
+    /// the rooms it lay in (a deleted object keeps its placements), its module active; a hidden
+    /// one only for who may hide it. The rule of the leave event of a deleted object.
+    pub(crate) async fn readable_or_was<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        if st.deleted.is_none() {
+            return self.readable_at(c, ctx, id, &st.places).await;
+        }
+        // the types it carried when it was deleted: the rows the delete marked
+        let types: std::collections::BTreeSet<String> = c
+            .query(
+                "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL",
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some())
+            .collect();
+        for t in self.model.table_types(&types) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            if self.may_obj_raw(c, ctx, Art::Read, &t, &st.places, id).await? {
+                return self.hidden_seen(c, ctx, id, &st.places).await;
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether the caller may read the live object `id` that lies at `path` (its places, read
     /// before, e.g. by [`crate::read::states_of`] for several objects at once).
     pub(crate) async fn readable_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &Places) -> Result<bool> {

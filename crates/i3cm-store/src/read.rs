@@ -1932,7 +1932,8 @@ impl Store {
                         Some(b) => *b,
                         None if other_readable.len() >= VERSIONS_OTHER_ENDS => false,
                         None => {
-                            let b = self.readable_on(c, ctx, o).await?;
+                            // a target deleted since counts as it could be read before
+                            let b = self.readable_or_was(c, ctx, o).await?;
                             other_readable.insert(o, b);
                             b
                         }

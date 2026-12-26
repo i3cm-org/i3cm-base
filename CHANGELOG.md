@@ -6,6 +6,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A link ended at a delete shows in the history of its holder.** The version a delete gives
+  the holder of a `@weak` link showed in `GET /v1/objects/{id}/versions` as `kinds: ["hidden"]`
+  without account, even to a tenant administrator, and so did every earlier version that made or
+  ended a link to an object deleted since: the other end counted only while it could be read now.
+  An other end deleted since now counts as readable where the caller may read one of the types it
+  carried when it was deleted in one of the rooms it lay in (a hidden one only for who may hide
+  it), the rule the `leave` event of a deleted object follows. Such versions show as `reference`
+  with the account of their order; for a caller who could not read the target they stay `hidden`,
+  as any link to an object it cannot read. Versions still name no other end.
+  Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
+
 - **A lock by filter and the events of a filter name an unknown filter alike.** Both answer a
   filter that does not exist, whose module is not active or whose type the caller may read
   nowhere with 404 `filter.unknown`, `params.filter` as `GET /v1/filters` lists the name
