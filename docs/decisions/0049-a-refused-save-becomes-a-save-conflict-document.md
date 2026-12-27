@@ -235,7 +235,7 @@ Routes that do not exist yet are written relative to `/v1` in this record
     except where it holds nothing new. The buffer records each person who wrote it under the
     current lock, with that person's pass and the time of their last write (`savedAt` of a
     case made from it). Agents and drones get no case (point 1); a buffer only they wrote
-    ends as today (`BUFFER_DAYS`).
+    ends as today (`BUFFER_DAYS`), now with a line in the audit trail (object, writers, size).
     - **Adoption at the end of the lock** stays as today: by the last writer, else by the
       account that ends the lock. Then, for the buffer of that lock:
       - adopted, or equal to the stored content: removed;
