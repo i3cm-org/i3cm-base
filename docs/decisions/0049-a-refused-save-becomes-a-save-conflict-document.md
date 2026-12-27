@@ -205,9 +205,10 @@ Routes that do not exist yet are written relative to `/v1` in this record
    (`GET save-conflicts?all=true`: id, account, reason, `savedAt`, size, and `original` only
    when the administrator may read it; no `text`, no `originalName`) and may discard one
    (`POST save-conflicts/{id}/admin-discard`, a transaction with function `admin_discard` and a
-   line in the audit trail), but only when the account is deactivated or `savedAt` is more than
-   30 days ago; otherwise 409 `saveconflict.too_recent`. The administrator cannot see the
-   content and should not decide while its owner can. That is the one exception to "nobody else
+   line in the audit trail), but only when the account is deactivated; otherwise 409
+   `saveconflict.owner_active`. A case never expires, however old: while its person is active,
+   only the person ends it. The administrator cannot see the content and should not decide
+   while its owner can. That is the one exception to "nobody else
    reaches the personal room".
 10. **Account deletion.** Deleting an account deletes its personal room with the cases, as for
     settings. When open cases exist, the delete is refused once with 409
@@ -284,7 +285,7 @@ Routes that do not exist yet are written relative to `/v1` in this record
     | `saveconflict.expect_version_required` | 400 | `accept` without `expectVersion` |
     | `saveconflict.no_content_type` | 400 | `keep` with `types` that hold no content |
     | `saveconflict.too_many` | 409 | a limit of point 12 is reached; nothing was kept |
-    | `saveconflict.too_recent` | 409 | `admin-discard` before point 9 allows it |
+    | `saveconflict.owner_active` | 409 | `admin-discard` of a case whose account is active |
     | `account.open_save_conflicts` | 409 | account delete without the confirmation |
 
     Existing ids keep their status (`rights.denied`, `object.not_found`, `lock.held`,
@@ -319,14 +320,14 @@ New section after "Online office (WOPI)":
 > - `POST save-conflicts/{id}/keep` `{"room", "types", "name"?}`: a new object in that room
 >   from the bytes, with the caller's `create` right; the case ends.
 > - `POST save-conflicts/{id}/discard`, and `…/admin-discard` for a tenant administrator
->   (deactivated account or case older than 30 days, audit line): the case ends.
+>   (deactivated account only, audit line): the case ends. A case never expires.
 >
 > The office gets its usual answer (401, 404, 409, 500) with `X-I3cm-Save-Conflict`. Per
 > person at most 100 open cases and 2 GiB, and 1 000 unexpired edit tickets. Deleting an
 > account with open cases needs `"confirm": ["save-conflicts"]`. Errors: 409
 > `save.kept_apart`, 403 `save.ticket_invalid`, 403 `save.ticket_persons_only`, 409
 > `save.too_many_tickets`; `saveconflict.*`: 404 `not_found` (also for another's case), 409
-> `kernel_only`, 409 `use_discard`, 409 `too_many`, 409 `too_recent`, 400
+> `kernel_only`, 409 `use_discard`, 409 `too_many`, 409 `owner_active`, 400
 > `expect_version_required`, 400 `no_content_type`; 409 `account.open_save_conflicts`.
 
 The three limits also get rows in the limits table of api.md.
@@ -335,7 +336,7 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
 
 > The personal room also holds the person's open save conflicts, which only the kernel puts
 > there. One exception reaches into it: a tenant administrator lists the open cases without
-> their content and may discard old ones or those of a deactivated account. Nothing else of the
+> their content and may discard those of a deactivated account. Nothing else of the
 > room, and no setting, reaches the administrator.
 
 ## Alternatives considered
@@ -421,8 +422,8 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
 13. Redaction and purge of the original with an open case: the case is untouched; `accept`
     then answers `object.not_found`, `keep` and `discard` still work.
 14. Admin list hides `text`, `originalName` and an unreadable `original`; `admin-discard` of a
-    recent case of an active account: `saveconflict.too_recent`; of a deactivated account or
-    after 30 days: done, audit line; a non-admin gets `rights.denied`.
+    case of an active account, also one older than a year: `saveconflict.owner_active`; of a
+    deactivated account: done, audit line; a non-admin gets `rights.denied`.
 15. Account delete with open cases: 409 listing them; with confirm, and on purge: cases gone.
 16. Inbox: the case's row has one action that opens the case page, in the shape of a declared
     action; the row cannot be completed, and the person's order closing the task is refused.
