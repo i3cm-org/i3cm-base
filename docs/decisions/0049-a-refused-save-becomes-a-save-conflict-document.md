@@ -116,8 +116,8 @@ Routes that do not exist yet are written relative to `/v1` in this record
    deactivated account, a failed proof, a body over `MAX_FILE_BYTES` and errors that are not
    refusals (`tenant.busy`, which is a 409 today, 503 `wopi.busy` or a tenant still syncing,
    5xx) are answered as today and create nothing: the office still holds the document and
-   retries or shows the error. A refused autosave creates nothing either; the office sends a
-   regular or exit save later. A regular or exit save that is refused for one of the six reasons
+   retries or shows the error. A refused autosave creates nothing in the first build step; from
+   the second it is handled by point 13. A regular or exit save that is refused for one of the six reasons
    creates or updates the case (point 6), and the office gets the status it already understands:
 
    | Reason | Answer to the office |
@@ -227,15 +227,25 @@ Routes that do not exist yet are written relative to `/v1` in this record
     version of an existing case meets only the byte limit. Both limits are per person and not
     per session, so opening many passes or tickets raises neither; tickets have their own
     limit (point 8).
-13. **Office buffers, first step.** An autosave buffer that would be removed after `BUFFER_DAYS`
-    unseen is tried once more; if the adoption is refused and the writer is an active person,
-    it becomes a case for the writer (`source: "wopi"`, `reason` that of the refusal, no
-    `versionAtOpen`) and the buffer goes. `session` is the pass that last wrote the buffer,
-    which the buffer now records, so the case joins an open case of the same session as a new
-    version. Name and file name are the original's when the writer may still read it, else
-    those of the pass while the kernel has it, else none. Until then everyone who may write the
-    object keeps today's access to the buffer. A fuller design (cases at the first refused
-    adopt, deactivated writers, co-editors) is later work.
+13. **Office buffers.** No autosave is lost without a case. The buffer records every account
+    that wrote it under the current lock, each with its pass.
+    - **At the end of the lock.** When the adoption at Unlock or at the lease's expiry is
+      refused for one of the six reasons, each account that wrote the buffer under that lock
+      gets a case at once (`source: "wopi"`, `reason` that of the refusal, no
+      `versionAtOpen`), joined to the open case of its pass as a new version if there is one.
+      The office merges the edits of all sessions, so each case holds everyone's work. A
+      deactivated account gets its case too; the administrator may discard it (point 9). Then
+      the buffer goes, and nobody adopts it by hand any more.
+    - **A refused autosave** of an edit pass updates the case of that pass the same way, or
+      creates one; the kernel does not rely on the office saving again.
+    - **The buffer is removed** only when it was adopted, became cases, or holds nothing new.
+      A buffer whose adoption was never tried (the gap after expiry, a tenant still syncing)
+      is tried by the sweep and handled as above; `BUFFER_DAYS` no longer removes a buffer
+      without a case.
+    - Name and file name are the original's when the account may still read it, else those of
+      the pass while the kernel has it, else none. The cases count against each account's
+      limits (point 12); an account at its limit gets no case and the server logs a warning
+      with the object and the account; the buffer then stays until the last case is made.
 14. **Feature** `save-conflicts` in `GET /v1/version` `features`, for `kernelFeatures`. It is
     listed once all of this record is built (after the second build step).
 15. **Errors.** All new ids with their status:
@@ -336,11 +346,11 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
   through the profile, no migration); `wopi_session` gets a public id, `version_at_open` and
   the name, file name and media type shown (passes issued before the upgrade get an id and
   leave the rest empty: their cases have no `versionAtOpen` and, when `unreadable`, no name);
-  `wopi_buffer` gets the id of the pass that wrote it (empty before the upgrade: such a buffer
-  makes a case of its own); a table of edit tickets; a partial unique index on `saveKey`.
+  `wopi_buffer` records the accounts and passes that wrote it under the current lock (empty
+  before the upgrade: such a buffer makes a case for its last writer only); a table of edit tickets; a partial unique index on `saveKey`.
   An older office module keeps working (its own message, the task in the Inbox). Texts that
   change: the hint of `personal.type_not_allowed`, and in api.md the buffer's removal after
-  7 days. An office that told a hook's refusal by its status (4xx today) now gets 500.
+  7 days (it now ends in cases) and the manual adopt (gone once cases are made). An office that told a hook's refusal by its status (4xx today) now gets 500.
 
 ## Test plan
 
@@ -394,9 +404,12 @@ In "Settings of a person", the paragraph "Nobody else reaches the settings …" 
     the three operations work.
 18. 101st case and 2 GiB: `saveconflict.too_many` on the route, the usual status without the
     header for the office, nothing kept, the body of the PutFile not read.
-19. Office buffer reaching `BUFFER_DAYS` unseen with a refused adoption: case for its active
-    writer with that reason, buffer gone, joined to the open case of the same pass if there is
-    one; an adoption that now succeeds: no case; before that a co-editor still adopts it.
+19. Office buffers: a refused adoption at Unlock and at lease expiry makes a case for each
+    account that wrote the buffer under that lock (two co-editors: two cases, same content),
+    joined to the open case of the same pass; a deactivated writer gets one too; the buffer is
+    gone and the manual adopt answers as for no buffer. A refused autosave of an edit pass
+    makes or updates the case. A buffer never tried is handled by the sweep. An account at
+    its limit: no case, a warning, the buffer stays.
 20. Backup and restore keep cases, tasks and tickets; `features` lists `save-conflicts`.
 
 ## Build steps
