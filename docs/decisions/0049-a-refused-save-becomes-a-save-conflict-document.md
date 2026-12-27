@@ -263,8 +263,8 @@ Routes that do not exist yet are written relative to `/v1` in this record
       most one per lock and writer, and dropping it would lose work silently. The byte limit
       does: the buffer stays, the sweep tries again each hour, the server logs a warning at
       most once an hour per object, and the person's `GET save-conflicts` reports
-      `buffersWaiting` so the page can ask them to end cases. After 30 days such a buffer
-      goes, with a line in the audit trail.
+      `buffersWaiting` so the page can ask them to end cases. Such a buffer never expires;
+      it waits until the person has room.
     - **Routes.** `GET …/wopi-buffer` and `…/adopt` stay for a buffer that is still there (a
       running lock, a buffer waiting at the byte limit). `DELETE …/wopi-buffer` is removed
       (405): a person ends their case instead.
