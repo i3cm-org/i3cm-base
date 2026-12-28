@@ -125,7 +125,7 @@ const UI_DE = {
   "This page is no longer available to you. Changes may be refused.": "Diese Seite steht Ihnen nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
   "This object is not available to you.": "Dieses Objekt steht Ihnen nicht zur Verfügung.",
   "The list of pages could not be checked:": "Die Liste der Seiten konnte nicht geprüft werden:",
-  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Laden Sie die Seite neu, um die neue Version zu verwenden.",
+  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Lade die Seite neu, um die neue Version zu verwenden.",
   "The new modules could not be loaded:": "Die neuen Module konnten nicht geladen werden:",
   "The file of module {module} could not be loaded:": "Die Datei des Moduls {module} konnte nicht geladen werden:",
   "Profiles of {module}": "Profile von {module}", "{module} in this tenant": "{module} in diesem Mandanten",

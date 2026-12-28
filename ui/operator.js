@@ -33,8 +33,11 @@ document.title = `${config.appName} · ${T("Operator")}`;
 
 /** The operator surface: no cookie, no tenant token; the console adds the operator secret. */
 const operatorApi = (path, opts = {}) => fetch(config.apiBase + apiPath(path), { ...opts, credentials: "omit", headers: { "Accept-Language": lang, ...(opts.headers || {}) } });
+// the server's features (no secret needed) decide whether the console shows withdrawals and the sync
+let features = null;
+try { const r = await operatorApi("/v1/version"); if (r.ok) features = (await r.json())?.features ?? []; } catch {}
 // mounted only now, with its texts and fetch in place: nothing typed is lost to a later re-render
 const c = document.createElement("base-module-console");
 c.setAttribute("mode", "operator");
-Object.assign(c, { operatorApi, t: T });
+Object.assign(c, { operatorApi, t: T, features: Array.isArray(features) ? features : null });
 document.querySelector("main").append(c);
