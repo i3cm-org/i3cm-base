@@ -401,11 +401,31 @@ test("operator: a dry run answered as an installation is reported as installed; 
   assert.ok(all.includes("projects installed") && all.includes("after the next start"));
   assert.equal(event.installed.module, "projects");
   assert.equal(installs(c).length, 0, "not installed a second time");
-  const d = operatorConsole({ [DRY]: { body: { dry_run: true, tenants: [{ tenant: "u1", name: "acme", report: "garbled" }] } } }, ["seats"]);
+  const d = operatorConsole({ [DRY]: { body: { dry_run: true, tenants: [{ tenant: "u1", name: "acme", report: "garbled" }] } }, "POST /v1/operator/modules/install": installed }, ["seats"]);
   document.connect(d);
   await d.loadRegistry(secret);
   assert.equal((await d.reviewInstall("projects")).state, "ready");
   assert.ok(text(d).includes("Tenant acme") && text(d).includes("The report of this tenant could not be read."));
+  // an unreadable report may hide withdrawals: it must be accepted like them
+  assert.ok(byFocus(byClass(d, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
+  assert.ok(!byClass(d, "mc-withdrawals"), "no empty group of withdrawals");
+  assert.equal(await d.confirmReview(), null);
+  assert.equal(installs(d).length, 0);
+  d.acceptWithdrawals();
+  await d.confirmReview();
+  assert.equal(installs(d).length, 1);
+  // cancelled while the "dry run" installed: the installation is still reported
+  const gate = deferred();
+  const e = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: { installed: { module: "projects" } } })) }, ["seats"]);
+  document.connect(e);
+  await e.loadRegistry(secret);
+  const pending = e.reviewInstall("projects");
+  await settle();
+  e.cancelReview();
+  gate.resolve();
+  assert.equal(await pending, false);
+  assert.equal(e.review, null);
+  assert.ok(text(e).includes("The server did not answer with a dry run: the module was installed.") && text(e).includes("projects installed"));
 });
 
 test("operator: a second click while the first is asked asks nothing more", async () => {

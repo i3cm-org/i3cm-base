@@ -566,7 +566,7 @@ secret is valid for the whole instance and also opens the other operator endpoin
   tenant.
 * **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` (no secret,
   for at most 10 seconds) and passes the features on (`features`). While they are unknown, the
-  console reads them itself before an installation. On a server that names neither `room-kinds`
+  console reads them itself (for at most 10 seconds) before an installation. On a server that names neither `room-kinds`
   nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
   as above and there is no sync view; nothing below is asked. Setting the features does not draw
   the page again (that would empty a secret being typed); the next drawing shows what they
@@ -579,8 +579,8 @@ secret is valid for the whole instance and also opens the other operator endpoin
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
   [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
-  anything is withdrawn, a checkbox ("I accept the withdrawals: …") must be ticked before
-  "Install" is enabled, as for red rights. Nothing is
+  anything is withdrawn, or a tenant's report cannot be read, a checkbox ("I accept the
+  withdrawals: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than
@@ -588,7 +588,7 @@ secret is valid for the whole instance and also opens the other operator endpoin
   its hint. In all these cases installing stays possible and the secret is kept. Only
   `operator.denied` forgets the secret, and then nothing else happens. An ok answer without
   `"dry_run": true` that names `installed` comes from a server that installed instead of checking:
-  the panel closes, and the page reports the installation as after "Install" (with the note that
+  the panel closes (the installation is reported also when the panel was cancelled meanwhile), and the page reports the installation as after "Install" (with the note that
   the server did not answer with a dry run, the module listed as "after the next start", and the
   event `installed`). A dry run still running when the panel is cancelled, replaced by another
   one or the secret is forgotten is dropped; while an installation runs, "Install" does nothing.

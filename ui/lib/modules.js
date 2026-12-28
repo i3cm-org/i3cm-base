@@ -262,9 +262,6 @@ export function updatedModules(before, mods, loaded) {
 // `lastSync` of GET /v1/modules carry a report `{changes, withdraws, warnings}`: withdrawals are
 // the list `withdraws` (`{id, params}`); changes and warnings are texts or entries with an id.
 
-/** The ids that withdraw something (rights, seats, profiles, rooms, carriers). */
-export const WITHDRAWAL_IDS = ["seats.removed", "seats.profile_removed", "profiles.retired", "rooms.retired",
-  "rooms.retire_not_empty", "carriers.retired", "block_removed", "block_held"];
 /** The order of known ids in a report; other ids come after them. */
 export const REPORT_ORDER = ["seats.removed", "seats.profile_removed", "seats.single_violated", "profiles.retired",
   "rooms.retired", "rooms.retire_not_empty", "carriers.retired", "block_removed", "block_held",

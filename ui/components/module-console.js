@@ -306,7 +306,8 @@ export class BaseModuleConsole extends HTMLElement {
   async reviewInstall(name, version) {
     if (this.#busy) return false;
     if (this.features == null) {
-      try { const res = await this.operatorApi("/v1/version"); if (res.ok) this.features = featuresOf(await res.json()); } catch {}
+      // at most 10 seconds: the buttons wait for this question
+      try { const res = await this.operatorApi("/v1/version", globalThis.AbortSignal?.timeout ? { signal: AbortSignal.timeout(10000) } : {}); if (res.ok) this.features = featuresOf(await res.json()); } catch {}
     }
     if (!this.#rooms) return null;
     if (this.#busy) return false;
@@ -316,9 +317,10 @@ export class BaseModuleConsole extends HTMLElement {
     this.querySelector?.('[data-focus="review"]')?.focus?.();
     try {
       const answer = await (await this.#operator("/v1/operator/modules/install?dry_run=true", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(version ? { name, version } : { name }) })).json().catch(() => null);
-      if (this.#review !== r) return false;
-      // a server that ignored dry_run has installed the module: say so, as after an installation
+      // a server that ignored dry_run has installed the module: say so, as after an installation,
+      // also when the review was cancelled or replaced meanwhile
       if (answer && typeof answer === "object" && answer.dry_run !== true && answer.installed) { this.#installedByCheck(r, answer); return false; }
+      if (this.#review !== r) return false;
       r.view = dryRunView(answer);
       r.state = r.view ? "ready" : "unavailable";
     } catch (e) {
@@ -333,7 +335,7 @@ export class BaseModuleConsole extends HTMLElement {
   }
   /** A dry run answered as an installation: the module is installed; the review closes with a note. */
   #installedByCheck(r, answer) {
-    this.#review = null;
+    if (this.#review === r) this.#review = null;
     this.#installNote = { name: r.name, version: r.version, answer };
     this.#pending.add(r.name);
     this.#regError = new Error(this.t("The server did not answer with a dry run: the module was installed."));
@@ -343,7 +345,8 @@ export class BaseModuleConsole extends HTMLElement {
   }
   get review() { return this.#review; }
   /** Whether the installation under review withdraws something (then it must be accepted). */
-  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => t.report?.withdraws.length); }
+  // a tenant whose report cannot be read may withdraw something as well: it must be accepted too
+  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => !t.report || t.report.withdraws.length); }
   /** Accept the withdrawals of the installation under review. */
   acceptWithdrawals(yes = true) { if (this.#review) { this.#review.accepted = yes; this.render(); } }
   /** Drop the installation under review; the focus goes back to its button. */
@@ -666,7 +669,7 @@ export class BaseModuleConsole extends HTMLElement {
         : el("div", {},
           el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
           // withdrawals of all tenants first, each named with its tenant
-          withdraws ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
+          withdrawalsOf(v.tenants).length ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
           v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
       withdraws ? el("label", { class: "mc-accept" },
