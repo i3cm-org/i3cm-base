@@ -59,6 +59,7 @@ export class BaseRoomSeats extends HTMLElement {
   #uid = `rs${++seq}`;
   #live = null;
   #alert = null;         // says each new error once (role="alert", stays for the block's life)
+  #held = null;          // the focus key to give back after loading (kept over overlapping loads)
   #body = null;
   #onChanged = (ev) => { if (ev.target !== this && !this.contains?.(ev.target) && this.isConnected) this.load(); };
 
@@ -94,6 +95,8 @@ export class BaseRoomSeats extends HTMLElement {
 
   #T = (s) => this.#t(s);
   #say(text) { if (this.#live) this.#live.textContent = text ?? ""; }
+  /** Empty the alert region (after a read or write that succeeded). */
+  #quiet() { if (this.#alert) this.#alert.textContent = ""; }
   /** The caller's id for the rows: the property, else what GET /v1/me said. */
   #mine() { return this.#me !== undefined ? this.#me : this.#meId; }
   #view(seat, a = this.#answer) { return seatView(seat, { me: this.#mine(), retired: a?.retired, readonly: this.readonly, module: a?.module }, this.#t); }
@@ -112,7 +115,8 @@ export class BaseRoomSeats extends HTMLElement {
     if (!room || typeof api !== "function") return undefined;
     const gen = ++this.#gen;
     // while loading the buttons are disabled and may drop the focus: it comes back afterwards
-    const held = this.#focused();
+    // (a load that overtakes another keeps the key the first one took)
+    this.#held ??= this.#focused();
     this.#loading = true; this.render();
     try {
       const answer = seatsAnswer(await (await api(`/v1/rooms/${enc(room)}/seats`)).json());
@@ -125,11 +129,12 @@ export class BaseRoomSeats extends HTMLElement {
         this.#meId = mine;
       }
       this.#answer = answer; this.#error = null; this.#absent = false; this.hidden = false;
+      this.#quiet();
       this.dispatchEvent(new CustomEvent("seats-loaded", { detail: this.#answer }));
     } catch (e) {
       if (gen !== this.#gen) return STALE;
       if (seatsAbsent(e)) {
-        this.#answer = null; this.#error = null; this.#loading = false; this.#absent = true; this.hidden = true;
+        this.#answer = null; this.#error = null; this.#loading = false; this.#absent = true; this.hidden = true; this.#held = null;
         this.render();
         this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e } }));
         return "absent";
@@ -138,6 +143,8 @@ export class BaseRoomSeats extends HTMLElement {
     }
     this.#loading = false;
     this.render();
+    const held = this.#held;
+    this.#held = null;
     this.#regain(held);
     return this.#error ? "error" : "ok";
   }
@@ -331,6 +338,7 @@ export class BaseRoomSeats extends HTMLElement {
       return false;
     }
     this.#idem = null;
+    this.#quiet();
     this.#rows.delete(name);
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { room: this.room }, bubbles: true, composed: true }));
     if ((await this.load()) === "absent") { this.#gone(self); return true; }
@@ -345,6 +353,7 @@ export class BaseRoomSeats extends HTMLElement {
   #gone(self) {
     const message = this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you.");
     this.#rows.clear();
+    this.#quiet();
     this.hidden = false; this.#body.replaceChildren(); this.#say(message);
     this.dispatchEvent(new CustomEvent("seats-gone", { detail: { message }, bubbles: true, composed: true }));
   }
@@ -417,7 +426,8 @@ export class BaseRoomSeats extends HTMLElement {
     let line = this.#errors.get(e);
     if (!line) {
       this.#errors.set(e, line = errorLine(e, null, false));
-      if (this.#alert) this.#alert.textContent = errorText(e);
+      // emptied first: the same text again is said again
+      if (this.#alert) { this.#alert.textContent = ""; this.#alert.textContent = errorText(e); }
     }
     return line;
   }

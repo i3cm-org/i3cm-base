@@ -82,7 +82,9 @@ export class BaseSearchSlot extends HTMLElement {
     this.input = el("input", {
       type: "search", id, class: "ss-input", autocomplete: "off", spellcheck: "false", maxlength: "1024",
       placeholder: this.#placeholder(),
-      oninput: () => this.#ctl.input(this.input.value),
+      // a text being composed (an input method) is searched once it is done
+      oninput: (ev) => { if (!ev?.isComposing) this.#ctl.input(this.input.value); },
+      oncompositionend: () => this.#ctl.input(this.input.value),
       onkeydown: (ev) => this.key(ev),
     });
     this.input.id ??= id;

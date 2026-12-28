@@ -877,7 +877,10 @@ function treeAfterWrite(aspect, entry) {
 // a write (the sections of the Details tab handle this themselves); the focus goes to the heading
 // of the node, or to the first heading of the page
 document.addEventListener("seats-gone", () => {
-  const h = !$("#page").hidden ? $("#page-content").querySelector("h1, h2, h3") ?? $("#page-content").firstElementChild : current ? $("#title") : null;
+  // on a page: its first heading that is shown (not inside something hidden), else the page itself
+  const shown = (e) => { for (let x = e; x; x = x.parentElement) if (x.hidden) return false; return true; };
+  const page = $("#page-content");
+  const h = !$("#page").hidden ? [...page.querySelectorAll("h1, h2, h3")].find(shown) ?? page.firstElementChild ?? page : current ? $("#title") : null;
   if (!h) return;
   if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
   h.focus();
@@ -1348,6 +1351,8 @@ class BaseAspectTree extends HTMLElement {
     setScope(this.pane, scopeOf({ aspect: target.aspect }));
     this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
     if (summary) wireModules(this.pane, summary.i3cmContext);
+    // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);

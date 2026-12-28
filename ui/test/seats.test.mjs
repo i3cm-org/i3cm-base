@@ -888,3 +888,39 @@ test("seatSections: Try again after a failed read keeps the focus on the section
   assert.notEqual(button(box, "Try again"), again, "a new section");
   assert.equal(document.activeElement, button(box, "Try again"));
 });
+
+// ---- review, third round ----
+test("<base-room-seats>: the focus held over overlapping loads; the alert region is emptied after a read that succeeded", async () => {
+  resetFocus();
+  let fail = true;
+  const b = block({ "GET /v1/rooms/r1/seats": () => {
+    if (!fail) document.activeElement = document.body;
+    return fail ? { status: 500, body: { error_id: "internal", description: "boom" } } : { body: answer() };
+  } });
+  await settle(); await settle();
+  const alert = b.children.find((e) => e.getAttribute?.("role") === "alert");
+  assert.equal(alert.textContent, "boom");
+  fail = false;
+  byFocus(b, "again").focus();
+  // two loads at once: the second starts after the first dropped the focus to the body
+  const [x, y] = await Promise.all([b.load(), b.load()]);
+  assert.deepEqual([x, y], ["ok", "ok"]);
+  assert.equal(alert.textContent, "", "nothing to say any more");
+  assert.equal(focusKey(), "head", "\"Try again\" went: its row falls back to the heading, not the body");
+});
+
+test("<base-search-slot>: a text being composed is searched once it is done", async () => {
+  await import("../components/search-slot.js");
+  const s = document.createElement("base-search-slot");
+  document.connect(s);
+  s.delay = 0;
+  const asked = [];
+  s.search = async (text) => { asked.push(text); return { items: [], more: false }; };
+  s.input.value = "Bo";
+  s.input.dispatchEvent(Object.assign(new Event("input"), { isComposing: true }));
+  await settle(); await settle();
+  assert.deepEqual(asked, []);
+  s.input.dispatchEvent(new Event("compositionend"));
+  await settle(); await settle();
+  assert.deepEqual(asked, ["Bo"]);
+});

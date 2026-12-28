@@ -902,8 +902,8 @@ both):
   serves (one link, or a list; none when it serves none the caller can read).
 
 A module can put the block into a template of its own or into a page (`room="<id>"`, optionally
-`object="<id>"`); the frame gives it `api` and its texts there (a node's template) or `api` (a
-page). Its writes do not show the node anew (that would take the block's focus and its
+`object="<id>"`); the frame gives it `api` and its texts there (a node's template, also in the
+detail pane of an aspect tree) or `api` (a page). Its writes do not show the node anew (that would take the block's focus and its
 announcement): the block reads its seats again, and the frame reads the tree again. A template
 that shows a derived field next to the block therefore shows its new value only when the node is
 shown again. When the room is gone for the caller after a write in such a block, the frame moves
@@ -2455,7 +2455,8 @@ of the frame (a test checks that each has a German entry).
 
 `<base-search-slot>` (`ui/components/search-slot.js`) is the search field above a list, a tree or
 a picker. It searches while the person types: from 2 characters on, about 150 ms after the last
-key press; Enter (which submits no form) and setting `value` search at once. A new text cancels
+key press (a text an input method is still composing once it is done); Enter (which submits no
+form) and setting `value` search at once. A new text cancels
 the request still running (`AbortController`), and an answer that arrives late is dropped. The
 slot shows no hits itself; the list that holds it does. Below the field one polite live region,
 which stays for the element's life, says how many hits there are ("3 hits", "More than 20 hits"
