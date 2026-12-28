@@ -267,6 +267,10 @@ pub struct OrderResult {
     /// out (none without a clone in the order).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cloned: BTreeMap<String, Value>,
+    /// The dry run of an order that deletes: `folders`, how many folders the caller reads file
+    /// what it deletes (filing protects nothing, the delete ends it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Map<String, Value>>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -1041,11 +1045,18 @@ impl Exec<'_> {
         Uuid::parse_str(s).map_err(|_| BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference").with("id", s))
     }
 
-    fn check(&self, art: Art, t: &str, places: &Places) -> Result<()> {
-        if self.kernel_folders || self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
+    /// The right `art` on type part `t` of an object carrying `types`, lying at `places`: the
+    /// name of a structure follows its room or folder part, rights on a folder type cover the
+    /// folder part ([`Model::rights_types`]).
+    fn check_part<'b>(&self, art: Art, t: &str, types: impl IntoIterator<Item = &'b String>, places: &Places) -> Result<()> {
+        if self.kernel_folders || self.ctx.subject.may_part(art, &self.m.rights_types(t, types), places) {
+            Ok(())
+        } else {
+            Err(denied(art, t))
+        }
     }
 
-    /// Like `check`, for an existing object (rights inherited from a whole count too).
+    /// Like `check_part`, for an existing object (rights inherited from a whole count too).
     async fn allowed_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         self.store.may_obj(self.tx, self.ctx, art, t, places, id).await
     }
@@ -3205,6 +3216,21 @@ impl Exec<'_> {
         if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, part, b).await? {
             return Err(part_too_deep(&def));
         }
+        // an object is filed in a folder once: filing it again changes nothing (under the lock
+        // of the link)
+        if def.name == i3cm_core::catalog::FOLDER_ITEMS
+            && let Some(row) = self
+                .tx
+                .query_opt(
+                    &format!("SELECT id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL LIMIT 1", ref_table(&def)),
+                    &[&tenant, &a, &b],
+                )
+                .await
+                .map_err(db)?
+        {
+            self.links.push(row.get(0));
+            return Ok(());
+        }
         let rid = Uuid::new_v4();
         self.tx
             .execute(
@@ -3215,6 +3241,10 @@ impl Exec<'_> {
             .map_err(db)?;
         if def.part_of {
             self.sync_whole(a).await?;
+        }
+        // a new sub-folder lies where its parent folder lies, and moves with it
+        if def.name == FOLDER_PARENT && self.new_objects.contains(&a) && !ta.contains_key(ROOM) {
+            self.drop_own_placements_below(a).await?;
         }
         self.links.push(rid);
         self.touched.insert(a);
@@ -3293,12 +3323,16 @@ impl Exec<'_> {
         let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
         let tables = self.m.table_types(&closure);
         let values = self.distribute(types, &tables)?;
-        self.check_folder_values(id, &values, true).await?;
+        // a clone takes `compartment` over from its source (what the operation gives is checked
+        // when the clone is laid out)
+        if !clone {
+            self.check_folder_values(id, &values, true).await?;
+        }
         let mut need: BTreeSet<&String> = explicit.iter().collect();
         need.extend(values.keys());
         for path in &paths {
             for t in &need {
-                self.check(create_art(t), t, path)?;
+                self.check_part(create_art(t), t, &closure, path)?;
             }
         }
         if self.m.set_is_a(&closure, ASSIGNMENT) {
@@ -3462,8 +3496,9 @@ impl Exec<'_> {
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
-                // a room becomes a folder only when it is created as one (a coincident structure)
-                if self.m.is_a(type_name, i3cm_core::catalog::FOLDER)
+                // a room becomes a folder only when it is created as one (a coincident structure),
+                // also through a type that brings `base:Folder`
+                if self.m.set_is_a(&self.m.implied_closure_in(&[type_name.clone()].into(), &self.ctx.inactive), i3cm_core::catalog::FOLDER)
                     && let Ok(rid) = self.resolve(id)
                     && types_of(self.tx, tenant, rid, None).await?.contains_key(ROOM)
                 {
@@ -3511,7 +3546,7 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
-                    let r = self.check(create_art(t), t, &path);
+                    let r = self.check_part(create_art(t), t, &closure, &path);
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
@@ -3563,6 +3598,10 @@ impl Exec<'_> {
                 self.touched.insert(id);
                 self.attached.insert(id);
                 self.searched.insert(id);
+                // a folder type attached to a folder: its compartments, always there
+                if self.m.folder_type(type_name).is_some() {
+                    self.create_compartments(id).await?;
+                }
             }
             Op::Detach { id, type_name } => {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
@@ -3608,6 +3647,7 @@ impl Exec<'_> {
                     return Err(self.delegated_refusal(t).with("id", id.to_string()));
                 }
                 self.check_pending_targets(id, &cur.keys().cloned().collect(), &closure).await?;
+                self.check_folder_detach(id, &cur, &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
@@ -3642,6 +3682,7 @@ impl Exec<'_> {
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
+                self.release_compartments(id, &cur, &closure).await?;
                 self.touched.insert(id);
                 self.detached.insert(id);
                 self.searched.insert(id);
@@ -3937,6 +3978,7 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 // an object the caller cannot read does not exist for it (whatever it is)
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
@@ -3975,6 +4017,7 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 let r = self.place(id, target).await;
                 self.at_room(target, r).await?;
             }
@@ -3982,6 +4025,7 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let r = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 let res = self.remove(id, r).await;
                 self.at_room(r, res).await?;
             }
@@ -4656,7 +4700,8 @@ impl Exec<'_> {
         }
         for t in self.end_candidates(need, types) {
             let ok = if self.new_objects.contains(&id) {
-                self.ctx.subject.may(Art::Create, &t, path) || self.ctx.subject.may(Art::Write, &t, path)
+                let cands = self.m.rights_types(&t, types.keys());
+                self.ctx.subject.may_part(Art::Create, &cands, path) || self.ctx.subject.may_part(Art::Write, &cands, path)
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };

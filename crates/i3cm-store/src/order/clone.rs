@@ -482,7 +482,10 @@ impl Exec<'_> {
                         .with("type", t.clone())
                         .hint("give values only for types the clone carries; attach further types in a later operation"));
                 }
-                for (t, m) in self.distribute(given, &tables)? {
+                let given = self.distribute(given, &tables)?;
+                // `compartment` is the kernel's: taken over from the source, never given
+                self.check_folder_values(src, &given, true).await?;
+                for (t, m) in given {
                     values.entry(t).or_default().extend(m);
                 }
             }

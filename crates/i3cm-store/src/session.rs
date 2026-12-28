@@ -1265,7 +1265,17 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements, cloned };
+                let result = OrderResult {
+                    txn: self.txn,
+                    dry_run: false,
+                    created,
+                    links,
+                    warnings,
+                    written: report,
+                    movements,
+                    cloned,
+                    params: None,
+                };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
@@ -1334,7 +1344,15 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned })
+                // a delete: the folders that file what it deletes, as they are before the order
+                let deleted: Vec<Uuid> = report.as_ref().map(|w| w.deleted.clone()).unwrap_or_default();
+                let params = if deleted.is_empty() {
+                    None
+                } else {
+                    let n = store.filed_in(&**client, ctx, &deleted, None).await?;
+                    Some([("folders".to_string(), serde_json::json!(n))].into_iter().collect())
+                };
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned, params })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

@@ -68,13 +68,26 @@ impl Exec<'_> {
         Ok(self.tx.query_opt(&sql, &[&self.tenant(), &id]).await.map_err(db)?.map(|r| r.get(0)))
     }
 
-    /// Whether `anc` is folder `id` itself or a folder above it over `parent` (any depth).
-    async fn folder_at_or_above(&self, id: Uuid, anc: Uuid) -> Result<bool> {
-        let Some(def) = self.m.ref_def(FOLDER_PARENT) else { return Ok(id == anc) };
+    /// Whether `anc` is object `id` itself or a whole above it, over any part reference (any
+    /// depth).
+    async fn whole_at_or_above(&self, id: Uuid, anc: Uuid) -> Result<bool> {
+        if id == anc {
+            return Ok(true);
+        }
+        let links: Vec<String> = self
+            .m
+            .catalog
+            .references
+            .iter()
+            .filter(|r| r.part_of)
+            .map(|r| format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND valid_to IS NULL", ref_table(r)))
+            .collect();
+        if links.is_empty() {
+            return Ok(false);
+        }
         let sql = format!(
-            "WITH RECURSIVE up(id) AS (SELECT $2::uuid UNION SELECT l.b_id FROM up JOIN {} l ON l.tenant_id=$1 AND l.a_id=up.id AND l.valid_to IS NULL) \
-             SELECT 1 FROM up WHERE id=$3",
-            ref_table(def)
+            "WITH RECURSIVE up(id) AS (SELECT $2::uuid UNION SELECT l.b_id FROM up JOIN ({}) l ON l.a_id=up.id) SELECT 1 FROM up WHERE id=$3 LIMIT 1",
+            links.join(" UNION ALL ")
         );
         Ok(self.tx.query_opt(&sql, &[&self.tenant(), &id, &anc]).await.map_err(db)?.is_some())
     }
@@ -149,16 +162,26 @@ impl Exec<'_> {
             if !self.new_objects.contains(&a) && self.compartment_of(a).await?.is_some() {
                 return Err(compartment_fixed(a));
             }
-            if self.folder_at_or_above(b, a).await? {
-                return Err(BaseError::conflict("folder.cycle", "folders must form a tree")
-                    .with("folder", a.to_string())
-                    .hint("a folder cannot be placed in itself or in a folder below it"));
+            // a new sub-folder changes its parent folder: write on it, and not frozen
+            if !self.new_objects.contains(&b) {
+                let (_, pb) = self.live(b).await?;
+                if !self.store.may_obj(self.tx, self.ctx, i3cm_core::catalog::Art::Write, FOLDER, &pb, b).await? {
+                    return Err(super::denied(i3cm_core::catalog::Art::Write, FOLDER).with("id", b.to_string()));
+                }
+                self.not_frozen(b, None).await?;
             }
-        } else if coincident {
+        }
+        if def.name != FOLDER_PARENT && coincident {
             // a coincident structure is a part of nothing: it lies in its room's parent
             return Err(BaseError::conflict("folder.two_wholes", "a coincident structure lies in the parent of its room and is no part")
                 .with("folder", a.to_string())
                 .with("reference", def.name.clone()));
+        }
+        // no cycle over any part reference: a folder is no part of itself, nor of a part below it
+        if self.whole_at_or_above(b, a).await? {
+            return Err(BaseError::conflict("folder.cycle", "folders must form a tree")
+                .with("folder", a.to_string())
+                .hint("a folder cannot be placed in itself, in a folder below it, or at an object that is a part of it"));
         }
         if let Some(other) = self.other_whole(a, &def.name).await? {
             return Err(BaseError::conflict("folder.two_wholes", "a folder is a part of one whole only: its parent folder or its object")
@@ -258,9 +281,75 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The compartments of the folder type of the new folder `id` (orthogonal only), created by
-    /// the kernel as its sub-folders in the rooms the folder lies in of its own: `compartment`
-    /// is the key, `name` the title (English, else any, else the key).
+    /// A sub-folder created in this order and linked to its parent folder lies where the parent
+    /// lies: the placements of its own in rooms it now lies in through the parent end, so it
+    /// moves with the parent alone (a placement of its own in another room stays).
+    pub(super) async fn drop_own_placements_below(&mut self, id: Uuid) -> Result<()> {
+        let here = self.placements(id).await?;
+        for (r, _) in here.iter().filter(|(r, o)| o.is_empty() && here.iter().any(|(q, w)| q == r && w.starts_with("whole"))) {
+            self.close_placement(id, *r, "").await?;
+        }
+        Ok(())
+    }
+
+    /// Placing a compartment in a room, taking it out of one or moving it: refused, it lies
+    /// where its folder lies (`folder.compartment_fixed`).
+    pub(super) async fn check_placing_folder(&self, id: Uuid) -> Result<()> {
+        if self.kernel_folders || !self.structure_of(id).await?.1 || self.compartment_of(id).await?.is_none() {
+            return Ok(());
+        }
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(super::not_found(id));
+        }
+        Err(compartment_fixed(id))
+    }
+
+    /// Detaching a type from a folder: `base:Folder` stays on a coincident structure (its parent
+    /// is the kernel's, `folder.coincident_fixed`) and on a compartment
+    /// (`folder.compartment_fixed`). `cur` are the types before, `closure` after.
+    pub(super) async fn check_folder_detach(&self, id: Uuid, cur: &BTreeMap<String, bool>, closure: &BTreeSet<String>) -> Result<()> {
+        if self.kernel_folders || !cur.contains_key(FOLDER) || closure.contains(FOLDER) {
+            return Ok(());
+        }
+        if cur.contains_key(ROOM) {
+            return Err(BaseError::conflict("folder.coincident_fixed", "a coincident structure stays a folder until it is deleted")
+                .with("id", id.to_string())
+                .hint("delete the coincident structure instead"));
+        }
+        if self.compartment_of(id).await?.is_some() {
+            return Err(compartment_fixed(id));
+        }
+        Ok(())
+    }
+
+    /// After a folder type was detached from folder `id` (`cur` the types before, `closure`
+    /// after): its compartments that the folder type in force no longer declares become free
+    /// sub-folders (their content stays), as when an update of the module drops a compartment.
+    pub(super) async fn release_compartments(&mut self, id: Uuid, cur: &BTreeMap<String, bool>, closure: &BTreeSet<String>) -> Result<()> {
+        let before = cur.keys().find_map(|t| self.m.folder_type(t)).map(|f| f.type_name.clone());
+        let after = closure.iter().find_map(|t| self.m.folder_type(t));
+        if before.is_none() || after.map(|f| &f.type_name) == before.as_ref() {
+            return Ok(());
+        }
+        let keep: BTreeSet<String> = after.map(|f| f.compartments.iter().map(|c| c.key.clone()).collect()).unwrap_or_default();
+        let Some(def) = self.m.ref_def(FOLDER_PARENT) else { return Ok(()) };
+        let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", ref_table(def));
+        let kids: Vec<Uuid> = self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+        for k in kids {
+            if self.compartment_of(k).await?.is_some_and(|key| !keep.contains(&key)) {
+                let mut v = Map::new();
+                v.insert(COMPARTMENT.into(), Value::Null);
+                self.version_type_row(k, FOLDER, &v, None).await?;
+                self.touched.insert(k);
+            }
+        }
+        Ok(())
+    }
+
+    /// The compartments of the folder type of folder `id` (orthogonal only, new or one the type
+    /// was attached to), created by the kernel as its sub-folders where the folder lies (only
+    /// those it has no compartment for yet): `compartment` is the key, `name` the title
+    /// (English, else any, else the key).
     pub(super) async fn create_compartments(&mut self, id: Uuid) -> Result<()> {
         let types = types_of(self.tx, self.tenant(), id, None).await?;
         if types.contains_key(ROOM) {
@@ -271,13 +360,27 @@ impl Exec<'_> {
             return Ok(());
         }
         let compartments = ft.compartments.clone();
-        let rooms: Vec<Uuid> = self.placements(id).await?.into_iter().filter(|(_, o)| o.is_empty()).map(|(r, _)| r).collect();
+        // created where the folder lies; linked to it, they lie there through it alone
+        let mut rooms: Vec<Uuid> = self.placements(id).await?.into_iter().map(|(r, _)| r).collect();
+        let mut once = BTreeSet::new();
+        rooms.retain(|r| once.insert(*r));
         if rooms.is_empty() {
             return Ok(());
         }
+        // the keys it has already (a folder type attached to a folder that had sub-folders)
+        let mut have = BTreeSet::new();
+        if let Some(def) = self.m.ref_def(FOLDER_PARENT) {
+            let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", ref_table(def));
+            let kids: Vec<Uuid> = self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+            for k in kids {
+                if let Some(key) = self.compartment_of(k).await? {
+                    have.insert(key);
+                }
+            }
+        }
         let before = std::mem::replace(&mut self.kernel_folders, true);
         let r = async {
-            for c in &compartments {
+            for c in compartments.iter().filter(|c| !have.contains(&c.key)) {
                 let cid = Uuid::new_v4();
                 let mut values = Map::new();
                 values.insert("name".into(), Value::String(c.title_in("en")));
