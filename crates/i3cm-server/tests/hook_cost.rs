@@ -216,7 +216,8 @@ impl Env {
             .await;
         e.user = r["u"];
         // the module's lifecycle hooks run with the first order of the tenant: not measured
-        e.run_as(e.user, vec![json!({"op": "create", "types": {"example:Plan": {"title": "warm"}}})]).await;
+        let mut ctx = e.ctx(e.user).await;
+        e.rt.execute(&mut ctx, &order(vec![json!({"op": "create", "types": {"example:Plan": {"title": "warm"}}})])).await.unwrap();
         e
     }
 
@@ -224,16 +225,17 @@ impl Env {
         self.store.ctx(self.tenant, who).await.unwrap()
     }
 
+    /// Set up with an order without module code (its hooks are what is measured).
     async fn run_as(&self, who: Uuid, ops: Vec<Value>) -> BTreeMap<String, Uuid> {
         let mut ctx = self.ctx(who).await;
-        self.rt.execute(&mut ctx, &order(ops)).await.unwrap_or_else(|e| panic!("{e:?}")).created
+        self.store.execute_plain(&mut ctx, &order(ops)).await.unwrap_or_else(|e| panic!("{e:?}")).created
     }
 
     /// The statements of this database so far, per statement.
     async fn statements(&self) -> BTreeMap<i64, (i64, String, f64)> {
         self.pg
             .query(
-                "SELECT queryid, calls, left(regexp_replace(query, '\\s+', ' ', 'g'), 140), total_exec_time + total_plan_time FROM pg_stat_statements \
+                "SELECT queryid, calls, regexp_replace(query, '\\s+', ' ', 'g'), total_exec_time + total_plan_time FROM pg_stat_statements \
                  WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND queryid IS NOT NULL",
                 &[],
             )
@@ -262,6 +264,17 @@ impl Env {
         println!("{what}: {total} statements, {} ms", took.as_millis());
         if !quiet {
             for (n, s, ms) in diff.iter().take(15) {
+                // the start and the end of the statement: a union over many tables is told apart
+                // by its end
+                let s = if s.chars().count() > 240 {
+                    format!(
+                        "{} … {}",
+                        s.chars().take(120).collect::<String>(),
+                        s.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>()
+                    )
+                } else {
+                    s.clone()
+                };
                 println!("  {n:6} {ms:7.1} ms  {s}");
             }
         }
@@ -297,7 +310,7 @@ impl Env {
         ops
     }
 
-    /// `n` dependencies of `step` on `needs`, in orders of up to 10 (their hooks run).
+    /// `n` dependencies of `step` on `needs`, in orders of up to 10.
     async fn deps(&self, step: Uuid, needs: Uuid, n: usize) {
         let mut done = 0;
         while done < n {
@@ -315,6 +328,14 @@ impl Env {
 fn hooks_that_read_cost_a_bounded_number_of_statements() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
+        // every case runs; the failures are reported at the end
+        let mut failed: Vec<String> = vec![];
+        let mut check = |what: &str, r: Result<(), String>| {
+            if let Err(e) = r {
+                println!("{what} FAILED: {e}");
+                failed.push(format!("{what}: {e}"));
+            }
+        };
         // 1. remove a step that 60 dependencies (of another step) need
         let e = Env::new().await;
         let (_, _, steps) = e.plan(3).await;
@@ -327,16 +348,16 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
                 e.rt.run_op(&ctx, "example", "costRemove", &json!({"id": steps[0].to_string()}), None),
             )
             .await;
-        r.unwrap();
+        check("remove", r.map(|_| ()).map_err(|e| format!("{e:?}")));
 
         // 2. clone a step with 20 dependencies, an after-create hook on each new object
         let e = Env::new().await;
-        let (_, room, steps) = e.plan(3).await;
+        let (_, _, steps) = e.plan(3).await;
         e.deps(steps[0], steps[1], 20).await;
         let mut ctx = e.ctx(e.user).await;
-        let o = order(vec![json!({"op": "clone", "id": steps[0].to_string(), "ref": "c", "room": room.to_string()})]);
+        let o = order(vec![json!({"op": "clone", "id": steps[0].to_string(), "ref": "c"})]);
         let (clone, r) = e.measure("clone a step with 20 dependencies (21 create hooks)", false, e.rt.execute(&mut ctx, &o)).await;
-        r.unwrap();
+        check("clone", r.map(|_| ()).map_err(|e| format!("{e:?}")));
 
         // 3. the n-th dependency of a plan of 10 steps, its link hook reads the whole plan
         let e = Env::new().await;
@@ -347,7 +368,7 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             let o = order(e.deps_ops(steps[n % 10], steps[(n + 1) % 10], 1, &format!("n{n}_")));
             let loud = n == 1 || n == 40;
             let (c, r) = e.measure(&format!("dependency #{n} (link hook reads the plan)"), !loud, e.rt.execute(&mut ctx, &o)).await;
-            r.unwrap();
+            check(&format!("dependency #{n}"), r.map(|_| ()).map_err(|e| format!("{e:?}")));
             add.push(c);
         }
         let (first, last) = (add[0], add[39]);
@@ -355,7 +376,7 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
         // 4. detach a working type from a plan with 2,000 steps (in orders of 500)
         let e = Env::new().await;
         let (plan, _, _) = e.plan(0).await;
-        e.run_as(e.user, vec![json!({"op": "attach", "id": plan.to_string(), "types": {"example:Pending": {"title": "unpack"}}})]).await;
+        e.run_as(e.user, vec![json!({"op": "attach", "id": plan.to_string(), "type": "example:Pending", "values": {"title": "unpack"}})]).await;
         for k in 0..4 {
             let mut ops = vec![];
             for i in 0..500 {
@@ -363,14 +384,12 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
                 ops.push(json!({"op": "create", "ref": s, "types": {"example:Step": {"title": s}}}));
                 ops.push(json!({"op": "link", "reference": "example:Step.plan", "from": s, "to": plan.to_string()}));
             }
-            // without module code (no after-create hooks of steps): setting up is not measured
-            let mut ctx = e.ctx(e.user).await;
-            e.store.execute(&mut ctx, &order(ops)).await.unwrap();
+            e.run_as(e.user, ops).await;
         }
         let mut ctx = e.ctx(e.user).await;
         let o = order(vec![json!({"op": "detach", "id": plan.to_string(), "type": "example:Pending"})]);
         let (detach, r) = e.measure("detach a working type from a plan with 2,000 steps (2 hooks)", false, e.rt.execute(&mut ctx, &o)).await;
-        r.unwrap();
+        check("detach", r.map(|_| ()).map_err(|e| format!("{e:?}")));
         let per_dep = (last.statements - first.statements) as f64 / 39.0;
         println!(
             "summary: remove {} statements {} ms; clone {} statements {} ms; dependency #1 {} statements {} ms, #40 {} statements {} ms, {per_dep:.1} more per existing dependency; detach {} statements {} ms",
@@ -385,8 +404,13 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             detach.statements,
             detach.took.as_millis()
         );
-        // measured before host reads were cached per frame and read per page (0.13.0-beta.4):
-        // see BOUNDS; a bound is the measured count after, plus 5 % and 10
+        assert!(failed.is_empty(), "{failed:?}");
+        // measured (debug build, 2026-12): before host reads were read per page and kept per
+        // frame, and before a detach stopped walking the neighbours of the object, remove 16,878
+        // statements and module.timeout after 10.1 s; clone 7,659 (4.2 s); dependency #1 413,
+        // #40 2,628 (56.8 more per existing dependency); detach 8,230 (4.3 s). After: remove
+        // 6,921 (8.9 s), clone 2,242 (1.8 s), dependency #1 171, #40 286 (2.9 more per
+        // existing dependency), detach 167 (0.15 s). A bound is the count after, plus 5 % and 10.
         let within = |what: &str, n: i64, measured: i64| {
             assert!(n <= measured + measured / 20 + 10, "{what}: {n} statements, measured {measured}");
         };
@@ -409,5 +433,4 @@ struct Bounds {
     detach: i64,
 }
 
-const BOUNDS: Bounds =
-    Bounds { remove: i64::MAX / 2, clone: i64::MAX / 2, first: i64::MAX / 2, last: i64::MAX / 2, per_dep: f64::MAX, detach: i64::MAX / 2 };
+const BOUNDS: Bounds = Bounds { remove: 6921, clone: 2242, first: 171, last: 286, per_dep: 5.0, detach: 167 };

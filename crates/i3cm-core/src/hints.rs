@@ -345,6 +345,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("module.no_runtime", "the server runs without module code; the operator enables it"),
     ("module.no_sources", "pack the module with its sources and install it again"),
     ("module.not_installed", "install the module package with i3cm-server module install first"),
+    ("module.bad_get_options", "send the options of get-with as a JSON object with ends (a list of end names), or an empty string"),
     (
         "module.bad_may_options",
         "send the options of may-with as a JSON object with fallback (a room) and exceptOwn (true or false), or an empty string",

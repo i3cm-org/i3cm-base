@@ -791,6 +791,20 @@ impl Store {
         Ok(v)
     }
 
+    /// How long transaction `t` has until its deadline, now (zero when it passed; no limit for a
+    /// transaction not found): what the kernel's own work at its end may take.
+    pub async fn tx_time_left(&self, c: &tokio_postgres::Client, tenant: Uuid, t: Uuid) -> Result<std::time::Duration> {
+        let left: Option<f64> = c
+            .query_opt(
+                "SELECT greatest(extract(epoch FROM deadline - clock_timestamp()), 0)::float8 FROM tx WHERE tenant_id=$1 AND id=$2",
+                &[&tenant, &t],
+            )
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        Ok(left.map(|l| std::time::Duration::from_secs_f64(l.min(1e9))).unwrap_or(std::time::Duration::MAX))
+    }
+
     /// `POST /v1/transactions/{id}/resume`: whether the caller can go on with it.
     pub async fn resume_transaction(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         self.owned_open(ctx, id).await

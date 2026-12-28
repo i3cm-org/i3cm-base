@@ -170,10 +170,7 @@ async fn wholes(shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<Vec<Uuid>> 
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     // per object: the holder of a link to its whole names the whole even when the whole is one
     // of `ids` itself (both ends of a part link are data)
-    let mut out = BTreeSet::new();
-    for id in ids {
-        out.extend(shared.store.wholes_deep(s.client(), ctx.tenant, &[*id]).await?);
-    }
+    let out: BTreeSet<Uuid> = shared.store.wholes_deep_each(s.client(), ctx.tenant, ids).await?.into_iter().collect();
     Ok(out.into_iter().collect())
 }
 

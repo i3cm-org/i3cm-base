@@ -4,6 +4,59 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Module code reads cheaply within an order.** `get`, `ends` and `query` of module code read
+  every object they touched on their own, several statements each (types, placements, object row,
+  attributes, texts), and every target of a reference was read as a whole object to check that
+  the handle may read it; hooks that read a plan of a few dozen objects sent tens of thousands of
+  statements per order and ran into the 10 s timeout. Now the targets of a page of `query`, of
+  `ends` and of the references of `get` are read in a few statements for all of them, and the
+  first page of all reference ends of an object in one statement. One frame of module code keeps
+  the raw rows it read until it calls a host function other than `get`, `get-with`, `ends`,
+  `query`, `blockers` or `me` (each other may write) or ends; the rights of the handle are checked
+  on every read as before. A second `blockers` on the same handle with the same ids, with only
+  such reads in between, answers from the first. Bound filters of module hooks are asked only for objects that have their type, and the
+  wholes the transaction hooks of an order need are read in one statement per level. Measured
+  (debug build, `tests/hook_cost.rs`): removing a step 60 dependencies need (two `blockers`, one
+  order, 60 after-delete hooks that read) 16,878 statements and `module.timeout` after 10 s →
+  6,921 statements in 8.9 s; cloning a step with 20 dependencies (21 after-create hooks that read)
+  7,659 → 2,242 statements (4.2 s → 1.8 s); the 40th dependency of a plan whose link hook reads
+  the whole plan 2,628 → 286 statements, growing by 2.9 instead of 56.8 statements per existing
+  dependency.
+  Upgrade: nothing to do. Module code that reads the same object twice within one frame without
+  another host call (other than these reads) in between sees the same state, even if another order committed a change meanwhile.
+- **Detaching a type no longer walks the object's neighbours.** A `detach` checked every object
+  linked to the object (all 10,000 parts of a whole, for a working type of the whole) as if it had
+  been written: end-state checks, unique values, bound filters, and the parts were listed in the
+  order's `_written`. A detach makes and ends no link; now only the neighbours over a reference
+  whose end at the object needs a type it loses are checked with it (the order is refused with
+  `reference.type_lost` for those anyway). Detaching a type without references from a whole with
+  2,000 parts, with an after-detach and a transaction hook (debug build): 8,230 → 167 statements
+  (4.3 s → 0.15 s); it no longer grows with the number of parts.
+  Upgrade: nothing to do. `_written` of a detach no longer names the neighbours of the object.
+- **`get-with`: `get` with a choice of reference ends.** WIT `i3cm:module@0.13.0` adds
+  `get-with(id, options)`: `{"ends": ["<end>", …]}` reports only those ends in `references`, an
+  empty list none; without `ends` it answers as `get`; malformed options are
+  `module.bad_get_options`. Feature `get-with` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `get-with` needs this kernel (name the feature
+  in `kernelFeatures`).
+- **The end of an explicit transaction counts the time of module code only.** The 5 min for all
+  hooks of an end (`END_TIMEOUT`) used to run from the start of the end, so the kernel's own work
+  (applying 10,000 objects, filter memberships, settling, placement rules) used them up and the
+  last hook was cut off with `module.timeout`. Now only the time hooks run counts against it (each
+  hook still has 10 s from its start). The kernel's own work is bounded by the transaction's
+  deadline: past it the end stops, the transaction is aborted as `expired` (`tx.expired` with
+  `phase`, `kernelMs`, `elapsedMs`) and an error is logged with the transaction, the tenant, the
+  phase and the times. The transaction no longer stays `ending`.
+  Upgrade: nothing to do.
+- **Docs: transaction hooks read deleted objects.** modules.md said that an object deleted in the
+  order cannot be read by a transaction hook any more. For a module that names `minKernel`
+  0.13.0-beta.2 or later it can, as in `delete` hooks: `get` answers its state before the order,
+  marked `"deleted": true`, also at the end of an explicit transaction whose earlier request
+  deleted it; tests now cover both cases.
+  Upgrade: nothing to do.
+
 ## 0.13.0-beta.4 (2026-12-28)
 
 Pre-release of milestone 0.13, the fourth beta. The latest stable release stays 0.12.10.

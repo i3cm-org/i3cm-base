@@ -372,17 +372,24 @@ impl Store {
         if wholes.is_empty() {
             return Ok(false);
         }
-        // the placements the part has from its wholes, each with the room's ancestors
-        crate::read::trip();
-        let rows = c
-            .query(
-                "SELECT p.origin, array_agg(a.anc_id) FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id \
-                 WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL AND p.origin LIKE 'whole:%' GROUP BY p.room_id, p.origin",
-                &[&ctx.tenant, &id],
-            )
-            .await
-            .map_err(db)?;
-        let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        // the placements the part has from its wholes, each with the room's ancestors (from the
+        // state a stretch of reads of module code holds, else asked)
+        let rows: Vec<(String, Vec<Uuid>)> = match crate::read::whole_places_cached(ctx.tenant, id) {
+            Some(rows) => rows,
+            None => {
+                crate::read::trip();
+                c.query(
+                    "SELECT p.origin, array_agg(a.anc_id) FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id \
+                     WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL AND p.origin LIKE 'whole:%' GROUP BY p.room_id, p.origin",
+                    &[&ctx.tenant, &id],
+                )
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect()
+            }
+        };
         Ok(wholes.iter().any(|w| {
             let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
             let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
@@ -562,9 +569,15 @@ impl Store {
     }
 
     /// Whether object `id` is hidden, itself or through a whole (the nearest one counts), and
-    /// how. Always asks the database; callers skip it while `ctx.hides` is off.
+    /// how. Asks the database, or inside a stretch of reads of module code takes what that
+    /// stretch read already (see [`crate::read::RawCache`]); callers skip it while `ctx.hides` is off.
     pub async fn hidden_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Option<Hidden>> {
-        self.hidden_from(c, ctx.tenant, id, 0).await
+        if let Some(h) = crate::read::hidden_cached(ctx.tenant, id) {
+            return Ok(h);
+        }
+        let h = self.hidden_from(c, ctx.tenant, id, 0).await?;
+        crate::read::hidden_keep(ctx.tenant, id, &h);
+        Ok(h)
     }
 
     /// The nearest whole that hides object `id` (the object's own state left aside).
@@ -624,13 +637,30 @@ impl Store {
     /// The live, not frozen wholes of `ids` over all levels, each once, without `ids` themselves.
     /// More than [`MAX_WHOLES`] refuse with `partOf.too_many_wholes`.
     pub async fn wholes_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
+        self.wholes_walk(c, tenant, ids, ids.iter().copied().collect(), MAX_WHOLES).await
+    }
+
+    /// The wholes of each of `ids` over all levels, together (as [`Store::wholes_deep`] of each
+    /// one alone, joined): one of `ids` that is a whole of another counts too. One statement per
+    /// level for all of them; at most [`MAX_WHOLES`] per object of `ids`.
+    pub async fn wholes_deep_each<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        self.wholes_walk(c, tenant, ids, BTreeSet::new(), MAX_WHOLES.saturating_mul(ids.len().max(1))).await
+    }
+
+    async fn wholes_walk<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        ids: &[Uuid],
+        mut seen: BTreeSet<Uuid>,
+        max: usize,
+    ) -> Result<Vec<Uuid>> {
         let mut out = vec![];
         let mut level = ids.to_vec();
         while !level.is_empty() {
             level = self.wholes_of(c, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
             out.extend(level.iter().copied());
-            if out.len() > MAX_WHOLES {
+            if out.len() > max {
                 return Err(i3cm_core::BaseError::conflict("partOf.too_many_wholes", "the changed objects are parts of too many wholes")
                     .with("max", MAX_WHOLES)
                     .hint("a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"));

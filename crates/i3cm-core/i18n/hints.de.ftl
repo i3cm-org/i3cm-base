@@ -152,6 +152,7 @@ module-no_carrier = erkläre im Modul einen Träger; Zeitpläne laufen als er
 module-no_runtime = der Server läuft ohne Modulcode; der Betreiber schaltet ihn ein
 module-no_sources = packe das Modul mit seinen Quellen und installiere es neu
 module-not_installed = installiere zuerst das Modulpaket mit i3cm-server module install
+module-bad_get_options = sende die Optionen von get-with als JSON-Objekt mit ends (eine Liste von Endnamen), oder eine leere Zeichenkette
 module-bad_may_options = sende die Optionen von may-with als JSON-Objekt mit fallback (ein Raum) und exceptOwn (true oder false), oder eine leere Zeichenkette
 module-read_only = schreibe in einer Operation oder einem after-Hook, nicht in einem before-Hook und nicht in einer Operation, die als Datenquelle gekennzeichnet ist
 module-requires_inactive = aktiviere zuerst die Module, die dieses verlangt

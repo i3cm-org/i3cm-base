@@ -714,6 +714,12 @@ impl Guest for Example {
                     if has("txrefuse") {
                         return Err(json!({ "error_id": "example.tx_refused", "description": "the object refuses the transaction", "params": { "kinds": c["kinds"] } }).to_string());
                     }
+                    // an object the order deleted, read as it was before (a module with
+                    // `minKernel` 0.13.0-beta.2 or later)
+                    if has("txgone") && v["deleted"] == true {
+                        let params = json!({ "id": id, "kinds": c["kinds"], "deleted": v["deleted"], "parts": v["parts"], "references": v["references"] });
+                        return Err(json!({ "error_id": "example.tx_gone", "description": "the transaction hook read the deleted object", "params": params }).to_string());
+                    }
                     if has("txreport") {
                         let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"], "deleted": v["deleted"] });
                         return Err(json!({ "error_id": "example.tx_report", "description": "what the transaction hook got", "params": params }).to_string());
@@ -736,6 +742,47 @@ impl Guest for Example {
                     }
                 }
                 Ok("{}".into())
+            }
+            // a transaction hook that computes for 30 ms (it needs that much of its budget)
+            "txBusy" => {
+                let t = std::time::Instant::now();
+                let mut n: u64 = 0;
+                while t.elapsed() < std::time::Duration::from_millis(30) {
+                    n = n.wrapping_add(1);
+                }
+                Ok(json!({ "spun": n > 0 }).to_string())
+            }
+            // what one frame reads before and after it writes, and what the person reads after
+            // the carrier read the same (a test catalog declares it with `impersonates: system`):
+            // the reads of a frame are kept only until it writes, and the rights of each handle
+            // still hold on them
+            "cacheProbe" => {
+                let title = |r: Result<String, String>| -> Value {
+                    match r {
+                        Ok(raw) => serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                            v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).map(|p| p["attributes"]["title"].clone())
+                        }).unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                };
+                let (a, b) = (args["visible"].as_str().unwrap_or_default(), args["hidden"].as_str().unwrap_or_default());
+                let ends = |c: &Connection| c.ends(a, "children", 0, 500).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or(Value::Null);
+                let before = title(conn.get(a));
+                let children_before = ends(conn);
+                let sys = conn.impersonate("system")?;
+                let system_reads = title(sys.get(b));
+                let person_reads = title(conn.get(b));
+                let person_queries = conn.query("example:Note", &json!({ "where": "title != ''", "limit": 500 }).to_string()).map(|r| r.contains(b)).unwrap_or(false);
+                let again = title(conn.get(a));
+                sys.order(&json!([
+                    { "op": "update", "id": a, "types": { "example:Note": { "title": "changed in the frame" } } },
+                    { "op": "create", "ref": "c", "room": "example", "types": { "example:Note": { "title": "child of the frame" } } },
+                    { "op": "link", "reference": "example:Note.parent", "from": "c", "to": a }
+                ]).to_string())?;
+                let after = title(conn.get(a));
+                let children_after = ends(conn);
+                Ok(json!({ "before": before, "again": again, "after": after, "systemReads": system_reads, "personReads": person_reads,
+                           "personQueries": person_queries, "childrenBefore": children_before, "childrenAfter": children_after }).to_string())
             }
             // what hooks of a planning module read (a test catalog binds them, tests/hook_cost.rs):
             // the object and every object its references name
@@ -811,6 +858,16 @@ impl Guest for Example {
                 let mut ops: Vec<Value> = gone.iter().map(|o| json!({ "op": "delete", "id": o })).collect();
                 ops.push(json!({ "op": "delete", "id": id }));
                 conn.order(&Value::Array(ops).to_string())
+            }
+            // 0.13: `get` with options (`{"ends": [...]}`)
+            #[cfg(feature = "v13")]
+            "getWith" => {
+                // a string is passed on as it is (`""`), anything else as JSON
+                let options = match &args["options"] {
+                    Value::String(o) => o.clone(),
+                    o => o.to_string(),
+                };
+                conn.get_with(args["id"].as_str().unwrap_or_default(), &options)
             }
             // what lies in a room (only what this identity may read), page by page
             "children" => {

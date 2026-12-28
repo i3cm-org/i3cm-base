@@ -65,6 +65,7 @@ export const operations: OperationDef[] = [
   { name: "echo" },
   { name: "findOpen" },
   { name: "refs" },
+  { name: "getWith" },
   { name: "onEnter" },
   { name: "onLeave" },
   { name: "onContent" },
