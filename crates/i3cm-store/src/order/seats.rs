@@ -249,6 +249,7 @@ impl Exec<'_> {
         let kernel = self.ctx.subject.kernel();
         // the room stays while the order runs; the seat group is locked before its holders are read
         self.hold(&[room], false).await?;
+        self.lock_seats(&[room]).await?;
         self.live(room).await?;
         // rights on memberships of the seat group: at the room itself, as for its assignments
         let path = anc_path(self.tx, tenant, room).await?;
@@ -366,6 +367,7 @@ impl Exec<'_> {
         if !self.seat_changes.contains(&change) {
             self.seat_changes.push(change);
         }
+        self.seat_holders.remove(&room);
         self.sync_derived(room, &kind).await
     }
 
@@ -475,6 +477,8 @@ impl Exec<'_> {
         if self.room_kind_of(room).await?.as_deref() != Some(kind) {
             return Ok(());
         }
+        // the seat lock before the served objects are read (see `lock_seats`)
+        self.lock_seats(&[room]).await?;
         let served: Vec<Uuid> = self
             .tx
             .query(
@@ -521,10 +525,100 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// Take the seat lock of each of `rooms` (a transaction-scoped advisory lock per room, in
+    /// the order of the room ids) that this order does not hold yet. A change of seating takes
+    /// it before it reads the objects the room serves, a write of derived references before it
+    /// reads the holders: of two orders, one seating at a room and one linking an object to it
+    /// (or giving it the served type), the later one sees what the earlier one wrote.
+    pub(super) async fn lock_seats(&mut self, rooms: &[Uuid]) -> Result<()> {
+        let todo: BTreeSet<Uuid> = rooms.iter().copied().filter(|r| !self.seat_holders.contains_key(r)).collect();
+        let tenant = self.tenant();
+        for r in todo {
+            self.tx
+                .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || $1::text || ':' || $2::text, 0))", &[&tenant, &r])
+                .await
+                .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    /// The seats of room `room` with their holders, read once per order under the room's seat
+    /// lock (again after this order changed the room's seating).
+    async fn holders_at(&mut self, room: Uuid) -> Result<Vec<(String, Uuid, Vec<Uuid>)>> {
+        if let Some(h) = self.seat_holders.get(&room) {
+            return Ok(h.clone());
+        }
+        self.lock_seats(&[room]).await?;
+        let h = seats_of_room(self.tx, self.m, self.tenant(), room).await?;
+        self.seat_holders.insert(room, h.clone());
+        Ok(h)
+    }
+
+    /// For each reference in `refs` at object `obj`: the holders it should point to (those of
+    /// the seats it derives from at the live rooms of kind `kind` `obj` is linked to over `via`)
+    /// and its live links (link id, target).
+    async fn derived_plan(
+        &mut self,
+        obj: Uuid,
+        kind: &str,
+        via: &i3cm_core::catalog::RefDef,
+        refs: &[i3cm_core::catalog::RefDef],
+    ) -> Result<Vec<(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)>> {
+        let tenant = self.tenant();
+        let linked: Vec<Uuid> = self
+            .tx
+            .query(
+                &format!("SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL ORDER BY 1", ref_table(via)),
+                &[&tenant, &obj],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let mut rooms = vec![];
+        for room in linked {
+            if state_of(self.tx, tenant, room, None).await?.is_some_and(|s| s.deleted.is_none())
+                && self.room_kind_of(room).await?.as_deref() == Some(kind)
+            {
+                rooms.push(room);
+            }
+        }
+        // all seat locks first, in a stable order, then the holders
+        self.lock_seats(&rooms).await?;
+        let mut seats: Vec<(String, Uuid, Vec<Uuid>)> = vec![];
+        for room in rooms {
+            seats.extend(self.holders_at(room).await?);
+        }
+        let mut out = vec![];
+        for r in refs {
+            let want: BTreeSet<Uuid> = match &r.seat {
+                Some(src) => seats.iter().filter(|(s, _, _)| src.seats.contains(s)).flat_map(|(_, _, ms)| ms.iter().copied()).collect(),
+                None => BTreeSet::new(),
+            };
+            let have: Vec<(Uuid, Uuid)> = self
+                .tx
+                .query(
+                    &format!("SELECT id, b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r)),
+                    &[&tenant, &obj],
+                )
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|x| (x.get(0), x.get(1)))
+                .collect();
+            out.push((want, have));
+        }
+        Ok(out)
+    }
+
     /// Bring the references derived from the seats of kind `kind` at object `obj` (live, not
     /// frozen) to the holders of those seats at the rooms of that kind `obj` is linked to. The
-    /// object is locked before the holders are read: an order that seats someone at the same
-    /// time waits for it and then reads the holders this order left.
+    /// holders are read under the seat locks of those rooms; only where a reference differs is
+    /// the object locked (and everything read again under that lock): a lock of someone else on
+    /// an object whose references stay as they are stops nothing. A lock that does stop the
+    /// write refuses the order as for any object it changes along, naming the object and the
+    /// lock only to a caller who reads the object.
     async fn sync_object(&mut self, obj: Uuid, kind: &str) -> Result<()> {
         let refs: Vec<i3cm_core::catalog::RefDef> = self.m.seat_refs(kind).cloned().collect();
         let Some((_, def)) = self.m.room_kind(kind) else { return Ok(()) };
@@ -536,87 +630,62 @@ impl Exec<'_> {
         }
         let ot = types_of(self.tx, tenant, obj, None).await?;
         let refs: Vec<_> = refs.into_iter().filter(|r| r.seat.is_some() && self.m.set_is_a(ot.keys(), &r.holder.type_name)).collect();
-        if refs.is_empty() {
+        if refs.is_empty() || self.is_frozen(obj).await? {
             return Ok(());
         }
-        // locked first (without a version until something changes), then read
-        let saved = self.enter_kernel();
-        let r = self.lock_placing(&[obj]).await;
-        self.leave_kernel(saved);
+        let same = |plan: &[(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)]| {
+            plan.iter().all(|(want, have)| have.iter().map(|(_, b)| *b).collect::<BTreeSet<_>>() == *want)
+        };
+        if same(&self.derived_plan(obj, kind, &via, &refs).await?) {
+            return Ok(());
+        }
+        // locked as the kernel ends links: no write of the caller's (no park-room check now, a
+        // later write of the caller's on it is checked then), a refusal names nothing of an
+        // object the caller does not read
+        let fresh = !self.locked.contains(&obj) && !self.new_objects.contains(&obj);
+        self.kernel_ends = true;
+        let r = self.lock(&[obj]).await;
+        self.kernel_ends = false;
         r?;
+        if fresh && !self.ctx.subject.kernel() {
+            self.weak.locked.insert(obj);
+        }
         if self.is_frozen(obj).await? {
             return Ok(());
         }
-        let rooms: Vec<Uuid> = self
-            .tx
-            .query(
-                &format!("SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(&via)),
-                &[&tenant, &obj],
-            )
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        let mut seats: Vec<(String, Uuid, Vec<Uuid>)> = vec![];
-        for room in rooms {
-            if state_of(self.tx, tenant, room, None).await?.is_some_and(|s| s.deleted.is_none())
-                && self.room_kind_of(room).await?.as_deref() == Some(kind)
-            {
-                seats.extend(seats_of_room(self.tx, self.m, tenant, room).await?);
-            }
-        }
-        for r in &refs {
-            let Some(src) = &r.seat else { continue };
-            let want: BTreeSet<Uuid> =
-                seats.iter().filter(|(s, _, _)| src.seats.contains(s)).flat_map(|(_, _, ms)| ms.iter().copied()).collect();
-            let tb = ref_table(r);
-            let have: Vec<(Uuid, Uuid)> = self
-                .tx
-                .query(&format!("SELECT id, b_id FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &obj])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|x| (x.get(0), x.get(1)))
-                .collect();
+        let plan = self.derived_plan(obj, kind, &via, &refs).await?;
+        for (r, (want, have)) in refs.iter().zip(plan) {
             let had: BTreeSet<Uuid> = have.iter().map(|(_, b)| *b).collect();
             if had == want {
                 continue;
             }
-            let saved = self.enter_kernel();
-            let res = async {
-                self.lock(&[obj]).await?;
-                for (lid, b) in &have {
-                    if !want.contains(b) {
-                        self.tx
-                            .execute(
-                                &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                                &[&tenant, lid, &self.txn],
-                            )
-                            .await
-                            .map_err(db)?;
-                        self.unlinked.push(*lid);
-                        self.ends.insert(*b);
-                    }
-                }
-                for b in want.iter().filter(|b| !had.contains(b)) {
-                    let lid = Uuid::new_v4();
+            let tb = ref_table(r);
+            for (lid, b) in &have {
+                if !want.contains(b) {
                     self.tx
                         .execute(
-                            &format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,NULL,$5)"),
-                            &[&tenant, &lid, &obj, b, &self.txn],
+                            &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
+                            &[&tenant, lid, &self.txn],
                         )
                         .await
                         .map_err(db)?;
-                    self.links.push(lid);
+                    self.unlinked.push(*lid);
                     self.ends.insert(*b);
                 }
-                self.touched.insert(obj);
-                Ok::<(), BaseError>(())
             }
-            .await;
-            self.leave_kernel(saved);
-            res?;
+            for b in want.iter().filter(|b| !had.contains(b)) {
+                let lid = Uuid::new_v4();
+                self.tx
+                    .execute(
+                        &format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,NULL,$5)"),
+                        &[&tenant, &lid, &obj, b, &self.txn],
+                    )
+                    .await
+                    .map_err(db)?;
+                self.links.push(lid);
+                self.ends.insert(*b);
+            }
+            self.touched.insert(obj);
         }
         Ok(())
     }
@@ -676,6 +745,7 @@ impl Exec<'_> {
     pub(super) async fn seats_ended(&mut self, changes: Vec<SeatChange>) -> Result<()> {
         let mut rooms: BTreeSet<(Uuid, String)> = BTreeSet::new();
         for c in changes {
+            self.seat_holders.remove(&c.room);
             rooms.insert((c.room, c.kind.clone()));
             self.seat_changes.push(c);
         }

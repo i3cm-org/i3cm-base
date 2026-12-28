@@ -51,7 +51,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   holder leaves any seat on its own, also at a room it does not read. The derived references
   follow a served object linked to a room or let go of it, given the served type, or cloned.
   Attaching `base:Group` (or cloning a seat group) cannot forge a seat group; only a kernel group
-  lying in its room counts. Naming the kind a room already has in an update writes nothing.
+  lying in its room counts. Naming the kind a room already has in an update writes nothing, and
+  so does any update left with no value (`"types": {}`, empty types): no version, no right beyond
+  reading. A change of seating and the derived references of an object being linked to the room
+  at the same time wait for each other (a seat lock per room), so the object no longer misses a
+  holder. A lock on a served object refuses a change of seating only where it changes that
+  object, and names the object and the lock's holder only to a caller who reads it.
   Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
   `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
   `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,

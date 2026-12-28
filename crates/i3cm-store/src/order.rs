@@ -644,6 +644,9 @@ pub(crate) struct Exec<'a> {
     /// The order runs lifecycle hooks (`activate`, `upgrade`): only there does a carrier give an
     /// existing room its kind.
     pub(crate) lifecycle: bool,
+    /// The seats and their holders of rooms read for derived references, under the room's seat
+    /// lock (see [`Exec::lock_seats`]); a room's entry goes when this order changes its seating.
+    pub(crate) seat_holders: BTreeMap<Uuid, Vec<(String, Uuid, Vec<Uuid>)>>,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -3622,19 +3625,27 @@ impl Exec<'_> {
                 self.check_managed(types.keys())?;
                 self.check_failure_types(types.keys())?;
                 // the kind a room has already (or none for a room without one) changes nothing:
-                // dropped, and an update of nothing else writes no version (and needs no right
-                // beyond reading the room)
+                // dropped; an update that is left with no value (none given, empty types, only
+                // the kind the room has) writes no version and needs no right beyond reading the
+                // object (checked before the operation)
                 let kind_given = |v: &Value| v.as_str().filter(|k| !k.is_empty()).map(str::to_string);
-                let kind_only =
-                    types.len() == 1 && types.get(ROOM).is_some_and(|v| v.len() == 1 && v.contains_key(i3cm_core::catalog::ROOM_KIND_ATTR));
-                if kind_only
-                    && let Some(k) = types.get(ROOM).and_then(|v| v.get(i3cm_core::catalog::ROOM_KIND_ATTR))
-                    && !self.new_objects.contains(&id)
-                    && types_of(self.tx, tenant, id, None).await?.contains_key(ROOM)
-                    && self.room_kind_of(id).await? == kind_given(k)
-                {
-                    self.live(id).await?;
-                    return Ok(());
+                // (a value refused is refused below, after the object is found live)
+                let set = types_of(self.tx, tenant, id, None).await?;
+                if let Ok(mut values) = self.distribute(types, &self.m.table_types(&set.keys().cloned().collect())) {
+                    if let Some(k) = values.get(ROOM).and_then(|c| c.get(i3cm_core::catalog::ROOM_KIND_ATTR)).map(kind_given)
+                        && set.contains_key(ROOM)
+                        && self.room_kind_of(id).await? == k
+                        && let Some(c) = values.get_mut(ROOM)
+                    {
+                        c.remove(i3cm_core::catalog::ROOM_KIND_ATTR);
+                        if c.is_empty() {
+                            values.remove(ROOM);
+                        }
+                    }
+                    if values.is_empty() {
+                        self.live(id).await?;
+                        return Ok(());
+                    }
                 }
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;

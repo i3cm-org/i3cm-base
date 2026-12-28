@@ -332,6 +332,8 @@ attribute is refused when the operation runs, not at the end of the order: 400 `
 (`params.attribute`, `params.type`), the whole order is refused, also when a later operation of
 it would fill the attribute again. This also holds for an `update` of a clone made in the same
 order, although the required values a clone itself leaves empty are checked only at the end.
+An `update` that names no value (`"types": {}`, only empty types, or only the kind a room has
+already) changes nothing: it writes no version and needs no right beyond reading the object.
 `PATCH /v1/objects/{id}` and the settings take values the same way.
 
 `attach` writes the values given and leaves every other attribute of the type empty, also when

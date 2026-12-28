@@ -71,10 +71,14 @@ fn reference(name: &str, holder: (&str, &str, Option<u32>), target: (&str, &str)
 /// The kernel catalog plus a module `sx` with mailboxes: a room kind `sx:mailbox` serving
 /// `sx:Mailbox` over `room`, with a single `owner` seat and a `reader` seat filled by grant, a
 /// `clerk` seat filled by operation and a `porter` seat whose profile reads nothing there; `owner` and `readers` of a mailbox derive from the seats.
-/// `sx:old` is a retired kind, `sx:binder` a folder kind.
+/// `sx:old` is a retired kind, `sx:binder` a folder kind. `sx:locker` serves `sx:Locker`, a
+/// type extending `sx:Parcel`, over the room reference of `sx:Parcel`: a parcel linked to a
+/// locker room becomes served when it gets the type `sx:Locker`.
 fn catalog() -> Catalog {
     let mut c = kernel_catalog();
     c.types.push(serde_json::from_value(ty("sx:Mailbox", None)).unwrap());
+    c.types.push(serde_json::from_value(ty("sx:Parcel", None)).unwrap());
+    c.types.push(serde_json::from_value(ty("sx:Locker", Some("sx:Parcel"))).unwrap());
     for r in [
         reference("sx:Mailbox.room", ("sx:Mailbox", "room", Some(1)), ("base:Room", "mailboxes"), None),
         reference(
@@ -88,6 +92,13 @@ fn catalog() -> Catalog {
             ("sx:Mailbox", "readers", None),
             ("base:Carrier", "readMailboxes"),
             Some(json!({"kind": "sx:mailbox", "seats": ["reader", "owner"]})),
+        ),
+        reference("sx:Parcel.room", ("sx:Parcel", "room", Some(1)), ("base:Room", "parcels"), None),
+        reference(
+            "sx:Locker.keepers",
+            ("sx:Locker", "keepers", None),
+            ("base:Carrier", "keptLockers"),
+            Some(json!({"kind": "sx:locker", "seats": ["keeper"]})),
         ),
     ] {
         c.references.push(serde_json::from_value(r).unwrap());
@@ -107,7 +118,9 @@ fn module() -> Value {
                 {"name": "porter", "title": {"en": "Porter"}, "profiles": ["sx:porter"], "fill": "grant"}
              ]},
             {"name": "old", "title": {"en": "Old"}, "retired": true, "seats": []},
-            {"name": "binder", "title": {"en": "Binder"}, "folder": true, "seats": []}
+            {"name": "binder", "title": {"en": "Binder"}, "folder": true, "seats": []},
+            {"name": "locker", "title": {"en": "Locker"}, "serves": {"type": "sx:Locker", "via": "room"},
+             "seats": [{"name": "keeper", "title": {"en": "Keeper"}, "profiles": ["sx:reader"], "fill": "grant"}]}
         ],
         "profiles": [
             {"name": "sx:owner", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sx:Mailbox", "base:Room"]}]},
@@ -120,6 +133,7 @@ fn module() -> Value {
             {"name": "sx:people", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Account", "base:Person", "base:Group"], "room": "root"}]},
             {"name": "sx:accounts", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Account", "base:Person"], "room": "root"}]},
             {"name": "sx:remover", "rights": [{"sign": "+", "art": ["read", "grant"], "types": ["base:Group"], "room": "root"}]},
+            {"name": "sx:blind", "rights": [{"sign": "block", "art": ["read"], "types": ["base:Room"]}]},
             {"name": "sx:janitor", "assign": "account", "rights": [
                 {"sign": "+", "art": ["read", "delete"], "types": ["base:Room"], "room": "root"}]},
             {"name": "sx:desk", "assign": "account", "rights": [
@@ -697,15 +711,21 @@ async fn seat_groups_are_not_forged_by_attach_or_clone() {
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
     let mut o = Order::new();
     o.clone_object("c", sg, Some(env.root));
-    let e = err_id(env.admin.order(&o).await.unwrap_err());
-    assert!(["seat.kernel_only", "group.name_reserved", "object.no_clone"].contains(&e.as_str()), "{e}");
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    // a clone of a plain group does not take a seat group's name
+    let plain_g = env.group("plain", &[]).await;
+    let (s, v) = env
+        .raw(&env.admin, json!([{"op": "clone", "ref": "c", "id": plain_g, "room": env.root, "types": {"base:Group": {"name": name}}}]))
+        .await;
+    assert_eq!((s, v["error_id"].as_str()), (422, Some("group.name_reserved")), "{v}");
     // the seat still has its holder, and only the kernel's group counts
     let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
     assert_eq!(holder_ids(seat_of(&v, "reader")), [anna]);
 }
 
 /// The kind a room has is no write: a reader may name it in an update (nothing changes, no
-/// version); with anything else the update needs `write` as always.
+/// version), as an update with no values at all; with anything else the update needs `write` as
+/// always.
 #[tokio::test]
 async fn naming_the_kind_a_room_has_writes_nothing() {
     let env = env().await;
@@ -716,6 +736,13 @@ async fn naming_the_kind_a_room_has_writes_nothing() {
     o.update(room, json!({"base:Room": {"kind": "sx:mailbox"}}));
     anna_c.order(&o).await.unwrap();
     assert_eq!(env.admin.versions(room).await.unwrap().len(), before, "no version");
+    // nor does an update left with no value: the kind next to an empty type, an empty type, none
+    for types in [json!({"base:Room": {"kind": "sx:mailbox"}, "base:Folder": {}}), json!({"base:Room": {}}), json!({})] {
+        let mut o = Order::new();
+        o.update(room, types.clone());
+        anna_c.order(&o).await.unwrap_or_else(|e| panic!("{types}: {e:?}"));
+        assert_eq!(env.admin.versions(room).await.unwrap().len(), before, "no version for {types}");
+    }
     let mut o = Order::new();
     o.update(room, json!({"base:Room": {"kind": "sx:mailbox", "name": "renamed"}}));
     assert_eq!(err_id(anna_c.order(&o).await.unwrap_err()), "rights.denied");
@@ -822,8 +849,9 @@ async fn an_operation_seat_is_left_as_any_other() {
 }
 
 /// A holder leaves its seat on its own (the seat `porter` reads nothing of the room; holding a
-/// seat at a room makes the room itself readable). At a room it cannot read the operation does
-/// not tell a seat it does not hold from an unknown room.
+/// seat at a room makes the room itself readable), also when a block keeps it from reading the
+/// room. At a room it cannot read the operation does not tell a seat it does not hold from an
+/// unknown room.
 #[tokio::test]
 async fn a_holder_leaves_a_seat_at_a_room_it_does_not_read() {
     let env = env().await;
@@ -840,7 +868,12 @@ async fn a_holder_leaves_a_seat_at_a_room_it_does_not_read() {
     assert_eq!(env.unseat(&anna_c, other, "owner", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, other, "boss", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, Uuid::new_v4(), "owner", anna).await, Err("object.not_found".into()));
-    // where she holds the seat she leaves it, and then the room is unknown to her
+    // a block keeps her from reading the room she holds the seat at: she still leaves it, and
+    // then the room is unknown to her
+    env.admin.assign_in("sx:blind", anna, room).await.unwrap();
+    let (s, _) = env.call(&anna_c, reqwest::Method::GET, &format!("/rooms/{room}/seats"), None).await;
+    assert_eq!(s, 404);
+    assert_eq!(err_id(anna_c.get_object(room, None).await.unwrap_err()), "object.not_found");
     env.unseat(&anna_c, room, "porter", anna).await.unwrap();
     assert_eq!(env.get(&anna_c, "/me/seats").await["seats"], json!([]));
     assert_eq!(env.unseat(&anna_c, room, "porter", anna).await, Err("object.not_found".into()));
@@ -902,4 +935,167 @@ async fn deleting_a_holder_needs_no_grant_at_its_seats() {
     remover.order(&o).await.unwrap();
     let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
     assert_eq!(seat_of(&v, "reader")["holders"], json!([]));
+    assert_eq!(frozen_readers(&env, mailbox).await, [g2], "the frozen mailbox still holds the deleted holder");
+}
+
+/// The live targets of `sx:Mailbox.readers` at `mailbox`, read in the database (a deleted target
+/// is not listed by the routes).
+async fn frozen_readers(env: &Env, mailbox: Uuid) -> Vec<Uuid> {
+    let c = sql().await;
+    let m = i3cm_core::Model::new(catalog()).unwrap();
+    let tb = i3cm_store::schema::ref_table(m.ref_def("sx:Mailbox.readers").unwrap());
+    c.query(&format!("SELECT b_id FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL ORDER BY 1"), &[&env.tenant, &mailbox])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+async fn sql() -> tokio_postgres::Client {
+    let (c, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c
+}
+
+/// The seat lock of a room (see the order's `lock_seats`) as another transaction takes it.
+async fn hold_seat_lock(c: &mut tokio_postgres::Client, tenant: Uuid, room: Uuid) -> tokio_postgres::Transaction<'_> {
+    let tx = c.transaction().await.unwrap();
+    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || $1::text || ':' || $2::text, 0))", &[&tenant, &room])
+        .await
+        .unwrap();
+    tx
+}
+
+/// Seating at a room and writing the derived references of an object linked to it wait for each
+/// other (the room's seat lock): an order that links a mailbox to a room while another seats
+/// there sees the holder the other one seated, and the other way round.
+#[tokio::test]
+async fn seating_and_linking_at_a_room_wait_for_each_other() {
+    let env = env().await;
+    let (room, _) = env.mailbox("quirin").await;
+    let (anna, _) = env.person("anna", &[]).await;
+    let mut c = sql().await;
+    // seating waits while another transaction holds the room
+    let tx = hold_seat_lock(&mut c, env.tenant, room).await;
+    let admin = env.admin.clone();
+    let seat = tokio::spawn(async move {
+        let mut o = Order::new();
+        o.seat(room, "owner", anna);
+        admin.order(&o).await.map(|_| ()).map_err(err_id)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!seat.is_finished(), "seating waits for the seat lock");
+    tx.rollback().await.unwrap();
+    seat.await.unwrap().unwrap();
+    // so does linking a served object to the room, and then it sees the holder
+    let tx = hold_seat_lock(&mut c, env.tenant, room).await;
+    let admin = env.admin.clone();
+    let link = tokio::spawn(async move {
+        let mut o = Order::new();
+        o.create("m", Some(room), json!({"sx:Mailbox": {"title": "late"}}));
+        o.link("sx:Mailbox.room", "m", room);
+        admin.order(&o).await.map(|r| r.created["m"]).map_err(err_id)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!link.is_finished(), "writing derived references waits for the seat lock");
+    tx.rollback().await.unwrap();
+    let m = link.await.unwrap().unwrap();
+    assert_eq!(env.ends(m, "owner").await, [anna]);
+    // the real race: seating and linking at the same time, many times; every mailbox ends with
+    // the holder
+    let (bert, _) = env.person("bert", &[]).await;
+    for i in 0..6 {
+        let (r, _) = env.mailbox(&format!("race{i}")).await;
+        let (a, b) = (env.admin.clone(), env.admin.clone());
+        let seat = tokio::spawn(async move {
+            let mut o = Order::new();
+            o.seat(r, "reader", bert);
+            a.order(&o).await.map(|_| ()).map_err(err_id)
+        });
+        let link = tokio::spawn(async move {
+            let mut o = Order::new();
+            o.create("m", Some(r), json!({"sx:Mailbox": {"title": "racing"}}));
+            o.link("sx:Mailbox.room", "m", r);
+            b.order(&o).await.map(|r| r.created["m"]).map_err(err_id)
+        });
+        seat.await.unwrap().unwrap();
+        let m = link.await.unwrap().unwrap();
+        assert_eq!(env.ends(m, "readers").await, [bert], "round {i}");
+    }
+}
+
+/// A lock of someone else on an object a room serves stops a seating at the room only where a
+/// derived reference of the object changes; to a caller who does not read the object the
+/// refusal names neither the object nor the lock's holder.
+#[tokio::test]
+async fn a_lock_on_a_served_object_stops_only_a_change_of_it() {
+    let env = env().await;
+    let (room, _) = env.mailbox("rosa").await;
+    // a mailbox the room serves that lies elsewhere
+    let vault = env.make(env.root, json!({"base:Room": {"name": "vault"}})).await;
+    let hidden = env.make(vault, json!({"sx:Mailbox": {"title": "hidden"}})).await;
+    let mut o = Order::new();
+    o.link("sx:Mailbox.room", hidden, room);
+    env.admin.order(&o).await.unwrap();
+    let (anna, _) = env.person("anna", &[]).await;
+    let (bert, bert_c) = env.person("bert", &[("sx:granter", room), ("sx:viewer", room)]).await;
+    env.admin.assign("sx:people", bert).await.unwrap();
+    assert_eq!(err_id(bert_c.get_object(hidden, None).await.unwrap_err()), "object.not_found");
+    let lock: Value = env.admin.post_value("/locks", &json!({"objects": [hidden], "ttl": 60})).await.unwrap();
+    let lock = lock["lock"].as_str().unwrap().to_string();
+    // the porter derives nothing: seating and unseating pass
+    env.seat(&bert_c, room, "porter", anna).await.unwrap();
+    env.unseat(&bert_c, room, "porter", anna).await.unwrap();
+    // a reader changes the hidden mailbox: refused, naming nothing of it
+    let admin = env.admin_id().await;
+    let seat_reader = json!([{"op": "seat", "room": room, "seat": "reader", "holder": anna}]);
+    let (s, v) = env.raw(&bert_c, seat_reader.clone()).await;
+    assert_eq!((s, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    let text = v.to_string();
+    assert!(!text.contains(&hidden.to_string()) && !text.contains(&admin.to_string()), "{v}");
+    // who reads it learns which object it is and who holds the lock
+    let (s, v) = env.raw(&env.admin, seat_reader.clone()).await;
+    assert_eq!((s, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    assert!(v.to_string().contains(&hidden.to_string()), "{v}");
+    // the lock released, the seating goes through
+    let (s, v) = env.call(&env.admin, reqwest::Method::DELETE, &format!("/locks/{lock}"), None).await;
+    assert!(s < 300, "{v}");
+    let (s, v) = env.raw(&bert_c, seat_reader).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(env.ends(hidden, "readers").await, [anna]);
+}
+
+/// An object linked to a seated room that gets the served type later (attach) gets the
+/// references derived from the room's seats.
+#[tokio::test]
+async fn attaching_the_served_type_derives_the_references() {
+    let env = env().await;
+    let room = env.kind_room("sx:locker", false).await.unwrap();
+    let (anna, _) = env.person("anna", &[]).await;
+    env.seat(&env.admin, room, "keeper", anna).await.unwrap();
+    let p = env.make(room, json!({"sx:Parcel": {"title": "parcel"}})).await;
+    let mut o = Order::new();
+    o.link("sx:Parcel.room", p, room);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(p, "sx:Locker", json!({}));
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.ends(p, "keepers").await, [anna]);
+}
+
+/// The kind's module, running as its carrier, may seat on a seat filled by operation (`_may`).
+#[tokio::test]
+async fn the_modules_carrier_may_fill_an_operation_seat() {
+    let env = env().await;
+    let (room, _) = env.mailbox("sven").await;
+    let a = env.store.module_carrier(env.tenant, "sx", "sx:desk").await.unwrap();
+    let mut ctx = env.store.ctx(env.tenant, a).await.unwrap();
+    ctx.module_code = Some("sx".into());
+    let v = env.store.room_seats(&ctx, room, "en").await.unwrap();
+    assert_eq!(seat_of(&v, "clerk")["_may"]["seat"], true, "{v}");
+    // the same carrier without the module's code running: not
+    ctx.module_code = None;
+    let v = env.store.room_seats(&ctx, room, "en").await.unwrap();
+    assert_eq!(seat_of(&v, "clerk")["_may"]["seat"], false, "{v}");
 }

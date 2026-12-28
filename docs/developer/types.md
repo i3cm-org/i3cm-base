@@ -371,8 +371,8 @@ A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is create
 fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
 give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
 module made before it declared the kind. An update that names the kind a room has (or no kind for
-a room without one) changes nothing: it writes no version and needs no right beyond reading the
-room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
+a room without one) and nothing else (empty types aside) changes nothing: it writes no version and
+needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
 `room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
 (`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
 (`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
@@ -418,7 +418,11 @@ room counts as a seat.
 The kernel writes it at every change of seating, in the same order, from the holders of the seats
 at the room the object serves (the union for several seats), and whenever the object is linked to
 such a room or let go of it, gets the served type, or is cloned (a clone gets it from its room,
-never from its source); a frozen object keeps its value.
+never from its source); a frozen object keeps its value. A change of seating at a room and a write
+of the derived references of an object linked to it wait for each other, so neither misses what
+the other writes. The kernel writes an object only where a derived reference changes: a lock
+(`/v1/locks`) of someone else on a served object refuses a change of seating only when it changes
+that object (`lock.held`, naming the object and the lock only to a caller who reads the object).
 Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats under
 `derived.seat`. `@seat` belongs to an optional, not part-of reference of the served type, to
 `base:Carrier` (to an account where every seat is `single`); a single reference only for one
