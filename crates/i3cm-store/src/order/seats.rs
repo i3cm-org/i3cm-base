@@ -52,6 +52,10 @@ pub struct SeatChange {
     pub add: bool,
 }
 
+/// For each derived reference of an object: the holders it should point to and its live links
+/// (link id, target).
+type DerivedPlan = Vec<(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)>;
+
 /// The name of the seat group of seat `seat` at room `room`.
 pub(crate) fn seat_group_name(room: Uuid, seat: &str) -> String {
     format!("{SEAT_PREFIX}{room}:{seat}")
@@ -563,7 +567,7 @@ impl Exec<'_> {
         kind: &str,
         via: &i3cm_core::catalog::RefDef,
         refs: &[i3cm_core::catalog::RefDef],
-    ) -> Result<Vec<(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)>> {
+    ) -> Result<DerivedPlan> {
         let tenant = self.tenant();
         let linked: Vec<Uuid> = self
             .tx
@@ -633,9 +637,7 @@ impl Exec<'_> {
         if refs.is_empty() || self.is_frozen(obj).await? {
             return Ok(());
         }
-        let same = |plan: &[(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)]| {
-            plan.iter().all(|(want, have)| have.iter().map(|(_, b)| *b).collect::<BTreeSet<_>>() == *want)
-        };
+        let same = |plan: &DerivedPlan| plan.iter().all(|(want, have)| have.iter().map(|(_, b)| *b).collect::<BTreeSet<_>>() == *want);
         if same(&self.derived_plan(obj, kind, &via, &refs).await?) {
             return Ok(());
         }
