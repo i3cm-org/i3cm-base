@@ -816,6 +816,9 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
         out.extend(tx_ddl(&tb));
     }
+    if let (Some(room), Some(structure)) = (m.type_def(i3cm_core::catalog::ROOM), m.type_def(i3cm_core::catalog::STRUCTURE)) {
+        out.push(structure_name_migration(&type_table(room), &type_table(structure)));
+    }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
@@ -859,6 +862,23 @@ IF to_regclass('object_room') IS NOT NULL AND EXISTS (SELECT 1 FROM object_room 
 {per_ref}  END LOOP;
   DELETE FROM object_room p WHERE p.origin='whole' AND p.valid_to IS NULL
     AND EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND starts_with(q.origin, 'whole:'));
+END IF;
+END $$;"
+    )
+}
+
+/// Once per database: the names of rooms move from the rows of `base:Room` to those of
+/// `base:Structure`, which declares `name` since rooms and folders share it (every version, so
+/// reads at an earlier version find the name as well). A database without a column `name` at the
+/// rooms (set up by this version) has nothing to move. The old column stays, unused.
+fn structure_name_migration(room: &str, structure: &str) -> String {
+    format!(
+        "DO $$ BEGIN
+IF to_regclass('kern_migration') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='structure-name-0.13')
+  AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{room}' AND column_name = 'name') THEN
+  INSERT INTO {structure} (tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\")
+    SELECT tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\" FROM {room} ON CONFLICT DO NOTHING;
+  INSERT INTO kern_migration (name) VALUES ('structure-name-0.13');
 END IF;
 END $$;"
     )

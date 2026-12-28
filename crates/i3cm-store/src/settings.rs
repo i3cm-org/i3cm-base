@@ -275,8 +275,12 @@ impl Store {
         .await
         .map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
+        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)"), &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
+        let st = type_table(self.model.require_type(i3cm_core::catalog::STRUCTURE)?);
         c.execute(
-            &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"),
+            &format!("INSERT INTO {st} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,$4)"),
             &[&tenant, &id, &txn, &name],
         )
         .await

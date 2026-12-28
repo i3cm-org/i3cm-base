@@ -148,9 +148,14 @@ impl Store {
             )
             .await
             .map_err(db)?;
+            // a room has a row of its own type and one of `base:Structure`, which holds its name
             let rt = type_table(self.model.require_type("base:Room")?);
+            tx.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)"), &[&tenant, &root, &txn])
+                .await
+                .map_err(db)?;
+            let st = type_table(self.model.require_type(i3cm_core::catalog::STRUCTURE)?);
             tx.execute(
-                &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"),
+                &format!("INSERT INTO {st} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"),
                 &[&tenant, &root, &txn],
             )
             .await
@@ -1338,8 +1343,12 @@ impl Store {
         .await
         .map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
+        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)"), &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
+        let st = type_table(self.model.require_type(i3cm_core::catalog::STRUCTURE)?);
         c.execute(
-            &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"),
+            &format!("INSERT INTO {st} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"),
             &[&tenant, &id, &txn],
         )
         .await

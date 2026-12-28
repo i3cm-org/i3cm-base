@@ -138,10 +138,11 @@ impl Store {
         }
         a.sets = ctx.subject.room_sets(art, t);
         a.parks = !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
-        if a.parks && (t == i3cm_core::catalog::ANY || self.model.is_settings(t) || t == ROOM) {
+        if a.parks && (t == i3cm_core::catalog::ANY || self.model.is_settings(t) || t == ROOM || t == STRUCTURE) {
             a.personal = ctx.subject.personal;
         }
-        if art == Art::Read && t == ROOM {
+        // the name of a room (its part `base:Structure`) is read as the room is
+        if art == Art::Read && (t == ROOM || t == STRUCTURE) {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
         }
         if art.on_object() && !a.sets.all {
@@ -360,6 +361,13 @@ impl Store {
         places: &Places,
         id: Uuid,
     ) -> Result<bool> {
+        // the part `base:Structure` (`name`) follows the right on the room part of the object,
+        // else on its folder part
+        let t = if t == STRUCTURE {
+            if crate::read::types_of(c, ctx.tenant, id, None).await?.contains_key(ROOM) { ROOM } else { FOLDER }
+        } else {
+            t
+        };
         match self.may_obj_direct(ctx, art, t, places, id) {
             Direct::Yes => return Ok(true),
             Direct::Blocked => return Ok(false),
@@ -404,7 +412,9 @@ impl Store {
     }
 }
 
-const ROOM: &str = "base:Room";
+const ROOM: &str = i3cm_core::catalog::ROOM;
+const FOLDER: &str = i3cm_core::catalog::FOLDER;
+const STRUCTURE: &str = i3cm_core::catalog::STRUCTURE;
 
 /// How far down parts take the hidden state of their whole (see the constant in the catalog).
 const HIDDEN_DEPTH: usize = i3cm_core::catalog::HIDDEN_DEPTH;
@@ -667,7 +677,8 @@ impl Store {
         part: Option<Uuid>,
         whole: Uuid,
     ) -> Result<bool> {
-        if !def.part_of || def.holder.type_name != def.target.type_name {
+        // folders nest without a depth limit (only a cycle is refused, `folder.cycle`)
+        if !def.part_of || def.holder.type_name != def.target.type_name || def.name == i3cm_core::catalog::FOLDER_PARENT {
             return Ok(true);
         }
         let t = &def.holder.type_name;

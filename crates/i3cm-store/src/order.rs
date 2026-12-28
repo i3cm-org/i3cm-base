@@ -19,6 +19,7 @@ use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 mod clone;
+mod folders;
 mod grants;
 mod referenced;
 mod rules;
@@ -439,6 +440,7 @@ pub(crate) async fn written_report(
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
 const ROOM: &str = "base:Room";
 const ROOM_PARENT: &str = "base:Room.parent";
+const FOLDER_PARENT: &str = i3cm_core::catalog::FOLDER_PARENT;
 /// The type that marks a drone account.
 pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 
@@ -548,6 +550,9 @@ pub(crate) struct Exec<'a> {
     /// it locks for that are no write of the caller's (no park-room check), and a refusal on one
     /// the caller may not read names nothing of it.
     pub(crate) kernel_ends: bool,
+    /// The kernel writes folders of its own (the compartments of a new folder): no rights of the
+    /// caller asked, no folder rules for callers.
+    pub(crate) kernel_folders: bool,
     /// What the kernel's ends of `@weak` links left in this order.
     pub(crate) weak: WeakEnded,
     pub(crate) links: Vec<Uuid>,
@@ -1037,7 +1042,7 @@ impl Exec<'_> {
     }
 
     fn check(&self, art: Art, t: &str, places: &Places) -> Result<()> {
-        if self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
+        if self.kernel_folders || self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
     }
 
     /// Like `check`, for an existing object (rights inherited from a whole count too).
@@ -1191,15 +1196,20 @@ impl Exec<'_> {
         let mut moved = 0;
         let mut todo = vec![start];
         let mut seen = BTreeSet::new();
+        // every part, however many (a large tree of folders included): none is left where its
+        // whole no longer lies
         while let Some(x) = todo.pop() {
-            if !seen.insert(x) || seen.len() > 10_000 {
+            if !seen.insert(x) {
                 continue;
             }
             // per room and part reference: the lowest level over the live wholes of x
             let mut level: BTreeMap<(Uuid, &str), usize> = BTreeMap::new();
+            // a room lies in its parent only: the parent folder of a coincident structure (which
+            // the kernel keeps equal to the room's parent) places it nowhere else
+            let is_room = types_of(self.tx, tenant, x, None).await?.contains_key(ROOM);
             // (key lookups one after another: a join of the three tables gets a bad generic plan
             // while a tenant grows faster than its statistics)
-            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
+            for r in self.m.catalog.references.iter().filter(|r| r.part_of && !(is_room && r.name == FOLDER_PARENT)) {
                 let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
                 let wholes: Vec<Uuid> = self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)?.iter().map(|row| row.get(0)).collect();
                 for w in wholes {
@@ -1293,7 +1303,8 @@ impl Exec<'_> {
             .map_err(db)?;
         self.set_parent_link(id, parent).await?;
         self.touched.insert(id);
-        Ok(())
+        // a coincident structure: its parent folder follows
+        self.sync_coincident_parent(id).await
     }
 
     /// The id of the current parent link from room `id` to `parent`.
@@ -3131,6 +3142,7 @@ impl Exec<'_> {
         let r = self.hidden(a, r).await;
         let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
         r?;
+        self.check_folder_link(&def, a, b, &ta, &tb).await?;
         // a room end of a placement rule or assurance: only the module's carrier (also a link
         // `sameWholeAs` makes)
         self.check_room_end(&def.name).await?;
@@ -3281,6 +3293,7 @@ impl Exec<'_> {
         let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
         let tables = self.m.table_types(&closure);
         let values = self.distribute(types, &tables)?;
+        self.check_folder_values(id, &values, true).await?;
         let mut need: BTreeSet<&String> = explicit.iter().collect();
         need.extend(values.keys());
         for path in &paths {
@@ -3342,6 +3355,7 @@ impl Exec<'_> {
             self.lock_room_tree().await?;
             self.anc_insert(id, room).await?;
             self.set_parent_link(id, room).await?;
+            self.sync_coincident_parent(id).await?;
         }
         Ok(())
     }
@@ -3396,6 +3410,7 @@ impl Exec<'_> {
                     r = self.at_room(rooms[0], r).await;
                 }
                 hide_ids(r, &hidden)?;
+                self.create_compartments(id).await?;
                 self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
                     self.same_whole(id, m).await?;
@@ -3410,6 +3425,7 @@ impl Exec<'_> {
                 let set = types_of(self.tx, tenant, id, None).await?;
                 let tables = self.m.table_types(&set.keys().cloned().collect());
                 let values = self.distribute(types, &tables)?;
+                self.check_folder_values(id, &values, self.new_objects.contains(&id)).await?;
                 if !self.new_objects.contains(&id) {
                     for t in values.keys() {
                         let r = self.check_on(write_art(t), t, &path, id).await;
@@ -3441,6 +3457,16 @@ impl Exec<'_> {
                 }
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
+                }
+                // a room becomes a folder only when it is created as one (a coincident structure)
+                if self.m.is_a(type_name, i3cm_core::catalog::FOLDER)
+                    && let Ok(rid) = self.resolve(id)
+                    && types_of(self.tx, tenant, rid, None).await?.contains_key(ROOM)
+                {
+                    return Err(BaseError::conflict("folder.attach_room", "a room becomes a folder only when it is created as one")
+                        .with("id", rid.to_string())
+                        .with("type", type_name.clone())
+                        .hint("create the coincident structure with base:Room and base:Folder in one create"));
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
@@ -3634,6 +3660,18 @@ impl Exec<'_> {
                         return Err(not_found(id));
                     }
                     return Err(e);
+                }
+                // a compartment goes only with its folder
+                if !self.kernel_folders
+                    && self.m.set_is_a(first_types.keys(), i3cm_core::catalog::FOLDER)
+                    && self.compartment_of(id).await?.is_some()
+                    && let Some(p) = self.folder_parent_of(id).await?
+                    && state_of(self.tx, tenant, p, None).await?.is_some_and(|s| s.deleted.is_none())
+                {
+                    if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(not_found(id));
+                    }
+                    return Err(folders::compartment_fixed(id));
                 }
                 // a drone account with an approved or running deployment stays until an operator
                 // stops the deployment
@@ -4206,6 +4244,7 @@ impl Exec<'_> {
                     .map_err(db)?
                     .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
                 let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+                self.check_folder_unlink(&def, a).await?;
                 if def.name == ROOM_PARENT {
                     self.check_managed_object(a).await?;
                     // a room always lies in its parent: ending the link alone moves nothing (the
@@ -4608,6 +4647,9 @@ impl Exec<'_> {
 
     /// May the caller write (create, for an object of this order) the object at this end?
     async fn may_write_end(&self, need: &str, (id, path, types): End3<'_>) -> Result<bool> {
+        if self.kernel_folders {
+            return Ok(true);
+        }
         for t in self.end_candidates(need, types) {
             let ok = if self.new_objects.contains(&id) {
                 self.ctx.subject.may(Art::Create, &t, path) || self.ctx.subject.may(Art::Write, &t, path)
