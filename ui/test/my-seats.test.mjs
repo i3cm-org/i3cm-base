@@ -13,9 +13,9 @@ const R1 = "11111111-1111-4111-8111-111111111111", R2 = "22222222-2222-4222-8222
 const P1 = "33333333-3333-4333-8333-333333333333", G = "44444444-4444-4444-8444-444444444444", ME = "55555555-5555-4555-8555-555555555555";
 
 const rows = () => [
-  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "lead", seatTitle: "Lead", kind: "projects:project", kindTitle: "Project room", module: "projects", _may: { unseat: true } },
-  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "members", seatTitle: "Members", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G, displayName: "Sales" } },
-  { room: R2, roomTitle: "Team room", seat: "member", seatTitle: "Member", kind: "teams:team", kindTitle: "Team", module: "teams" },
+  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "lead", seatTitle: "Lead", kind: "projects:project", kindTitle: "Project room", module: "projects", holder: ME, _may: { unseat: true } },
+  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "members", seatTitle: "Members", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G, title: "Sales" }, holder: G, _may: { unseat: false } },
+  { room: R2, roomTitle: "Team room", seat: "member", seatTitle: "Member", kind: "teams:team", kindTitle: "Team", module: "teams", holder: ME },
 ];
 
 test("mySeatsAnswer: a list or {seats}, via as id, name or object, entries without room or seat left out", () => {
@@ -56,6 +56,8 @@ test("mySeatView: the room links to what it serves, else to itself; via group; L
   assert.equal(member.leave, true, "_may absent: offered, the server decides");
   const refused = mySeatView(mySeatsAnswer([{ ...rows()[0], _may: { unseat: false } }])[0]);
   assert.equal(refused.leave, false);
+  const { holder, ...noHolder } = rows()[0];
+  assert.equal(mySeatView(mySeatsAnswer([noHolder])[0]).leave, false, "without its holder an entry cannot be left");
   const german = mySeatView(mySeatsAnswer(rows())[1], de);
   assert.equal(german.viaText, "über Gruppe Sales");
   assert.equal(mySeatView(mySeatsAnswer(rows())[0], de).aria, "Platz verlassen: Lead an Project X");
@@ -77,9 +79,8 @@ HTMLElement.prototype.contains ??= function (x) { for (let e = x; e; e = e.paren
 const { BaseMySeats } = await import("../components/my-seats.js");
 
 const version = (features) => ({ body: { features } });
-function block(routes, { features = ["seats"], me } = {}) {
+function block(routes, { features = ["seats"] } = {}) {
   const b = document.createElement("base-my-seats");
-  if (me !== undefined) b.me = me;
   document.connect(b);
   b.api = fakeApi({ "GET /v1/version": version(features), ...routes });
   return b;
@@ -126,7 +127,7 @@ test("<base-my-seats>: Leave seat asks, cancelled goes back; confirmed it leaves
   let list = rows();
   const b = block({ "GET /v1/me/seats": () => ({ body: list }),
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "lead"); return { status: 204 }; },
-    [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "member"); return { status: 204 }; } }, { me: ME });
+    [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "member"); return { status: 204 }; } });
   await settle(); await settle();
   const changed = [];
   b.addEventListener("i3cm-changed", (e) => changed.push(e.detail.room));
@@ -148,27 +149,13 @@ test("<base-my-seats>: Leave seat asks, cancelled goes back; confirmed it leaves
   b.ask(K.member);
   assert.equal(await b.confirm(), true);
   assert.equal(focusKey(), "head", "no row left with the action: the heading");
-  assert.equal(b.api.calls.filter((c) => c.path === "/v1/me").length, 0, "the caller's id was given");
-});
-
-test("<base-my-seats>: the holder from the entry, else GET /v1/me once", async () => {
-  let list = [{ ...rows()[0], holder: P1 }, rows()[2]];
-  const b = block({ "GET /v1/me/seats": () => ({ body: list }), "GET /v1/me": { body: { id: ME } },
-    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${P1}`]: () => { list = list.filter((r) => r.seat !== "lead"); return { status: 204 }; },
-    [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "member"); return { status: 204 }; } });
-  await settle(); await settle();
-  b.ask(K.lead);
-  assert.equal(await b.confirm(), true);
-  assert.equal(b.api.calls.filter((c) => c.path === "/v1/me").length, 0, "the entry named the holder");
-  b.ask(K.member);
-  assert.equal(await b.confirm(), true);
-  assert.equal(b.api.calls.filter((c) => c.path === "/v1/me").length, 1);
+  assert.equal(b.api.calls.filter((c) => c.path === "/v1/me").length, 0, "the holder comes from the entry");
 });
 
 test("<base-my-seats>: a refusal shows the server's text and hint at the row; a stale row is read again", async () => {
   resetFocus();
   const b = block({ "GET /v1/me/seats": { body: rows() },
-    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 403, body: { error_id: "grant.reserved", description: "Invited agents cannot leave seats.", hint: "Ask the person." } } }, { me: ME });
+    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 403, body: { error_id: "grant.reserved", description: "Invited agents cannot leave seats.", hint: "Ask the person." } } });
   await settle(); await settle();
   b.ask(K.lead);
   assert.equal(await b.confirm(), false);
@@ -181,7 +168,7 @@ test("<base-my-seats>: a refusal shows the server's text and hint at the row; a 
   // seat.not_holder: what was shown is out of date; read again, the row is gone
   let reads = 0;
   const s = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
-    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 409, body: { error_id: "seat.not_holder", description: "not a holder" } } }, { me: ME });
+    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 409, body: { error_id: "seat.not_holder", description: "not a holder" } } });
   await settle(); await settle();
   s.ask(K.lead);
   assert.equal(await s.confirm(), false);
@@ -207,7 +194,6 @@ test("<base-my-seats>: no seats, and a failed read with Try again", async () => 
 test("<base-my-seats>: German, informal; every text of the block has a German entry", async () => {
   const b = document.createElement("base-my-seats");
   b.t = de;
-  b.me = ME;
   document.connect(b);
   b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: rows() } });
   await settle(); await settle();
@@ -222,4 +208,108 @@ test("<base-my-seats>: German, informal; every text of the block has a German en
   assert.ok(keys.size >= 10, `found ${keys.size} texts`);
   assert.deepEqual([...keys].filter((k) => !(k in DE)), []);
   assert.equal(de("My settings"), "Meine Einstellungen");
+});
+
+test("<base-my-seats>: the heading can be for a screen reader only; non-object rooms show as text", async () => {
+  const b = document.createElement("base-my-seats");
+  b.setAttribute("hide-heading", "");
+  document.connect(b);
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: [{ ...rows()[2], room: "not-a-uuid", roomTitle: "Odd room" }] } });
+  await settle(); await settle();
+  assert.equal(all(b).find((e) => e.localName === "h3").getAttribute("class"), "sr-only");
+  assert.equal(all(b).filter((e) => e.localName === "a").length, 0, "no link for an id that is not an object id");
+  assert.match(text(b), /Odd room/);
+});
+
+test("<base-my-seats>: Escape in the question closes it and gives the focus back", async () => {
+  resetFocus();
+  const b = block({ "GET /v1/me/seats": { body: rows() } });
+  await settle(); await settle();
+  b.ask(K.lead);
+  const q = byFocus(b, `${K.lead}|question`);
+  let prevented = false;
+  q.dispatchEvent({ type: "keydown", key: "Escape", preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(b.panel, null);
+  assert.equal(focusKey(), `${K.lead}|leave`);
+});
+
+test("<base-my-seats>: a failed read after leaving keeps the other rows with the error and Try again", async () => {
+  let reads = 0;
+  const b = block({ "GET /v1/me/seats": () => (++reads > 1 ? { status: 503, body: { error_id: "server.busy", description: "busy" } } : { body: rows() }),
+    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 204 } });
+  await settle(); await settle();
+  b.ask(K.lead);
+  assert.equal(await b.confirm(), true);
+  assert.deepEqual(b.rows.map((r) => r.key), [K.members, K.member]);
+  assert.match(text(b), /busy/);
+  assert.ok(byFocus(b, "again"));
+  assert.equal(text(live(b)), "You left Lead at Project X.");
+});
+
+test("<base-my-seats>: 404, seat.unknown and seat.retired on leaving read the list again; a row gone shows the refusal above the table", async () => {
+  for (const refusal of [{ status: 404, body: { error_id: "object.not_found", description: "no such room" } },
+    { status: 400, body: { error_id: "seat.unknown", description: "no such seat" } },
+    { status: 409, body: { error_id: "seat.retired", description: "kind retired" } }]) {
+    resetFocus();
+    let reads = 0;
+    const b = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
+      [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: refusal });
+    await settle(); await settle();
+    b.ask(K.lead);
+    assert.equal(await b.confirm(), false);
+    assert.equal(reads, 2, `${refusal.body.error_id}: read again`);
+    assert.equal(b.panel, null);
+    assert.equal(focusKey(), "head");
+    assert.match(text(b.children[0]), new RegExp(refusal.body.description), "shown, not only said");
+  }
+  // a refusal that does not make the list stale is not followed by a read
+  let reads = 0;
+  const b = block({ "GET /v1/me/seats": () => { reads++; return { body: rows() }; },
+    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 503, body: { error_id: "module.upgrade_pending", description: "update running" } } });
+  await settle(); await settle();
+  b.ask(K.lead);
+  assert.equal(await b.confirm(), false);
+  assert.equal(reads, 1);
+  assert.equal(b.panel.panel, "error");
+});
+
+test("<base-my-seats>: i3cm-changed from elsewhere reads again, its own does not", async () => {
+  const listeners = [];
+  const had = [document.addEventListener, document.removeEventListener];
+  document.addEventListener = (t, f) => { if (t === "i3cm-changed") listeners.push(f); };
+  document.removeEventListener = () => {};
+  try {
+    let reads = 0;
+    const b = block({ "GET /v1/me/seats": () => { reads++; return { body: rows() }; } });
+    await settle(); await settle();
+    assert.equal(reads, 1);
+    for (const f of listeners) f({ target: b });
+    await settle(); await settle();
+    assert.equal(reads, 1, "its own write: not read again by the event");
+    const other = document.createElement("div");
+    for (const f of listeners) f({ target: other });
+    await settle(); await settle();
+    assert.equal(reads, 2);
+  } finally { [document.addEventListener, document.removeEventListener] = had; }
+});
+
+test("<base-my-seats>: a newer load() overtakes a running one", async () => {
+  let release;
+  const held = new Promise((r) => (release = r));
+  let reads = 0;
+  const b = block({ "GET /v1/me/seats": async () => {
+    const n = ++reads;
+    if (n === 2) { await held; return { body: rows() }; }
+    return { body: n === 1 ? rows() : [rows()[2]] };
+  } });
+  await settle(); await settle();
+  const first = b.load();
+  await settle();
+  assert.equal(reads, 2, "the first read is waiting for its answer");
+  const second = b.load();
+  assert.equal(await second, "ok");
+  release();
+  assert.equal(await first, "ok", "the older read resolves to the newer one's result");
+  assert.deepEqual(b.rows.map((r) => r.key), [K.member], "the older answer is not shown");
 });

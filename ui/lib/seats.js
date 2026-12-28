@@ -314,10 +314,11 @@ const titleOf = (v) => (typeof v === "string" ? v : str(v?.displayName || v?.tit
  * The answer of `GET /v1/me/seats` (a list, or `{seats}` / `{items}`), normalized: one entry per
  * seat the caller holds, directly or through a group, at rooms the caller can read:
  * `{ key, room, roomTitle, serves: [{id, title}], seat, seatTitle, kind, kindTitle, module, via,
- * viaTitle, holder, _may }`. `via` is the group (its id or name; null for a direct seat) and
- * `viaTitle` its name as shown; `holder` the id the caller holds the seat as, when the answer
- * names it (`holder`, `{holder: {id}}`). An entry without room or seat is left out. `key` tells
- * the rows apart (a seat held directly and through a group is two rows).
+ * viaTitle, holder, _may }`. `via` is the group (`{id, title}` in the answer; an id or name is
+ * taken too; null for a direct seat) and `viaTitle` its title as shown; `holder` the id of the
+ * carrier that sits on the seat directly (the caller, or with `via` the group), null when the
+ * entry does not name it. `_may.unseat` is about that holder. An entry without room or seat is
+ * left out. `key` tells the rows apart (a seat held directly and through a group is two rows).
  */
 export function mySeatsAnswer(raw) {
   const list = Array.isArray(raw) ? raw : Array.isArray(raw?.seats) ? raw.seats : Array.isArray(raw?.items) ? raw.items : [];
@@ -354,14 +355,14 @@ export function mySeatsAnswer(raw) {
  * One row of "My seats": `{ key, links: [{id, title}], seatTitle, label, kindTitle, module, viaText,
  * leave, aria }`. The room links to the objects it serves (`serves`), else to the room itself.
  * `label` names the seat with its room ("{seat} at {room}") for the question and the
- * announcement. "Leave seat" (`leave`) only for a direct seat whose `_may.unseat` is not false:
- * who sits through a group does not leave here.
+ * announcement. "Leave seat" (`leave`) only for a direct seat that names its holder and whose
+ * `_may.unseat` is not false: who sits through a group does not leave here.
  */
 export function mySeatView(row, T) {
   const t = id(T);
   const links = row.serves.length ? row.serves : [{ id: row.room, title: row.roomTitle }];
   const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.map((l) => l.title).join(", ") });
-  const leave = row.via == null && may(row._may, "unseat");
+  const leave = row.via == null && !!row.holder && may(row._may, "unseat");
   return {
     key: row.key, links, seatTitle: row.seatTitle, label, kindTitle: row.kindTitle, module: row.module,
     viaText: row.via == null ? null : fill(t("via group {g}"), { g: row.viaTitle }),

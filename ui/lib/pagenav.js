@@ -153,9 +153,10 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
   let ready = Promise.resolve();
 
+  // the server's list first; "My settings" (not listed today) when the frame has a tab for it
   const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
-    : k.frame && !k.module && k.name === "settings" ? (settings() ? SETTINGS_PAGE : null)
-    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name) ?? null);
+    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name)
+      ?? (k.frame && !k.module && k.name === "settings" && settings() ? SETTINGS_PAGE : null));
   const listedKey = (key) => { const k = parsePageKey(key); return k ? listed(k) : null; };
   const pageModules = (list) => [...new Set(list.filter((p) => !p.frame && p.module).map((p) => p.module))];
   const loadAll = (list) => Promise.all(pageModules(list).map((m) => Promise.resolve(loadModule(m)).catch(() => false)));
@@ -299,7 +300,8 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
-      if (page === SETTINGS_PAGE) { shown = page.key; return { show: "settings", page, bar: null }; }
+      // My settings, also when the server lists it itself
+      if (page === SETTINGS_PAGE || (page.frame && !page.module && page.name === "settings")) { shown = page.key; return { show: "settings", page, bar: null }; }
       if (page.frame) {
         shown = page.key;
         if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };

@@ -5,6 +5,8 @@ import { objectHref } from "../lib/i3cm-ui.js";
 import { mySeatsAnswer, mySeatView, focusAfterLeave, seatRequest, confirmTexts, seatRefusal } from "../lib/seats.js";
 
 const STALE = Symbol("stale");
+/** A refusal after which the list is read again: what was shown is out of date. */
+const stale = (e) => seatRefusal(e).reload || e?.status === 404 || e?.error_id === "seat.unknown" || e?.error_id === "seat.retired";
 let seq = 0;
 const errorText = (e) => [e?.description || e?.message || String(e), e?.hint].filter(Boolean).join(" ");
 const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
@@ -14,20 +16,21 @@ const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.mess
  * from GET /v1/me/seats: direct seats and seats through a group, at rooms the caller can read. One
  * row per seat: the room (a link to the object it serves, else to the room), the seat, its room
  * kind, the module, "via group {g}" for a seat held through a group, and "Leave seat" for a
- * direct seat whose `_may.unseat` is not false (the question of the seats block; lib/seats.js).
+ * direct seat that names its `holder` and whose `_may.unseat` is not false (the question of the
+ * seats block; lib/seats.js).
  * Only where the server names the feature `seats`; otherwise it asks nothing more and stays hidden
  * (`unavailable`).
- * Attributes: `heading` (default "My seats"), `level` (of the heading, 2 to 6; default 3).
- * Properties: `api`, `t` (texts; default the frame's), `me` (the caller's id; only needed when an
- * entry does not name the holder: otherwise GET /v1/me is read once, when leaving).
+ * Attributes: `heading` (default "My seats"), `level` (of the heading, 2 to 6; default 3),
+ * `hide-heading` (the heading only for a screen reader and as a focus target, where a tab names
+ * the block already).
+ * Properties: `api`, `t` (texts; default the frame's).
  * After leaving it reads the list again and dispatches `i3cm-changed`; `i3cm-changed` from
  * elsewhere makes it read again. Event `my-seats-loaded` (detail: the normalized rows).
  */
 export class BaseMySeats extends HTMLElement {
   #t = frameTexts;
   #api = null;
-  #me;
-  #meRead = null;
+  #notice = null;        // a refusal whose row is gone after reading again: shown above the table
   #rows = null;          // the normalized answer (null before the first read)
   #error = null;
   #loading = false;
@@ -46,9 +49,7 @@ export class BaseMySeats extends HTMLElement {
   get t() { return this.#t; }
   set t(fn) { this.#t = typeof fn === "function" ? fn : frameTexts; this.render(); }
   get api() { return this.#api; }
-  set api(fn) { this.#api = fn; this.#meRead = null; if (this.isConnected) this.load(); }
-  get me() { return this.#me; }
-  set me(v) { this.#me = v; }
+  set api(fn) { this.#api = fn; if (this.isConnected) this.load(); }
   /** The normalized rows last read (null before). */
   get rows() { return this.#rows; }
   /** The server does not name the feature `seats`: nothing is shown. */
@@ -118,6 +119,7 @@ export class BaseMySeats extends HTMLElement {
     if (!row || this.#panel?.busy) return;
     const v = mySeatView(row, this.#t);
     if (!v.leave) return;
+    this.#notice = null;
     this.#panel = { key, panel: "confirm", texts: confirmTexts("leave", { seat: v.label }, this.#t), trigger: `${key}|leave` };
     // the question takes the focus (read out with its text), not the button that takes rights away
     this.#focus = `${key}|question`;
@@ -133,16 +135,6 @@ export class BaseMySeats extends HTMLElement {
     this.render();
   }
 
-  /** The caller's id: the entry's holder, else the property, else GET /v1/me (once). */
-  async #holder(row) {
-    if (row.holder) return row.holder;
-    if (this.#me != null) return String(this.#me);
-    this.#meRead ??= this.#api("/v1/me").then((r) => r.json()).then((m) => m?.id ?? null, (e) => { this.#meRead = null; throw e; });
-    const id = await this.#meRead;
-    if (!id) throw new Error(this.#T("The account could not be read."));
-    return String(id);
-  }
-
   /** Confirm the open question: leave the seat. Resolves to true when it was left. */
   async confirm() {
     const p = this.#panel, row = p && this.#row(p.key);
@@ -150,24 +142,24 @@ export class BaseMySeats extends HTMLElement {
     const v = mySeatView(row, this.#t), before = this.#views();
     p.busy = true; this.render();
     try {
-      const holder = await this.#holder(row);
-      const { path, init } = seatRequest("unseat", { room: row.room, seat: row.seat, holder });
+      const { path, init } = seatRequest("unseat", { room: row.room, seat: row.seat, holder: row.holder });
       await this.#api(path, init);
     } catch (e) {
-      // what was shown is out of date: read again first
-      if (seatRefusal(e).reload) await this.load();
+      // what was shown is out of date (not a holder any more, the room or its kind gone): read again first
+      if (stale(e)) await this.load();
       if (this.#row(p.key)) {
         this.#panel = { key: p.key, panel: "error", error: e, trigger: p.trigger };
         this.#focus = `${p.key}|close`;
       } else {
         this.#panel = null;
         this.#focus = "head";
-        this.#showError(e);
+        this.#notice = e;
       }
       this.render();
       return false;
     }
     this.#panel = null;
+    this.#notice = null;
     // the row goes at once; reading again brings what is left (a failed read keeps the rest)
     this.#rows = this.#rows.filter((r) => r.key !== row.key);
     this.render();
@@ -212,13 +204,14 @@ export class BaseMySeats extends HTMLElement {
     this.setAttribute("aria-busy", this.#loading ? "true" : "false");
     if (this.#unavailable) { this.#body.replaceChildren(); return; }
     const headId = `${this.#uid}-head`;
-    const head = el(this.#level(), { id: headId, tabindex: "-1", "data-focus": "head" }, this.getAttribute("heading") || T("My seats"));
+    const head = el(this.#level(), { id: headId, tabindex: "-1", "data-focus": "head", class: this.hasAttribute("hide-heading") ? "sr-only" : null }, this.getAttribute("heading") || T("My seats"));
     const again = el("fluent-button", { size: "small", "data-focus": "again", onclick: () => this.load() }, T("Try again"));
     const rows = this.#rows;
     const status = [
       this.#loading && !rows ? el("p", { class: "gv-info" }, T("Loading…")) : null,
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again : null,
+      this.#notice ? this.#error$(this.#notice) : null,
     ];
     if (!rows) { this.#body.replaceChildren(...[head, ...status].filter(Boolean)); return; }
     const views = this.#views(rows);

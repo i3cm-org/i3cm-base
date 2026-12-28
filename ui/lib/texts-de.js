@@ -97,5 +97,4 @@ export const SEATS_DE = {
   "seat changed": "Platz geändert", "changed by the system": "vom System umgestellt",
   "My settings": "Meine Einstellungen", "My seats": "Meine Plätze", "via group {g}": "über Gruppe {g}",
   "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
-  "The account could not be read.": "Das Konto konnte nicht gelesen werden.",
 };

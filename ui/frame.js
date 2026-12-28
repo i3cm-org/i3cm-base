@@ -250,7 +250,7 @@ function clearSession() {
   nav.clear(); moduleFiles.clear();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
@@ -283,6 +283,8 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
+// a person menu opened while My settings has no tab yet asks for its tabs again
+$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings(); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -986,6 +988,25 @@ function pageLink(p, attrs = {}) {
 let workButtons = [];
 /** The tabs of "My settings" (lib/pages.js settingsTabs), read at the start; none: no "My settings". */
 let mySettings = [];
+let settingsRead = null;
+/**
+ * Read the tabs of "My settings" from the features of GET /v1/version (shared with the search slot;
+ * nothing waits for it but an address of My settings). Resolves to whether there is a tab. While
+ * none was read (a failed read, a server without them) it is asked again next time: when the person
+ * menu opens and before the address of My settings is refused.
+ */
+function readSettings() {
+  const session = nav.session;
+  settingsRead ??= serverFeatures(api).then((f) => {
+    if (session !== nav.session) return false;
+    const tabs = settingsTabs(f), had = mySettings.length;
+    mySettings = tabs;
+    if (!tabs.length) settingsRead = null;
+    if (tabs.length !== had && !$("#app").hidden) renderPages();
+    return tabs.length > 0;
+  });
+  return settingsRead;
+}
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
@@ -1095,6 +1116,8 @@ function markShownPage() {
 async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
   current = null;
   barMessage("open", null);
+  // My settings waits for its tabs (only this address: the rest of the frame does not wait)
+  if (key === SETTINGS_PAGE.key && !mySettings.length) await readSettings();
   const view = await nav.resolve({ p: key, a, n }, { push });
   if (view.stale) return;
   const p = view.page;
@@ -1986,16 +2009,13 @@ async function start() {
   if (!r) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
   aspectList = r.aspects;
-  // the tabs of "My settings" follow the server's features (read once, shared with the search slot)
-  const session = nav.session;
-  const tabs = settingsTabs(await serverFeatures(api));
-  if (session !== nav.session) return;
-  mySettings = tabs;
   $("#tree").replaceChildren(...r.aspects.map(aspectItem));
   renderPages();
   $("#new").hidden = false;
   show("#app");
   fitHeader();
+  // the tabs of "My settings" follow the server's features: read beside the start, not before it
+  readSettings();
   const h = readAddress(location.hash);
   if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
@@ -2087,7 +2107,8 @@ function redeemInvite(secret) {
 function showSettings() {
   current = null;
   const page = pageArea();
-  const make = { seats: () => el("base-my-seats", { level: "3" }) };
+  // the tab names the block: its heading is there for a screen reader and as a focus target only
+  const make = { seats: () => el("base-my-seats", { level: "3", "hide-heading": true }) };
   const tl = el("fluent-tablist", { class: "settings-tabs", "aria-label": T("My settings") });
   const panels = el("div", { class: "settings-panels" });
   for (const tab of mySettings) {

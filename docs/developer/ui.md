@@ -1024,11 +1024,15 @@ Known limits:
 ### My settings and My seats
 
 **My settings** (`#p=_/settings`) is a page of the frame with tabs (`fluent-tablist`), each
-filled when it is first chosen. It is not in the list of pages: the frame has it while it has a
-tab for it (`settingsTabs` in `ui/lib/pages.js`, from the `features` of `GET /v1/version`, read
-once at the start and shared with the search slot). Then "My settings" is the first entry of the
-person menu and its address is accepted; without a tab there is neither, and the address shows
-"This page is not available.". The only tab today is **My seats**, with the feature `seats`.
+filled when it is first chosen; the tab names its block, whose heading is then only for a screen
+reader and as a focus target. It is not in the list of pages: the frame has it while it has a
+tab for it (`settingsTabs` in `ui/lib/pages.js`, from the `features` of `GET /v1/version`, shared
+with the search slot). The features are read beside the start, which does not wait for them;
+only an address of My settings waits. While no tab was read (a failed read, a server without
+the feature) they are asked again when the person menu opens and before the address of My
+settings is refused. With a tab, "My settings" is the first entry of the person menu and its
+address is accepted; without one there is neither, and the address shows "This page is not
+available.". Should the server list the frame page `settings` itself, that entry is used. The only tab today is **My seats**, with the feature `seats`.
 The pages of the level `self` stay in the person menu until 0.13 (see
 [Administration and My settings](#administration-and-my-settings)).
 
@@ -1036,48 +1040,57 @@ The pages of the level `self` stay in the person menu until 0.13 (see
 without DOM in `ui/lib/seats.js`, tested in `ui/test/my-seats.test.mjs` with `fakeApi`). Without
 the feature `seats` it asks nothing but the version and stays hidden (`unavailable`). Its source
 is `GET` on `me/seats` under `/v1`: the seats the caller holds directly and through a group, only
-at rooms the caller can read. The block reads each entry tolerantly as `{room, roomTitle?,
-serves?: [{id, title}], seat, seatTitle, kind, kindTitle, module, via?, holder?, _may?: {unseat}}`
-(a list, or the list under `seats` or `items`); an entry without room or seat is left out. A seat
-held directly and through a group is two rows.
+at rooms the caller can read, each entry `{room, roomTitle?, serves?: [{id, title}], seat,
+seatTitle, kind, kindTitle, module, via?, holder, _may: {unseat}}`. `holder` is the carrier that
+sits on the seat directly (the caller, or with `via` the group), `via` the group as `{id, title}`,
+and `_may.unseat` is about that holder. The block reads the answer tolerantly (a list, or the
+list under `seats` or `items`); an entry without room or seat is left out. A seat held directly
+and through a group is two rows. A room id that is not an object id shows as text, not as a link.
 
 It is a table named by its heading ("My seats"), one row per seat:
 
 | Column | Shows |
 |---|---|
 | Room | a link to the object the room serves (`serves`; several: a list of links), else to the room |
-| Seat (row header) | the seat's title; "via group {g}" when it is held through the group `via` |
+| Seat (row header) | the seat's title; "via group {g}" (the title of `via`) when it is held through a group |
 | Kind | the room kind's title (`kindTitle`) |
 | Module | the module of the room kind |
-| Actions | "Leave seat" for a direct seat whose `_may.unseat` is not `false` |
+| Actions | "Leave seat" for a direct seat that names its `holder` and whose `_may.unseat` is not `false` |
 
 **Leave seat** has the accessible name "Leave seat: {seat} at {room}" and asks as in the seats
 block: "Leave seat {seat} at {room}?" and "You lose the rights of this seat."; the question takes
 the focus (a group named by it), cancelled (or Escape) the focus goes back to the button.
 Confirmed, the block sends `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` with the
-holder the entry names, else the `me` property, else the id of `GET /v1/me` (read once). The row
+entry's `holder`. The row
 goes at once, the block dispatches `i3cm-changed`, reads its list again (a failed read keeps the
 other rows and shows the error with "Try again"), and the live region (`role="status"`) says "You
 left {seat} at {room}.". The focus goes to "Leave seat" of the next row that offers it, else to
 the heading. Who sits through a group does not leave here.
 
 **Refusals** show the server's text and hint at the row with "Close" (which takes the focus);
-`seat.not_holder` and `seat.single_taken` read the list again first, and a row that is gone then
-leaves the focus on the heading. **States:** loading `aria-busy` and "Loading…", an error with
+`seat.not_holder`, `seat.single_taken`, `seat.unknown`, `seat.retired` and a 404 read the list
+again first. A row that is gone then shows the refusal above the table (and the alert region says
+it), and the focus goes to the heading. **States:** loading `aria-busy` and "Loading…", an error with
 "Try again", no seats "You hold no seats."; `i3cm-changed` from elsewhere reads the list again.
 
 | Attribute | Meaning |
 |---|---|
 | `heading` | the heading (default "My seats") |
 | `level` | the level of the heading, 2 to 6 (default 3) |
+| `hide-heading` | the heading only for a screen reader and as a focus target (where a tab names the block) |
 
-Properties: `api`, `t` (default: the frame's texts), `me` (the caller's id, only needed where an
-entry does not name its holder), `rows` and `unavailable` (read only). Methods: `load()`
+Properties: `api`, `t` (default: the frame's texts), `rows` and `unavailable` (read only). Methods: `load()`
 (resolves to `"ok"`, `"error"` or `"unavailable"`), `focusHeading()`. Events: `my-seats-loaded`
 (`detail`: the normalized rows), `i3cm-changed` after leaving a seat.
 
-Known limits: the kernel's route for "My seats" is described, not yet built; the block follows
-that description and its tests run against a fake api. The tab has no address of its own.
+Known limits:
+
+* The kernel's route for "My seats" is described, not yet built; the block follows that
+  description and its tests run against a fake api.
+* The tab has no address of its own.
+* A seat filled by an operation of its module: "Leave seat" is offered by `_may.unseat` like any
+  other; when the kernel refuses (`seat.operation_only`) the tab shows the server's text and does
+  not offer the operation.
 
 ## Actions
 
