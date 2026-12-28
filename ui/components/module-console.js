@@ -15,10 +15,10 @@ const esc = (v) => (globalThis.CSS?.escape ? CSS.escape(String(v)) : String(v).r
 import { frameTexts } from "../lib/frame-texts.js";
 const T0 = frameTexts;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
-/** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
 /** The feature of `GET /v1/version` by which a server offers the dry run of an installation:
  *  without it the console never sends `?dry_run=true` to the install route. */
 export const INSTALL_DRY_RUN = "install-dry-run";
+/** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
 const announced = new WeakSet();
 const errLine = (e, prefix = null) => {
   const fresh = e && typeof e === "object" && !announced.has(e);

@@ -239,7 +239,7 @@ export class BaseMySeats extends HTMLElement {
       head, ...status,
       views.length
         // a narrow screen scrolls the table in its own region
-        ? el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-labelledby": headId },
+        ? el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": "scroll", "aria-label": T("Table, scrolls sideways") },
           el("table", { class: "rs-table ms-table", "aria-labelledby": headId, tabindex: "-1", "data-focus": "list" },
             el("thead", {}, el("tr", {}, [T("Room"), T("Seat"), T("Kind"), T("Module"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
             el("tbody", {}, views.map((v) => this.#tr(v)))))

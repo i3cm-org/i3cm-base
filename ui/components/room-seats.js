@@ -472,8 +472,8 @@ export class BaseRoomSeats extends HTMLElement {
       this.#notice ? this.#error$(this.#notice) : null,
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again() : null,
-      // a narrow screen scrolls the table in its own region (focusable, named by the heading)
-      el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-labelledby": headId },
+      // a narrow screen scrolls the table in its own region (focusable, with a name of its own)
+      el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": "scroll", "aria-label": T("Table, scrolls sideways") },
       el("table", { class: "rs-table", "aria-labelledby": headId },
         el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, a.seats.map((s) => this.#row(s, a))))),
@@ -595,8 +595,6 @@ function kindMark(kind, T) {
   return [el("span", { class: "rs-icon", "aria-hidden": "true" }, ICON[kind] ?? ICON.carrier),
     KIND_TEXT[kind] ? el("span", { class: "sr-only" }, `${T(KIND_TEXT[kind])}: `) : null, " "];
 }
-
-/** One right of a profile as text: its kinds and its types ("read, write — tasks:Task"). */
 
 /** A read that says "not there" (404): no section, no error. */
 const notThere = (e) => e?.status === 404;

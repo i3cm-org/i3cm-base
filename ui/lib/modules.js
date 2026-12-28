@@ -184,6 +184,11 @@ export function registryView(registry, installed) {
   });
 }
 
+/** A right without a room of its own (a seat profile's: the room of the seat) comes as null, "" or not at all. */
+const roomOf = (v) => (v === "" || v === undefined ? null : v);
+/** What tells rights apart when the catalog and the server are compared: profile, arts, types, room. */
+const rightKey = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), roomOf(r.room)]);
+
 /**
  * The rights of the catalog preview as the server's dry run answered them: rows the server lists
  * take its colour (sign, condition and reasons stay from the catalog, which the answer does not
@@ -193,9 +198,7 @@ export function registryView(registry, installed) {
  * counts as one without a room (`null`, the room of the seat for a seat profile).
  */
 export function mergeRights(preview, answered) {
-  // a right without a room of its own (a seat profile's: the room of the seat) comes as null or ""
-  const roomOf = (v) => (v === "" || v === undefined ? null : v);
-  const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), roomOf(r.room)]);
+  const key = rightKey;
   const left = new Map();
   for (const r of answered ?? []) (left.get(key(r)) ?? left.set(key(r), []).get(key(r))).push(r);
   const out = [];
@@ -235,7 +238,7 @@ export function versionOf(m) {
  */
 export function compareRights(preview, answered) {
   preview = (preview ?? []).filter((r) => !r.extra);
-  const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), r.room]);
+  const key = rightKey;
   const count = (list) => { const m = new Map(); for (const r of list ?? []) { const k = key(r); (m.get(k) ?? m.set(k, []).get(k)).push(r); } return m; };
   const a = count(preview), b = count(answered), out = [];
   for (const k of new Set([...a.keys(), ...b.keys()])) {

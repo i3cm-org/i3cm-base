@@ -1119,7 +1119,7 @@ test("rightText reads the kernel's {sign, art, types}; older keys still count", 
   assert.equal(rightText({ types: ["x:T"] }), "? — x:T");
 });
 
-test("the holder picker: a type name as displayName is no name; registered accounts (module carriers) are left out", () => {
+test("the holder picker: a type name as displayName is no name; registered accounts stay (drones among them)", () => {
   assert.equal(pickerLabel({ id: A, displayName: "Ada" }, "base:Carrier"), "Ada");
   assert.equal(pickerLabel({ id: A, displayName: "base:Carrier", types: ["base:Carrier", "base:PersonAccount"] }, "base:Carrier"), A, "only the id is left");
   assert.equal(pickerLabel({ id: A, displayName: "base:PersonAccount", types: ["base:PersonAccount"], login: "ada" }, "base:Carrier"), "ada");
@@ -1128,23 +1128,31 @@ test("the holder picker: a type name as displayName is no name; registered accou
   const list = pickerCandidates([{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], name: "ada" },
     { id: B, displayName: "Lead at X", seat: "projects:project/lead" },
     { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Registered", "base:Carrier"] }, null, { displayName: "no id" }], "base:Carrier");
-  assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"]]);
+  assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"], [C, C]]);
 });
 
-test("<base-room-seats>: picker options named by pickerLabel, registered accounts left out, the live text uses the same name", async () => {
+test("<base-room-seats>: picker options named by pickerLabel, the live text uses the same name; a carrier refused shows the refusal", async () => {
   let seated = false;
   const b = block({
     "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, type: "account", displayName: "Ada" }] }] } : {}) }),
     "GET /v1/profiles": { body: [{ name: "member", assign: "person" }] },
     "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], login: "ada" },
       { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Carrier", "base:Registered"] }] },
-    "POST /v1/rooms/r1/seats/members/holders": () => { seated = true; return { status: 201, body: {} }; },
+    "POST /v1/rooms/r1/seats/members/holders": ({ body }) => (body.holder === C
+      ? { status: 400, body: { error_id: "seat.holder_invalid", description: "a module's carrier holds no seat", params: { reason: "carrier" } } }
+      : (seated = true, { status: 201, body: {} })),
   });
   await settle(); await settle();
   await b.openPicker("members", "fill");
   assert.match(text(byFocus(b, `members|opt|${A}`)), /ada/);
-  assert.equal(byFocus(b, `members|opt|${C}`), undefined, "a module's carrier is no holder");
+  assert.ok(byFocus(b, `members|opt|${C}`), "a registered account is listed (the kernel decides)");
   assert.doesNotMatch(text(b), /base:Carrier/);
+  byFocus(b, `members|opt|${C}`).dispatchEvent(new Event("click"));
+  await settle(); await settle(); await settle();
+  assert.match(text(b), /a module's carrier holds no seat/);
+  assert.equal(b.rowState("members").panel, "error");
+  b.closePanel("members");
+  await b.openPicker("members", "fill");
   byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
   await settle(); await settle(); await settle();
   assert.match(text(b), /ada now holds Members\./);

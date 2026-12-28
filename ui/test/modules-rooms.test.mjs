@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { rightsPreview, activationPlan, mergeRights, showsConditions, titleOf, seatProfiles, normalizeReport, reportEmpty, groupById,
+import { rightsPreview, activationPlan, mergeRights, compareRights, showsConditions, titleOf, seatProfiles, normalizeReport, reportEmpty, groupById,
   dryRunView, withdrawalsOf, syncResultView, lastSyncOf, moduleOfError, featuresOf, roomFeatures, paramLines } from "../lib/modules.js";
 import { serverFeatures } from "../lib/features.js";
 import { fakeApi, installDom, settle } from "../lib/testing.js";
@@ -117,11 +117,15 @@ test("a seat profile's right the server names with room \"\" is the catalog's ro
   const answered = preview.map(({ profile, art, types, room, color }) => ({ profile, art, types, room: room === null ? "" : room, color: "red" }));
   const m = mergeRights(preview, answered);
   assert.equal(m.length, preview.length, "no row added: each matches its catalog row");
-  for (const r of m.filter((x) => x.seat)) {
-    assert.equal(r.room, null);
+  // each row keeps the reasons of its catalog row (the server marks all red, the catalog says why)
+  m.forEach((r, i) => {
     assert.equal(r.source, "server");
-    assert.ok(!r.reasons.includes("server") || !preview.find((p) => p.profile === r.profile && p.seat)?.reasons.length, "the catalog's reasons, not only 'server'");
-  }
+    assert.deepEqual(r.reasons, preview[i].reasons.length ? preview[i].reasons : ["server"], `${r.profile} ${r.art}`);
+    if (preview[i].seat) assert.equal(r.room, null);
+  });
+  // after activation the server answers the same rights with room "": no deviation
+  assert.deepEqual(compareRights(m, answered), []);
+  assert.deepEqual(compareRights(preview.map((r) => ({ ...r, color: "red" })), answered), []);
   // a row only the server lists with room "" is a seat row too
   const only = mergeRights([], [{ profile: "projects:y", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
   assert.deepEqual([only[0].room, only[0].seat], [null, true]);

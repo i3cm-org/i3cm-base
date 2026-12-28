@@ -476,6 +476,51 @@ test("Add… after Undo: the result line says the new filing, not the old \"File
   assert.ok(!f.textContent.includes("Filed again."), "the old result line is gone");
 });
 
+test("File in…: filed in another folder, the result said and the focus back on the entry", async () => {
+  const api = tree({
+    "GET /v1/folders": { body: { folders: [sub(X, "Ablage")], next: null } },
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Ablage") },
+    [`POST /v1/folders/${X}/items`]: { body: {} },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, "act:fileIn"), "click");
+  await until(() => dialog(f)?.textContent.includes("Ablage"));
+  const ablage = dialog(f).querySelectorAll("li").find((li) => li._id === X);
+  fire(ablage, "keydown", { key: "Enter" });
+  await until(() => f.textContent.includes("Filed in Ablage."));
+  await settle();
+  assert.ok(api.calls.some((c) => c.method === "POST" && c.path === `/v1/folders/${X}/items`));
+  assert.equal(focused(), `i:${D}`, "the focus back on the entry, not on the page");
+});
+
+test("an own write ends the result line of the one before: Undo's \"Filed again.\" goes with the next write", async () => {
+  const filed = new Set([D, E]);
+  let hold = null;
+  const api = tree({
+    [`GET /v1/folders/${A}/items`]: () => (hold ? hold.then(() => items([item(D, "Angebot")])) : items([item(D, "Angebot"), item(E, "Brief")].filter((x) => filed.has(x.id)))),
+    [`DELETE /v1/folders/${A}/items/${D}`]: () => { filed.delete(D); return { body: {} }; },
+    [`POST /v1/folders/${A}/items`]: ({ body }) => { filed.add(body.object); return { body: {} }; },
+    [`DELETE /v1/folders/${A}/items/${E}`]: () => { filed.delete(E); return { body: {} }; },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete" });
+  await until(() => !!button(f, "Undo"));
+  fire(button(f, "Undo"), "click");
+  await until(() => f.textContent.includes("Filed again."));
+  // the list read after the next write waits: meanwhile the old result must be gone
+  let open;
+  hold = new Promise((r) => { open = r; });
+  fire(byKey(f, `i:${E}`), "click");
+  fire(byKey(f, `i:${E}`), "keydown", { key: "Delete" });
+  await until(() => api.calls.some((c) => c.method === "DELETE" && c.path === `/v1/folders/${A}/items/${E}`));
+  await settle(); await settle();
+  assert.ok(!f.textContent.includes("Filed again."), "the result of the write before is gone at once");
+  open();
+  await until(() => f.textContent.includes("Removed from folder."));
+});
+
 test("a new subfolder: the id from created.folder of the order's answer gets the focus", async () => {
   const api = tree({
     [`POST /v1/folders/${A}/children`]: { body: { txn: 7, created: { folder: X.toUpperCase() } } },

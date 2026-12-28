@@ -211,17 +211,14 @@ export function pickerLabel(x, type = "") {
   return str(x?.title || x?.name || x?.login || x?.id);
 }
 
-/** The module's own registered accounts (`base:Registered`: a module's carrier, a drone's account). */
-export const REGISTERED = "base:Registered";
-
 /**
- * The candidates of one page of the holder picker: without seat groups (`seat`) and without
- * registered accounts (`types` with `base:Registered`, a module's carrier), each with its `label`
- * (pickerLabel).
+ * The candidates of one page of the holder picker: without seat groups (`seat`), each with its
+ * `label` (pickerLabel). A module's carrier account may still be listed; the kernel refuses it as
+ * a holder (`seat.holder_invalid`, reason `carrier`) and the refusal is shown.
  */
 export function pickerCandidates(page, type = "") {
   return (Array.isArray(page) ? page : [])
-    .filter((x) => x && typeof x === "object" && x.id && !x.seat && !(Array.isArray(x.types) && x.types.includes(REGISTERED)))
+    .filter((x) => x && typeof x === "object" && x.id && !x.seat)
     .map((x) => ({ ...x, label: pickerLabel(x, type) }));
 }
 
