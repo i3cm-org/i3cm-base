@@ -13,7 +13,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
-import { seatSections } from "./components/room-seats.js";
+import { seatSections, sectionFor } from "./components/room-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -864,7 +864,16 @@ document.addEventListener("i3cm-changed", (ev) => {
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
+  // a block of seats a module put into its template reads its seats again itself: showing the
+  // node anew would take its focus and its announcement
+  if (ev.target?.localName === "base-room-seats") return;
   select(aspect, entry, parentName);
+});
+// a block of seats a module put into its template: the room is gone for the caller after a write
+// (the sections of the Details tab handle this themselves); the focus goes to the heading
+document.addEventListener("seats-gone", () => {
+  if (!$("#page").hidden || !current) return;
+  const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
 });
 /** Tree items to read again after components wrote, collected over a short pause. */
 const treeAfterChange = new Set();
@@ -1476,20 +1485,24 @@ function detailsView(detail, id) {
   const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del, editBtn) }, T("Delete…"));
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
-  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
+  const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
+  object.then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
-  // the seats of the room the object is served by, or of the room itself (only on a server with seats)
-  const seats = objectSeats(id, here, () => (formOpen() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { detail = d; show(); }, () => {})));
+  // the seats of the room the object is served by, or of the room itself (only on a server with
+  // seats); after a write there the attributes are read again (derived fields), unless a form is
+  // open or another node is shown by the time the answer comes
+  const stale = () => !!formOpen() || current !== here;
+  const seats = objectSeats(id, here, object, () => (stale() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { if (stale()) return; detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
     ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
     Object.assign(f, { api, t: T, lang: navigator.language || "en", seatTitles: seats.titles });
-    f.addEventListener("seats-show", () => seats.focus());
+    f.addEventListener("seats-show", (ev) => seats.focus(ev.detail?.kind));
     // cancelled: the object as it is now (someone may have changed it meanwhile)
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
@@ -1502,18 +1515,26 @@ function detailsView(detail, id) {
 /**
  * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
  * `box`, the seat titles of its rooms for derived fields (`titles`, "kind/seat" → title, filled as
- * the sections load) and `focus()`, which moves to the first section. Writes in a section read
- * the attributes again (`reread`) instead of showing the whole node anew, so the focus and the
- * announcement of the section stay.
+ * the sections load) and `focus(kind)`, which moves to the section of that room kind (else the
+ * first). `object` is the object's answer as the Details tab read it (one read for both). Writes in
+ * a section read the attributes again (`reread`) instead of showing the whole node anew, so the
+ * focus and the announcement of the section stay.
  */
-function objectSeats(id, here, reread) {
+function objectSeats(id, here, object, reread) {
   const box = el("div", { class: "seat-sections" }), titles = new Map();
   box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) reread(); });
-  seatSections(box, { api, catalog: catalogOnce, id, t: T,
+  // handled here (onGone), not by the frame's listener for blocks of modules
+  box.addEventListener("seats-gone", (ev) => ev.stopPropagation());
+  seatSections(box, { api, catalog: catalogOnce, id, object, t: T,
     onLoaded: (m) => { for (const [k, v] of m) titles.set(k, v); formOpen()?.render?.(); },
-    // the caller left a seat and the room with it: the focus goes to the heading of the object
-    onGone: () => { const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus(); } }).catch(() => {});
-  return { box, titles, focus: () => box.querySelector("base-room-seats:not([hidden])")?.focusHeading() };
+    // the room is gone for the caller after a write: the attributes are read again and the focus
+    // goes to the heading of the object, if it is still the one shown
+    onGone: () => {
+      if (current !== here) return;
+      reread();
+      const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
+    } }).catch(() => {});
+  return { box, titles, focus: (kind) => sectionFor(box, kind)?.focusHeading() };
 }
 /**
  * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;

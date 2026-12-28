@@ -3,7 +3,8 @@
 //   seatsAnswer(raw)                   the answer of GET /v1/rooms/{id}/seats, normalized
 //   may(m, key)                        a right in `_may`: only an explicit false says no
 //   seatView(seat, opts, T)            one row: holders, the hidden-holders line, the actions offered
-//   holderPickerType(seat, profiles)   the type the holder picker lists (base:Carrier or base:Account)
+//   needsProfiles(seat)                whether the picker must ask GET /v1/profiles for `assign`
+//   holderPickerType(seat, assignOf, module)  the type the holder picker lists (base:Carrier or base:Account)
 //   seatRequest(kind, args)            the request of an action: { path, init }
 //   replaceOrder(room, seat, old, new) "Replace…": unseat and seat in one order
 //   confirmTexts(kind, args, T)        the question before removing a holder or leaving a seat
@@ -38,18 +39,23 @@ export function holderKind(h) {
   return "carrier";
 }
 
-/** A profile of a seat as the answer names it (a name, or an object with name, title, rights, assign). */
+/** A profile of a seat as the answer names it (an object with name, title, rights, assign; a bare
+ *  name is taken too). `assign` is undefined when the answer does not carry it (then the picker
+ *  asks `GET /v1/profiles`), null when it carries none. */
 function profileOf(p) {
-  if (typeof p === "string") return { name: p, title: p, rights: [], assign: null };
+  if (typeof p === "string") return { name: p, title: p, rights: [], assign: undefined };
   const name = str(p?.name);
-  return { name, title: str(p?.title || name), rights: Array.isArray(p?.rights) ? p.rights : [], assign: p?.assign ?? null };
+  const assign = p && typeof p === "object" && Object.hasOwn(p, "assign") ? p.assign ?? null : undefined;
+  return { name, title: str(p?.title || name), rights: Array.isArray(p?.rights) ? p.rights : [], assign };
 }
 
 /**
  * The answer of `GET /v1/rooms/{id}/seats`, normalized: `{ kind, kindTitle, module, retired,
- * serves: [{id, title}], seats: [...] }`, each seat `{ name, title, description, profiles, single,
- * fill, operation, operationTitle, holders, hiddenHolders, _may }`. Declared seats come in the
- * order of the answer, vacant ones too. Anything not shaped as expected is left out.
+ * serves: [{id, title}], seats: [...], meKnown }`, each seat `{ name, title, description, profiles,
+ * single, fill, operation, operationTitle, holders, hiddenHolders, _may }`. Declared seats come in
+ * the order of the answer, vacant ones too. Anything not shaped as expected is left out. A holder
+ * that is the caller carries `me: true`; `meKnown` says whether any holder does (else the caller
+ * is not a readable holder, or the server does not mark it).
  */
 export function seatsAnswer(raw) {
   const a = raw && typeof raw === "object" ? raw : {};
@@ -71,6 +77,7 @@ export function seatsAnswer(raw) {
     retired: a.retired === true,
     serves: (Array.isArray(a.serves) ? a.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.displayName || s.id) })),
     seats,
+    meKnown: seats.some((s) => s.holders.some((h) => h.me === true)),
   };
 }
 
@@ -81,11 +88,13 @@ export function hiddenHoldersText(n, T) {
 
 /**
  * One row of the table: what it shows and which actions it offers.
- *   opts.me        the caller's account id (for "Leave seat"), null when not known
+ *   opts.me        the caller's account id, null when not known: a holder is the caller when it
+ *                  carries `me: true` or has this id (for "Leave seat")
  *   opts.retired   the room kind is retired: no actions
  *   opts.readonly  the block shows seats only (rooms above): no actions
  * Actions follow `fill`, `single` and `_may` (absent is unknown: offered):
- *   fill "grant":     "Fill seat…" (`_may.seat`), "Remove" per holder (`_may.unseat` of the holder),
+ *   fill "grant":     "Fill seat…" (`_may.seat`), "Remove" per holder (`_may.unseat` of the holder,
+ *                     else of the seat; for the caller only the holder's own),
  *                     "Leave seat" for the caller as a direct holder (instead of "Remove"),
  *                     "Replace…" only with `single` and exactly one readable holder; a declared
  *                     operation is offered as well, under its title (`_may.operation`)
@@ -94,11 +103,17 @@ export function hiddenHoldersText(n, T) {
  *                     operation only "filled by {module}"
  * A single seat that is taken offers no "Fill seat…" (the kernel would refuse it): "Replace…" where
  * the holder is readable. More holders than `single` allows (an update made it single) show all,
- * with "Remove" only.
+ * with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
  */
 export function seatView(seat, { me = null, retired = false, readonly = false, module = "" } = {}, T) {
   const t = id(T);
-  const holders = seat.holders.map((h) => ({ id: str(h.id), name: holderName(h), kind: holderKind(h), self: me != null && str(h.id) === str(me), _may: h._may ?? {} }));
+  const holders = seat.holders.map((h) => {
+    const self = h.me === true || (me != null && str(h.id) === str(me));
+    const own = h._may && typeof h._may === "object" ? h._may : {};
+    // the right to unseat: the holder's own; for others the seat's when the holder does not say
+    const unseat = self || Object.hasOwn(own, "unseat") ? own : seat._may;
+    return { id: str(h.id), name: holderName(h), kind: holderKind(h), self, _may: own, unseat: may(unseat, "unseat") };
+  });
   const taken = holders.length + seat.hiddenHolders;
   const violated = seat.single && taken > 1;
   const view = {
@@ -115,15 +130,15 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
     const canSeat = may(seat._may, "seat");
     if (canSeat && !(seat.single && taken > 0)) view.fill = { via: "grant", label: t("Fill seat…"), aria: fill(t("Fill: {seat}"), { seat: seat.title }) };
     for (const h of view.holders) {
-      if (!may(h._may, "unseat")) continue;
+      if (!h.unseat) continue;
       if (h.self) h.leave = true; else h.remove = "grant";
     }
-    view.replace = seat.single && !violated && holders.length === 1 && canSeat && may(holders[0]._may, "unseat");
-    if (seat.operation && may(seat._may, "operation"))
+    view.replace = seat.single && !violated && holders.length === 1 && canSeat && holders[0].unseat;
+    if (seat.operation && !violated && may(seat._may, "operation"))
       view.operation = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
   } else if (seat.operation) {
     if (may(seat._may, "operation")) {
-      view.fill = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
+      if (!violated) view.fill = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
       for (const h of view.holders) h.remove = "operation";
     }
   } else {
@@ -132,13 +147,21 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
   return view;
 }
 
+/** Whether a profile of the seat does not say its `assign` (the picker then asks `GET /v1/profiles`). */
+export function needsProfiles(seat) {
+  return !seat.single && seat.profiles.some((p) => p.assign === undefined);
+}
+
 /**
  * The type the holder picker lists: `base:Account` for a single seat or when a profile of the seat
- * is meant for accounts (`assign: "account"`, from the answer or from `GET /v1/profiles`, given as
- * a map name → assign); else `base:Carrier` (people, accounts, groups).
+ * is meant for accounts (`assign: "account"`); else `base:Carrier` (people, accounts, groups). The
+ * profile's own `assign` from the answer counts; only where it is missing `assignOf` (from
+ * `GET /v1/profiles`, name → assign) is looked up, under the name and under "{module}:{name}".
  */
-export function holderPickerType(seat, assignOf = {}) {
-  const account = seat.single || seat.profiles.some((p) => (p.assign ?? assignOf[p.name]) === "account");
+export function holderPickerType(seat, assignOf = {}, module = "") {
+  const of = assignOf ?? {};
+  const assign = (p) => (p.assign !== undefined ? p.assign : of[p.name] ?? (module && !p.name.includes(":") ? of[`${module}:${p.name}`] : undefined));
+  const account = seat.single || seat.profiles.some((p) => assign(p) === "account");
   return account ? "base:Account" : "base:Carrier";
 }
 

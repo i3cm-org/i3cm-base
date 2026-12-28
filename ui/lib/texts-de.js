@@ -86,6 +86,8 @@ export const SEATS_DE = {
   "You lose the rights of this seat.": "Du verlierst die Rechte dieses Platzes.",
   "You left the seat. The room is no longer readable for you.": "Platz verlassen. Der Raum ist für dich nicht mehr lesbar.",
   "You left {seat}.": "Du hast {seat} verlassen.",
+  "The room is no longer readable for you.": "Der Raum ist für dich nicht mehr lesbar.",
+  "Group": "Gruppe", "Person": "Person", "Account": "Konto",
   "{holder} now holds {seat}.": "{holder} sitzt jetzt auf {seat}.", "{holder} removed from {seat}.": "{holder} von {seat} entfernt.",
   "filled by {module}": "wird von {module} besetzt", "Seats of rooms above": "Plätze übergeordneter Räume",
   "Further people may have access through rooms above or direct assignments.": "Weitere Personen können über übergeordnete Räume oder direkte Zuordnungen Zugriff haben.",

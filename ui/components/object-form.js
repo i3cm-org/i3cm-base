@@ -548,7 +548,7 @@ export class BaseObjectForm extends HTMLElement {
     const id = fieldId(f.key);
     const errs = this.#errors.fields[f.key] ?? [];
     const changed = f.kind === "attr" && this.#mode === "edit" && !same(this.#raw[f.key], toInput(f, this.#original[f.key]));
-    if (f.derived) return this.#renderDerived(f, id);
+    if (f.derived) return this.#renderDerived(f, id, errs);
     const input = f.kind === "ref" ? this.#renderRef(f, id) : this.#renderInput(f, id, errs.length > 0);
     return el("div", { class: `of-field${errs.length ? " of-invalid" : ""}${changed ? " of-changed" : ""}`, "data-field": f.key },
       el("label", { id: `${id}-label`, for: f.kind === "ref" ? null : id }, f.name, f.required ? el("span", { class: "of-req", "aria-hidden": "true" }, " *") : null,
@@ -557,17 +557,20 @@ export class BaseObjectForm extends HTMLElement {
       errs.length ? el("div", { class: "error", id: `${id}-err`, role: "alert" }, errs.join(" · ")) : null);
   }
 
-  /** A field derived from seats: its value read-only (focusable, not disabled) and where it comes from. */
-  #renderDerived(f, id) {
+  /** A field derived from seats: its value read-only (focusable, not disabled), where it comes from,
+   *  and a refusal of the server for it (`attribute.derived`). A list shows its values one after another. */
+  #renderDerived(f, id, errs = []) {
     const t = this.t;
-    const value = f.kind === "ref" ? (this.#refs[f.key] ?? []).map((x) => this.#names.get(x) ?? x).join(", ") : show(this.#original[f.key]);
+    const value = f.kind === "ref" ? (this.#refs[f.key] ?? []).map((x) => this.#names.get(x) ?? x).join(", ")
+      : [].concat(this.#original[f.key] ?? []).map(show).join(", ");
     const note = derivedNote(f, this.seatTitles, t);
-    return el("div", { class: "of-field of-derived", "data-field": f.key },
+    return el("div", { class: `of-field of-derived${errs.length ? " of-invalid" : ""}`, "data-field": f.key },
       el("label", { id: `${id}-label`, for: id }, f.name),
-      el("input", { id, class: "of-input", readonly: true, "aria-readonly": "true", "aria-describedby": `${id}-note`, "data-focus": f.key, value: value === "∅" ? "" : value }),
+      el("input", { id, class: "of-input", readonly: true, "aria-readonly": "true", "aria-describedby": errs.length ? `${id}-note ${id}-err` : `${id}-note`, "data-focus": f.key, value }),
       el("div", { class: "gv-info", id: `${id}-note` }, t("read-only field"),
         note ? [" · ", el("button", { type: "button", class: "link", "data-focus": `${f.key}#seats`,
-          onclick: () => this.dispatchEvent(new CustomEvent("seats-show", { detail: { kind: note.kind }, bubbles: true })) }, note.text)] : null));
+          onclick: () => this.dispatchEvent(new CustomEvent("seats-show", { detail: { kind: note.kind }, bubbles: true })) }, note.text)] : null),
+      errs.length ? el("div", { class: "error", id: `${id}-err`, role: "alert" }, errs.join(" · ")) : null);
   }
 
   #renderInput(f, id, invalid) {

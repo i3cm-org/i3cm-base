@@ -3,22 +3,19 @@ import { frameTexts, fill } from "../lib/frame-texts.js";
 import { listSearch, slotParams, aborted, serverFeatures } from "../lib/search-slot.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import {
-  seatsAnswer, seatView, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
+  seatsAnswer, seatView, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
   seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, alsoFor, roomsAbove,
 } from "../lib/seats.js";
 import "./search-slot.js";
 
 const PICK_PAGE = 50;
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const enc = encodeURIComponent;
 const ICON = { account: "👤", person: "👤", group: "👥", carrier: "•" };
+// what a holder is, said to a screen reader (the symbol is hidden from it)
+const KIND_TEXT = { account: "Account", person: "Person", group: "Group" };
+const STALE = Symbol("stale");
 let seq = 0;
-const me = new WeakMap();
-/** The caller's account id (`GET /v1/me`), read once per `api`; null when it cannot be read. */
-function myId(api) {
-  let p = me.get(api);
-  if (!p) { p = api("/v1/me").then((r) => r.json()).then((m) => m?.id ?? null, () => { me.delete(api); return null; }); me.set(api, p); }
-  return p;
-}
 const errorLine = (e, extra = null) => el("div", { class: "error", role: "alert" }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null, extra);
 
 /**
@@ -27,25 +24,33 @@ const errorLine = (e, extra = null) => el("div", { class: "error", role: "alert"
  * request), holders, and the actions the seat offers by `fill`, `single` and `_may` (lib/seats.js).
  * Attributes: `room` (the room's id, required), `object` (the object the room serves, when the
  * block stands at that object: "Also for:" names the others; without it "Room of:" names them),
- * `heading` (the heading; default "Seats"), `readonly` (seats only, no actions, no rooms above).
- * Properties: `api`, `t` (texts; default the frame's), `me` (the caller's account id; read from
- * GET /v1/me when not set). A room without a kind or one the caller cannot read shows nothing
- * (`hidden`, event `seats-absent`). After its own writes it reads the seats again and dispatches
- * `i3cm-changed`; `i3cm-changed` from elsewhere makes it read again. Event `seats-loaded`
- * (detail: the normalized answer) after every read; `seats-gone` when the room is no longer
- * readable after the caller left a seat (detail: { message }).
+ * `heading` (the heading; default "Seats"), `level` (of the heading, 2 to 6; default 3),
+ * `readonly` (seats only, no actions, no rooms above).
+ * Properties: `api`, `t` (texts; default the frame's), `me` (the caller's account id; normally not
+ * needed: the holder that is the caller carries `me: true`, and only an answer where no holder
+ * does reads GET /v1/me, once per block). A room without a kind or one the caller cannot read
+ * shows nothing (`hidden`, `absent`, event `seats-absent`). After its own writes it reads the
+ * seats again and dispatches `i3cm-changed`; `i3cm-changed` from elsewhere makes it read again.
+ * Event `seats-loaded` (detail: the normalized answer) after every read; `seats-gone` when the
+ * room is no longer readable after an own write (detail: { message }).
  */
 export class BaseRoomSeats extends HTMLElement {
   #t = frameTexts;
   #api = null;
-  #me;
+  #me;                   // set by the property: the caller's account id
+  #meId = null;          // read from GET /v1/me (only when no holder carries `me`)
+  #meRead = null;
   #answer = null;
   #error = null;
   #loading = false;
-  #rows = new Map();     // seat name → its open panel: { panel: "pick"|"confirm"|"error", … }
+  #absent = false;
+  #latest = null;        // the newest load(): an older one that is overtaken resolves to its result
+  #rows = new Map();     // seat name → its open panel: { panel: "pick"|"confirm"|"error", busy, … }
   #flags = new Map();    // seat name → { tip, rights }: the toggletip and the rights shown
-  #above = null;         // null: closed; { rooms, error, loading }
+  #above = null;         // null: closed; { blocks, error, loading }
   #assign = null;        // profile name → assign (GET /v1/profiles), read for a picker when needed
+  #idem = null;          // { what, key }: a repeat of the same request carries the same Idempotency-Key
+  #errors = new WeakMap(); // error → its line: shown again, not inserted anew (a screen reader says it once)
   #focus = null;         // data-focus key to focus after the next render
   #gen = 0;
   #uid = `rs${++seq}`;
@@ -56,7 +61,7 @@ export class BaseRoomSeats extends HTMLElement {
   get t() { return this.#t; }
   set t(fn) { this.#t = typeof fn === "function" ? fn : frameTexts; if (this.#answer) this.render(); }
   get api() { return this.#api; }
-  set api(fn) { this.#api = fn; if (this.isConnected) this.load(); }
+  set api(fn) { this.#api = fn; this.#meRead = null; this.#meId = null; if (this.isConnected) this.load(); }
   get me() { return this.#me; }
   set me(v) { this.#me = v; if (this.#answer) this.render(); }
   get room() { return this.getAttribute("room"); }
@@ -64,6 +69,8 @@ export class BaseRoomSeats extends HTMLElement {
   get readonly() { return this.hasAttribute("readonly"); }
   /** The normalized answer last read (null before). */
   get answer() { return this.#answer; }
+  /** The room has no kind or is not readable: the block shows nothing. */
+  get absent() { return this.#absent; }
   /** The state of a row (for tests): its open panel, its error. */
   rowState(name) { return this.#rows.get(name) ?? null; }
 
@@ -74,31 +81,51 @@ export class BaseRoomSeats extends HTMLElement {
       this.append(this.#body, this.#live);
     }
     globalThis.document?.addEventListener?.("i3cm-changed", this.#onChanged);
-    if (this.#api && !this.#answer && !this.#loading) this.load();
+    // shown again (a block that renders anew appends its blocks again): read only what was never read
+    if (this.#api && !this.#answer && !this.#loading && !this.#absent) this.load();
   }
   disconnectedCallback() { globalThis.document?.removeEventListener?.("i3cm-changed", this.#onChanged); }
 
   #T = (s) => this.#t(s);
   #say(text) { if (this.#live) this.#live.textContent = text ?? ""; }
+  /** The caller's id for the rows: the property, else what GET /v1/me said. */
+  #mine() { return this.#me !== undefined ? this.#me : this.#meId; }
+  #view(seat, a = this.#answer) { return seatView(seat, { me: this.#mine(), retired: a?.retired, readonly: this.readonly, module: a?.module }, this.#t); }
 
-  /** Read the seats; `after` runs once the answer is shown. */
-  async load() {
+  /**
+   * Read the seats. Resolves to "ok", "error" or "absent" (no kind, not readable); a read that a
+   * newer one overtakes resolves to the newer one's result.
+   */
+  load() {
+    const p = this.#read().then((s) => (s !== STALE ? s : this.#latest !== p ? this.#latest : undefined));
+    this.#latest = p;
+    return p;
+  }
+  async #read() {
     const room = this.room, api = this.#api;
-    if (!room || typeof api !== "function") return;
+    if (!room || typeof api !== "function") return undefined;
     const gen = ++this.#gen;
     this.#loading = true; this.render();
     try {
-      const [raw, mine] = await Promise.all([
-        api(`/v1/rooms/${encodeURIComponent(room)}/seats`).then((r) => r.json()),
-        this.#me !== undefined || this.readonly ? this.#me ?? null : myId(api),
-      ]);
-      if (gen !== this.#gen) return;
-      if (this.#me === undefined && !this.readonly) this.#me = mine;
-      this.#answer = seatsAnswer(raw); this.#error = null; this.hidden = false;
+      const answer = seatsAnswer(await (await api(`/v1/rooms/${enc(room)}/seats`)).json());
+      if (gen !== this.#gen) return STALE;
+      // the caller is the holder with `me: true`; only when none carries it, GET /v1/me (once per block)
+      if (this.#me === undefined && !this.readonly && !answer.meKnown) {
+        this.#meRead ??= api("/v1/me").then((r) => r.json()).then((m) => m?.id ?? null, () => { this.#meRead = null; return null; });
+        const mine = await this.#meRead;
+        if (gen !== this.#gen) return STALE;
+        this.#meId = mine;
+      }
+      this.#answer = answer; this.#error = null; this.#absent = false; this.hidden = false;
       this.dispatchEvent(new CustomEvent("seats-loaded", { detail: this.#answer }));
     } catch (e) {
-      if (gen !== this.#gen) return;
-      if (seatsAbsent(e)) { this.#answer = null; this.#error = null; this.#loading = false; this.hidden = true; this.render(); this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e } })); return "absent"; }
+      if (gen !== this.#gen) return STALE;
+      if (seatsAbsent(e)) {
+        this.#answer = null; this.#error = null; this.#loading = false; this.#absent = true; this.hidden = true;
+        this.render();
+        this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e } }));
+        return "absent";
+      }
       this.#error = e;
     }
     this.#loading = false;
@@ -107,24 +134,33 @@ export class BaseRoomSeats extends HTMLElement {
   }
 
   /** Focus the heading of the block (a link "Seats" or "through seat …" leads here). */
-  focusHeading() { const h = this.querySelector?.("h3"); h?.focus?.(); h?.scrollIntoView?.({ block: "nearest" }); }
+  focusHeading() { const h = this.#find("head"); h?.focus?.(); h?.scrollIntoView?.({ block: "nearest" }); }
 
   // ---- actions ----------------------------------------------------------------------------
   #seat(name) { return this.#answer?.seats.find((s) => s.name === name) ?? null; }
+  #busy(name) { return !!this.#rows.get(name)?.busy; }
 
   /** Open the holder picker of a row: `mode` "fill" (grant), "operation" or "replace". */
-  async openPicker(name, mode) {
+  async openPicker(name, mode, trigger = null) {
     const seat = this.#seat(name);
-    if (!seat) return;
-    const p = { panel: "pick", mode, items: [], after: null, done: false, text: "", filter: "", slot: null, error: null, seq: 0, type: null };
+    if (!seat || this.#busy(name)) return;
+    const p = { panel: "pick", mode, items: [], after: null, done: false, text: "", filter: "", slot: null, error: null, seq: 0, type: null, trigger,
+      // "Replace…" replaces the holder shown when it was opened
+      old: mode === "replace" ? seat.holders[0] ?? null : null };
     this.#rows.set(name, p);
     this.#focus = `${name}|filter`;
     this.render();
-    if (!this.#assign && seat.profiles.some((x) => x.assign == null) && !seat.single) {
-      this.#assign = await this.#api("/v1/profiles").then((r) => r.json()).then((list) => Object.fromEntries((Array.isArray(list) ? list : list?.profiles ?? []).map((x) => [x.name, x.assign]))).catch(() => ({}));
+    // the profiles of the answer say `assign`; GET /v1/profiles only where one does not (a failed
+    // read is not kept: the next picker asks again)
+    if (!this.#assign && needsProfiles(seat)) {
+      try {
+        const list = await (await this.#api("/v1/profiles")).json();
+        this.#assign = Object.fromEntries((Array.isArray(list) ? list : list?.profiles ?? []).filter((x) => x?.name).map((x) => [x.name, x.assign]));
+      } catch { /* the picker lists carriers; the server refuses what does not fit */ }
+      if (this.#rows.get(name) !== p) return;
     }
-    p.type = holderPickerType(seat, this.#assign ?? {});
-    const probe = listSearch(this.#api).then((ok) => { if (ok && this.#rows.get(name) === p) { p.slot = this.#slot(name, p); this.#focus = `${name}|filter`; this.render(); } });
+    p.type = holderPickerType(seat, this.#assign ?? {}, this.#answer?.module);
+    const probe = listSearch(this.#api).then((ok) => { if (ok && this.#rows.get(name) === p) { p.slot = this.#slot(name, p); this.render(); } });
     await Promise.all([this.#page(name, p, true), probe]);
   }
   #slot(name, p) {
@@ -135,18 +171,29 @@ export class BaseRoomSeats extends HTMLElement {
     s.search = async (text, signal) => { p.text = text; return this.#page(name, p, true, signal, true); };
     s.addEventListener("clear", () => { if (p.text) { p.text = ""; this.#page(name, p, true); } });
     s.addEventListener("leave", () => this.closePanel(name));
+    s.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      // from the field into the list
+      if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.#firstOption(name)?.focus?.(); }
+      // Escape on an empty slot closes the picker (its `leave`) and goes no further
+      else if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); }
+    });
     return s;
   }
+  #firstOption(name) { return this.#all().find((x) => x.getAttribute("data-focus")?.startsWith(`${name}|opt|`)) ?? null; }
   async #page(name, p, fresh, signal = null, forSlot = false) {
     const mine = ++p.seq;
-    if (fresh) { p.items = []; p.after = null; p.done = false; p.error = null; }
+    if (fresh) { p.items = []; p.after = null; p.done = false; }
     try {
-      const page = await (await this.#api(holderPickerPath(p.type ?? "base:Carrier", { limit: PICK_PAGE, after: p.after, slot: slotParams(p.text) }), signal ? { signal } : {})).json();
+      const page = await (await this.#api(holderPickerPath(p.type ?? "base:Carrier", { limit: PICK_PAGE, after: fresh ? null : p.after, slot: slotParams(p.text) }), signal ? { signal } : {})).json();
       if (this.#rows.get(name) !== p || mine !== p.seq) return null;
       const list = (Array.isArray(page) ? page : []).filter((x) => !x?.seat);
       p.items.push(...list);
       p.after = (Array.isArray(page) ? page.at(-1)?.id : null) ?? p.after;
       p.done = !Array.isArray(page) || page.length < PICK_PAGE;
+      p.error = null;
+      // a further page of hits: the slot's line counts what is loaded now
+      if (!forSlot && p.text && p.slot) p.slot.report?.({ n: p.items.length, more: !p.done });
       this.render();
       return forSlot ? { items: list, more: !p.done } : null;
     } catch (e) {
@@ -156,105 +203,139 @@ export class BaseRoomSeats extends HTMLElement {
       return null;
     }
   }
-  morePicker(name) { const p = this.#rows.get(name); if (p?.panel === "pick" && !p.done) this.#page(name, p, false); }
+  morePicker(name) { const p = this.#rows.get(name); if (p?.panel === "pick" && !p.done && !p.busy) return this.#page(name, p, false); }
 
   /** Close the open panel of a row; the focus goes back to what opened it. */
   closePanel(name) {
     const r = this.#rows.get(name);
+    if (r?.busy) return;
     this.#rows.delete(name);
     this.#focus = r?.trigger ?? `${name}|head`;
     this.render();
   }
 
-  /** A holder was chosen in the picker of a row. */
+  /** A holder was chosen in the picker of a row (once: while it is being written, nothing more). */
   choose(name, holder) {
     const p = this.#rows.get(name), seat = this.#seat(name);
-    if (!p || !seat || !holder?.id) return;
+    if (p?.panel !== "pick" || p.busy || !seat || !holder?.id) return;
     const label = holder.displayName || holder.title || holder.id;
+    const said = fill(this.#T("{holder} now holds {seat}."), { holder: label, seat: seat.title });
+    const focus = `${name}|h|${holder.id}`;
     if (p.mode === "replace") {
-      const old = seat.holders[0]?.id;
-      return this.#run(name, () => this.#api("/v1/orders", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": uuid() }, body: JSON.stringify(replaceOrder(this.room, name, old, holder.id)) }),
-        { said: fill(this.#T("{holder} now holds {seat}."), { holder: label, seat: seat.title }), focus: `${name}|h|${holder.id}`, input: holder });
+      const old = p.old?.id ?? seat.holders[0]?.id;
+      // replacing the caller: the room may be gone for them afterwards
+      const self = p.old?.me === true || (old != null && old === this.#mine());
+      return this.#run(name, () => this.#api("/v1/orders", { method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": this.#key(`replace|${name}|${old}|${holder.id}`) },
+        body: JSON.stringify(replaceOrder(this.room, name, old, holder.id)) }), { said, focus, self, input: holder });
     }
-    const kind = p.mode === "operation" ? "add" : "seat";
-    return this.#act(name, kind, holder.id, { said: fill(this.#T("{holder} now holds {seat}."), { holder: label, seat: seat.title }), focus: `${name}|h|${holder.id}`, input: holder });
+    return this.#act(name, p.mode === "operation" ? "add" : "seat", holder.id, { said, focus, input: holder });
   }
 
   /** "Remove" (a holder) or "Leave seat" (the caller): asks first. */
   ask(name, holderId, kind) {
-    const seat = this.#seat(name), h = seat?.holders.find((x) => x.id === holderId);
-    if (!seat || !h) return;
-    const v = seatView(seat, { me: this.#me }, this.#t).holders.find((x) => x.id === holderId);
+    const seat = this.#seat(name);
+    const v = seat && this.#view(seat).holders.find((x) => x.id === holderId);
+    if (!v || this.#busy(name)) return;
     const texts = confirmTexts(kind, { holder: v.name, seat: seat.title, self: v.self }, this.#t);
     this.#rows.set(name, { panel: "confirm", kind, holder: holderId, holderName: v.name, self: v.self, via: kind === "leave" ? "grant" : v.remove, texts, trigger: `${name}|${kind}|${holderId}` });
-    this.#focus = `${name}|confirm`;
+    // the question itself takes the focus (read out with its text), not the button that takes rights away
+    this.#focus = `${name}|question`;
     this.render();
   }
   /** Confirm the open question of a row. */
   confirm(name) {
     const r = this.#rows.get(name), seat = this.#seat(name);
-    if (r?.panel !== "confirm" || !seat) return;
+    if (r?.panel !== "confirm" || r.busy || !seat) return;
     const idx = seat.holders.findIndex((x) => x.id === r.holder);
-    const next = seat.holders[idx + 1] ?? null;
+    const after = seat.holders.slice(idx + 1).map((h) => h.id);
     const said = r.kind === "leave" ? fill(this.#T("You left {seat}."), { seat: seat.title }) : fill(this.#T("{holder} removed from {seat}."), { holder: r.holderName, seat: seat.title });
-    return this.#act(name, r.via === "operation" ? "remove" : "unseat", r.holder, { said, self: r.self, focus: next ? `${name}|remove|${next.id}` : `${name}|fill`, input: { id: r.holder }, change: "remove" });
+    // afterwards: the next holder with a button, else "Fill seat…", else the row header
+    const focus = () => {
+      const s = this.#seat(name);
+      if (!s) return "head";
+      const v = this.#view(s);
+      for (const id of after) {
+        const h = v.holders.find((x) => x.id === id);
+        if (h?.remove) return `${name}|remove|${id}`;
+        if (h?.leave) return `${name}|leave|${id}`;
+      }
+      return v.fill ? `${name}|fill` : `${name}|head`;
+    };
+    return this.#act(name, r.via === "operation" ? "remove" : "unseat", r.holder, { said, self: r.self, focus, input: { id: r.holder }, change: "remove" });
   }
 
-  async #act(name, kind, holder, opts) {
-    const seat = this.#seat(name);
-    const { path, init } = seatRequest(kind, { room: this.room, seat: name, holder, operation: opts.operation ?? seat?.operation, key: uuid() });
-    return this.#run(name, () => this.#api(path, init), opts);
+  /** The Idempotency-Key of a request: the same for a repeat of the same request, new otherwise. */
+  #key(what) {
+    if (this.#idem?.what !== what) this.#idem = { what, key: uuid() };
+    return this.#idem.key;
+  }
+
+  #act(name, kind, holder, opts) {
+    const operation = opts.operation ?? this.#seat(name)?.operation;
+    // built inside the call: a request that cannot be built (an operation without a valid name) is an error of the row
+    return this.#run(name, () => {
+      const { path, init } = seatRequest(kind, { room: this.room, seat: name, holder, operation, key: this.#key(`${kind}|${name}|${holder}|${operation}`) });
+      return this.#api(path, init);
+    }, opts);
   }
 
   async #run(name, call, { said, focus, self = false, input = null, change = "add" }) {
     const row = this.#rows.get(name);
+    if (row?.busy) return false;
     if (row) { row.busy = true; this.render(); }
     try {
       await call();
     } catch (e) {
       const what = seatRefusal(e);
-      if (what.reload) await this.load();
+      // what was shown is out of date: read again; a room gone meanwhile goes as after a write
+      if (what.reload && (await this.load()) === "absent") { this.#gone(self); return false; }
       this.#rows.set(name, { panel: "error", error: e, retryOp: what.operation, input, change, said, focus, self, trigger: row?.trigger });
-      this.#focus = `${name}|error`;
+      this.#focus = what.operation ? `${name}|retry` : `${name}|close`;
       this.render();
       return false;
     }
+    this.#idem = null;
     this.#rows.delete(name);
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { room: this.room }, bubbles: true, composed: true }));
-    const state = await this.load();
-    if (state === "absent" && self) {
-      // the caller left the seat and the room with it: the block goes, the frame moves the focus
-      const message = this.#T("You left the seat. The room is no longer readable for you.");
-      this.hidden = false; this.#body.replaceChildren(); this.#say(message);
-      this.dispatchEvent(new CustomEvent("seats-gone", { detail: { message }, bubbles: true }));
-      return true;
-    }
+    if ((await this.load()) === "absent") { this.#gone(self); return true; }
     this.#say(said);
-    this.#focus = focus;
+    this.#focus = typeof focus === "function" ? focus() : focus;
     this.render();
     return true;
+  }
+
+  /** After an own write the room is no longer readable (the caller left it, or the group through
+   *  which they read it): the block says so and goes; the frame moves the focus (`seats-gone`). */
+  #gone(self) {
+    const message = this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you.");
+    this.#rows.clear();
+    this.hidden = false; this.#body.replaceChildren(); this.#say(message);
+    this.dispatchEvent(new CustomEvent("seats-gone", { detail: { message }, bubbles: true }));
   }
 
   /** `seat.operation_only`: run the operation the server named with the same holder. */
   retryWithOperation(name) {
     const r = this.#rows.get(name), seat = this.#seat(name);
-    if (!r?.retryOp || !r.input?.id || !seat) return;
+    if (r?.panel !== "error" || r.busy || !r.retryOp || !r.input?.id || !seat) return;
     return this.#act(name, r.change === "remove" ? "remove" : "add", r.input.id, { operation: r.retryOp, said: r.said, focus: r.focus, self: r.self, input: r.input, change: r.change });
   }
 
   async toggleAbove() {
     if (this.#above) { this.#above = null; this.#focus = "above"; this.render(); return; }
-    const a = this.#above = { rooms: [], blocks: [], loading: true, error: null };
+    const a = this.#above = { blocks: [], loading: true, error: null };
     this.render();
     try {
-      const path = await (await this.#api(`/v1/rooms/${encodeURIComponent(this.room)}/path`)).json();
-      a.rooms = roomsAbove(path, this.room);
+      const path = await (await this.#api(`/v1/rooms/${enc(this.room)}/path`)).json();
+      if (this.#above !== a) return;
       // made once: the blocks keep their state while this block renders again
-      a.blocks = a.rooms.map((room) => {
+      a.blocks = roomsAbove(path, this.room).map((room) => {
         const b = globalThis.document.createElement("base-room-seats");
-        b.setAttribute("room", room.id); b.setAttribute("readonly", ""); b.setAttribute("heading", room.displayName || room.name || room.title || room.id);
+        b.setAttribute("room", room.id); b.setAttribute("readonly", ""); b.setAttribute("level", "4");
+        b.setAttribute("heading", room.displayName || room.name || room.title || room.id);
         b.t = this.#t;
-        // a room above without a kind or not readable drops out of the list (`seats-absent` hides it)
+        // a room above without a kind or not readable drops out of the list for good
+        b.addEventListener("seats-absent", () => { a.blocks = a.blocks.filter((x) => x !== b); if (this.#above === a) this.render(); });
         b.api = this.#api;
         return b;
       });
@@ -264,15 +345,56 @@ export class BaseRoomSeats extends HTMLElement {
   }
 
   // ---- rendering --------------------------------------------------------------------------
+  /** The elements with `data-focus` of this block (not of the blocks of rooms above inside it). */
+  #all() { return [...(this.querySelectorAll?.("[data-focus]") ?? [])].filter((x) => this.#owns(x)); }
+  #owns(x) {
+    for (let e = x?.parentNode; e; e = e.parentNode) if (e.localName === "base-room-seats") return e === this;
+    return false;
+  }
+  #find(key) { return this.#all().find((x) => x.getAttribute("data-focus") === key) ?? null; }
+
+  /** Render; the focus stays where it was (on the element with the same `data-focus`, with the
+   *  caret of a text field), unless an action names where it goes. */
   render() {
     if (!this.#body) return;
+    const active = globalThis.document?.activeElement;
+    const inside = active && active !== this && this.contains?.(active);
+    // in a block of a room above: that block is kept and only appended again
+    const keepEl = inside && !this.#owns(active) ? active : null;
+    const keep = inside && !keepEl ? active.getAttribute?.("data-focus") : null;
+    const caret = keep && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
+    this.#draw();
+    const key = this.#focus;
+    this.#focus = null;
+    if (key) return this.#focusKey(key, null);
+    if (keepEl) keepEl.focus?.();
+    else if (keep) this.#focusKey(keep, caret);
+  }
+  #focusKey(key, caret) {
+    const target = this.#find(key) ?? (key.includes("|") ? this.#find(`${key.split("|")[0]}|head`) : null) ?? this.#find("head");
+    target?.focus?.();
+    if (caret && target?.setSelectionRange) try { target.setSelectionRange(...caret); } catch { /* not a text field */ }
+  }
+  /** The line of an error: the same error keeps its element over renders, so that its alert is
+   *  inserted, and said, once. */
+  #error$(e) {
+    if (!e || typeof e !== "object") return errorLine(e);
+    let line = this.#errors.get(e);
+    if (!line) this.#errors.set(e, line = errorLine(e));
+    return line;
+  }
+  #level() { const n = Number(this.getAttribute("level")); return n >= 2 && n <= 6 ? `h${n}` : "h3"; }
+
+  #draw() {
     const T = this.#T, a = this.#answer;
     this.setAttribute("aria-busy", this.#loading ? "true" : "false");
-    const head = el("h3", { tabindex: "-1", "data-focus": "head" }, this.getAttribute("heading") || T("Seats"));
+    const headId = `${this.#uid}-head`;
+    const head = el(this.#level(), { id: headId, tabindex: "-1", "data-focus": "head" }, this.getAttribute("heading") || T("Seats"));
+    const again = () => el("fluent-button", { size: "small", "data-focus": "again", onclick: () => this.load() }, T("Try again"));
     if (!a) {
       this.#body.replaceChildren(...[head, this.#loading ? el("p", { class: "gv-info" }, T("Loading…")) : null,
-        this.#error ? errorLine(this.#error, el("fluent-button", { size: "small", onclick: () => this.load() }, T("Try again"))) : null].filter(Boolean));
-      return this.#refocus();
+        this.#error ? this.#error$(this.#error) : null, this.#error ? again() : null].filter(Boolean));
+      return;
     }
     const others = this.object ? alsoFor(a.serves, this.object) : a.serves;
     const links = (list) => (list.length === 1 ? el("a", { href: objectHref(list[0].id) }, list[0].title) : el("ul", { class: "rs-serves" }, list.map((s) => el("li", {}, el("a", { href: objectHref(s.id) }, s.title)))));
@@ -281,27 +403,18 @@ export class BaseRoomSeats extends HTMLElement {
       head,
       !this.readonly && others.length ? el("p", { class: "rs-serves-line" }, `${T(this.object ? "Also for:" : "Room of:")} `, safeLinks(others)) : null,
       a.retired ? el("p", { class: "rs-retired", role: "note" }, T("This room kind is no longer used.")) : null,
-      this.#error ? errorLine(this.#error, el("fluent-button", { size: "small", onclick: () => this.load() }, T("Try again"))) : null,
-      el("table", { class: "rs-table" },
+      this.#error ? this.#error$(this.#error) : null,
+      this.#error ? again() : null,
+      el("table", { class: "rs-table", "aria-labelledby": headId },
         el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly || a.retired ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, a.seats.map((s) => this.#row(s, a)))),
       this.readonly ? null : el("p", { class: "gv-info rs-hint" }, T("Further people may have access through rooms above or direct assignments.")),
       this.readonly ? null : this.#renderAbove(),
     ].filter(Boolean));
-    this.#refocus();
-  }
-
-  #refocus() {
-    const key = this.#focus;
-    this.#focus = null;
-    if (!key) return;
-    const target = [...(this.querySelectorAll?.("[data-focus]") ?? [])].find((x) => x.getAttribute("data-focus") === key)
-      ?? (key.includes("|") ? [...(this.querySelectorAll?.("[data-focus]") ?? [])].find((x) => x.getAttribute("data-focus") === `${key.split("|")[0]}|head`) : null);
-    target?.focus?.();
   }
 
   #row(seat, a) {
-    const T = this.#T, v = seatView(seat, { me: this.#me, retired: a.retired, readonly: this.readonly, module: a.module }, this.#t);
+    const T = this.#T, v = this.#view(seat, a);
     const rid = `${this.#uid}-${seat.name}`.replace(/[^\w-]/g, "_");
     const r = this.#rows.get(seat.name), f = this.#flags.get(seat.name) ?? {};
     const busy = !!r?.busy || this.#loading;
@@ -309,17 +422,20 @@ export class BaseRoomSeats extends HTMLElement {
       onclick: () => this.#toggle(seat.name, "tip"),
       onkeydown: (ev) => { if (ev.key === "Escape" && f.tip) { ev.preventDefault?.(); this.#toggle(seat.name, "tip"); } },
       "data-focus": `${seat.name}|tip` }, "ⓘ") : null;
+    // the description describes the row header from a hidden element (not part of the header's
+    // name); opened, the toggletip shows it and the live region says it
     const headCell = el("th", { scope: "row", tabindex: "-1", "data-focus": `${seat.name}|head`, "aria-describedby": v.description ? `${rid}-desc` : null },
       v.title, tip ? " " : null, tip,
-      v.description ? el("span", { id: `${rid}-desc`, class: f.tip ? "rs-desc" : "sr-only", role: f.tip ? "status" : null }, v.description) : null);
+      v.description ? el("span", { id: `${rid}-desc`, hidden: true }, v.description) : null,
+      v.description && f.tip ? el("span", { class: "rs-desc", "aria-hidden": "true" }, v.description) : null);
     const profiles = el("td", {}, v.profiles.map((p) => p.title).join(", "),
       v.profiles.some((p) => p.rights.length) ? el("div", {},
-        el("button", { type: "button", class: "rs-more", "aria-expanded": f.rights ? "true" : "false", "aria-controls": `${rid}-rights`, "data-focus": `${seat.name}|rights`,
+        el("button", { type: "button", class: "rs-more", "aria-expanded": f.rights ? "true" : "false", "aria-controls": f.rights ? `${rid}-rights` : null, "data-focus": `${seat.name}|rights`,
           onclick: () => this.#toggle(seat.name, "rights") }, T("Rights")),
         f.rights ? el("ul", { id: `${rid}-rights`, class: "rs-rights" }, v.profiles.flatMap((p) => p.rights.map((x) => el("li", {}, `${p.title}: ${rightText(x, T)}`)))) : null) : null);
     const holders = el("td", {},
       v.holders.length ? el("ul", { class: "rs-holders" }, v.holders.map((h) => el("li", { "data-focus": `${seat.name}|h|${h.id}`, tabindex: "-1" },
-        el("span", { class: "rs-icon", "aria-hidden": "true" }, ICON[h.kind] ?? ICON.carrier), " ", h.name,
+        kindMark(h.kind, T), h.name,
         h.remove ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|remove|${h.id}`, "aria-label": fill(T("Remove: {holder} from {seat}"), { holder: h.name, seat: v.title }), onclick: () => this.ask(seat.name, h.id, "remove") }, T("Remove"))] : null,
         h.leave ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|leave|${h.id}`, "aria-label": fill(T("Leave seat: {seat}"), { seat: v.title }), onclick: () => this.ask(seat.name, h.id, "leave") }, T("Leave seat"))] : null))) : null,
       v.hidden ? el("div", { class: "gv-info rs-hidden" }, v.hidden) : null,
@@ -327,9 +443,9 @@ export class BaseRoomSeats extends HTMLElement {
       v.single ? el("div", { class: "gv-info rs-single" }, T("at most one holder")) : null);
     if (this.readonly || a.retired) return el("tr", { "data-seat": seat.name }, headCell, profiles, holders);
     const actions = el("td", {},
-      v.fill ? el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|fill`, "aria-label": v.fill.aria, onclick: () => this.#open(seat.name, v.fill.via === "operation" ? "operation" : "fill", `${seat.name}|fill`) }, v.fill.label) : null,
-      v.replace ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|replace`, "aria-label": fill(T("Replace: {seat}"), { seat: v.title }), onclick: () => this.#open(seat.name, "replace", `${seat.name}|replace`) }, T("Replace…"))] : null,
-      v.operation ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|op`, "aria-label": v.operation.aria, onclick: () => this.#open(seat.name, "operation", `${seat.name}|op`) }, v.operation.label)] : null,
+      v.fill ? el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|fill`, "aria-label": v.fill.aria, onclick: () => this.openPicker(seat.name, v.fill.via === "operation" ? "operation" : "fill", `${seat.name}|fill`) }, v.fill.label) : null,
+      v.replace ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|replace`, "aria-label": fill(T("Replace: {seat}"), { seat: v.title }), onclick: () => this.openPicker(seat.name, "replace", `${seat.name}|replace`) }, T("Replace…"))] : null,
+      v.operation ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|op`, "aria-label": v.operation.aria, onclick: () => this.openPicker(seat.name, "operation", `${seat.name}|op`) }, v.operation.label)] : null,
       v.filledBy ? el("span", { class: "gv-info" }, v.filledBy) : null,
       this.#panel(seat, v, r));
     return el("tr", { "data-seat": seat.name }, headCell, profiles, holders, actions);
@@ -340,49 +456,57 @@ export class BaseRoomSeats extends HTMLElement {
     f[key] = !f[key];
     this.#flags.set(name, f);
     this.#focus = `${name}|${key}`;
+    if (key === "tip" && f.tip) this.#say(this.#seat(name)?.description ?? "");
     this.render();
-  }
-
-  #open(name, mode, trigger) {
-    this.openPicker(name, mode);
-    const r = this.#rows.get(name);
-    if (r) r.trigger = trigger;
   }
 
   #panel(seat, v, r) {
     const T = this.#T, name = seat.name;
     if (!r?.panel) return null;
+    const escape = (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); } };
     if (r.panel === "error") {
-      return el("div", { class: "rs-panel", tabindex: "-1", "data-focus": `${name}|error` },
-        errorLine(r.error, r.retryOp ? el("fluent-button", { size: "small", onclick: () => this.retryWithOperation(name) }, r.retryOp) : null),
-        el("fluent-button", { size: "small", appearance: "subtle", onclick: () => this.closePanel(name) }, T("Close")));
+      // the operation the server named, under its title when it is the seat's own
+      const opTitle = r.retryOp && r.retryOp === seat.operation && seat.operationTitle ? seat.operationTitle : r.retryOp;
+      return el("div", { class: "rs-panel", onkeydown: escape },
+        this.#error$(r.error),
+        r.retryOp ? el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|retry`, "aria-label": fill(T("{title}: {seat}"), { title: opTitle, seat: v.title }), onclick: () => this.retryWithOperation(name) }, opTitle) : null,
+        r.retryOp ? " " : null,
+        el("fluent-button", { size: "small", appearance: "subtle", disabled: !!r.busy, "data-focus": `${name}|close`, onclick: () => this.closePanel(name) }, T("Close")));
     }
     if (r.panel === "confirm") {
-      return el("div", { class: "rs-panel", role: "group", "aria-label": r.texts.title, onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); } } },
-        el("strong", {}, r.texts.title), r.texts.text ? el("div", {}, r.texts.text) : null,
+      const qid = `${this.#uid}-${name}-q`.replace(/[^\w-]/g, "_");
+      return el("div", { class: "rs-panel", role: "group", tabindex: "-1", "data-focus": `${name}|question`, "aria-labelledby": qid, onkeydown: escape },
+        el("strong", { id: qid }, r.texts.title), r.texts.text ? el("div", {}, r.texts.text) : null,
         el("div", { class: "of-bar" },
           el("fluent-button", { size: "small", appearance: "primary", disabled: !!r.busy, "data-focus": `${name}|confirm`, onclick: () => this.confirm(name) }, r.texts.confirm),
-          el("fluent-button", { size: "small", onclick: () => this.closePanel(name) }, T("Cancel"))));
+          el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));
     }
     // the holder picker: a list with a search slot (or a filter over what is loaded)
     const items = r.slot ? r.items : r.items.filter((x) => !r.filter || (x.displayName ?? "").toLowerCase().includes(r.filter.toLowerCase()));
     const keys = (ev, x) => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); this.choose(name, x); }
-      else if (ev.key === "ArrowDown") { ev.preventDefault?.(); ev.target.nextElementSibling?.focus?.(); }
-      else if (ev.key === "ArrowUp") { ev.preventDefault?.(); ev.target.previousElementSibling?.focus?.(); }
+      else if (ev.key === "ArrowDown") { ev.preventDefault?.(); ev.target?.nextElementSibling?.focus?.(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault?.(); ev.target?.previousElementSibling?.focus?.(); }
       else if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); }
     };
     const filterIn = el("input", { class: "of-input", "data-focus": `${name}|filter`, "aria-label": T("Filter loaded entries…"), placeholder: T("Filter loaded entries…"), value: r.filter ?? "",
-      oninput: (ev) => { r.filter = ev.target.value; this.#focus = `${name}|filter`; this.render(); },
-      onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); } } });
-    return el("div", { class: "rs-panel of-picker", role: "group", "aria-label": r.mode === "replace" ? fill(T("Replace: {seat}"), { seat: v.title }) : fill(T("Fill: {seat}"), { seat: v.title }) },
+      oninput: () => { r.filter = filterIn.value ?? ""; this.render(); },
+      onkeydown: (ev) => {
+        if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); }
+        else if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.#firstOption(name)?.focus?.(); }
+      } });
+    // the accessible name says what choosing does: fill, the operation under its title, or replace
+    const label = r.mode === "replace" ? fill(T("Replace: {seat}"), { seat: v.title })
+      : r.mode === "operation" && seat.operationTitle ? fill(T("{title}: {seat}"), { title: seat.operationTitle, seat: v.title })
+        : fill(T("Fill: {seat}"), { seat: v.title });
+    return el("div", { class: "rs-panel of-picker", role: "group", "aria-label": label, "aria-busy": r.busy ? "true" : "false" },
       r.slot ?? filterIn,
-      r.error ? errorLine(r.error) : null,
-      el("ul", { class: "of-options", role: "listbox", "aria-label": T("Holders") }, items.map((x) => el("li", { role: "option", tabindex: "0", "aria-selected": "false", "data-focus": `${name}|opt|${x.id}`,
-        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, x.displayName || x.title || x.id))),
+      r.error ? this.#error$(r.error) : null,
+      el("ul", { class: "of-options", role: "listbox", "aria-label": T("Holders"), "aria-disabled": r.busy ? "true" : null }, items.map((x) => el("li", { role: "option", tabindex: "0", "aria-selected": "false", "aria-disabled": r.busy ? "true" : null, "data-focus": `${name}|opt|${x.id}`,
+        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKindOf(x), T), x.displayName || x.title || x.id))),
       el("div", { class: "of-bar" },
-        !r.done ? el("fluent-button", { size: "small", onclick: () => this.morePicker(name) }, T("Load more")) : null,
-        el("fluent-button", { size: "small", onclick: () => this.closePanel(name) }, T("Cancel"))));
+        !r.done ? el("fluent-button", { size: "small", disabled: !!r.busy, onclick: () => this.morePicker(name) }, T("Load more")) : null,
+        el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));
   }
 
   #renderAbove() {
@@ -391,9 +515,24 @@ export class BaseRoomSeats extends HTMLElement {
     if (!a) return el("div", { class: "rs-above" }, toggle);
     return el("div", { class: "rs-above", "aria-busy": a.loading ? "true" : "false" }, toggle,
       a.loading ? el("p", { class: "gv-info" }, T("Loading…")) : null,
-      a.error ? errorLine(a.error) : null,
+      a.error ? this.#error$(a.error) : null,
+      a.error ? el("fluent-button", { size: "small", "data-focus": "above-again", onclick: () => { this.#above = null; this.#focus = "above"; this.toggleAbove(); } }, T("Try again")) : null,
       ...a.blocks);
   }
+}
+
+/** What kind of carrier an entry of the picker is (from its type, when the list says it). */
+function holderKindOf(x) {
+  const types = [].concat(x?.type ?? [], x?.types ?? []).map((t) => (typeof t === "string" ? t : t?.type)).filter(Boolean);
+  if (types.some((t) => /:Group$/.test(t))) return "group";
+  if (types.some((t) => /:Account$/.test(t))) return "account";
+  if (types.some((t) => /:Person$/.test(t))) return "person";
+  return "carrier";
+}
+/** The symbol of a holder's kind (hidden from a screen reader) and its kind as text for one. */
+function kindMark(kind, T) {
+  return [el("span", { class: "rs-icon", "aria-hidden": "true" }, ICON[kind] ?? ICON.carrier),
+    KIND_TEXT[kind] ? el("span", { class: "sr-only" }, `${T(KIND_TEXT[kind])}: `) : null, " "];
 }
 
 /** One right of a profile as text: its kinds and its types ("read, write — tasks:Task"). */
@@ -404,35 +543,59 @@ function rightText(x, T) {
   return `${kinds || "?"} — ${types || T("all types")}`;
 }
 
+/** A read that says "not there" (404): no section, no error. */
+const notThere = (e) => e?.status === 404;
+
+/** The rooms whose seats an object shows: `[{room, object}]`; throws when a read failed otherwise. */
+async function roomsOf(api, catalog, id, object) {
+  let obj;
+  try { obj = await (object ?? api(`/v1/objects/${enc(id)}`).then((r) => r.json())); } catch (e) { if (notThere(e)) return []; throw e; }
+  const types = typesOfObject(obj);
+  if (types.includes("base:Room")) return [{ room: id, object: null }];
+  const kinds = servingKinds(await (typeof catalog === "function" ? catalog() : catalog), types);
+  const rooms = [];
+  for (const k of kinds) {
+    let room = roomOfObject(obj, k.via);
+    if (room === null) {
+      try { const page = await (await api(`/v1/objects/${enc(id)}/ends/${enc(k.via)}?limit=1&offset=0`)).json(); room = Array.isArray(page) ? page[0]?.id ?? undefined : undefined; }
+      catch (e) { if (!notThere(e)) throw e; room = undefined; }
+    }
+    if (room && !rooms.some((r) => r.room === room)) rooms.push({ room, object: id });
+  }
+  return rooms;
+}
+
 /**
  * The sections "Seats" of an object in the frame: at the object a room of a kind serves (the
- * room named by `serves.via`, one section per room, titled with the kind when there are several)
- * and at a room itself. Only where the server names the feature `seats`; otherwise nothing is
- * asked. `box` receives the sections; `onGone` is called when the caller left a seat and the room
- * with it (the frame moves the focus); `onLoaded(map)` gets "kind/seat" → title of all sections
- * (derived fields name their seats with it).
+ * room named by `serves.via`, one section per room, titled with the kind when more than one is
+ * shown) and at a room itself. Only where the server names the feature `seats`; otherwise nothing
+ * is asked. `box` receives the sections; `object` is the object's answer (or a promise of it) when
+ * the caller read it already; `onGone` is called when the room is no longer readable after an own
+ * write (the frame moves the focus); `onLoaded(map)` gets "kind/seat" → title of all sections
+ * (derived fields name their seats with it). A read that failed (other than "not there") shows
+ * the error with "Try again".
  */
-export async function seatSections(box, { api, catalog, id, t = frameTexts, onGone = null, onLoaded = null } = {}) {
+export async function seatSections(box, { api, catalog, id, object = null, t = frameTexts, onGone = null, onLoaded = null } = {}) {
   if (!box || typeof api !== "function" || !id) return [];
   if (!(await serverFeatures(api)).includes("seats")) return [];
-  let obj;
-  try { obj = await (await api(`/v1/objects/${encodeURIComponent(id)}`)).json(); } catch { return []; }
-  const types = typesOfObject(obj);
-  const rooms = [];
-  if (types.includes("base:Room")) rooms.push({ room: id, object: null });
-  else {
-    let cat = null;
-    try { cat = await (typeof catalog === "function" ? catalog() : catalog); } catch { cat = null; }
-    for (const k of servingKinds(cat, types)) {
-      let room = roomOfObject(obj, k.via);
-      if (room === null) {
-        try { const page = await (await api(`/v1/objects/${encodeURIComponent(id)}/ends/${encodeURIComponent(k.via)}?limit=1&offset=0`)).json(); room = Array.isArray(page) ? page[0]?.id ?? undefined : undefined; } catch { room = undefined; }
-      }
-      if (room && !rooms.some((r) => r.room === room)) rooms.push({ room, object: id });
-    }
+  let rooms;
+  try { rooms = await roomsOf(api, catalog, id, object); }
+  catch (e) {
+    const again = el("fluent-button", { size: "small", onclick: () => { box.replaceChildren(); seatSections(box, { api, catalog, id, t, onGone, onLoaded }).catch(() => {}); } }, t("Try again"));
+    box.append(el("section", { class: "rs-failed" }, el("h3", {}, t("Seats")), errorLine(e, again)));
+    return [];
   }
   const titles = new Map(), blocks = [];
-  const report = () => onLoaded?.(titles);
+  // several sections shown (rooms that turn out absent do not count): each titled with its room kind
+  const retitle = () => {
+    const several = blocks.filter((b) => !b.absent).length > 1;
+    for (const b of blocks) {
+      const a = b.answer, want = several && a ? a.kindTitle || t("Seats") : null;
+      if (b.getAttribute("heading") === want) continue;
+      if (want) b.setAttribute("heading", want); else b.removeAttribute("heading");
+      if (a) b.render();
+    }
+  };
   for (const r of rooms) {
     const b = globalThis.document.createElement("base-room-seats");
     b.setAttribute("room", r.room);
@@ -440,17 +603,24 @@ export async function seatSections(box, { api, catalog, id, t = frameTexts, onGo
     b.t = t;
     b.addEventListener("seats-loaded", (ev) => {
       const a = ev.detail;
-      // several sections: each titled with its room kind
-      if (rooms.length > 1) b.setAttribute("heading", a.kindTitle || t("Seats"));
       for (const s of a.seats) titles.set(`${a.kind}/${s.name}`, s.title);
-      report();
+      retitle();
+      onLoaded?.(titles);
     });
+    b.addEventListener("seats-absent", () => retitle());
     b.addEventListener("seats-gone", (ev) => onGone?.(ev.detail));
     box.append(b);
     b.api = api;
     blocks.push(b);
   }
   return blocks;
+}
+
+/** The section to go to for a room kind (a derived field's "through seat …"): the shown section of
+ *  that kind, else the first one shown. */
+export function sectionFor(box, kind = null) {
+  const shown = [...(box?.children ?? [])].filter((b) => b?.localName === "base-room-seats" && !b.hidden && !b.absent);
+  return (kind ? shown.find((b) => b.answer?.kind === kind) : null) ?? shown[0] ?? null;
 }
 
 customElements.define("base-room-seats", BaseRoomSeats);

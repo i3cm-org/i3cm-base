@@ -24,7 +24,8 @@ export function widgetOf(vt, list = false) {
  * The fields of a type definition (`{type: {name, attributes}, references}`): one per attribute
  * in declaration order, then one per reference whose holder end is this type (`ref`, with the
  * target type, end names and cardinality). References where this type is the target are left to
- * the other side. A field derived from seats keeps the type's `derived` (`{seat}`).
+ * the other side. A field derived from seats keeps the `derived` (`{seat}`) of its attribute or
+ * reference.
  */
 export function fieldsOf(def) {
   const t = def?.type;
@@ -40,7 +41,7 @@ export function fieldsOf(def) {
     out.push({ key: `ref:${r.name}`, type: t.name, name: r.holder.end, kind: "ref", reference: r.name,
       target: r.target.type, targetEnd: r.target.end, min: r.holder.min ?? 0, max: r.holder.max ?? null,
       required: (r.holder.min ?? 0) > 0, partOf: !!r.partOf, ordered: !!r.ordered, widget: "ref",
-      ...((r.derived ?? r.holder?.derived) ? { derived: r.derived ?? r.holder.derived } : {}) });
+      ...(r.derived ? { derived: r.derived } : {}) });
   }
   return out;
 }

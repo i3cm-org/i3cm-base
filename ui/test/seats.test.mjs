@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  may, seatsAnswer, seatView, hiddenHoldersText, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
+  may, seatsAnswer, seatView, hiddenHoldersText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
   confirmTexts, seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, derivedSeats, derivedNote,
   seatGroupIcon, alsoFor, roomsAbove,
 } from "../lib/seats.js";
@@ -172,7 +172,7 @@ test("from an object to its room: kinds serving its types, the room in `via`", (
 
 test("derived fields: the type keeps `derived`, the note names the seats of the room, none for another kind", () => {
   const def = { type: { name: "projects:Project", attributes: [{ name: "manager", vt: { kind: "string" }, derived: { seat: "projects:project/manager" } }, { name: "title", vt: { kind: "string" } }] },
-    references: [{ name: "projects:Project.members", holder: { type: "projects:Project", end: "members", derived: { seat: ["projects:project/members", "projects:project/manager"] } }, target: { type: "base:Carrier", end: "_p" } }] };
+    references: [{ name: "projects:Project.members", derived: { seat: ["projects:project/members", "projects:project/manager"] }, holder: { type: "projects:Project", end: "members" }, target: { type: "base:Carrier", end: "_p" } }] };
   const [manager, title, members] = fieldsOf(def);
   assert.deepEqual(manager.derived, { seat: "projects:project/manager" });
   assert.equal(title.derived, undefined);
@@ -198,7 +198,7 @@ installDom();
 globalThis.CSS ??= { escape: (s) => s };
 HTMLElement.prototype.focus ??= function () {};
 HTMLElement.prototype.contains ??= function (x) { for (let e = x; e; e = e.parentNode) if (e === this) return true; return false; };
-const { BaseRoomSeats, seatSections } = await import("../components/room-seats.js");
+const { BaseRoomSeats, seatSections, sectionFor } = await import("../components/room-seats.js");
 const { serverFeatures, listSearch } = await import("../lib/search-slot.js");
 
 const answer = (o = {}) => ({ kind: "projects:project", kindTitle: "Project room", module: "projects", serves: [{ id: A, title: "Project X" }, { id: B, title: "Project Y" }],
@@ -401,10 +401,17 @@ test("seatSections: the room of a served object, and a room itself", async () =>
 });
 
 test("<base-version-history> names the version kinds seat and migration", async () => {
-  const src = (await import("node:fs")).readFileSync(new URL("../components/version-history.js", import.meta.url), "utf8");
-  assert.match(src, /seat: "seat changed", migration: "changed by the system"/);
-  assert.equal(de("seat changed"), "Platz geändert");
-  assert.equal(de("changed by the system"), "vom System umgestellt");
+  await import("../components/version-history.js");
+  const h = document.createElement("base-version-history");
+  h.api = fakeApi({ "GET /v1/objects/o1/versions?newest=true": { body: [{ version: 3, kinds: ["seat"] }, { version: 2, kinds: ["migration", "attributes"] }, { version: 1, kinds: ["created"] }] } });
+  document.connect(h);
+  h.objectId = "o1";
+  await settle(); await settle();
+  const kinds = find(h, (e) => e.localName === "td" && e.getAttribute("class") === "vh-kinds").map(text);
+  assert.deepEqual(kinds.slice(0, 2), ["seat changed", "changed by the system, attributes"]);
+  h.t = de;
+  h.render();
+  assert.deepEqual(find(h, (e) => e.localName === "td" && e.getAttribute("class") === "vh-kinds").map(text).slice(0, 2), ["Platz geändert", "vom System umgestellt, attributes"]);
 });
 
 // ---- derived fields in the object form ----
@@ -445,4 +452,348 @@ test("a new object has no derived fields", async () => {
   const f = form({});
   await f.create({ types: ["projects:Project"], room: "r" });
   assert.deepEqual(f.fields.map((x) => x.name), ["title"]);
+});
+
+test("a derived reference and a derived list show their values; a refusal of the server stays at the field", async () => {
+  const def = { type: { name: "projects:Project", attributes: [{ name: "title", vt: { kind: "string" } }, { name: "deputies", vt: { kind: "string" }, list: true, derived: { seat: "projects:project/deputy" } }] },
+    references: [{ name: "projects:Project.members", derived: { seat: "projects:project/members" }, holder: { type: "projects:Project", end: "members", min: 0, max: null }, target: { type: "base:Carrier", end: "_p" } }] };
+  const f = form({ "GET /v1/types/projects%3AProject": { body: def },
+    "GET /v1/objects/o": { body: { id: "o", _version: 3, room: "r", parts: [{ type: "projects:Project", attributes: { title: "X", deputies: ["Ada", "Bob"] } }], types: [{ type: "projects:Project" }] } },
+    "GET /v1/objects/o/ends/members?limit=200&offset=0": { body: [{ id: A, displayName: "Ada", link: "l1" }, { id: B, displayName: "Bob", link: "l2" }] },
+    "POST /v1/orders": { status: 400, body: { error_id: "attribute.derived", description: "derived from a seat", params: { type: "projects:Project", attribute: "deputies" } } } });
+  await f.edit("o");
+  const input = (key) => find(f, (e) => e.localName === "input" && e.getAttribute("data-focus") === key)[0];
+  assert.equal(input("projects:Project.deputies").getAttribute("value"), "Ada, Bob", "a list, not JSON");
+  assert.equal(input("ref:projects:Project.members").getAttribute("value"), "Ada, Bob");
+  f.setValue("projects:Project.title", "Y");
+  await f.save();
+  const field = find(f, (e) => e.getAttribute("data-field") === "projects:Project.deputies")[0];
+  assert.match(text(field), /derived from a seat/);
+  assert.match(input("projects:Project.deputies").getAttribute("aria-describedby"), /-err$/);
+});
+
+// ---- review: rights, the caller, the picker's type ----
+test("seatView: the caller by `me`, the seat's _may.unseat for others, a violated single seat offers no operation", () => {
+  const mine = seatView(seat({ holders: [{ id: A, displayName: "Me", me: true }, { id: B }] }));
+  assert.deepEqual(mine.holders.map((h) => [h.self, h.leave, h.remove]), [[true, true, false], [false, false, "grant"]]);
+  // the seat says no: others cannot be removed, unless the holder itself says yes; the caller still leaves
+  const no = seatView(seat({ _may: { unseat: false }, holders: [{ id: A }, { id: B, _may: { unseat: true } }, { id: C, me: true }] }));
+  assert.deepEqual(no.holders.map((h) => [h.remove, h.leave]), [[false, false], ["grant", false], [false, true]]);
+  assert.equal(seatView(seat({ single: true, _may: { unseat: false }, holders: [{ id: A }] })).replace, false);
+  const grant = seatView(seat({ single: true, operation: "projects:setLead", holders: [{ id: A }, { id: B }] }));
+  assert.equal(grant.operation, null, "violated: Remove only");
+  const op = seatView(seat({ fill: "operation", single: true, operation: "projects:setLead", holders: [{ id: A }, { id: B }] }));
+  assert.equal(op.fill, null);
+  assert.deepEqual(op.holders.map((h) => h.remove), ["operation", "operation"]);
+  assert.equal(seatsAnswer({ seats: [{ name: "a", holders: [{ id: A, me: true }] }] }).meKnown, true);
+  assert.equal(seatsAnswer({ seats: [{ name: "a", holders: [{ id: A }] }] }).meKnown, false);
+});
+
+test("the picker's type: assign of the answer first, GET /v1/profiles only where it is missing, also under the module's name", () => {
+  const withAssign = seatsAnswer({ seats: [{ name: "s", profiles: [{ name: "member", title: "Member", rights: [], assign: null }] }] }).seats[0];
+  assert.equal(withAssign.profiles[0].assign, null);
+  assert.equal(needsProfiles(withAssign), false, "the answer said it: nothing to ask");
+  const without = seatsAnswer({ seats: [{ name: "s", profiles: [{ name: "member" }] }] }).seats[0];
+  assert.equal(without.profiles[0].assign, undefined);
+  assert.equal(needsProfiles(without), true);
+  assert.equal(holderPickerType(without, { "projects:member": "account" }, "projects"), "base:Account");
+  assert.equal(holderPickerType(without, { "projects:member": "account" }), "base:Carrier", "no module: the bare name only");
+  assert.equal(holderPickerType(withAssign, { member: "account" }), "base:Carrier", "the answer's own value counts");
+  assert.equal(holderPickerType(without, null), "base:Carrier");
+});
+
+test("seatRequest: an operation without a valid name cannot be built", () => {
+  assert.throws(() => seatRequest("add", { room: "r", seat: "s", holder: A, operation: "not an op" }), TypeError);
+  assert.throws(() => seatRequest("remove", { room: "r", seat: "s", holder: A, operation: "m:op:x" }), TypeError);
+});
+
+const all = (e) => (e?.children ?? []).flatMap((c) => (c instanceof HTMLElement ? [c, ...all(c)] : []));
+const byFocus = (root, key) => all(root).find((e) => e.getAttribute("data-focus") === key);
+const focusKey = () => document.activeElement?.getAttribute?.("data-focus") ?? null;
+
+test("<base-room-seats>: buttons follow _may of the seat and of its holders", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [
+    { name: "a", title: "A", fill: "grant", operation: "projects:addA", operationTitle: "Add A", holders: [{ id: A, displayName: "Ada" }], _may: { seat: false, operation: false, unseat: false } },
+    { name: "b", title: "B", fill: "grant", holders: [{ id: B, displayName: "Bob" }], _may: {} }] }) } });
+  await settle(); await settle();
+  assert.equal(byFocus(b, "a|fill"), undefined, "_may.seat false");
+  assert.equal(byFocus(b, "a|op"), undefined, "_may.operation false");
+  assert.equal(byFocus(b, `a|remove|${A}`), undefined, "_may.unseat false on the seat");
+  assert.ok(byFocus(b, "b|fill"));
+  assert.ok(byFocus(b, `b|remove|${B}`));
+  // the kind of a holder is said, not only shown as a symbol
+  assert.match(text(byFocus(b, `b|h|${B}`)), /Bob/);
+});
+
+test("<base-room-seats>: the caller from `me` of the holders, GET /v1/me only without it, once per block", async () => {
+  const routes = (holders) => ({ "GET /v1/version": version(["seats"]), "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ name: "m", title: "M", fill: "grant", holders }] }) }, "GET /v1/me": { body: { id: A } } });
+  const mk = (holders) => { const b = document.createElement("base-room-seats"); b.setAttribute("room", "r1"); document.connect(b); b.api = fakeApi(routes(holders)); return b; };
+  const marked = mk([{ id: A, displayName: "Ada", me: true }]);
+  await settle(); await settle();
+  assert.ok(byFocus(marked, `m|leave|${A}`));
+  assert.equal(marked.api.calls.filter((c) => c.path === "/v1/me").length, 0);
+  const unmarked = mk([{ id: A, displayName: "Ada" }]);
+  await settle(); await settle();
+  assert.ok(byFocus(unmarked, `m|leave|${A}`), "the id of GET /v1/me");
+  await unmarked.load();
+  assert.equal(unmarked.api.calls.filter((c) => c.path === "/v1/me").length, 1, "once per block");
+  // a new block (a new view, another session) asks again
+  const again = mk([{ id: A }]);
+  await settle(); await settle();
+  assert.equal(again.api.calls.filter((c) => c.path === "/v1/me").length, 1);
+});
+
+test("<base-room-seats>: assign of the answer chooses accounts without GET /v1/profiles; a failed read of it is asked again", async () => {
+  let profiles = { status: 500, body: { error_id: "internal" } };
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [
+    { name: "acc", title: "Acc", fill: "grant", profiles: [{ name: "member", title: "Member", rights: [], assign: "account" }], holders: [] },
+    { name: "old", title: "Old", fill: "grant", profiles: [{ name: "member", title: "Member", rights: [] }], holders: [] }] }) },
+  "GET /v1/profiles": () => profiles,
+  "GET /v1/types/base%3AAccount/objects?limit=50&seats=false": { body: [] }, "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [] } });
+  await settle(); await settle();
+  await b.openPicker("acc", "fill");
+  assert.equal(b.api.calls.filter((c) => c.path === "/v1/profiles").length, 0);
+  assert.ok(b.api.calls.some((c) => c.path.startsWith("/v1/types/base%3AAccount/")));
+  b.closePanel("acc");
+  await b.openPicker("old", "fill");
+  assert.equal(b.rowState("old").type, "base:Carrier", "the read failed: carriers");
+  b.closePanel("old");
+  profiles = { body: [{ name: "projects:member", assign: "account" }] };
+  await b.openPicker("old", "fill");
+  assert.equal(b.api.calls.filter((c) => c.path === "/v1/profiles").length, 2, "not kept as empty");
+  assert.equal(b.rowState("old").type, "base:Account", "found under the module's name");
+});
+
+test("<base-room-seats>: a holder chosen twice, or a question confirmed twice, writes once", async () => {
+  let posts = 0, deletes = 0;
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], profiles: [{ name: "member", assign: null }], holders: [{ id: B, displayName: "Bob" }] }] }) },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+    "POST /v1/rooms/r1/seats/members/holders": () => { posts++; return { status: 201, body: {} }; },
+    [`DELETE /v1/rooms/r1/seats/members/holders/${B}`]: () => { deletes++; return { status: 204 }; } });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  const first = b.choose("members", { id: A, displayName: "Ada" });
+  assert.equal(b.rowState("members").busy, true);
+  assert.equal(byFocus(b, `members|opt|${A}`).getAttribute("aria-disabled"), "true");
+  const second = b.choose("members", { id: A, displayName: "Ada" });
+  await Promise.all([first, second]);
+  assert.equal(posts, 1);
+  b.ask("members", B, "remove");
+  await Promise.all([b.confirm("members"), b.confirm("members")]);
+  assert.equal(deletes, 1);
+});
+
+test("<base-room-seats>: the focus stays where it was when the block renders again, caret included", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/profiles": { body: [] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: Array.from({ length: 50 }, (_, i) => ({ id: `c${i}`, displayName: `Carrier ${i}` })) },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false&after=c49": { body: [{ id: "z", displayName: "Zed" }] } });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  assert.equal(focusKey(), "members|filter", "the picker opens on its field");
+  // typing in the filter: the field is made anew, the focus and the caret stay
+  const field = byFocus(b, "members|filter");
+  field.value = "Car"; field.selectionStart = 3; field.selectionEnd = 3;
+  field.dispatchEvent(new Event("input"));
+  assert.notEqual(byFocus(b, "members|filter"), field, "rendered anew");
+  assert.equal(document.activeElement, byFocus(b, "members|filter"));
+  assert.deepEqual([document.activeElement.selectionStart, document.activeElement.selectionEnd], [3, 3]);
+  // a page that arrives meanwhile renders too: the focus stays
+  await b.morePicker("members");
+  assert.equal(focusKey(), "members|filter");
+  // the rights toggle keeps it on itself
+  byFocus(b, "lead|rights").dispatchEvent(new Event("click"));
+  assert.equal(focusKey(), "lead|rights");
+  assert.equal(byFocus(b, "lead|rights").getAttribute("aria-expanded"), "true");
+  assert.ok(byFocus(b, "lead|rights").getAttribute("aria-controls"));
+  byFocus(b, "lead|rights").dispatchEvent(new Event("click"));
+  assert.equal(byFocus(b, "lead|rights").getAttribute("aria-controls"), null, "collapsed: controls nothing");
+  // the focus outside the block is left alone
+  const outside = document.createElement("button");
+  outside.focus();
+  b.render();
+  assert.equal(document.activeElement, outside);
+});
+
+test("<base-room-seats>: focus after Remove goes to the next holder's button, else Fill seat…; a question takes the focus and gives it back", async () => {
+  let holders = [{ id: A, displayName: "Ada" }, { id: B, displayName: "Bob" }];
+  const b = block({ "GET /v1/rooms/r1/seats": () => ({ body: answer({ seats: [{ ...answer().seats[1], hiddenHolders: 0, holders }] }) }),
+    [`DELETE /v1/rooms/r1/seats/members/holders/${A}`]: () => { holders = holders.filter((h) => h.id !== A); return { status: 204 }; },
+    [`DELETE /v1/rooms/r1/seats/members/holders/${B}`]: () => { holders = holders.filter((h) => h.id !== B); return { status: 204 }; } });
+  await settle(); await settle();
+  byFocus(b, `members|remove|${A}`).focus();
+  b.ask("members", A, "remove");
+  assert.equal(focusKey(), "members|question", "the question, not the button that removes");
+  assert.equal(byFocus(b, "members|question").getAttribute("role"), "group");
+  b.closePanel("members");
+  assert.equal(focusKey(), `members|remove|${A}`, "cancelled: back to the button that asked");
+  b.ask("members", A, "remove");
+  await b.confirm("members");
+  assert.equal(focusKey(), `members|remove|${B}`);
+  assert.match(text(b), /Ada removed from Members\./);
+  b.ask("members", B, "remove");
+  await b.confirm("members");
+  assert.equal(focusKey(), "members|fill", "no holder left: Fill seat…");
+});
+
+test("<base-room-seats>: a room gone after Replace… or after removing a group says so neutrally; after replacing myself as leaving", async () => {
+  for (const [holder, me, message] of [
+    [{ id: B, displayName: "Sales", type: "base:Group" }, "me-id", "The room is no longer readable for you."],
+    [{ id: "me-id", displayName: "Me" }, "me-id", "You left the seat. The room is no longer readable for you."],
+  ]) {
+    let gone = false;
+    const b = block({ "GET /v1/rooms/r1/seats": () => (gone ? { status: 404, body: {} } : { body: answer({ seats: [{ ...answer().seats[0], holders: [holder] }] }) }),
+      "GET /v1/types/base%3AAccount/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+      "POST /v1/orders": () => { gone = true; return { body: { txn: 1 } }; } });
+    b.me = me;
+    await settle(); await settle();
+    const said = [];
+    b.addEventListener("seats-gone", (e) => said.push(e.detail.message));
+    await b.openPicker("lead", "replace");
+    assert.equal(await b.choose("lead", { id: A, displayName: "Ada" }), true);
+    assert.deepEqual(said, [message]);
+  }
+  // removing a group through which I read the room
+  let gone = false;
+  const b = block({ "GET /v1/rooms/r1/seats": () => (gone ? { status: 404, body: {} } : { body: answer({ seats: [{ ...answer().seats[1], holders: [{ id: B, displayName: "Sales", type: "base:Group" }] }] }) }),
+    [`DELETE /v1/rooms/r1/seats/members/holders/${B}`]: () => { gone = true; return { status: 204 }; } });
+  await settle(); await settle();
+  const said = [];
+  b.addEventListener("seats-gone", (e) => said.push(e.detail.message));
+  b.ask("members", B, "remove");
+  await b.confirm("members");
+  assert.deepEqual(said, ["The room is no longer readable for you."]);
+  assert.equal(de("The room is no longer readable for you."), "Der Raum ist für dich nicht mehr lesbar.");
+});
+
+test("<base-room-seats>: a stale row whose room is gone on reading again goes with the message", async () => {
+  let reads = 0;
+  const b = block({ "GET /v1/rooms/r1/seats": () => (++reads > 1 ? { status: 404, body: {} } : { body: answer({ seats: [{ ...answer().seats[1], holders: [{ id: A, displayName: "Ada" }] }] }) }),
+    [`DELETE /v1/rooms/r1/seats/members/holders/${A}`]: { status: 404, body: { error_id: "seat.not_holder", description: "not a holder" } } });
+  await settle(); await settle();
+  const said = [];
+  b.addEventListener("seats-gone", (e) => said.push(e.detail.message));
+  b.ask("members", A, "remove");
+  assert.equal(await b.confirm("members"), false);
+  assert.deepEqual(said, ["The room is no longer readable for you."]);
+});
+
+test("<base-room-seats>: an operation that cannot be called is an error of the row, not an exception", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ name: "x", title: "X", fill: "operation", operation: "not an op", operationTitle: "Add X", holders: [], _may: {} }] }) },
+    "GET /v1/profiles": { body: [] }, "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] } });
+  await settle(); await settle();
+  await b.openPicker("x", "operation");
+  const group = all(b).find((e) => e.getAttribute("role") === "group" && e.getAttribute("class")?.includes("of-picker"));
+  assert.equal(group.getAttribute("aria-label"), "Add X: X", "the picker is named by the operation");
+  assert.equal(await b.choose("x", { id: A, displayName: "Ada" }), false);
+  assert.equal(b.rowState("x").panel, "error");
+  assert.match(text(b), /not an operation/);
+  assert.equal(focusKey(), "x|close");
+});
+
+test("<base-room-seats>: operation_only offers the seat's operation under its title; Escape closes the error", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], operation: "projects:addMember", operationTitle: "Add member", _may: { operation: false } }] }) },
+    "GET /v1/profiles": { body: [] }, "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+    "POST /v1/rooms/r1/seats/members/holders": { status: 403, body: { error_id: "seat.operation_only", description: "only through the module", params: { operation: "projects:addMember" } } } });
+  await settle(); await settle();
+  await b.openPicker("members", "fill", "members|fill");
+  await b.choose("members", { id: A, displayName: "Ada" });
+  assert.ok(button(b, "Add member"));
+  assert.equal(focusKey(), "members|retry");
+  const panel = byFocus(b, "members|retry").parentNode;
+  panel.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  assert.equal(b.rowState("members"), null);
+  assert.equal(focusKey(), "members|fill", "back to what opened it");
+});
+
+test("<base-room-seats>: a read overtaken by a newer one resolves to the newer one's result", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() } });
+  await settle(); await settle();
+  const [x, y] = await Promise.all([b.load(), b.load()]);
+  assert.deepEqual([x, y], ["ok", "ok"]);
+});
+
+test("<base-room-seats>: rooms above are read once; a room without a kind drops out for good; a failed path offers Try again", async () => {
+  let path = { status: 500, body: { error_id: "internal", description: "path failed" } };
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/rooms/r1/path": () => path,
+    "GET /v1/rooms/p0/seats": { body: answer({ seats: [{ name: "owner", title: "Owner", holders: [] }] }) },
+    "GET /v1/rooms/p1/seats": { status: 400, body: { error_id: "seat.unknown" } } });
+  await settle(); await settle();
+  await b.toggleAbove();
+  assert.match(text(b), /path failed/);
+  path = { body: [{ id: "p1", name: "Plain" }, { id: "p0", name: "Portfolio", kind: "projects:portfolio" }, { id: "r1" }] };
+  button(b, "Try again").dispatchEvent(new Event("click"));
+  await settle(); await settle();
+  let above = find(b, (e) => e.localName === "base-room-seats");
+  assert.equal(above.length, 2);
+  for (const x of above) document.connect(x);
+  await settle(); await settle();
+  above = find(b, (e) => e.localName === "base-room-seats");
+  assert.deepEqual(above.map((x) => x.room), ["p0"], "seat.unknown: out of the list");
+  assert.equal(above[0].getAttribute("level"), "4");
+  assert.equal(find(above[0], (e) => e.localName === "h4").length, 1, "a heading below the block's own");
+  const reads = () => b.api.calls.filter((c) => /^\/v1\/rooms\/p[01]\/seats$/.test(c.path)).length;
+  const before = reads();
+  // shown again (the browser connects them anew on every render): nothing is read again
+  for (let i = 0; i < 3; i++) { b.render(); for (const x of find(b, (e) => e.localName === "base-room-seats")) document.connect(x); }
+  await settle();
+  assert.equal(reads(), before);
+});
+
+test("<base-room-seats>: the table is named by its heading; the description is not part of the row header's name", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() } });
+  await settle(); await settle();
+  const table = find(b, (e) => e.localName === "table")[0];
+  const h = find(b, (e) => e.localName === "h3")[0];
+  assert.equal(table.getAttribute("aria-labelledby"), h.getAttribute("id"));
+  const th = byFocus(b, "lead|head");
+  const desc = all(th).find((e) => e.getAttribute("id") === th.getAttribute("aria-describedby"));
+  assert.equal(desc.hasAttribute("hidden"), true);
+  assert.equal(text(desc), "Leads the project");
+  byFocus(b, "lead|tip").dispatchEvent(new Event("click"));
+  const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
+  assert.equal(shown.getAttribute("aria-hidden"), "true", "shown, and said by the live region");
+  assert.match(text(b), /Leads the project$/);
+  // the holder's kind as text for a screen reader
+  assert.ok(all(b).some((e) => e.getAttribute("class") === "sr-only" && text(e) === "Account: "));
+});
+
+test("seatSections: the object read once by the caller; headings only when more than one section shows; errors say so with Try again", async () => {
+  const catalog = { modules: [{ name: "projects", roomKinds: [{ name: "project", serves: { type: "projects:Project", via: "room" } }, { name: "board", serves: { type: "projects:Project", via: "board" } }] }] };
+  const obj = { id: A, parts: [{ type: "projects:Project", attributes: { room: "r1", board: "r2" } }], types: [{ type: "projects:Project" }] };
+  const api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/rooms/r2/seats": { status: 400, body: { error_id: "seat.unknown" } } });
+  const box = document.createElement("div");
+  const blocks = await seatSections(box, { api, catalog, id: A, object: Promise.resolve(obj), t: (s) => s });
+  assert.equal(api.calls.filter((c) => c.path.startsWith("/v1/objects/")).length, 0, "no second read of the object");
+  assert.equal(blocks.length, 2);
+  for (const b of blocks) { b.me = null; document.connect(b); }
+  await settle(); await settle(); await settle();
+  assert.equal(blocks[1].absent, true);
+  assert.equal(blocks[0].getAttribute("heading"), null, "the other room has no kind: one section, titled Seats");
+  assert.equal(sectionFor(box, "projects:board"), blocks[0], "no section of that kind: the first shown");
+  assert.equal(sectionFor(box, "projects:project"), blocks[0]);
+  // both shown: each titled with its kind
+  const api2 = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/rooms/r2/seats": { body: answer({ kind: "projects:board", kindTitle: "Board" }) } });
+  const box2 = document.createElement("div");
+  const two = await seatSections(box2, { api: api2, catalog, id: A, object: obj });
+  for (const b of two) { b.me = null; document.connect(b); }
+  await settle(); await settle(); await settle();
+  assert.deepEqual(two.map((b) => b.getAttribute("heading")), ["Project room", "Board"]);
+  assert.equal(sectionFor(box2, "projects:board"), two[1]);
+  // a failed read of the object (not 404): the error and Try again
+  let fail = true;
+  const api3 = fakeApi({ "GET /v1/version": version(["seats"]), [`GET /v1/objects/${A}`]: () => (fail ? { status: 500, body: { error_id: "internal", description: "object failed" } } : { body: obj }),
+    "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/rooms/r2/seats": { status: 404, body: {} } });
+  const box3 = document.createElement("div");
+  assert.deepEqual(await seatSections(box3, { api: api3, catalog, id: A }), []);
+  assert.match(text(box3), /object failed/);
+  fail = false;
+  button(box3, "Try again").dispatchEvent(new Event("click"));
+  await settle(); await settle();
+  assert.equal(find(box3, (e) => e.localName === "base-room-seats").length, 2);
+  assert.doesNotMatch(text(box3), /object failed/);
+  // not there (404): no section, no error
+  const api4 = fakeApi({ "GET /v1/version": version(["seats"]) });
+  const box4 = document.createElement("div");
+  assert.deepEqual(await seatSections(box4, { api: api4, catalog, id: A }), []);
+  assert.equal(box4.children.length, 0);
 });
