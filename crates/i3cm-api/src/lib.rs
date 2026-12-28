@@ -271,7 +271,8 @@ struct Mods {
 /// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
 /// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
 /// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
-/// list), `host-trust-audit` (changed trusted
+/// list), `folders` (`base:Structure` and `base:Folder`, the routes under `/v1/folders`, folder
+/// types in `module.ts`), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `clone` (the order operation
 /// `clone`, `_may.clone`, `cloned` in the answer of `order()`), `agent-invitations`
@@ -299,6 +300,7 @@ pub const FEATURES: &[&str] = &[
     "db-url-file",
     "events",
     "failures",
+    "folders",
     "host-objects",
     "host-trust-audit",
     "install-objects",
@@ -580,6 +582,11 @@ fn base_router(store: Store) -> Router {
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/folders", get(folders))
+        .route("/v1/folders/{id}", get(folder).patch(folder_rename).delete(folder_delete))
+        .route("/v1/folders/{id}/children", get(folder_children).post(folder_mkdir))
+        .route("/v1/folders/{id}/items", get(folder_items).post(folder_file))
+        .route("/v1/folders/{id}/items/{object}", delete(folder_unfile))
         .route("/v1/park/{module}/objects", get(park_objects))
         .route("/v1/park/{module}/objects/{id}", get(park_object))
         .route("/v1/types", get(types))
@@ -2495,6 +2502,124 @@ async fn park_objects(State(s): State<Store>, h: HeaderMap, Path(module): Path<S
 async fn park_object(State(s): State<Store>, h: HeaderMap, Path((module, id)): Path<(String, Uuid)>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(serde_json::to_value(s.park_object(&r.ctx, &module, id, &r.lang).await?).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+struct FolderQuery {
+    q: Option<String>,
+    of: Option<Uuid>,
+    cursor: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+/// The top folders the caller reads (those without a parent folder), or with `of` the folders of
+/// one object; paged by `cursor` (the `next` of the previous page).
+async fn folders(State(s): State<Store>, h: HeaderMap, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    let p = s.folders(&r.ctx, f.q.as_deref(), f.of, f.cursor, limit, &r.lang).await?;
+    Ok(Json(json!({"folders": p.entries, "next": p.next})))
+}
+
+async fn folder(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.folder(&r.ctx, id, &r.lang).await?))
+}
+
+async fn folder_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    let p = s.folder_children(&r.ctx, id, f.cursor, limit, &r.lang).await?;
+    Ok(Json(json!({"children": p.entries, "next": p.next})))
+}
+
+async fn folder_items(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    Ok(Json(s.folder_items(&r.ctx, id, f.cursor, f.q.as_deref(), limit, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+struct FileBody {
+    object: Uuid,
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+/// File an object in a folder: a link in `items` (write on the folder, read on the object).
+async fn folder_file(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<FileBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let op = Op::Link { reference: i3cm_core::catalog::FOLDER_ITEMS.into(), from: id.to_string(), to: b.object.to_string(), rank: None };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Take an object out of a folder; an entry the caller cannot read answers as a missing one
+/// (`folder.item_unknown`).
+async fn folder_unfile(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, object)): Path<(Uuid, Uuid)>,
+    Query(d): Query<DryRun>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let link = s.folder_item_link(&r.ctx, id, object).await?;
+    let op = Op::Unlink { reference: Some(i3cm_core::catalog::FOLDER_ITEMS.into()), id: link.to_string(), end: None, target: None };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// A new sub-folder: in the rooms the folder lies in of its own, and a part of it.
+async fn folder_mkdir(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<NameBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let mut values = Map::new();
+    values.insert("name".into(), Value::String(b.name));
+    let create = Op::Create {
+        local: Some("folder".into()),
+        room: None,
+        types: [(i3cm_core::catalog::FOLDER.to_string(), values)].into(),
+        same_rooms_as: Some(i3cm_store::order::SameRooms::Of(id.to_string())),
+        same_whole_as: None,
+    };
+    let link = Op::Link { reference: i3cm_core::catalog::FOLDER_PARENT.into(), from: "folder".into(), to: id.to_string(), rank: None };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![create, link], ..Default::default() }).await
+}
+
+async fn folder_rename(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<NameBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let mut values = Map::new();
+    values.insert("name".into(), Value::String(b.name));
+    let op = Op::Update { id: id.to_string(), types: [(i3cm_core::catalog::FOLDER.to_string(), values)].into() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Delete a folder: its sub-folders and compartments go with it, what it files stays.
+async fn folder_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await
 }
 
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
