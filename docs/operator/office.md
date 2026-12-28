@@ -770,7 +770,7 @@ as the document's new version, keeps it as a new document or discards it
 (`GET /v1/save-conflicts`, `POST /v1/save-conflicts/{id}/accept`, `…/keep`, `…/discard`). The
 reasons, in this order: the document is gone or unreadable, the right to write is gone, the document was
 frozen, the lock was lost (another lock, an API lock, or a pass that ended at most a day ago), the
-office saw an outdated state, a content hook refused (also with `object.not_found` or
+office saw an outdated state, a content hook or any other check of the save's order refused (also with `object.not_found` or
 `rights.denied` about another object, while the person may read and write the document). The
 office's answers:
 
@@ -780,16 +780,19 @@ office's answers:
 | denied, unreadable | 404 |
 | lock lost | 409 with `X-WOPI-Lock` (an expired pass: 401 `wopi.session_expired`) |
 | outdated | 409 `{"COOLStatusCode": 1010}` |
-| a hook refused | 500 with `X-WOPI-ServerError` (before, 400 or 409 with the hook's error) |
+| a hook refused | 500 `wopi.save_refused` with `X-WOPI-ServerError` (before, the hook's own status) |
 
 Each of them carries `X-I3cm-Save-Conflict: <id>` when a case was kept. One session makes at most
 one case; a later refused save of it is a new version of the case, the same bytes change nothing.
 When the user overwrites in the office and the bytes are exactly the case's, the case ends. Nothing
 is kept for a view pass, an autosave, an unknown token, a deactivated account, a bad proof, a body
 over `MAX_FILE_BYTES` and errors that are no refusal (busy, retry); an autosave and a view pass
-get the answers they had before. Past 100 open cases or 2 GiB
-per person, the office gets its answer without the header and nothing is kept; the count is
-checked before the body is read. Deleting an account with open cases is refused (409
+get the answers they had before. Saves of agents and of a person at the limit keep nothing but get
+the answers of the table. For every save a lost lock now comes before an outdated state (409 with
+`X-WOPI-Lock` instead of 1010). Past 100 open cases or 2 GiB
+per person, the office gets its answer without the header and nothing is kept; for a refusal
+known before the body (frozen, denied, an expired pass) the count is checked before the body is
+read. Deleting an account with open cases is refused (409
 `account.open_save_conflicts`) until it is confirmed (`"confirm": ["save-conflicts"]` in the order,
 or the header `I3cm-Confirm: save-conflicts`). The server logs each kept and each ended case (info,
 ids only).

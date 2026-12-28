@@ -490,7 +490,9 @@ Where the first build step differs from or adds to the text above:
   finds the document readable and writable (a hook raised it about another object).
 - `accept` and `keep` take `I3cm-Lock` like any writing request. `accept` leaves the original's
   media type and file name where the case has none (a pass made before the upgrade).
-- Autosaves and saves of a view pass keep the answers they had before save conflicts.
+- Autosaves and saves of a view pass keep the answers they had before save conflicts. Saves of
+  agents and of a person at the limit keep nothing but get the new answers. For every save a lost
+  lock comes before an outdated state.
 - The routes, errors and the order field `confirm` are in api.md with step 1 already.
 
 ## To confirm in the office tests

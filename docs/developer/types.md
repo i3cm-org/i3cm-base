@@ -434,6 +434,15 @@ attributes; JSON is kept as text.
 | `base:TemplateContent` | `template` (`@indexed`); with content: what a template of an earlier version was given, kept when the object it was taken from changed or went before the upgrade; it goes with its template |
 | `base:TenantSettings` | `timeZone`, `development`, `developmentSince`, `searchConfigs: string[]`; one per tenant, made with it |
 
+Save conflicts ([api](api.md#save-conflicts)) are two more kernel types, in the person's own room
+rather than the park room of `base`. Only the kernel creates, changes or ends them
+(`saveconflict.kernel_only`), modules cannot derive from them, and no module hook runs on them.
+
+| Type | Attributes |
+|---|---|
+| `base:SavedDocument` | none; the kept bytes are its content, earlier refused saves of the same session its earlier versions |
+| `base:SaveConflict` | `original` (`@indexed`, the id of the object the save was meant for, no reference), `originalName`, `session` (the public id of the office pass), `versionAtOpen`, `versionAtSave`, `reason` (`frozen`, `lock_lost`, `denied`, `outdated`, `hook`, `unreadable`), `text`, `source` (`wopi`, `api`), `savedAt`, `saveKey` (`@unique`), `taskPending`; requires `base:SavedDocument` |
+
 The routes of [generators](api.md#generators) write generators and templates, `PUT
 /v1/tenant/time-zone`, `PUT /v1/tenant/search-configs` and the switch to development mode the
 settings. Each run of a generator is a version (`lastRun`, `runs`, `failures`, `notice`), with

@@ -2699,14 +2699,16 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 ## Save conflicts
 
-A regular save (not an autosave) of an office edit pass that the kernel refuses is kept as a
+A regular save (not an autosave; an exit save counts as regular) of an office edit pass that the kernel refuses is kept as a
 save conflict ([office.md](../operator/office.md#refused-saves-are-kept)): a read-only object
 of the kernel types `base:SavedDocument` (the bytes as its content) and `base:SaveConflict`
 (why) in the person's own room, one per account, document and pass; a later refused save of
 the pass becomes a new version of it. The reason is the first that holds of `unreadable`,
 `denied`, `frozen`, `lock_lost`, `outdated` and `hook`. The office gets its usual answer with
-`X-I3cm-Save-Conflict: <id>`. Autosaves, view passes and agents' saves keep nothing and get the
-answers they had before. Only the kernel creates, changes or ends a case; the person reads it
+`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of agents and of a
+person at the limit keep nothing but get the new answers (a hook refusal: 500
+`wopi.save_refused`). For every save a lost lock is now answered before an outdated state (409
+with `X-WOPI-Lock` instead of 1010). Only the kernel creates, changes or ends a case; the person reads it
 and its earlier versions and ends it with one of the routes below. No hook of module code runs
 on the two types: the module check refuses a hook or filter hook on them
 (`hook.save_conflict`) and a type that imprints on them (`type.imprints_on_save_conflict`).
@@ -2722,14 +2724,14 @@ on the two types: the module check refuses a hook or filter hook on them
   person saw>}`: one order of the person writes the case's bytes as the original's new version
   (rights, locks, freezing and content hooks as for any save; `I3cm-Lock` presents the person's
   own lock), and the case ends in the same transaction. A case kept from a pass issued before
-  0.13 has no media type and file name; the original keeps its own. Answers `{"id",
+  0.13.0-beta.4 has no media type and file name; the original keeps its own. Answers `{"id",
   "original", "txn"}`; a refusal (`version.changed`, `lock.held`, `rights.denied`,
   `object.not_found`, …) leaves the case open.
 - `POST /v1/save-conflicts/{id}/keep` with `{"room": "<id>", "types": ["ns:Type"] | {"ns:Type":
   {values}}, "name"?: "..."}`: one order of the person creates a new object in `room` with these
   types and the case's bytes, file name and media type; `name` (else the name of the original
-  the person saw) fills the text attribute `name` of the first type that has one, where the
-  body leaves it out. The person's `create` right, the hooks of the types' modules and the
+  the person saw) fills the text attribute `name` of the first type, in alphabetical order, that
+  has one and whose `name` the body leaves out. The person's `create` right, the hooks of the types' modules and the
   room's rules apply; the person's own room refuses it (`personal.type_not_allowed`). Answers
   `{"id", "created", "txn"}`; a refusal leaves the case open.
 - `POST /v1/save-conflicts/{id}/discard`: the case ends. Answers `{"id", "txn"}`.
@@ -2781,9 +2783,10 @@ their status.
 A module may declare settings each person makes for themselves: one subtype of
 `base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
 ordinary object of that type, one per module, in the person's personal room: a room outside the
-tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
-assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
-module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+tree under the root, made by the person's first `PUT /v1/settings/{module}` or the first refused
+save the kernel keeps for them, where the kernel assigns the person `base:self` (`read`, `write`,
+`create`, `history` on the settings of every module; `read` and `history` on `base:SavedDocument`
+and `read` on `base:SaveConflict`, the person's [save conflicts](#save-conflicts)). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
 `GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
 order creates settings only in a personal room that exists already (its id is `room` in
 `GET /v1/settings`).
@@ -2864,7 +2867,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * `icon`: the address of the page's icon, a file of the module's `ui/icons/` served without a token
   under `/v1/ui/modules/{path}`; absent when the page declares none or the module does not carry
   the file.
-* The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
+* The frame's pages: `devices` and `save-conflicts` (`self`, every account but drones and agents a
+  person invited),
   `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,
