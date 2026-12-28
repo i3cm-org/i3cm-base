@@ -443,12 +443,15 @@ impl Store {
         }
         let mut titled: Vec<String> = accepts.clone();
         titled.extend(s.types.iter().cloned());
+        // the first type attached of its own that the caller reads
+        let first = s.types.iter().find(|t| types.get(*t) == Some(&false)).or(s.types.first()).cloned();
         Ok(json!({
             "id": id,
             "name": self.structure_name(&**c, ctx.tenant, id).await?,
             "title": self.folder_title(&**c, ctx.tenant, id, lang).await?,
             "displayName": s.display_name,
             "types": s.types,
+            "type": first,
             "coincident": coincident,
             "room": if coincident { Some(id) } else { None },
             // the room kind of a coincident structure
@@ -547,10 +550,12 @@ impl Store {
                 match self.summary(&**c, ctx, x, lang).await? {
                     Some(s) => {
                         let delete = self.whole_right(&**c, ctx, Art::Delete, x, false, None).await?.is_none();
-                        let all: Vec<String> = types_of(&**c, ctx.tenant, x, None).await?.into_keys().collect();
-                        Some(
-                            json!({"id": x, "title": s.display_name, "types": s.types, "folder": is_folder(&all), "_may": {"unfile": unfile, "delete": delete}}),
-                        )
+                        let own = types_of(&**c, ctx.tenant, x, None).await?;
+                        // the first type attached of its own that the caller reads
+                        let first = s.types.iter().find(|t| own.get(*t) == Some(&false)).or(s.types.first()).cloned();
+                        let all: Vec<String> = own.into_keys().collect();
+                        Some(json!({"id": x, "title": s.display_name, "types": s.types, "type": first, "folder": is_folder(&all),
+                            "_may": {"unfile": unfile, "delete": delete}}))
                     }
                     None => None,
                 }
@@ -560,7 +565,7 @@ impl Store {
                 let types: Vec<String> = v.map(|v| v.types.into_iter().map(|t| t.type_name).collect()).unwrap_or_default();
                 let folder = is_folder(&types);
                 Some(
-                    json!({"id": x, "title": title, "types": types, "folder": folder, "deleted": true, "_may": {"unfile": false, "delete": false}}),
+                    json!({"id": x, "title": title, "type": types.first(), "types": types, "folder": folder, "deleted": true, "_may": {"unfile": false, "delete": false}}),
                 )
             } else {
                 None

@@ -760,6 +760,7 @@ async fn folder_answers_name_what_the_frame_shows() {
     let v = env.get(&env.admin, &format!("/folders/{d}")).await;
     assert_eq!(v["of"]["id"].as_str().unwrap(), p.to_string(), "{v}");
     assert!(v["of"]["title"].is_string(), "{v}");
+    assert!(v["type"].is_string(), "a folder names its own type: {v}");
     let folders = env.user("fx:folders", Some(room)).await;
     let v = env.get(&folders, &format!("/folders/{d}")).await;
     assert_eq!(v["of"]["id"].as_str().unwrap(), p.to_string(), "{v}");
@@ -777,6 +778,9 @@ async fn folder_answers_name_what_the_frame_shows() {
     let entry = |id: Uuid| v["items"].as_array().unwrap().iter().find(|e| e["id"] == json!(id)).cloned().unwrap();
     assert_eq!(entry(b)["folder"], true, "{v}");
     assert_eq!(entry(doc)["folder"], false, "{v}");
+    // `type`: the first type of its own the caller reads
+    assert_eq!(entry(doc)["type"], "fx:Doc", "{v}");
+    assert!(["fx:Binder", "base:Folder"].contains(&entry(b)["type"].as_str().unwrap_or("")), "{v}");
     let eb = entry(b);
     let types: Vec<&str> = eb["types"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(types.contains(&"base:Folder") && types.contains(&"fx:Binder"), "{types:?}");

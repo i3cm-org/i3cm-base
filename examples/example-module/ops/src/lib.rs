@@ -851,7 +851,9 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
 fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
     let desk = conn.impersonate("desk")?;
     let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-    match args["action"].as_str().unwrap_or_default() {
+    // the frame calls the operation of a seat with `{room, seat, holder, change}`; tests use `action`
+    let action = args["action"].as_str().or(args["change"].as_str()).unwrap_or_default().to_string();
+    match action.as_str() {
         "make" => {
             let rooms: Value = serde_json::from_str(&desk.rooms()?).map_err(|e| e.to_string())?;
             let ops = json!([{ "op": "create", "ref": "r", "room": rooms["example"], "types": { "base:Room": { "name": s("name"), "kind": "example:desk" } } }]);
@@ -861,7 +863,8 @@ fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
             if !desk.may_caller(&s("room"), "read")? {
                 return Err(json!({ "error_id": "example.not_yours", "description": "the caller does not read the room", "params": {} }).to_string());
             }
-            let ops = json!([{ "op": args["action"], "room": s("room"), "seat": "keeper", "holder": s("holder") }]);
+            let seat = args["seat"].as_str().unwrap_or("keeper");
+            let ops = json!([{ "op": action, "room": s("room"), "seat": seat, "holder": s("holder") }]);
             desk.order(&ops.to_string())
         }
         "holders" => desk.seat_holders(&s("room"), args["seat"].as_str()),

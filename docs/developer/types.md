@@ -395,7 +395,11 @@ room counts as a seat.
 - `fill: "grant"` (default): whoever may grant memberships at the room (`grant` on
   `base:GroupMembership`) and holds the rights of the seat's profiles there seats.
   `fill: "operation"`: only the module's code running as its carrier seats
-  (`seat.operation_only`, naming `operation`). `fill` governs seating only: on any seat, whoever
+  (`seat.operation_only`, naming `operation`). The browser frame offers such a seat with a button
+  that calls the operation (`POST /v1/modules/{module}/ops/{operation}`) with `{"room", "seat",
+  "holder", "change": "seat" | "unseat"}` (`holder` the account or group the person picked, absent
+  when the operation picks it itself); the operation checks the caller (`may-caller`) and seats as
+  the carrier. Unseating such a seat also works without it, through the holders routes. `fill` governs seating only: on any seat, whoever
   may grant memberships at the room (within the limits of granting) and the module's carrier
   unseat, and every holder leaves on their own, also at a room it does not read.
 - A carrier of the kind's module takes its own module's assignments and seats back without the
