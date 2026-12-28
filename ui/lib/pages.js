@@ -103,6 +103,16 @@ export function placePages(pages, lang = "en") {
   return { work: labelled(pages.filter((p) => p.level === "work")), self: labelled([...ownSelf, ...self.filter((p) => !p.frame)]), admin: groups };
 }
 
+/**
+ * The tabs of "My settings" this frame has, by the features the server names (`GET /v1/version`):
+ * "My seats" with `seats`. No tab: no "My settings" (its address is not accepted, no entry in the
+ * person menu). `[{name, title}]`, the title an English key of the frame's texts.
+ */
+export function settingsTabs(features) {
+  const f = Array.isArray(features) ? features : [];
+  return f.includes("seats") ? [{ name: "seats", title: "My seats" }] : [];
+}
+
 /** The template of a page among the module templates ([{page, name}]): `data-name`, for `main` also one without. */
 export function templateOf(templates, module, name) {
   return templates.find((t) => t.page === module && (t.name || "main") === name) ?? null;

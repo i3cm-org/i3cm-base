@@ -1014,11 +1014,70 @@ Known limits:
 
 * The block follows the kernel's description of the seats routes; its tests run against a fake
   api.
-* "My seats" (the seats of the caller across rooms) is not part of this block.
+* "My seats" (the seats of the caller across rooms) is not part of this block, but a tab of "My
+  settings" (see [My settings and My seats](#my-settings-and-my-seats)).
 * Rooms are not treated specially in search hits or in the version comparison; their kind and
   seats appear only in the Details tab.
 * The link "Seats" in the header of the folder block, for a folder that is a room with a kind,
   comes with the folder block; it is not part of this block.
+
+### My settings and My seats
+
+**My settings** (`#p=_/settings`) is a page of the frame with tabs (`fluent-tablist`), each
+filled when it is first chosen. It is not in the list of pages: the frame has it while it has a
+tab for it (`settingsTabs` in `ui/lib/pages.js`, from the `features` of `GET /v1/version`, read
+once at the start and shared with the search slot). Then "My settings" is the first entry of the
+person menu and its address is accepted; without a tab there is neither, and the address shows
+"This page is not available.". The only tab today is **My seats**, with the feature `seats`.
+The pages of the level `self` stay in the person menu until 0.13 (see
+[Administration and My settings](#administration-and-my-settings)).
+
+**My seats** is the building block `<base-my-seats>` (`ui/components/my-seats.js`; the decisions
+without DOM in `ui/lib/seats.js`, tested in `ui/test/my-seats.test.mjs` with `fakeApi`). Without
+the feature `seats` it asks nothing but the version and stays hidden (`unavailable`). Its source
+is `GET` on `me/seats` under `/v1`: the seats the caller holds directly and through a group, only
+at rooms the caller can read. The block reads each entry tolerantly as `{room, roomTitle?,
+serves?: [{id, title}], seat, seatTitle, kind, kindTitle, module, via?, holder?, _may?: {unseat}}`
+(a list, or the list under `seats` or `items`); an entry without room or seat is left out. A seat
+held directly and through a group is two rows.
+
+It is a table named by its heading ("My seats"), one row per seat:
+
+| Column | Shows |
+|---|---|
+| Room | a link to the object the room serves (`serves`; several: a list of links), else to the room |
+| Seat (row header) | the seat's title; "via group {g}" when it is held through the group `via` |
+| Kind | the room kind's title (`kindTitle`) |
+| Module | the module of the room kind |
+| Actions | "Leave seat" for a direct seat whose `_may.unseat` is not `false` |
+
+**Leave seat** has the accessible name "Leave seat: {seat} at {room}" and asks as in the seats
+block: "Leave seat {seat} at {room}?" and "You lose the rights of this seat."; the question takes
+the focus (a group named by it), cancelled (or Escape) the focus goes back to the button.
+Confirmed, the block sends `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` with the
+holder the entry names, else the `me` property, else the id of `GET /v1/me` (read once). The row
+goes at once, the block dispatches `i3cm-changed`, reads its list again (a failed read keeps the
+other rows and shows the error with "Try again"), and the live region (`role="status"`) says "You
+left {seat} at {room}.". The focus goes to "Leave seat" of the next row that offers it, else to
+the heading. Who sits through a group does not leave here.
+
+**Refusals** show the server's text and hint at the row with "Close" (which takes the focus);
+`seat.not_holder` and `seat.single_taken` read the list again first, and a row that is gone then
+leaves the focus on the heading. **States:** loading `aria-busy` and "Loading…", an error with
+"Try again", no seats "You hold no seats."; `i3cm-changed` from elsewhere reads the list again.
+
+| Attribute | Meaning |
+|---|---|
+| `heading` | the heading (default "My seats") |
+| `level` | the level of the heading, 2 to 6 (default 3) |
+
+Properties: `api`, `t` (default: the frame's texts), `me` (the caller's id, only needed where an
+entry does not name its holder), `rows` and `unavailable` (read only). Methods: `load()`
+(resolves to `"ok"`, `"error"` or `"unavailable"`), `focusHeading()`. Events: `my-seats-loaded`
+(`detail`: the normalized rows), `i3cm-changed` after leaving a seat.
+
+Known limits: the kernel's route for "My seats" is described, not yet built; the block follows
+that description and its tests run against a fake api. The tab has no address of its own.
 
 ## Actions
 
@@ -1391,9 +1450,10 @@ settings" (see [The frame from registrations](#the-frame-from-registrations)). S
 * **Header:** one button per `work` page (`#pages`), in the order of the answer. Buttons that do
   not fit the width go, in the same order, into a menu "More" (`#more`) after them.
 * **Person menu:** the name of the person in the header ("Account" when the server gives none)
-  opens a menu (`<details id="person">`): the `self` pages as links (`#self-pages`), the frame's
-  own first (Devices, then Invite an agent when it is listed), then the modules' in the order of
-  the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
+  opens a menu (`<details id="person">`): "My settings" when the frame has a tab for it (see
+  [My settings and My seats](#my-settings-and-my-seats)), then the `self` pages as links
+  (`#self-pages`), the frame's own first (Devices, then Invite an agent when it is listed), then
+  the modules' in the order of the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
 * **Equal titles:** when two entries of the header or of the person menu have the same title,
   each shows "<title> · <moduleTitle>".
 * **Icons:** where the answer gives a page an `icon` (from 0.13), the frame shows it before the title, as a
@@ -1459,7 +1519,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | Address | Page |
 |---|---|
 | `#p=<module>/<name>` | the page `<name>` of a module |
-| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin`; planned: `_/my-modules` (from 0.12.x) and `_/agents` (from 0.13) |
+| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin`, `_/settings`; planned: `_/my-modules` (from 0.12.x) and `_/agents` (from 0.13) |
 | `#p=_/<name>/<module>` | a page of the frame about one module (the planned generic pages) |
 | `#p=<ns>` | the address of 0.11; it means `#p=<ns>/main` and stays valid |
 | `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
@@ -1482,6 +1542,8 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
   an address without a page and without a node closes the page and shows the detail pane again.
 * **`#p=_/admin`** is not in the list. It is accepted only when the list has a page of an
   administration level, so a caller without one gets "This page is not available."
+* **`#p=_/settings`** (My settings) is not in the list either. It is accepted only while the frame
+  has a tab for it (today: My seats, with the feature `seats`).
 * **Not listed:** an address of a page that is not in the list (unknown, not for this caller, not
   any more, or not an address at all) shows "This page is not available.", after a re-check of the
   list unless it is fresh (a malformed address without one). The frame does not tell these cases

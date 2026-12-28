@@ -14,6 +14,8 @@ export const HIDDEN_RECHECK_MS = 60000;
 
 /** The overview of the administration: not in the list, there when an administration page is. */
 export const ADMIN_PAGE = Object.freeze({ key: "_/admin", frame: true, module: null, name: "admin", level: null, title: "Administration", moduleTitle: null });
+/** "My settings": not in the list, there when the frame has a tab for it (`settings()` of pageNav). */
+export const SETTINGS_PAGE = Object.freeze({ key: "_/settings", frame: true, module: null, name: "settings", level: "self", title: "My settings", moduleTitle: null });
 
 // `/` and `:` stay as they are: an address reads as it is documented (#p=tasks/main&a=tasks:mine)
 const enc = (v) => encodeURIComponent(String(v)).replace(/%2F/gi, "/").replace(/%3A/gi, ":");
@@ -141,16 +143,18 @@ export function moduleLoads(loadNow) {
  *   unauthorized a 401 on the list: the session ends
  *   readable     () => the aspects the caller may read (default: those of the start); the root
  *                of one of them gets its context without a request
+ *   settings     () => whether "My settings" has a tab (its address is accepted only then)
  */
 export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () => Date.now(), history, location,
   loadModule = async () => true, templates = () => [], framePages = [], changed = () => {}, failed = () => {},
-  warn = () => {}, unauthorized = () => {}, readable = null }) {
+  warn = () => {}, unauthorized = () => {}, readable = null, settings = () => false }) {
   const list = pageListLoader({ fetch, url: `${base}/v1/ui/pages`, headers, now });
   let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null, startAspects = [];
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
   let ready = Promise.resolve();
 
   const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
+    : k.frame && !k.module && k.name === "settings" ? (settings() ? SETTINGS_PAGE : null)
     : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name) ?? null);
   const listedKey = (key) => { const k = parsePageKey(key); return k ? listed(k) : null; };
   const pageModules = (list) => [...new Set(list.filter((p) => !p.frame && p.module).map((p) => p.module))];
@@ -269,6 +273,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      * the session), else `{show, page, bar, …}` with `show`:
      *   "not-available"  malformed or not listed
      *   "admin"          the overview of the administration
+     *   "settings"       "My settings" (the frame's tabs)
      *   "frame"          a frame page this frame has code for
      *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
      *   "missing"        a listed module page without template
@@ -294,6 +299,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
+      if (page === SETTINGS_PAGE) { shown = page.key; return { show: "settings", page, bar: null }; }
       if (page.frame) {
         shown = page.key;
         if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };

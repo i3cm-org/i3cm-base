@@ -14,6 +14,7 @@ import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
 import { seatSections, sectionFor } from "./components/room-seats.js";
+import "./components/my-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -25,8 +26,8 @@ import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, SEATS_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
-import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
+import { placePages, ADMIN_LEVELS, settingsTabs } from "./lib/pages.js";
+import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE, SETTINGS_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
@@ -34,7 +35,7 @@ import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
 import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter, serverFeatures } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon } from "./lib/seats.js";
@@ -249,7 +250,7 @@ function clearSession() {
   nav.clear(); moduleFiles.clear();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
@@ -944,6 +945,7 @@ const nav = pageNav({
   changed: () => { if (!$("#app").hidden) pagesChanged(); },
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
   warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
+  settings: () => mySettings.length > 0,
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -982,11 +984,15 @@ function pageLink(p, attrs = {}) {
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
+/** The tabs of "My settings" (lib/pages.js settingsTabs), read at the start; none: no "My settings". */
+let mySettings = [];
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
-  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
+  // "My settings" first in the person menu, when the frame has a tab for it
+  const own = mySettings.length ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
+  $("#self-pages").replaceChildren(...[...own, ...self].map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
   markCurrent();
 }
@@ -1095,6 +1101,7 @@ async function openPage(key, { push = false, a = null, n = null, navigated = fal
   pageBar = view.bar ? adminBar(view.bar) : null;
   if (view.show === "not-available") pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available.")));
   else if (view.show === "admin") showAdmin();
+  else if (view.show === "settings") showSettings();
   else if (view.show === "frame") FRAME_PAGES[p.name]();
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
@@ -1979,6 +1986,11 @@ async function start() {
   if (!r) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
   aspectList = r.aspects;
+  // the tabs of "My settings" follow the server's features (read once, shared with the search slot)
+  const session = nav.session;
+  const tabs = settingsTabs(await serverFeatures(api));
+  if (session !== nav.session) return;
+  mySettings = tabs;
   $("#tree").replaceChildren(...r.aspects.map(aspectItem));
   renderPages();
   $("#new").hidden = false;
@@ -2067,6 +2079,37 @@ function redeemInvite(secret) {
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
   }).catch(refused);
+}
+/**
+ * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
+ * filled when it is first chosen. Today: "My seats" (<base-my-seats>), with the feature `seats`.
+ */
+function showSettings() {
+  current = null;
+  const page = pageArea();
+  const make = { seats: () => el("base-my-seats", { level: "3" }) };
+  const tl = el("fluent-tablist", { class: "settings-tabs", "aria-label": T("My settings") });
+  const panels = el("div", { class: "settings-panels" });
+  for (const tab of mySettings) {
+    const id = `settings-tab-${tab.name}`;
+    tl.append(el("fluent-tab", { id }, T(tab.title)));
+    panels.append(el("div", { class: "panel", id: `${id}-panel`, role: "tabpanel", "aria-labelledby": id, "data-tab": tab.name, hidden: true }));
+  }
+  const activate = (id) => {
+    for (const p of panels.children) {
+      p.hidden = p.id !== `${id}-panel`;
+      if (p.hidden || p.firstElementChild) continue;
+      const block = make[p.dataset.tab]?.();
+      if (!block) continue;
+      block.t = T;
+      p.append(block);
+      block.api = api;
+    }
+  };
+  tl.addEventListener("change", () => activate(tl.activeid));
+  page.replaceChildren(el("h2", {}, T("My settings")), tl, panels);
+  activate(tl.firstElementChild?.id);
+  requestAnimationFrame(() => (tl.activeid = tl.firstElementChild?.id));
 }
 const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
 /** Devices of this account, an invitation for another device, open invitations. */
