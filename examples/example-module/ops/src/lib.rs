@@ -718,6 +718,16 @@ impl Guest for Example {
                         let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"] });
                         return Err(json!({ "error_id": "example.tx_report", "description": "what the transaction hook got", "params": params }).to_string());
                     }
+                    // what stands in the way of deleting the object now, as the hook sees the
+                    // end state
+                    #[cfg(feature = "v13")]
+                    if has("txblockers") {
+                        let answer = match conn.blockers(&[id.to_string()]) {
+                            Ok(b) => serde_json::from_str::<Value>(&b).unwrap_or(Value::Null),
+                            Err(e) => json!({ "error": serde_json::from_str::<Value>(&e).unwrap_or(Value::String(e)) }),
+                        };
+                        return Err(json!({ "error_id": "example.tx_blockers", "description": "what blockers answered in the transaction hook", "params": { "answer": answer } }).to_string());
+                    }
                     if has("txwrite") {
                         return match conn.order("[]") {
                             Ok(_) => Err("transaction hook could write".into()),
@@ -822,7 +832,10 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
 /// `transaction` named or not), `loop` (`items` of `{id, title, expect}`: one transaction per
 /// object, each error caught and reported, the operation succeeds), `orderThenFail` (a note in
 /// the open order, then `fail` on it), `blockers` (what would stand in the way of deleting `ids`;
-/// the answer, or the error caught, then a note with `title` in the open order when given).
+/// the answer, or the error caught, then a note with `title` in the open order when given; with
+/// `link` (`reference`, `from`, `to`) the open order links first),
+/// `linkAskDelete` (`reference`, `holder`, `target`: in a transaction of its own, link, ask
+/// `blockers` for the target, delete it, end; each answer or error).
 #[cfg(feature = "v13")]
 fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
     let sys;
@@ -885,6 +898,11 @@ fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
         "blockers" => {
             let ids: Vec<String> =
                 args["ids"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            // a link the open order makes first
+            if args["link"].is_object() {
+                let l = &args["link"];
+                h.order(&json!([{ "op": "link", "reference": l["reference"], "from": l["from"], "to": l["to"] }]).to_string())?;
+            }
             let answer = match h.blockers(&ids) {
                 Ok(b) => serde_json::from_str::<Value>(&b).unwrap_or(Value::Null),
                 Err(e) => json!({ "error": serde_json::from_str::<Value>(&e).unwrap_or(Value::String(e)) }),
@@ -892,6 +910,24 @@ fn tx(conn: &Connection, args: &Value) -> Result<String, String> {
             let wrote =
                 if s("title").is_empty() { Value::Null } else { serde_json::from_str(&write("", "", &s("title"))?).unwrap_or(Value::Null) };
             Ok(json!({ "answer": answer, "wrote": wrote }).to_string())
+        }
+        // in a transaction of its own: link `holder` to `target` over `reference`, ask what stands
+        // in the way of deleting `target`, delete it in the transaction, end it; each answer or
+        // error reported
+        "linkAskDelete" => {
+            let catch = |r: Result<String, String>| match r {
+                Ok(v) => serde_json::from_str::<Value>(&v).unwrap_or(Value::Null),
+                Err(e) => json!({ "error": serde_json::from_str::<Value>(&e).unwrap_or(Value::String(e)) }),
+            };
+            let t: Value = serde_json::from_str(&h.begin_transaction("")?).map_err(|e| e.to_string())?;
+            let t = t["id"].as_str().unwrap_or_default().to_string();
+            let link = json!({ "transaction": t, "ops": [{ "op": "link", "reference": s("reference"), "from": s("holder"), "to": s("target") }] });
+            let linked = catch(h.order(&link.to_string()));
+            let asked = catch(h.blockers(&[s("target")]));
+            let del = json!({ "transaction": t, "ops": [{ "op": "delete", "id": s("target") }] });
+            let deleted = catch(h.order(&del.to_string()));
+            let ended = catch(h.end_transaction(&t, ""));
+            Ok(json!({ "transaction": t, "linked": linked, "asked": asked, "deleted": deleted, "ended": ended }).to_string())
         }
         "loop" => {
             let mut out = vec![];

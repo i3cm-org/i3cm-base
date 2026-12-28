@@ -20,6 +20,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   part tables or the size of the tenant; a new test holds that. Behaviour is unchanged, except that
   a delete refused because it would leave a frozen whole behind may name another of several frozen
   wholes.
+- **`blockers` and the reference check in explicit transactions.** A request of an explicit
+  transaction that deletes an object a live reference still points at (one of the transaction's
+  own links included) is now refused at once with `object.referenced`, naming the reference, and
+  the transaction is aborted; before, the request passed and only the end was refused. An object
+  the request took out of a filter bound by a `leave` hook is still checked at the end only, after
+  the hook. `blockers` in module code asks against the state of the transaction when the open order
+  is a request of one, and against the end state in a transaction hook; before, a transaction hook
+  got `blockers.unavailable` (the transaction's own locks counted as someone else's).
+
 - **A save the kernel refuses becomes a save conflict.** When an online office's regular save
   (not an autosave) of an edit session is refused (the document is gone or unreadable, the right
   to write is gone, it was frozen, the lock was lost, the office saw an outdated state, or a

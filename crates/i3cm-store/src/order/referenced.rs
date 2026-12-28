@@ -519,6 +519,23 @@ impl Exec<'_> {
         Err(referenced_error(self.blocker_page(&all, more, None, NAMED_MAX).await?))
     }
 
+    /// A request of an explicit transaction: what it deleted is checked at once against the
+    /// state of the transaction (its own links included, as the end will see them), so the end
+    /// does not refuse what a request let through. Objects whose references a `leave` hook may
+    /// still release at the end ([`crate::context::OrderCtx::released`]) are checked there only.
+    pub(crate) async fn check_referenced_in_request(&self) -> Result<()> {
+        let set: Vec<Uuid> = self.deleted_in_order().await?.into_iter().filter(|x| !self.ctx.order.released.contains(x)).collect();
+        if set.is_empty() {
+            return Ok(());
+        }
+        // a holder the transaction deleted does not count (its state here carries the mark)
+        let (all, more) = self.blockers_of(&set, None, Some(COUNT_MAX)).await?;
+        if all.is_empty() {
+            return Ok(());
+        }
+        Err(referenced_error(self.blocker_page(&all, more, None, NAMED_MAX).await?))
+    }
+
     /// `GET /v1/objects/{id}/blockers` after the delete of the object was applied (and is rolled
     /// back): one page of what stands in its way.
     pub(crate) async fn blockers_answer(&self, after: Option<&str>, limit: usize, only: Option<&BTreeSet<Uuid>>) -> Result<Value> {

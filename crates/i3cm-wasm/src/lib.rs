@@ -1097,6 +1097,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         // find work in a state that is still pending
         if !(ctx.order.transaction.is_some() && !ctx.order.tx_end) {
             settle(inner, &shared, ctx).await.map_err(first)?;
+        } else {
+            released(inner, &shared, ctx);
         }
         if let Some(e) = shared.failure() {
             return Err(e);
@@ -1836,6 +1838,26 @@ fn bound_active(b: &Bound, inactive: &BTreeSet<String>) -> bool {
     !inactive.contains(Model::module_of(&b.name))
         && !inactive.contains(Model::module_of(&b.type_name))
         && (b.events || b.hooks.iter().any(|(m, _)| !inactive.contains(m)))
+}
+
+/// A request of an explicit transaction: the objects it changed that were in a filter bound by
+/// a `leave` hook before. Those of them it deleted leave the filter at the end, where the hook
+/// may release what points at them: the request leaves their reference check to the end.
+fn released(rt: &Inner, shared: &Shared, ctx: &mut Ctx) {
+    let leaves = |i: &usize| {
+        rt.bound
+            .get(*i)
+            .is_some_and(|b| bound_active(b, &ctx.inactive) && b.hooks.iter().any(|(m, h)| h.on == "leave" && !ctx.inactive.contains(m)))
+    };
+    let ids: Vec<Uuid> = shared
+        .trans
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, before)| before.iter().any(leaves))
+        .map(|(id, _)| *id)
+        .collect();
+    ctx.order.released.extend(ids);
 }
 
 /// The bound filters object `id` belongs to now, as the open transaction sees it.
@@ -3728,6 +3750,12 @@ impl HostConnection for HostState {
         // asked by this module's code: a refusal reads as that of an order it would make
         let mut ctx = c.ctx.clone();
         ctx.order.module = Some(c.module.clone());
+        // in a request or at the end of an explicit transaction: asked against its state (its own
+        // links and locks are not someone else's)
+        if let Some((t, end)) = sess.tx_call() {
+            ctx.order.transaction = Some(t);
+            ctx.order.tx_end = end;
+        }
         Ok(sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err))
     }
 

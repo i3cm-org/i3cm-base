@@ -9121,7 +9121,7 @@ fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
 /// In a long transaction, module code's `get` answers an object an earlier request of the
 /// transaction created and a later one deleted with `object.not_found`, as for an object the same
 /// order created: the after hook of the delete does not read it, so its children keep pointing at
-/// it and the end is refused. A note from before the transaction is read and released.
+/// it and the request is refused (as the end would be). A note from before the transaction is read and released.
 #[test]
 fn after_delete_hooks_do_not_read_what_the_transaction_created() {
     rt().block_on(async {
@@ -9140,10 +9140,9 @@ fn after_delete_hooks_do_not_read_what_the_transaction_created() {
         let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": family("release new")})).await;
         assert_eq!(code, 200, "{v}");
         let p = v["created"]["p"].as_str().unwrap().to_string();
+        // the request is refused at once, as the end would be
         let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
-        assert_eq!(code, 200, "{v}");
-        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
-        assert_eq!(code, 409, "the child still points at the note: {v}");
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "the child still points at the note: {v}");
 
         // from before the transaction: read in the request that deletes it, and released
         let (code, v) = e.post("/v1/orders", json!({"ops": family("release old")})).await;
@@ -10146,6 +10145,131 @@ fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
         assert_eq!(code, 200, "{v}");
         assert_ne!(e.get(&format!("/v1/objects/{k}")).await.0, 200);
         assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade part"))));
+    });
+}
+
+/// `blockers` and an explicit transaction of module code: a request links a holder to an old
+/// part, the open order asks what stands in the way of deleting the part, a later request
+/// deletes it. The answer names the link pending in the transaction (as the end would see it),
+/// the delete in the transaction is refused at once with the same blocker, and the end commits
+/// nothing of it. A transaction hook asks `blockers` on the end state (of an order and of an
+/// explicit transaction). An operation that runs as a request of the transaction sees the links
+/// of earlier requests and of its own order.
+#[test]
+fn blockers_see_the_links_of_an_open_transaction() {
+    rt().block_on(async {
+        let cat = catalog_variant("txblockers", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-txblockers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let w = e.note_in_room("whole", json!({})).await;
+        let p = e.note_in_room("old part", json!({})).await;
+        let h = e.note_in_room("folder", json!({})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.whole", "from": p, "to": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "linkAskDelete", "reference": "example:Note.parent", "holder": h, "target": p})).await;
+        println!("linkAskDelete: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let t = v["transaction"].as_str().unwrap().to_string();
+        assert!(v["linked"].get("error").is_none(), "{v}");
+        let want = json!([{"object": h, "type": "example:Note", "field": "parent", "target": p, "transaction": t}]);
+        assert_eq!(v["asked"]["blockers"], want, "the link pending in the transaction stands in the way: {v}");
+        assert_eq!(v["asked"]["more_hidden"], json!(false), "{v}");
+        assert_eq!(v["deleted"]["error"]["error_id"], "object.referenced", "the delete in the transaction is refused at once: {v}");
+        assert_eq!(
+            v["deleted"]["error"]["params"]["blockers"],
+            json!([{"object": h, "type": "example:Note", "field": "parent", "target": p}]),
+            "{v}"
+        );
+        // the refused request aborted the transaction: nothing of it is committed
+        assert!(v["ended"].get("error").is_some(), "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 200, "the part is still there");
+
+        // a transaction hook asks `blockers` on the end state: the link the order made is named
+        let x = e.note_in_room("asked", json!({})).await;
+        let g = e.note_in_room("holder", json!({})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        println!("transaction hook: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // the same at the end of an explicit transaction: the hook sees the link of a request
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("transaction hook at the end: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // an operation that runs as a request of the transaction asks: the link of an earlier
+        // request and the one its own order just made both count; a later request that deletes
+        // the target is refused at once
+        let (p2, h2) = (e.note_in_room("part 2", json!({})).await, e.note_in_room("holder 2", json!({})).await);
+        let (p3, h3) = (e.note_in_room("part 3", json!({})).await, e.note_in_room("holder 3", json!({})).await);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "link", "reference": "example:Note.parent", "from": h2, "to": p2}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .post(
+                &format!("/v1/modules/example/ops/tx?transaction={t}"),
+                json!({"action": "blockers", "ids": [p2, p3], "link": {"reference": "example:Note.parent", "from": h3, "to": p3}}),
+            )
+            .await;
+        println!("asked in the transaction: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let mut got: Vec<(String, String)> = v["answer"]["blockers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(|b| (b["object"].as_str().unwrap_or_default().to_string(), b["target"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        got.sort();
+        let mut want = vec![(h2.clone(), p2.clone()), (h3.clone(), p3.clone())];
+        want.sort();
+        assert_eq!(got, want, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p2}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(v["params"]["blockers"], json!([{"object": h2, "type": "example:Note", "field": "parent", "target": p2}]), "{v}");
     });
 }
 

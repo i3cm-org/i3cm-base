@@ -139,6 +139,11 @@ pub struct OrderCtx {
     /// The objects the order's `delete` operations named: a blocker names them as its target
     /// although the caller may not read them (the caller gave their ids).
     pub named_deletes: std::collections::BTreeSet<Uuid>,
+    /// A request of an explicit transaction: objects it deleted that left a filter bound by a
+    /// `leave` hook. That hook runs at the end of the transaction and may release what points at
+    /// them, so their references are checked at the end only (see
+    /// [`crate::order::Exec::check_referenced_in_request`]).
+    pub released: std::collections::BTreeSet<Uuid>,
     /// Module code reads the ends of an object this order deleted: (object, the version before
     /// the delete). Its types are taken from that version, its links as they are now (see
     /// [`crate::Store::deleted_in_order`]).

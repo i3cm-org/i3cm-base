@@ -1236,7 +1236,8 @@ impl Session {
                 other => other,
             };
             let res = match admin {
-                Ok(()) if tx_step => Ok(()),
+                // a request of a transaction: only what it deleted, against the transaction's state
+                Ok(()) if tx_step => ex.check_referenced_in_request().await,
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),
             };
