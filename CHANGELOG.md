@@ -4,6 +4,76 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.13.0-beta.4 (2026-12-28)
+
+Pre-release of milestone 0.13, the fourth beta. The latest stable release stays 0.12.10.
+0.13.0-beta.4 is 0.13.0-beta.3 with the changes below; for an upgrade from 0.13.0-beta.3 only the
+upgrade notes below apply, from earlier versions also those of the releases since. The kernel adds
+its new columns and types at start. Clients that read a hook refusal from the online office's save
+see 500 now, and deleting an account with open save conflicts needs a confirmation; read that entry
+before the upgrade.
+
+- **An end runs on when its client goes.** `POST /v1/transactions/{id}/end` used to stop with
+  the client's connection: a client that stopped waiting for a long end (thousands of objects)
+  left the transaction `ending` until its deadline, holding its locks, and then `aborted` with
+  cause `expired`, without a word in the log. The end now runs to its outcome whether or not the
+  client waits: `committed`, `aborted`, or `open` again when it ran into a lock (`order.retry`;
+  repeat the end). The client reads it with `GET /v1/transactions/{id}`.
+  Upgrade: nothing to do.
+- **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
+  object an order wrote or deleted read each `@partOf` table of the catalog on its own, several
+  times; with many module types a module order of a few dozen objects sent about 20,000
+  statements and took several seconds, and deleting a whole with 70 parts ran into the 10 s
+  timeout of module code. The parts and wholes of an object are now read in one statement over
+  all part tables, a delete reads its whole tree once (one statement per level), objects the order
+  created and gave no parts skip the lookup, the neighbours of what a delete locks are read
+  together, and the end-state checks read the states and types of all objects at once. Measured
+  with a catalog of 19 part references (debug build): a project order of 42 objects 3,725 → 1,397
+  statements (1.5 s → 0.54 s), a clone with 7 parts 1,158 → 459, the delete of a whole with 70
+  parts 18,169 → 1,540 statements (7.7 s → 1.2 s). The count no longer grows with the number of
+  part tables or the size of the tenant; a new test holds that. Behaviour is unchanged, except that
+  a delete refused because it would leave a frozen whole behind may name another of several frozen
+  wholes.
+  Upgrade: nothing to do.
+- **`blockers` in explicit transactions.** `blockers` in module code asks against the state of
+  the transaction when the open order is a request of one (its earlier requests and the open
+  order's own links count), and against the end state in a transaction hook; before, a transaction
+  hook got `blockers.unavailable` (the transaction's own locks counted as someone else's). The
+  answer names what the end of the transaction will refuse with `object.referenced`; a delete
+  request inside the transaction still passes, and the reference check stays at the end.
+  Upgrade: nothing to do; module code that handled `blockers.unavailable` in a transaction hook
+  may drop that.
+- **A save the kernel refuses becomes a save conflict.** When an online office's regular save
+  (not an autosave; an exit save counts as regular) of an edit session is refused (the document
+  is gone or unreadable, the right to write is gone, it was frozen, the lock was lost, the office
+  saw an outdated state, or a content hook or another check of the save's order refused), the kernel keeps the bytes as a read-only document of the new kernel
+  types `base:SavedDocument` and `base:SaveConflict` in the person's own room (made for it if
+  needed). The office gets the answer it knows plus `X-I3cm-Save-Conflict: <id>`; a hook refusal
+  now answers 500 with `X-WOPI-ServerError` instead of the hook's status. A pass that expired at
+  most a day ago still has its save kept (answer unchanged: 401 `wopi.session_expired`). One
+  session makes one case, a later refused save of it a new version; when the user overwrites in
+  the office with exactly the case's bytes, the case ends. Up to 100 open cases and 2 GiB per
+  person. New routes: `GET /v1/save-conflicts` (the caller's open cases, newest first, paged)
+  and `POST /v1/save-conflicts/{id}/accept` (`expectVersion` required), `…/keep` (`room`,
+  `types`, `name`) and `…/discard`; a frame page "Save conflicts" lists them. Only the kernel
+  creates or changes the two types (`saveconflict.kernel_only`); the person reads a case and its
+  versions but cannot write or delete it (`saveconflict.use_discard`). Deleting an account with
+  open cases answers 409 `account.open_save_conflicts` unless confirmed: an order takes
+  `"confirm": ["save-conflicts"]`, `DELETE /v1/objects/{id}` the header
+  `I3cm-Confirm: save-conflicts`; only a caller who may delete the account is told about the
+  cases. `accept` and `keep` take `I3cm-Lock`. No module code runs on the two types: the module
+  check refuses a hook or filter hook on them (`hook.save_conflict`) and a type imprinted on
+  them (`type.imprints_on_save_conflict`). This is the first of two steps; the feature is not
+  listed in `features` yet.
+  Upgrade: the database gains columns on `wopi_session` (`id`, `version_at_open`, `name`,
+  `filename`, `media_type`) and `wopi_buffer` (`session`), added at start; passes issued before
+  have no recorded version or name. The catalog gains the two kernel types (their tables and a
+  unique index on `saveKey`) and `base:self` reads them in the person's own room. Clients that
+  read a hook refusal from the office's PutFile status see 500 now. Clients and module code that
+  delete accounts handle 409 `account.open_save_conflicts` (repeat with the confirmation). For every
+  save a lost lock is now answered before an outdated state: a save with both gets 409 with
+  `X-WOPI-Lock`, not 1010.
+
 ## 0.13.0-beta.3 (2026-12-26)
 
 Pre-release of milestone 0.13, the third beta: the interfaces of 0.13 should now change only where
@@ -134,9 +204,10 @@ of a filter changed some status codes, and module code acting for an invited age
 
 - **Bundled colors 0.16.0.** The image also bundles colors 0.16.0 from its signed release
   (published from the repository `i3cm-farben`, so its entry in `deploy/modules.lock.json` names
-  the `url`). colors is not mandatory: bundling installs it on the server, and a tenant
-  administrator activates it per tenant as before. Some of its pages are still empty in this
-  version.
+  the `url`). colors declares itself mandatory (`mandatory: true` in its package), so it is
+  active in every tenant, also right after `init-tenant`, and the module sync activates it in
+  existing tenants at the first start. (This entry first said a tenant administrator activates
+  it; that was wrong.) Some of its pages are still empty in this version.
   Upgrade: nothing to do. A colors the operator installed in the same or a higher version is kept;
   an older one is replaced by 0.16.0 at the next start (the log names both versions).
 

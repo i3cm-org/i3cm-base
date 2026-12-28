@@ -43,6 +43,10 @@ pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 pub const MODULE_CONFIG: &str = "base:ModuleConfig";
 /// The profile the kernel assigns to each person at the person's own room.
 pub const SELF_PROFILE: &str = "base:self";
+/// Content the kernel kept for a person from a refused save (a case in the person's own room).
+pub const SAVED_DOCUMENT: &str = "base:SavedDocument";
+/// Why a save did not reach its object: the part that makes a kept document an open case.
+pub const SAVE_CONFLICT: &str = "base:SaveConflict";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {

@@ -597,18 +597,10 @@ impl Store {
         let mut out: Vec<Uuid> = vec![];
         let mut todo = vec![whole];
         while let Some(w) = todo.pop() {
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!(
-                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                    ref_table(r)
-                );
-                for row in c.query(&sql, &[&tenant, &w]).await.map_err(db)? {
-                    let p: Uuid = row.get(0);
-                    if p != whole && !out.contains(&p) && out.len() < 10_000 {
-                        out.push(p);
-                        todo.push(p);
-                    }
+            for p in crate::parts::live_parts(c, &self.model, tenant, w).await? {
+                if p != whole && !out.contains(&p) && out.len() < 10_000 {
+                    out.push(p);
+                    todo.push(p);
                 }
             }
         }
@@ -622,15 +614,9 @@ impl Store {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL \
-                 AND s.deleted_at IS NULL AND NOT s.frozen WHERE x.tenant_id=$1 AND x.a_id = ANY($2) AND x.valid_to IS NULL",
-                ref_table(r)
-            );
-            for row in c.query(&sql, &[&tenant, &ids]).await.map_err(db)? {
-                out.insert(row.get::<_, Uuid>(0));
-            }
+        use crate::parts::{By, Other, Valid};
+        for l in crate::parts::links(c, &self.model, tenant, By::Part, ids, Other::LiveNotFrozen, Valid::Current).await? {
+            out.insert(l.whole);
         }
         Ok(out.into_iter().collect())
     }

@@ -19,7 +19,6 @@ use crate::order::Op;
 use crate::read::types_of;
 use crate::schema::type_table;
 use i3cm_core::catalog::{PERSON_SETTINGS, SELF_PROFILE};
-use i3cm_core::rights::Subject;
 use i3cm_core::{BaseError, Result};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -176,44 +175,7 @@ impl Store {
         let (tenant, account) = (ctx.tenant, ctx.me());
         let mut sess = self.begin(ctx, &crate::session::Audit { module: None, function: Some("settings".into()), tool: None }).await?;
         let prepared: Result<(Ctx, crate::order::Order)> = async {
-            sess.client()
-                .execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")])
-                .await
-                .map_err(db)?;
-            let room = match self.personal_room_on(sess.client(), tenant, account).await? {
-                Some(r) => r,
-                None => {
-                    let mut kctx = Ctx {
-                        tenant,
-                        subject: Subject { guardian: true, ..Default::default() },
-                        root: ctx.root,
-                        inactive: ctx.inactive.clone(),
-                        development: ctx.development,
-                        operator: ctx.operator,
-                        time_zone: ctx.time_zone.clone(),
-                        search_configs: None,
-                        hides: ctx.hides,
-                        show_hidden: false,
-                        hide_limit: None,
-                        order: Default::default(),
-                        requested: false,
-                        delegated: None,
-                        pane_op: None,
-                        module_code: None,
-                        session: false,
-                        token: None,
-                    };
-                    let room = self.create_outside_room(&mut sess, tenant, "self").await?;
-                    sess.client()
-                        .execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room])
-                        .await
-                        .map_err(db)?;
-                    for op in crate::order::assignment_ops("self", SELF_PROFILE, account, Some(room)) {
-                        sess.apply(self, &mut kctx, &op).await?;
-                    }
-                    room
-                }
-            };
+            let room = self.personal_room_in(&mut sess, ctx).await?;
             // the caller's rights as they stand in this transaction (with the room made now)
             let mut pctx = ctx.clone();
             pctx.subject = self.ctx_on(sess.client(), tenant, account).await?.subject;
@@ -256,6 +218,30 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// The person's own room in the open session `sess` of the person `ctx`: made, with the
+    /// assignment of `base:self` there, when it is missing (a refused order leaves nothing behind).
+    /// The writes of one person's room take turns.
+    pub(crate) async fn personal_room_in(&self, sess: &mut crate::session::Session, ctx: &Ctx) -> Result<Uuid> {
+        let (tenant, account) = (ctx.tenant, ctx.me());
+        sess.client()
+            .execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{tenant}|{account}")])
+            .await
+            .map_err(db)?;
+        if let Some(r) = self.personal_room_on(sess.client(), tenant, account).await? {
+            return Ok(r);
+        }
+        let mut kctx = crate::agents::kernel_of(ctx);
+        let room = self.create_outside_room(sess, tenant, "self").await?;
+        sess.client()
+            .execute("INSERT INTO person_room (tenant_id, account, room_id) VALUES ($1,$2,$3)", &[&tenant, &account, &room])
+            .await
+            .map_err(db)?;
+        for op in crate::order::assignment_ops("self", SELF_PROFILE, account, Some(room)) {
+            sess.apply(self, &mut kctx, &op).await?;
+        }
+        Ok(room)
     }
 
     /// A room that lies nowhere (its own only ancestor), like the root and the park rooms.

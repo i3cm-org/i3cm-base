@@ -72,6 +72,8 @@ struct State {
     weak: crate::order::WeakEnded,
     /// The original types of objects the order asked placing rights for.
     originals: HashMap<Uuid, BTreeSet<String>>,
+    /// Objects the order created that no part was linked to yet.
+    leaves: BTreeSet<Uuid>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -706,6 +708,7 @@ impl Session {
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
+            leaves: st.leaves,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -757,6 +760,7 @@ impl Session {
             clones: ex.clones,
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
+            leaves: ex.leaves,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -1021,17 +1025,14 @@ impl Session {
         let mut out: Vec<Uuid> = vec![];
         let mut todo = vec![id];
         while let Some(w) = todo.pop() {
-            for r in store.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!(
-                    "SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND (valid_to IS NULL OR valid_to=$3)",
-                    crate::schema::ref_table(r)
-                );
-                for row in self.client().query(&sql, &[&tenant, &w, &self.txn]).await.map_err(db)? {
-                    let p: Uuid = row.get(0);
-                    if p != id && deleted.contains(&p) && !out.contains(&p) && out.len() < 10_000 {
-                        out.push(p);
-                        todo.push(p);
-                    }
+            use crate::parts::{By, Other, Valid};
+            let links =
+                crate::parts::links(self.client(), &store.model, tenant, By::Whole, &[w], Other::Any, Valid::CurrentOrEndedAt(self.txn))
+                    .await?;
+            for p in links.into_iter().map(|l| l.part) {
+                if p != id && deleted.contains(&p) && !out.contains(&p) && out.len() < 10_000 {
+                    out.push(p);
+                    todo.push(p);
                 }
             }
         }
@@ -1076,6 +1077,7 @@ impl Session {
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
+            leaves: st.leaves,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1127,6 +1129,7 @@ impl Session {
             clones: ex.clones,
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
+            leaves: ex.leaves,
         };
         res
     }
@@ -1205,6 +1208,7 @@ impl Session {
                 clones: st.clones,
                 weak: st.weak,
                 originals: std::sync::Mutex::new(st.originals),
+                leaves: st.leaves,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause

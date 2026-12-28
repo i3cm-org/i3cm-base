@@ -7,7 +7,6 @@
 use crate::Store;
 use crate::context::{Ctx, db};
 use crate::read::{state_of, types_of};
-use crate::schema::ref_table;
 use i3cm_core::catalog::{ANY, Art};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
@@ -180,17 +179,8 @@ impl Store {
                 continue;
             }
             out.push(x);
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                // deleted parts keep their link to the whole: they are no parts any more
-                let sql = format!(
-                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                    ref_table(r)
-                );
-                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
-                    todo.push(row.get(0));
-                }
-            }
+            // deleted parts keep their link to the whole: they are no parts any more
+            todo.extend(crate::parts::live_parts(c, &self.model, tenant, x).await?);
         }
         Ok(out)
     }

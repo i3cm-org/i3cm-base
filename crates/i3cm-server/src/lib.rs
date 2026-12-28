@@ -76,6 +76,12 @@ pub struct EmbeddedDb {
 impl EmbeddedDb {
     /// Start a server. `data_dir = None` gives a temporary cluster removed afterwards.
     pub async fn start(data_dir: Option<PathBuf>) -> Result<EmbeddedDb> {
+        Self::start_with(data_dir, &[]).await
+    }
+
+    /// [`EmbeddedDb::start`] with further server settings (`postgresql.conf` names and values),
+    /// e.g. `shared_preload_libraries` for a test that counts statements.
+    pub async fn start_with(data_dir: Option<PathBuf>, settings: &[(&str, &str)]) -> Result<EmbeddedDb> {
         let mut s = Settings::default();
         match data_dir {
             Some(d) => {
@@ -90,6 +96,9 @@ impl EmbeddedDb {
         s.configuration.insert("fsync".into(), "off".into());
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());
+        for (k, v) in settings {
+            s.configuration.insert((*k).into(), (*v).into());
+        }
         // the default wait for pg_ctl (5 s) is too short where many test binaries start their
         // servers at once on a loaded build host; I3CM_PG_START_TIMEOUT (seconds) overrides 120
         let secs = std::env::var("I3CM_PG_START_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);

@@ -3823,6 +3823,32 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         assert_eq!(count(&e.notes().await), base, "an autosave runs no hook");
         assert_eq!(call("PUT", b"saved", false).await.unwrap().status().as_u16(), 200);
         assert_eq!(count(&e.notes().await), base + 1, "a save runs the content hook once");
+        // decision 0049, test 3: a hook refuses a regular save: the case keeps it with reason
+        // `hook` and the hook's message; the office gets 500 with `X-WOPI-ServerError`
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusesave now"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        assert!(r.headers().get("x-wopi-servererror").is_some(), "{:?}", r.headers());
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/save-conflicts").await;
+        assert_eq!(code, 200, "{v}");
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
+        assert!(c["text"].as_str().is_some_and(|t| t.contains("no new content")), "{c}");
+        // a hook refusing with object.not_found about another object: still `hook`, not
+        // `unreadable` (the kernel reads and writes the document), and the office is told 500
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusefound now"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused again", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (_, v) = e.get("/v1/save-conflicts").await;
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
     });
 }
 
@@ -7472,6 +7498,38 @@ fn settings_brought_or_imprinted_are_refused_at_load() {
     }
 }
 
+/// A module may hook neither the types of a save conflict nor a filter over them, in no phase,
+/// and imprint no type on them: the kernel writes and ends every person's cases.
+#[test]
+fn hooks_on_save_conflicts_are_refused_at_load() {
+    for (tag, t, on, phase) in [
+        ("content", "base:SavedDocument", "content", "after"),
+        ("update", "base:SaveConflict", "update", "before"),
+        ("delete", "base:SaveConflict", "delete", "commit"),
+        ("transaction", "base:SaveConflict", "delete", "transaction"),
+    ] {
+        let p = example_catalog_variant(&format!("case-hook-{tag}"), |ex| {
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": t, "on": on, "phase": phase, "op": "onEnter"}));
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("hook.save_conflict"), "{tag}: {e}");
+    }
+    let p = example_catalog_variant("case-filter-hook", |ex| {
+        let mut f = ex["filters"].as_array().cloned().unwrap_or_default();
+        f.push(json!({"name": "example:cases", "type": "base:SaveConflict", "where": "reason = 'hook'"}));
+        ex["filters"] = json!(f);
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@example:cases", "on": "enter", "phase": "after", "op": "onEnter"}));
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("hook.save_conflict"), "filter: {e}");
+    let p = catalog_variant("case-imprint", |cat| {
+        let def = cat["types"].as_array_mut().unwrap().iter_mut().find(|x| x["name"] == "example:Note").unwrap();
+        def["imprintsOn"] = json!(["base:SaveConflict"]);
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("type.imprints_on_save_conflict"), "imprint: {e}");
+}
+
 /// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
 fn v10_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
@@ -10088,6 +10146,132 @@ fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
         assert_eq!(code, 200, "{v}");
         assert_ne!(e.get(&format!("/v1/objects/{k}")).await.0, 200);
         assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade part"))));
+    });
+}
+
+/// `blockers` and an explicit transaction of module code: a request links a holder to an old
+/// part, the open order asks what stands in the way of deleting the part, a later request
+/// deletes it. The answer names the link pending in the transaction (as the end would see it),
+/// the delete request passes, and the end refuses with the same blocker and commits nothing. A transaction hook asks `blockers` on the end state (of an order and of an
+/// explicit transaction). An operation that runs as a request of the transaction sees the links
+/// of earlier requests and of its own order.
+#[test]
+fn blockers_see_the_links_of_an_open_transaction() {
+    rt().block_on(async {
+        let cat = catalog_variant("txblockers", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-txblockers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let w = e.note_in_room("whole", json!({})).await;
+        let p = e.note_in_room("old part", json!({})).await;
+        let h = e.note_in_room("folder", json!({})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.whole", "from": p, "to": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "linkAskDelete", "reference": "example:Note.parent", "holder": h, "target": p})).await;
+        println!("linkAskDelete: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let t = v["transaction"].as_str().unwrap().to_string();
+        assert!(v["linked"].get("error").is_none(), "{v}");
+        let want = json!([{"object": h, "type": "example:Note", "field": "parent", "target": p, "transaction": t}]);
+        assert_eq!(v["asked"]["blockers"], want, "the link pending in the transaction stands in the way: {v}");
+        assert_eq!(v["asked"]["more_hidden"], json!(false), "{v}");
+        // the delete request passes; the end decides, as `blockers` said
+        assert!(v["deleted"].get("error").is_none(), "the delete request passes: {v}");
+        assert_eq!(v["ended"]["error"]["error_id"], "object.referenced", "{v}");
+        assert_eq!(
+            v["ended"]["error"]["params"]["blockers"],
+            json!([{"object": h, "type": "example:Note", "field": "parent", "target": p}]),
+            "{v}"
+        );
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 200, "the part is still there");
+
+        // a transaction hook asks `blockers` on the end state: the link the order made is named
+        let x = e.note_in_room("asked", json!({})).await;
+        let g = e.note_in_room("holder", json!({})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        println!("transaction hook: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // the same at the end of an explicit transaction: the hook sees the link of a request
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("transaction hook at the end: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // an operation that runs as a request of the transaction asks: the link of an earlier
+        // request and the one its own order just made both count; a later request that deletes
+        // the target passes and the end refuses with that link
+        let (p2, h2) = (e.note_in_room("part 2", json!({})).await, e.note_in_room("holder 2", json!({})).await);
+        let (p3, h3) = (e.note_in_room("part 3", json!({})).await, e.note_in_room("holder 3", json!({})).await);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "link", "reference": "example:Note.parent", "from": h2, "to": p2}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .post(
+                &format!("/v1/modules/example/ops/tx?transaction={t}"),
+                json!({"action": "blockers", "ids": [p2, p3], "link": {"reference": "example:Note.parent", "from": h3, "to": p3}}),
+            )
+            .await;
+        println!("asked in the transaction: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let mut got: Vec<(String, String)> = v["answer"]["blockers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(|b| (b["object"].as_str().unwrap_or_default().to_string(), b["target"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        got.sort();
+        let mut want = vec![(h2.clone(), p2.clone()), (h3.clone(), p3.clone())];
+        want.sort();
+        assert_eq!(got, want, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p2}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(v["params"]["blockers"], json!([{"object": h2, "type": "example:Note", "field": "parent", "target": p2}]), "{v}");
     });
 }
 

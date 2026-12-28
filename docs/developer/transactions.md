@@ -78,7 +78,8 @@ The transaction as answered:
   is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
   to `committed` or `aborted`, or back to `open` when the end ran into a lock (`order.retry`, see
   [End](#end)). A caller that lost the answer of `end` reads the transaction until it is one of
-  them: `open` again means repeat the end.
+  them: `open` again means repeat the end. An end over HTTP runs on when its client closes the
+  connection (a client that stops waiting for a long end): it still reaches its outcome.
 - `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
   `description`, `params`) or `broken`.
 - `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
@@ -186,7 +187,9 @@ links once more: one that is gone or lacks the type its reference needs refuses 
 (`integrity.violated` with `reference.target_deleted` or `reference.type_lost`). What the
 transaction deletes is checked at its end like the deletes of any order: a live reference from
 outside that points at it refuses the end with `object.referenced` (see
-[Deleting](api.md#references-rights-and-deletion)). An object the transaction only holds, without a
+[Deleting](api.md#references-rights-and-deletion)). The request that deletes it is not refused for
+such a reference: a later request may still unlink it. Module code asks `blockers` inside the
+transaction to learn beforehand what the end will refuse. An object the transaction only holds, without a
 link, is protected by its delete lock alone; the end does not check it again. `GET /v1/locks` names
 the transaction's lock once, with the strongest mode it holds on any object.
 

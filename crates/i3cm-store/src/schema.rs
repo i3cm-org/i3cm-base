@@ -98,6 +98,16 @@ ALTER TABLE lease ADD COLUMN IF NOT EXISTS wopi_lock_id text;
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS part boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS wopi_session (tenant_id uuid NOT NULL, hash text PRIMARY KEY, account uuid NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS wopi_buffer (tenant_id uuid NOT NULL, object_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text NOT NULL, lease_id text NOT NULL, account uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id));
+-- a pass has a public id beside its token (a save conflict names it as its session), the version
+-- the editor stands on (set when the pass is issued, moved by each save of the pass) and the
+-- name, file name and media type the person saw; passes issued before get an id, the rest empty
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS id uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS version_at_open bigint;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS name text;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS filename text;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS media_type text;
+-- the pass that last wrote an autosave buffer (empty for buffers written before)
+ALTER TABLE wopi_buffer ADD COLUMN IF NOT EXISTS session uuid;
 -- breaking a lock is a transaction of its own (`function = 'break'`) with a line in `txn_audit`;
 -- `lease_break` keeps the breaks recorded before and is no longer written
 CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());

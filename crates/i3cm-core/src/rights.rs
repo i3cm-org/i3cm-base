@@ -41,9 +41,10 @@ impl EffRight {
     }
 }
 
-/// Types that shape rights and rooms, and the types the kernel keeps about its modules. Modules
-/// cannot derive from these types (checker): only the base defines what a room, a group, a
-/// membership, an assignment, an account or a module record is.
+/// Types that shape rights and rooms, the types the kernel keeps about its modules, and the save
+/// conflicts it keeps for persons. Modules cannot derive from these types (checker): only the base
+/// defines what a room, a group, a membership, an assignment, an account, a module record or a
+/// save conflict is.
 pub const STRUCTURAL: &[&str] = &[
     "base:Room",
     "base:Group",
@@ -69,6 +70,8 @@ pub const STRUCTURAL: &[&str] = &[
     "base:GeneratorTemplate",
     "base:TemplateContent",
     "base:TenantSettings",
+    "base:SavedDocument",
+    "base:SaveConflict",
 ];
 
 /// Types only the module sync, or the kernel, writes (their content comes from the module packages;
