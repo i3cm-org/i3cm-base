@@ -13,6 +13,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+import { seatSections } from "./components/room-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -20,7 +21,7 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, SEATS_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -36,6 +37,7 @@ import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
+import { seatGroupIcon } from "./lib/seats.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -48,6 +50,7 @@ const UI_DE = {
   ...CONSOLE_DE,
   ...SEARCH_DE,
   ...BLOCKS_DE,
+  ...SEATS_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -508,6 +511,8 @@ const ICONS = {
   node: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h4l1.5 1.5h7.5A1.5 1.5 0 0 1 18 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14.5z"/></svg>',
   object: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M4 3.5A1.5 1.5 0 0 1 5.5 2h9A1.5 1.5 0 0 1 16 3.5v13a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 16.5zM7 6h6v1H7zm0 3h6v1H7zm0 3h4v1H7z"/></svg>',
   file: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M5 2h6l4 4v10.5A1.5 1.5 0 0 1 13.5 18h-8A1.5 1.5 0 0 1 4 16.5v-13A1.5 1.5 0 0 1 5.5 2zm6 1v3h3z"/></svg>',
+  // a seat of a room (a seat group in a list): a chair
+  seat: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M6 2.5A1.5 1.5 0 0 1 7.5 1h5A1.5 1.5 0 0 1 14 2.5V10h1a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-.5V18h-1.5v-4.5h-7V18H5.5v-4.5H5a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1h1z"/></svg>',
 };
 
 /**
@@ -581,7 +586,7 @@ class BaseListView extends HTMLElement {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
         it.badge != null ? el("span", { class: "badge" }, it.badge) : null, el("span", { class: "secondary" }, it.secondary || ""));
-      li.querySelector(".icon").innerHTML = ICONS[it.icon] || ICONS.object;
+      li.querySelector(".icon").innerHTML = ICONS[seatGroupIcon(it)] || ICONS.object;
       li.addEventListener("click", () => this.choose(li, it, true));
       li._item = it;
       this.items.push(it); this.ul.append(li);
@@ -1477,11 +1482,14 @@ function detailsView(detail, id) {
     el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
+  // the seats of the room the object is served by, or of the room itself (only on a server with seats)
+  const seats = objectSeats(id, here, () => (formOpen() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
     ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
-    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    Object.assign(f, { api, t: T, lang: navigator.language || "en", seatTitles: seats.titles });
+    f.addEventListener("seats-show", () => seats.focus());
     // cancelled: the object as it is now (someone may have changed it meanwhile)
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
@@ -1489,7 +1497,23 @@ function detailsView(detail, id) {
     f.edit(id).then(() => f.focusFirst());
   };
   show();
-  return box;
+  return el("div", {}, box, seats.box);
+}
+/**
+ * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
+ * `box`, the seat titles of its rooms for derived fields (`titles`, "kind/seat" → title, filled as
+ * the sections load) and `focus()`, which moves to the first section. Writes in a section read
+ * the attributes again (`reread`) instead of showing the whole node anew, so the focus and the
+ * announcement of the section stay.
+ */
+function objectSeats(id, here, reread) {
+  const box = el("div", { class: "seat-sections" }), titles = new Map();
+  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) reread(); });
+  seatSections(box, { api, catalog: catalogOnce, id, t: T,
+    onLoaded: (m) => { for (const [k, v] of m) titles.set(k, v); formOpen()?.render?.(); },
+    // the caller left a seat and the room with it: the focus goes to the heading of the object
+    onGone: () => { const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus(); } }).catch(() => {});
+  return { box, titles, focus: () => box.querySelector("base-room-seats:not([hidden])")?.focusHeading() };
 }
 /**
  * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;

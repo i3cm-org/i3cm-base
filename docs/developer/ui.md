@@ -327,7 +327,8 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 * `<base-list-view>`: items with icon, display name and a secondary line, paged with
   "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open` (detail:
   the item). Set `source = async (offset, limit) => items` (an item is
-  `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`); setting it
+  `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`; an item that
+  carries `seat`, a seat group, shows the icon of a seat); setting it
   loads the first page; "Load more" is offered while a page is full. A list paged by key answers
   `{ items, next }` instead: `next` comes back as the third argument
   (`source(offset, limit, next)`, null for the first page) and "Load more" is offered while it is
@@ -549,7 +550,9 @@ object; without it the server answers `rights.denied` and the tab shows that err
 * **Changed:** the column shows the `kinds` of the version as words, separated by commas:
   `created` "created", `state` "deleted or restored", `frozen` "frozen" (the version that froze the
   object), `attributes` "attributes", `type` "types",
-  `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you".
+  `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you",
+  `seat` "seat changed" (a field derived from seats followed a change of the holders) and
+  `migration` "changed by the system".
   A kind the component does not know is shown as text, as the server names it. A version whose
   changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
   account and shows "—" there.
@@ -698,6 +701,18 @@ checks everything again.
   `I3cm-Next`, or one that is not a plain number greater than the current offset.
 * **Implied parts:** types the object carries as implied, and types that only implied types
   extend, are shown in a disabled group. Their attributes and their references are never sent.
+* **Fields derived from seats:** an attribute or reference whose type definition carries
+  `derived: {seat}` (`"<module>:<kind>/<seat>"`, a list for several seats) is written by the
+  kernel when the holders of the seat change (see [Seats of a room](#seats-of-a-room)). The form
+  shows it on its own as read-only: an input with `readonly` and `aria-readonly="true"`, not
+  disabled, so it can be reached with Tab and copied, and below it "read-only field". When the
+  frame gave the titles of the seats of the object's rooms (`seatTitles`, a `Map` of
+  `"<kind>/<seat>"` to the title), it adds "through seat {title}" ("through the seats {list}" for
+  several) as a button that fires `seats-show` (`detail: {kind}`); the frame then moves the focus
+  to the section "Seats". A room of another kind or none behind the object has none of these
+  seats: the field is read-only without that addition. A derived field is never sent, is not part
+  of a new object's form, and a refusal `attribute.derived` (someone wrote it through the API)
+  shows the server's text like any error. Filters, lists and the search treat it like any field.
 * **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
   reports that saving would succeed now, with the warnings of the answer; "Save" (or "Create")
   sends it for real and shows the saved object in the form again.
@@ -757,7 +772,7 @@ checks everything again.
   is not refreshed while the form is open.
 
 Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
-English text is the key) and `lang` (for times). Methods: `edit(id)` (loads the object, its type
+English text is the key), `lang` (for times) and `seatTitles` (see derived fields above). Methods: `edit(id)` (loads the object, its type
 definitions, the targets of its references and the locks of others), `create({types, room})` (an
 empty form for a new object of these types in that room), `check()`, `save()` (both resolve to
 the answer of the order, or `null` when nothing was sent or it was refused), `lock(ttl = 600)`,
@@ -772,7 +787,8 @@ order is under way.
 
 Events: `saved` (`detail: {id, answer, mode}`, after a save; for a create `id` is the new object,
 which the form then edits), `i3cm-changed` (`detail: {id}`, bubbles out of shadow trees, so the
-frame shows the selected node again) and `cancel` (after "Cancel", once the lock is released).
+frame shows the selected node again), `cancel` (after "Cancel", once the lock is released) and
+`seats-show` (a derived field's link to its seats).
 
 The logic without DOM is in `ui/lib/forms.js`: `widgetOf(vt, list)` (the input for a value type),
 `fieldsOf(def)` (the fields of one type definition), `toInput(field, value)` and
@@ -847,11 +863,123 @@ Known limits:
   cut. No extra request is made to find out. A server that does not send `I3cm-Next` shows only the first page (200 links), without that hint.
 * There is no warning before unsaved edits are discarded: selecting another node in the tree
   or following a link drops the form.
+* The attribute table of the Details tab shows derived fields like any other; only the form
+  marks them.
 * One type per new object: the page does not offer to combine types, and types are not attached
   or detached in the form (`create` itself takes several types).
 * Content, texts, the room and deleting are not part of the form.
 * A lock lasts 10 minutes and is not refreshed; a form closed with the browser tab leaves its
   lock to expire.
+
+### Seats of a room
+
+`<base-room-seats>` (`ui/components/room-seats.js`) shows who sits on which seat of a room that
+has a room kind. A room kind of a module declares seats (`roomKinds[].seats` in `module.ts`); each
+seat gives the rights of its profiles in that room and below, to whoever sits on it. Who sits on a
+seat is not who may act: people can have access through rooms above or a profile assigned
+directly, and neither appears here. The decisions without DOM are in `ui/lib/seats.js`, tested
+in `ui/test/seats.test.mjs` together with the component (`fakeApi`).
+
+**Only with the feature.** The frame reads `features` of `GET /v1/version` once per session,
+shared with the [search slot](#the-search-slot) (`serverFeatures` in `ui/lib/search-slot.js`).
+Without `seats` it asks nothing more and shows no sections. (The seat icon in lists and the
+read-only derived fields follow the answers themselves: `seat` on an item, `derived` in a type.)
+
+**Where it stands.** Until the object page exists, below the attributes of the **Details** tab:
+
+* at an object whose type a room kind serves (`roomKinds[].serves: {type, via}` in
+  `GET /v1/catalog`): the room the object names in `via` (from the object's answer, else from
+  `GET /v1/objects/{id}/ends/{via}`), one section per room. With several sections each is titled
+  with its room kind (`kindTitle`), otherwise "Seats". `via` empty, a room without a kind
+  (`seat.unknown`) or one the caller cannot read (404): no section, no error. When the room
+  serves other objects too, "Also for:" links them;
+* at a room (`base:Room`) with a kind: the section, and "Room of:" with links to the objects it
+  serves (one link, or a list; none when it serves none the caller can read).
+
+A module can put the block into a template of its own (`room="<id>"`, optionally
+`object="<id>"`).
+
+**Rows.** The source is the room's seats route (`GET` on `rooms/{id}/seats` under `/v1`): the
+room kind with its title and module, `retired`, the objects it serves, and every declared seat,
+vacant ones too, with `title`, `description`, `profiles` (each with its rights), `single`, `fill`
+(`grant` or `operation`), `operation` and `operationTitle`, `holders` (those the caller may read,
+each with `_may.unseat`), `hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). The block is
+a table: one row per seat with the title as row header (`th scope="row"`; the description in a
+toggletip "ⓘ" that opens with Enter and closes with Escape, and as the header's
+`aria-describedby`), the profiles (their rights behind a button with `aria-expanded`), the holders
+(person, account or group, with a symbol), "at most one holder" for `single`, "and {n} more you
+cannot read" for `hiddenHolders` (without names), "vacant" only when no holder is named and none
+is hidden, and the actions.
+
+**Actions.** A value of `_may` that is missing is unknown: the action is offered and the server
+decides; only `false` leaves it out.
+
+| `fill` | Offered | Request |
+|---|---|---|
+| `grant` | "Fill seat…" (`_may.seat`; not on a `single` seat that is taken) | `POST` on `rooms/{id}/seats/{seat}/holders` `{holder}` |
+| `grant` | "Remove" per holder (`_may.unseat` of the holder), with the question "Remove {holder} from {seat}?" | `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` |
+| `grant` | "Leave seat" for the caller as a direct holder, instead of "Remove", with the question "Leave seat {seat}?" and "You lose the rights of this seat." | the same `DELETE` |
+| `grant` | "Replace…" only with `single` and exactly one holder the caller can read | one `POST /v1/orders` with `unseat` and `seat` |
+| `grant` with `operation` | the operation as well, under `operationTitle` (`_may.operation`) | as below |
+| `operation` | the operation under `operationTitle` (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether `add` replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "add" \| "remove"}` |
+| `operation` without an operation | "filled by {module}", no buttons | — |
+
+The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
+the seat has `assign: "account"`, from the answer or from `GET /v1/profiles`) from
+`GET /v1/types/{type}/objects` with `seats=false`, so seat groups are not offered; with a search
+slot where the server's lists take one. A retired room kind (`retired`) says "This room kind is
+no longer used." and offers no actions. More holders than `single` allows (after an update) are
+all shown, with "Remove" only.
+
+**Refusals.** Every refusal shows the server's text and hint at the row. `seat.not_holder` and
+`seat.single_taken` read the seats again first; `seat.operation_only` adds a button for
+`params.operation` that runs it with the same holder; `grant.reserved` with `reason: "delegated"`
+(an invited agent) and `module.upgrade_pending` show the text only.
+
+**States.** Loading: `aria-busy` and "Loading…"; an error: text, hint and "Try again". After an
+own write the block reads the seats again and dispatches `i3cm-changed`; in the Details tab the
+frame then reads only the attributes again, so the focus and the announcement stay. The live
+region (`role="status"`) says "{holder} now holds {seat}." or "{holder} removed from {seat}.";
+the focus goes to the new holder, after "Remove" to the next holder's "Remove", else to "Fill
+seat…", else to the row header; a cancelled question returns it to the button that asked. If the
+room is no longer readable after the caller left a seat, the section goes, the live region says
+"You left the seat. The room is no longer readable for you." and the frame moves the focus to the
+object's heading. `i3cm-changed` from elsewhere reads the seats again.
+
+**Below the table** the fixed hint "Further people may have access through rooms above or direct
+assignments." and the button "Seats of rooms above" (`aria-expanded`): it reads
+`GET /v1/rooms/{id}/path` and shows the seats of each readable room above with a kind, nearest
+first, read-only; a room that says it has no kind is not asked, one that answers `seat.unknown`
+drops out.
+
+**Seat groups elsewhere.** A seat is a `base:Group` the kernel names "{seat} at {room}". Lists,
+pickers, the search and the Links tab show it as a group under that name; a list
+(`<base-list-view>`) gives an item that carries `seat` the icon of a seat and puts nothing in
+front of the name. Seat groups are written only by the kernel (`seat.kernel_only`,
+`group.name_reserved`); the frame shows the text of such a refusal.
+
+**Time-bound seats** (a deputy for an absence) are seated and vacated by the module's own
+operations; the frame shows them like any other.
+
+| Attribute | Meaning |
+|---|---|
+| `room` (required) | the room's id |
+| `object` | the object the room serves where the block stands: "Also for:" names the others; without it "Room of:" names all |
+| `heading` | the heading (default "Seats") |
+| `readonly` | seats only: no actions, no hint, no rooms above |
+
+Properties: `api`, `t` (default: the frame's texts), `me` (the caller's account id; read from
+`GET /v1/me` when not set). Methods: `load()`, `focusHeading()`. Events: `seats-loaded` (`detail`:
+the normalized answer), `seats-absent` (no kind or not readable; the block is `hidden`),
+`seats-gone` (`detail: {message}`), `i3cm-changed` after own writes.
+
+Known limits:
+
+* The routes of seats are new in the kernel; this block follows its specification and is tested
+  against a fake api only.
+* "My seats" (the seats of the caller across rooms) is not part of this block.
+* Rooms are not treated specially in search hits or in the version comparison; their kind and
+  seats appear only in the Details tab.
 
 ## Actions
 

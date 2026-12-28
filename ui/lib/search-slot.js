@@ -7,6 +7,7 @@
 //   slotParams(text, opts)            the query parameters `q` and `prefix` of a list's route
 //   withSlot(path, text, opts)        a list's path with them
 //   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
+//   serverFeatures(api)               the features of GET /v1/version (asked once per `api`)
 //   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
 //   aborted(error)                    whether an error is only the abort of a stale request
 //   matchesLoaded(item, text)         whether an entry already loaded shows every word of a text
@@ -156,6 +157,26 @@ export function probeVerdict(outcome) {
   return status === 400 && /^(query|request)\./.test(String(id ?? ""));
 }
 
+const versions = new WeakMap();
+/**
+ * The features the server names in `GET /v1/version` (`features`), read once per `api` and shared
+ * by everything that asks (the search slot, the seats of rooms). An answer without them is []; a
+ * failed read is [] this time and asked again next time.
+ */
+export function serverFeatures(api) {
+  if (typeof api !== "function") return Promise.resolve([]);
+  let p = versions.get(api);
+  if (!p) {
+    p = Promise.resolve()
+      .then(() => api("/v1/version", { retry: false }))
+      .then((r) => r.json())
+      .then((v) => (Array.isArray(v?.features) ? v.features.filter((f) => typeof f === "string") : []),
+        () => { versions.delete(api); return []; });
+    versions.set(api, p);
+  }
+  return p;
+}
+
 const support = new WeakMap();
 /**
  * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
@@ -179,10 +200,8 @@ export function listSearch(api) {
       });
     // a kernel that names the feature is asked nothing more; one that does not (older, or no
     // answer) is probed, since kernels took the slot before they named it
-    p = Promise.resolve()
-      .then(() => api("/v1/version", { retry: false }))
-      .then((r) => r.json())
-      .then((v) => Array.isArray(v?.features) && v.features.includes("list-search"), () => false)
+    p = serverFeatures(api)
+      .then((features) => features.includes("list-search"))
       .then((named) => named || probe());
     support.set(api, p);
   }

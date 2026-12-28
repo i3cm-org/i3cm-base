@@ -1,0 +1,448 @@
+// Seats of rooms: the rows and actions (lib/seats.js), <base-room-seats> against a fake api, the
+// sections of an object, and fields derived from seats in the object form.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  may, seatsAnswer, seatView, hiddenHoldersText, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
+  confirmTexts, seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, derivedSeats, derivedNote,
+  seatGroupIcon, alsoFor, roomsAbove,
+} from "../lib/seats.js";
+import { SEATS_DE } from "../lib/texts-de.js";
+import { fieldsOf } from "../lib/forms.js";
+import { fakeApi, installDom, settle } from "../lib/testing.js";
+import { ApiError } from "../lib/api-error.js";
+
+const de = (en) => SEATS_DE[en] ?? en;
+const A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222", C = "33333333-3333-4333-8333-333333333333";
+const seat = (o = {}) => seatsAnswer({ seats: [{ name: "lead", title: "Lead", profiles: ["manager"], fill: "grant", holders: [], ...o }] }).seats[0];
+
+test("may: only an explicit false says no; absent is unknown and offered", () => {
+  assert.equal(may(undefined, "seat"), true);
+  assert.equal(may({}, "seat"), true);
+  assert.equal(may({ seat: true }, "seat"), true);
+  assert.equal(may({ seat: false }, "seat"), false);
+  assert.equal(may({ seat: null }, "seat"), true);
+});
+
+test("seatsAnswer keeps every declared seat, vacant ones too, and drops what is not shaped", () => {
+  const a = seatsAnswer({ kind: "projects:project", kindTitle: "Project room", serves: [{ id: A, title: "X" }, { title: "no id" }], retired: true,
+    seats: [{ name: "lead", title: "Lead", single: true, fill: "operation", operation: "projects:setLead", operationTitle: "Set lead", holders: [{ id: B, displayName: "Braun", type: "base:Account" }, { displayName: "no id" }], hiddenHolders: 2, _may: { operation: true } },
+      { name: "members", profiles: [{ name: "member", title: "Member", rights: [{ kinds: ["read"] }], assign: "account" }] }, null, { title: "no name" }] });
+  assert.equal(a.kind, "projects:project");
+  assert.equal(a.module, "projects");
+  assert.equal(a.retired, true);
+  assert.deepEqual(a.serves, [{ id: A, title: "X" }]);
+  assert.deepEqual(a.seats.map((s) => s.name), ["lead", "members"]);
+  assert.equal(a.seats[0].holders.length, 1);
+  assert.equal(a.seats[0].hiddenHolders, 2);
+  assert.equal(a.seats[1].title, "members", "a seat without a title shows its name");
+  assert.equal(a.seats[1].fill, "grant");
+  assert.equal(a.seats[1].profiles[0].assign, "account");
+  assert.deepEqual(seatsAnswer(null).seats, []);
+});
+
+test("holders: names, the hidden-holders line with singular, vacant only without any holder", () => {
+  assert.equal(hiddenHoldersText(0), null);
+  assert.equal(hiddenHoldersText(1), "and 1 more you cannot read");
+  assert.equal(hiddenHoldersText(3, de), "und 3 weitere, für dich nicht lesbar");
+  assert.equal(hiddenHoldersText(1, de), "und 1 weiterer, für dich nicht lesbar");
+  assert.equal(seatView(seat()).vacant, true);
+  const hiddenOnly = seatView(seat({ hiddenHolders: 1 }));
+  assert.equal(hiddenOnly.vacant, false, "a hidden holder is not vacant");
+  assert.equal(hiddenOnly.hidden, "and 1 more you cannot read");
+  const v = seatView(seat({ holders: [{ id: A, displayName: "Group X", type: "base:Group" }, { id: B, title: "Ada", types: [{ type: "base:Account" }] }] }));
+  assert.deepEqual(v.holders.map((h) => [h.name, h.kind]), [["Group X", "group"], ["Ada", "account"]]);
+  assert.equal(v.vacant, false);
+});
+
+test("fill grant: Fill seat… by _may.seat, Remove per holder by its _may.unseat, Leave seat for myself", () => {
+  const v = seatView(seat({ holders: [{ id: A, displayName: "Ada" }, { id: B, displayName: "Bob", _may: { unseat: false } }, { id: C, displayName: "Me" }] }), { me: C });
+  assert.equal(v.fill.via, "grant");
+  assert.equal(v.fill.label, "Fill seat…");
+  assert.equal(v.fill.aria, "Fill: Lead");
+  assert.deepEqual(v.holders.map((h) => [h.remove, h.leave]), [["grant", false], [false, false], [false, true]]);
+  assert.equal(v.replace, false, "not single: no Replace…");
+  assert.equal(seatView(seat({ _may: { seat: false } })).fill, null);
+  // the caller may not unseat even themselves: no Leave seat
+  assert.equal(seatView(seat({ holders: [{ id: C, _may: { unseat: false } }] }), { me: C }).holders[0].leave, false);
+  // a seat with an operation besides grant offers it under its title
+  const op = seatView(seat({ operation: "projects:setLead", operationTitle: "Set lead" }));
+  assert.equal(op.operation.label, "Set lead");
+  assert.equal(op.operation.aria, "Set lead: Lead");
+  assert.equal(seatView(seat({ operation: "projects:setLead", _may: { operation: false } })).operation, null);
+});
+
+test("single and grant: Replace… only with one readable holder; a taken seat offers no Fill seat…", () => {
+  const one = seatView(seat({ single: true, holders: [{ id: A, displayName: "Ada" }] }));
+  assert.equal(one.replace, true);
+  assert.equal(one.fill, null);
+  assert.equal(one.single, true);
+  const hidden = seatView(seat({ single: true, hiddenHolders: 1 }));
+  assert.equal(hidden.replace, false, "the holder is not readable");
+  assert.equal(hidden.fill, null, "only after others removed the holder");
+  assert.equal(seatView(seat({ single: true })).fill.via, "grant", "vacant: fill");
+  assert.equal(seatView(seat({ single: true, holders: [{ id: A, _may: { unseat: false } }] })).replace, false);
+  // seats.single_violated: all holders, Remove only
+  const two = seatView(seat({ single: true, holders: [{ id: A }, { id: B }] }));
+  assert.equal(two.violated, true);
+  assert.equal(two.replace, false);
+  assert.deepEqual(two.holders.map((h) => h.remove), ["grant", "grant"]);
+});
+
+test("fill operation: the operation under its title, Remove through it, never Replace…; without one: filled by the module", () => {
+  const s = seat({ fill: "operation", single: true, operation: "projects:setLead", operationTitle: "Set lead", holders: [{ id: A, displayName: "Ada" }] });
+  const v = seatView(s, { me: A });
+  assert.deepEqual([v.fill.via, v.fill.label, v.fill.aria], ["operation", "Set lead", "Set lead: Lead"]);
+  assert.equal(v.replace, false);
+  assert.equal(v.holders[0].remove, "operation", "also for myself, through the operation");
+  assert.equal(v.holders[0].leave, false);
+  assert.equal(seatView(seat({ fill: "operation", operation: "projects:setLead" })).fill.label, "Fill seat…", "no title: Fill seat…");
+  const none = seatView(seat({ fill: "operation", holders: [{ id: A }] }), { module: "projects" }, de);
+  assert.equal(none.fill, null);
+  assert.equal(none.filledBy, "wird von projects besetzt");
+  assert.equal(none.holders[0].remove, false);
+  const denied = seatView(seat({ fill: "operation", operation: "projects:setLead", _may: { operation: false } }));
+  assert.equal(denied.fill, null);
+});
+
+test("a retired room kind and the read-only block offer no actions", () => {
+  for (const opts of [{ retired: true }, { readonly: true }]) {
+    const v = seatView(seat({ holders: [{ id: A }], operation: "m:op" }), opts);
+    assert.equal(v.fill, null); assert.equal(v.operation, null); assert.equal(v.replace, false);
+    assert.equal(v.holders[0].remove, false);
+  }
+});
+
+test("the holder picker lists carriers without seat groups; accounts only for single or an account profile", () => {
+  assert.equal(holderPickerType(seat()), "base:Carrier");
+  assert.equal(holderPickerType(seat({ single: true })), "base:Account");
+  assert.equal(holderPickerType(seat({ profiles: [{ name: "p", assign: "account" }] })), "base:Account");
+  assert.equal(holderPickerType(seat({ profiles: ["p"] }), { p: "account" }), "base:Account", "assign from GET /v1/profiles");
+  assert.equal(holderPickerType(seat({ profiles: ["p"] }), { p: "person" }), "base:Carrier");
+  assert.equal(holderPickerPath("base:Carrier", { limit: 50, slot: { q: "ad", prefix: "true" } }), "/v1/types/base%3ACarrier/objects?limit=50&seats=false&q=ad&prefix=true");
+  assert.equal(holderPickerPath("base:Account", { after: A }), `/v1/types/base%3AAccount/objects?limit=50&seats=false&after=${A}`);
+});
+
+test("requests: seat and unseat by route, add and remove through the operation, Replace… as one order", () => {
+  const s = seatRequest("seat", { room: "r 1", seat: "lead", holder: A });
+  assert.equal(s.path, "/v1/rooms/r%201/seats/lead/holders");
+  assert.equal(s.init.method, "POST");
+  assert.deepEqual(JSON.parse(s.init.body), { holder: A });
+  const u = seatRequest("unseat", { room: "r", seat: "lead", holder: A });
+  assert.deepEqual([u.path, u.init.method], [`/v1/rooms/r/seats/lead/holders/${A}`, "DELETE"]);
+  const add = seatRequest("add", { room: "r", seat: "lead", holder: A, operation: "projects:setLead", key: "k1" });
+  assert.equal(add.path, "/v1/modules/projects/ops/setLead");
+  assert.deepEqual(JSON.parse(add.init.body), { room: "r", seat: "lead", holder: A, change: "add" });
+  assert.equal(add.init.headers["Idempotency-Key"], "k1");
+  assert.equal(JSON.parse(seatRequest("remove", { room: "r", seat: "lead", holder: A, operation: "projects/setLead" }).init.body).change, "remove");
+  assert.throws(() => seatRequest("add", { room: "r", seat: "s", holder: A, operation: null }), TypeError);
+  assert.throws(() => seatRequest("bogus", { room: "r", seat: "s", holder: A }), TypeError);
+  assert.deepEqual(replaceOrder("r", "lead", A, B), { ops: [{ op: "unseat", room: "r", seat: "lead", holder: A }, { op: "seat", room: "r", seat: "lead", holder: B }] });
+});
+
+test("questions: Remove, Remove myself, Leave seat", () => {
+  assert.deepEqual(confirmTexts("remove", { holder: "Ada", seat: "Lead" }), { title: "Remove Ada from Lead?", text: "", confirm: "Remove" });
+  assert.equal(confirmTexts("remove", { holder: "Ada", seat: "Lead", self: true }).text, "You lose the rights of this seat.");
+  assert.deepEqual(confirmTexts("leave", { seat: "Leitung" }, de), { title: "Platz Leitung verlassen?", text: "Du verlierst die Rechte dieses Platzes.", confirm: "Platz verlassen" });
+});
+
+test("refusals: reload for stale rows, the named operation for operation_only, nothing special otherwise", () => {
+  assert.deepEqual(seatRefusal(new ApiError(409, { error_id: "seat.single_taken" })), { reload: true, operation: null });
+  assert.deepEqual(seatRefusal(new ApiError(404, { error_id: "seat.not_holder" })), { reload: true, operation: null });
+  assert.deepEqual(seatRefusal(new ApiError(403, { error_id: "seat.operation_only", params: { operation: "projects:setLead" } })), { reload: false, operation: "projects:setLead" });
+  assert.deepEqual(seatRefusal(new ApiError(403, { error_id: "grant.reserved", params: { reason: "delegated" } })), { reload: false, operation: null });
+  assert.equal(seatsAbsent(new ApiError(404, {})), true);
+  assert.equal(seatsAbsent(new ApiError(400, { error_id: "seat.unknown" })), true);
+  assert.equal(seatsAbsent(new ApiError(500, {})), false);
+});
+
+test("from an object to its room: kinds serving its types, the room in `via`", () => {
+  const catalog = { modules: [
+    { name: "projects", roomKinds: [{ name: "project", serves: { type: "projects:Project", via: "room" } }, { name: "board", serves: { type: "projects:Project", via: "boardRoom" } }, { name: "other" }] },
+    { name: "mail", roomKinds: [{ name: "mailbox", serves: { type: "mail:Box", via: "room" } }] }] };
+  assert.deepEqual(servingKinds(catalog, ["projects:Project"]), [{ kind: "projects:project", type: "projects:Project", via: "room" }, { kind: "projects:board", type: "projects:Project", via: "boardRoom" }]);
+  assert.deepEqual(servingKinds(null, ["x"]), []);
+  const obj = { parts: [{ type: "projects:Project", attributes: { room: A, title: "X" } }], types: [{ type: "projects:Project" }, { type: "base:Thing", implied: true }] };
+  assert.deepEqual(typesOfObject(obj), ["projects:Project", "base:Thing"]);
+  assert.equal(roomOfObject(obj, "room"), A);
+  assert.equal(roomOfObject({ parts: [{ refs: { room: [{ id: B }] } }] }, "room"), B);
+  assert.equal(roomOfObject({ parts: [{ attributes: { room: null } }] }, "room"), undefined, "empty: no section");
+  assert.equal(roomOfObject(obj, "boardRoom"), null, "not in the answer: read the end");
+});
+
+test("derived fields: the type keeps `derived`, the note names the seats of the room, none for another kind", () => {
+  const def = { type: { name: "projects:Project", attributes: [{ name: "manager", vt: { kind: "string" }, derived: { seat: "projects:project/manager" } }, { name: "title", vt: { kind: "string" } }] },
+    references: [{ name: "projects:Project.members", holder: { type: "projects:Project", end: "members", derived: { seat: ["projects:project/members", "projects:project/manager"] } }, target: { type: "base:Carrier", end: "_p" } }] };
+  const [manager, title, members] = fieldsOf(def);
+  assert.deepEqual(manager.derived, { seat: "projects:project/manager" });
+  assert.equal(title.derived, undefined);
+  assert.deepEqual(derivedSeats(members), ["projects:project/members", "projects:project/manager"]);
+  const titles = new Map([["projects:project/manager", "Leitung"], ["projects:project/members", "Mitglieder"]]);
+  assert.deepEqual(derivedNote(manager, titles, de), { text: "über Platz Leitung", kind: "projects:project" });
+  assert.equal(derivedNote(members, titles, de).text, "über die Plätze Mitglieder, Leitung");
+  assert.equal(derivedNote(manager, new Map([["mail:mailbox/owner", "Owner"]])), null, "a room of another kind: no note");
+  assert.equal(derivedNote(manager, null), null);
+  assert.equal(derivedNote(title, titles), null);
+});
+
+test("seat groups show as seats elsewhere; others above, served objects", () => {
+  assert.equal(seatGroupIcon({ seat: "projects:project/lead", icon: "object" }), "seat");
+  assert.equal(seatGroupIcon({ icon: "node" }), "node");
+  assert.deepEqual(alsoFor([{ id: A }, { id: B }], A), [{ id: B }]);
+  assert.deepEqual(roomsAbove([{ id: "root", kind: null }, { id: "p", kind: "projects:project" }, { id: "q" }, { id: "self" }], "self").map((r) => r.id), ["q", "p"]);
+  assert.deepEqual(roomsAbove({ path: [{ id: "a" }] }, "x").map((r) => r.id), ["a"]);
+});
+
+// ---- the component ----
+installDom();
+globalThis.CSS ??= { escape: (s) => s };
+HTMLElement.prototype.focus ??= function () {};
+HTMLElement.prototype.contains ??= function (x) { for (let e = x; e; e = e.parentNode) if (e === this) return true; return false; };
+const { BaseRoomSeats, seatSections } = await import("../components/room-seats.js");
+const { serverFeatures, listSearch } = await import("../lib/search-slot.js");
+
+const answer = (o = {}) => ({ kind: "projects:project", kindTitle: "Project room", module: "projects", serves: [{ id: A, title: "Project X" }, { id: B, title: "Project Y" }],
+  seats: [
+    { name: "lead", title: "Lead", description: "Leads the project", single: true, fill: "grant", profiles: [{ name: "manager", title: "Manager", rights: [{ kinds: ["write"], types: ["projects:Project"] }] }], holders: [{ id: C, displayName: "Braun", type: "base:Account" }], hiddenHolders: 0, _may: { seat: true } },
+    { name: "members", title: "Members", fill: "grant", profiles: ["member"], holders: [], hiddenHolders: 2, _may: {} },
+  ], ...o });
+const version = (features) => ({ body: { features } });
+function block(routes, attrs = { room: "r1" }) {
+  const b = document.createElement("base-room-seats");
+  for (const [k, v] of Object.entries(attrs)) b.setAttribute(k, v);
+  b.me = "me-id";
+  document.connect(b);
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), ...routes });
+  return b;
+}
+// the text as shown now (the fake DOM computes textContent only when children are appended)
+const text = (e) => (e == null ? "" : typeof e !== "object" ? String(e) : e.children?.length ? e.children.map(text).join("") : e.textContent ?? "");
+const find = (root, pred) => { const out = []; const walk = (e) => { for (const c of e.children ?? []) if (typeof c === "object") { if (pred(c)) out.push(c); walk(c); } }; walk(root); return out; };
+const button = (root, label) => find(root, (e) => e.localName === "fluent-button" && e.textContent === label)[0];
+
+test("<base-room-seats> shows a row per seat, vacant and hidden holders, the fixed hint and Room of:", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() } });
+  await settle(); await settle();
+  assert.equal(find(b, (e) => e.localName === "tr" && e.getAttribute("data-seat")).length, 2);
+  const t = text(b);
+  assert.match(t, /Room of: /);
+  assert.match(t, /Project X/);
+  assert.match(t, /Braun/);
+  assert.match(t, /at most one holder/);
+  assert.match(t, /and 2 more you cannot read/);
+  assert.doesNotMatch(t, /vacant/, "hidden holders are not vacant");
+  assert.match(t, /Further people may have access through rooms above or direct assignments\./);
+  assert.ok(button(b, "Replace…"), "single, grant, one readable holder");
+  assert.equal(button(b, "Fill seat…").getAttribute("aria-label"), "Fill: Members");
+  const th = find(b, (e) => e.localName === "th" && e.getAttribute("scope") === "row")[0];
+  assert.ok(th.getAttribute("aria-describedby"), "the description describes the row header");
+});
+
+test("at the served object it says Also for: the others", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() } }, { room: "r1", object: A });
+  await settle(); await settle();
+  assert.match(text(b), /Also for: Project Y/);
+  assert.doesNotMatch(text(b), /Project X/);
+});
+
+test("a room without a kind or not readable shows nothing", async () => {
+  for (const r of [{ status: 400, body: { error_id: "seat.unknown" } }, { status: 404, body: { error_id: "object.not_found" } }]) {
+    const b = block({ "GET /v1/rooms/r1/seats": r });
+    const absent = [];
+    b.addEventListener("seats-absent", () => absent.push(1));
+    await settle(); await settle();
+    assert.equal(b.hidden, true);
+    assert.equal(absent.length, 1);
+  }
+  const err = block({ "GET /v1/rooms/r1/seats": { status: 500, body: { error_id: "internal", description: "boom", hint: "later" } } });
+  await settle(); await settle();
+  assert.match(text(err), /boom/);
+  assert.ok(button(err, "Try again"));
+});
+
+test("a retired room kind: the note and no actions", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ retired: true }) } });
+  await settle(); await settle();
+  assert.match(text(b), /This room kind is no longer used\./);
+  assert.equal(find(b, (e) => e.localName === "fluent-button").length, 0);
+});
+
+test("Fill seat…: the picker lists carriers without seat groups, choosing seats the holder and reloads", async () => {
+  let seated = false;
+  const b = block({
+    "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, displayName: "Ada" }] }] } : {}) }),
+    "GET /v1/profiles": { body: [{ name: "member", assign: "person" }] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }, { id: B, displayName: "Lead at X", seat: "projects:project/lead" }] },
+    "POST /v1/rooms/r1/seats/members/holders": ({ body }) => { assert.deepEqual(body, { holder: A }); seated = true; return { status: 201, body: {} }; },
+  });
+  const changed = [];
+  b.addEventListener("i3cm-changed", (e) => changed.push(e.detail));
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  assert.match(text(b), /Ada/);
+  assert.doesNotMatch(text(b), /Lead at X/, "a seat group is no holder");
+  await b.choose("members", { id: A, displayName: "Ada" });
+  assert.deepEqual(changed, [{ room: "r1" }]);
+  assert.equal(b.rowState("members"), null);
+  assert.equal(b.answer.seats[1].holders[0].id, A);
+  assert.match(text(b), /Ada now holds Members\./, "said in the live region");
+});
+
+test("Replace…: unseat and seat in one order", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/types/base%3AAccount/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+    "POST /v1/orders": { body: { txn: 1 } } });
+  await settle(); await settle();
+  await b.openPicker("lead", "replace");
+  await b.choose("lead", { id: A, displayName: "Ada" });
+  const order = b.api.calls.find((c) => c.method === "POST" && c.path === "/v1/orders");
+  assert.deepEqual(order.body, { ops: [{ op: "unseat", room: "r1", seat: "lead", holder: C }, { op: "seat", room: "r1", seat: "lead", holder: A }] });
+  assert.ok(order.headers["Idempotency-Key"]);
+});
+
+test("Remove asks first; a stale row is read again and the server's text stays at the row", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], holders: [{ id: A, displayName: "Ada" }] }] }) },
+    [`DELETE /v1/rooms/r1/seats/members/holders/${A}`]: { status: 404, body: { error_id: "seat.not_holder", description: "not a holder", hint: "reload" } } });
+  await settle(); await settle();
+  b.ask("members", A, "remove");
+  assert.match(text(b), /Remove Ada from Members\?/);
+  const before = b.api.calls.filter((c) => c.path === "/v1/rooms/r1/seats").length;
+  await b.confirm("members");
+  assert.equal(b.api.calls.filter((c) => c.path === "/v1/rooms/r1/seats").length, before + 1, "read again");
+  assert.equal(b.rowState("members").panel, "error");
+  assert.match(text(b), /not a holder/);
+  assert.match(text(b), /reload/);
+});
+
+test("seat.operation_only offers the named operation with the same holder", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/profiles": { body: [] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+    "POST /v1/rooms/r1/seats/members/holders": { status: 403, body: { error_id: "seat.operation_only", description: "only through the module", params: { operation: "projects:addMember" } } },
+    "POST /v1/modules/projects/ops/addMember": ({ body }) => { assert.deepEqual(body, { room: "r1", seat: "members", holder: A, change: "add" }); return { body: {} }; } });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  await b.choose("members", { id: A, displayName: "Ada" });
+  assert.equal(b.rowState("members").retryOp, "projects:addMember");
+  assert.ok(button(b, "projects:addMember"));
+  assert.equal(await b.retryWithOperation("members"), true);
+  assert.ok(b.api.calls.some((c) => c.path === "/v1/modules/projects/ops/addMember"));
+});
+
+test("an invited agent's refusal shows the server's text", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/types/base%3AAccount/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
+    "POST /v1/orders": { status: 403, body: { error_id: "grant.reserved", description: "an invited agent ends no membership", params: { reason: "delegated" } } } });
+  await settle(); await settle();
+  await b.openPicker("lead", "replace");
+  await b.choose("lead", { id: A });
+  assert.match(text(b), /an invited agent ends no membership/);
+});
+
+test("Leave seat: asked, and when the room is gone afterwards the block says so and goes", async () => {
+  let left = false;
+  const b = block({ "GET /v1/rooms/r1/seats": () => (left ? { status: 404, body: {} } : { body: answer({ seats: [{ ...answer().seats[1], holders: [{ id: "me-id", displayName: "Me" }] }] }) }),
+    "DELETE /v1/rooms/r1/seats/members/holders/me-id": () => { left = true; return { status: 204 }; } });
+  await settle(); await settle();
+  assert.ok(button(b, "Leave seat"));
+  assert.equal(button(b, "Remove"), undefined, "myself: Leave seat, not Remove");
+  const gone = [];
+  b.addEventListener("seats-gone", (e) => gone.push(e.detail.message));
+  b.ask("members", "me-id", "leave");
+  assert.match(text(b), /Leave seat Members\?You lose the rights of this seat\./);
+  await b.confirm("members");
+  assert.deepEqual(gone, ["You left the seat. The room is no longer readable for you."]);
+  assert.match(text(b), /^You left the seat\./);
+});
+
+test("seats of rooms above: read-only blocks of the rooms with a kind", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/rooms/r1/path": { body: [{ id: "root", kind: null }, { id: "p0", name: "Portfolio" }, { id: "r1" }] },
+    "GET /v1/rooms/p0/seats": { body: answer({ seats: [{ name: "owner", title: "Owner", holders: [{ id: A, displayName: "Ada" }], _may: { seat: true } }] }) } });
+  await settle(); await settle();
+  await b.toggleAbove();
+  await settle(); await settle();
+  const above = find(b, (e) => e.localName === "base-room-seats");
+  assert.equal(above.length, 1);
+  // the browser connects it when it is shown
+  document.connect(above[0]);
+  await settle(); await settle();
+  assert.equal(above[0].getAttribute("heading"), "Portfolio");
+  assert.match(text(above[0]), /Owner/);
+  assert.equal(find(above[0], (e) => e.localName === "fluent-button").length, 0, "read only");
+});
+
+test("seatSections: a server without `seats` is asked nothing but its version, once", async () => {
+  const api = fakeApi({ "GET /v1/version": version(["list-search"]) });
+  const box = document.createElement("div");
+  assert.deepEqual(await seatSections(box, { api, catalog: async () => ({}), id: A }), []);
+  assert.deepEqual(await seatSections(box, { api, catalog: async () => ({}), id: A }), []);
+  assert.equal(await listSearch(api), true);
+  assert.deepEqual(api.calls.map((c) => c.path), ["/v1/version"], "one read of the version, shared with the search slot");
+  assert.equal(box.children.length, 0);
+  assert.deepEqual(await serverFeatures(null), []);
+});
+
+test("seatSections: the room of a served object, and a room itself", async () => {
+  const catalog = { modules: [{ name: "projects", roomKinds: [{ name: "project", serves: { type: "projects:Project", via: "room" } }] }] };
+  const api = fakeApi({ "GET /v1/version": version(["seats", "room-kinds"]),
+    [`GET /v1/objects/${A}`]: { body: { id: A, parts: [{ type: "projects:Project", attributes: {} }], types: [{ type: "projects:Project" }] } },
+    [`GET /v1/objects/${A}/ends/room?limit=1&offset=0`]: { body: [{ id: "r1" }] },
+    "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/me": { body: { id: "me-id" } },
+    [`GET /v1/objects/${B}`]: { body: { id: B, parts: [{ type: "base:Room", attributes: {} }] } }, [`GET /v1/rooms/${B}/seats`]: { body: answer() } });
+  const box = document.createElement("div");
+  let titles = null;
+  const blocks = await seatSections(box, { api, catalog: async () => catalog, id: A, onLoaded: (m) => { titles = m; } });
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].getAttribute("room"), "r1");
+  assert.equal(blocks[0].getAttribute("object"), A);
+  document.connect(blocks[0]);
+  await settle(); await settle();
+  assert.equal(titles.get("projects:project/lead"), "Lead");
+  const room = await seatSections(document.createElement("div"), { api, catalog: async () => catalog, id: B });
+  assert.equal(room[0].getAttribute("room"), B);
+  assert.equal(room[0].getAttribute("object"), null, "at the room: Room of:");
+});
+
+test("<base-version-history> names the version kinds seat and migration", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../components/version-history.js", import.meta.url), "utf8");
+  assert.match(src, /seat: "seat changed", migration: "changed by the system"/);
+  assert.equal(de("seat changed"), "Platz geändert");
+  assert.equal(de("changed by the system"), "vom System umgestellt");
+});
+
+// ---- derived fields in the object form ----
+const { BaseObjectForm } = await import("../components/object-form.js");
+const projectDef = { type: { name: "projects:Project", attributes: [{ name: "title", vt: { kind: "string" } }, { name: "manager", vt: { kind: "string" }, derived: { seat: "projects:project/lead" } }] }, references: [] };
+function form(routes) {
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi({ "GET /v1/types/projects%3AProject": { body: projectDef }, "GET /v1/objects/o/locks": { body: { locks: [] } }, ...routes });
+  document.connect(f);
+  return f;
+}
+
+test("a derived field is read-only, says through which seat, and is never sent", async () => {
+  const f = form({ "GET /v1/objects/o": { body: { id: "o", _version: 3, room: "r", parts: [{ type: "projects:Project", attributes: { title: "X", manager: "Braun" } }], types: [{ type: "projects:Project" }] } },
+    "POST /v1/orders": { body: { txn: 4 } } });
+  f.seatTitles = new Map([["projects:project/lead", "Lead"]]);
+  await f.edit("o");
+  const input = find(f, (e) => e.localName === "input" && e.getAttribute("data-focus") === "projects:Project.manager")[0];
+  assert.equal(input.getAttribute("aria-readonly"), "true");
+  assert.equal(input.hasAttribute("disabled"), false, "focusable, not disabled");
+  assert.match(text(f), /read-only field · through seat Lead/);
+  const shown = [];
+  f.addEventListener("seats-show", (e) => shown.push(e.detail.kind));
+  find(f, (e) => e.localName === "button" && e.textContent === "through seat Lead")[0].dispatchEvent(new Event("click"));
+  assert.deepEqual(shown, ["projects:project"]);
+  assert.equal(f.values().values["projects:Project.manager"], undefined, "not among the values");
+  f.setValue("projects:Project.title", "Y");
+  await f.save();
+  const sent = f.api.calls.find((c) => c.method === "POST").body;
+  assert.deepEqual(sent.ops[0].types, { "projects:Project": { title: "Y" } });
+  // a room of another kind (no titles of its seats): read-only without a note
+  f.seatTitles = new Map();
+  f.render();
+  assert.doesNotMatch(text(f), /through seat/);
+});
+
+test("a new object has no derived fields", async () => {
+  const f = form({});
+  await f.create({ types: ["projects:Project"], room: "r" });
+  assert.deepEqual(f.fields.map((x) => x.name), ["title"]);
+});
