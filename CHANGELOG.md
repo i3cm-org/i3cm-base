@@ -46,6 +46,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   lists. WIT 0.13.0 gains `seat-holders`, `seats-of` and `may-caller`; operations may be marked
   `kernelOnly`. A carrier ends its own module's assignments without the limit of its own rights.
   Deleting a room ends its seats as the kernel: the right to delete the room is enough.
+  Deleting a holder takes it off its seats as the kernel as well. `fill` governs seating only:
+  whoever may grant memberships at the room and the module's carrier unseat from any seat, and a
+  holder leaves any seat on its own, also at a room it does not read. The derived references
+  follow a served object linked to a room or let go of it, given the served type, or cloned.
+  Attaching `base:Group` (or cloning a seat group) cannot forge a seat group; only a kernel group
+  lying in its room counts. Naming the kind a room already has in an update writes nothing.
   Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
   `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
   `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,

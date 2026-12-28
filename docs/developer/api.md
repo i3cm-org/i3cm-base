@@ -1685,15 +1685,17 @@ A room of a [room kind](types.md#room-kinds-and-seats) has the seats of its kind
 
 | Request | Answer |
 | --- | --- |
-| `GET /v1/rooms/{id}/seats` | `{room, kind, kindTitle, module, retired, serves, seats}` for a room the caller reads (else `object.not_found`); `serves` `[{id, title}]` the objects the room serves that the caller reads; `seats` every seat of the kind, empty ones included, each `{name, title, description, profiles: [{name, title, rights, assign}], single, fill, operation: {name, title} \| null, retired, holders, hiddenHolders, _may: {seat, unseat, operation}}`; `holders` the holders the caller reads, `{id, type: "account" \| "group", displayName (a person) \| title (a group or agent), me?: true, _may: {unseat}}`, `hiddenHolders` how many others. A room without a kind answers `kind: null, seats: []` |
+| `GET /v1/rooms/{id}/seats` | `{room, kind, kindTitle, module, retired, serves, seats}` for a room the caller reads (else `object.not_found`); `serves` `[{id, title}]` the objects the room serves that the caller reads; `seats` every seat of the kind, empty ones included, each `{name, title, description, profiles: [{name, title, rights, assign}], single, fill, operation: {name, title} \| null, retired, holders, hiddenHolders, _may: {seat, unseat, operation}}`; `holders` the holders the caller reads, `{id, type: "account" \| "group", displayName (a person) \| title (a group or agent), me?: true, _may: {unseat}}`, `hiddenHolders` how many others. `_may.seat` needs `grant` on memberships at the room and a seat filled by grant (or the caller a carrier of the kind's module running its code); `_may.unseat` of a seat needs that `grant` whatever fills the seat; a holder's `_may.unseat` is also true for the holder itself. A room without a kind answers `kind: null, seats: []` |
 | `POST /v1/rooms/{id}/seats/{seat}/holders` `{"holder": "<id>"}` | the order operation `seat` (an order answer) |
 | `DELETE /v1/rooms/{id}/seats/{seat}/holders/{holder}` | the order operation `unseat` |
-| `GET /v1/me/seats` | `{seats}`: the seats the caller holds, itself or through its groups, each `{room, roomTitle?, serves?, seat, seatTitle, kind, kindTitle, module, via?: {id, title}, holder, _may: {unseat}}`; `roomTitle` and `serves` only for a room the caller reads; `via` the group of its own it holds the seat through |
-| `GET /v1/carriers/{id}/seats` | the same for a carrier the caller reads, in the rooms the caller reads |
+| `GET /v1/me/seats` | `{seats}`: the seats the caller holds, itself or through its groups, each `{room, roomTitle?, serves?, seat, seatTitle, kind, kindTitle, module, via?: {id, title}, holder, _may: {unseat}}`; `roomTitle` and `serves` only for a room the caller reads; `via` the group of its own it holds the seat through (`title` only where the caller reads it); `_may.unseat` for a seat held directly, whatever fills it, also at a room the caller does not read |
+| `GET /v1/carriers/{id}/seats` | the same for a carrier the caller reads, in the rooms the caller reads; `via` only for a group the caller reads |
 
 The order operations: `{"op": "seat", "room", "seat", "holder"}` seats an account or a group
 (seating it again changes nothing); `{"op": "unseat", "room", "seat", "holder"}` takes it off
-(`seat.not_holder` otherwise). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
+(`seat.not_holder` otherwise). `fill` governs seating only: a holder takes itself off any seat,
+also at a room it does not read (there every refusal is `object.not_found`, as for an unknown
+room). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
 `seat.single_taken` (names the holder when the caller reads it; unseat and seat in one order hand
 the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
 `assign` for a group on a seat with profiles for accounts, `delegated`), `seat.operation_only`

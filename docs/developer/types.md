@@ -368,9 +368,11 @@ export const roomKinds: RoomKindDef[] = [{
 ```
 
 A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created; the kind is
-fixed afterwards (`room.kind_fixed`). Only the module's upgrade hook gives a room that has no kind
-one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the module made before it declared
-the kind. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
+fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
+give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
+module made before it declared the kind. An update that names the kind a room has (or no kind for
+a room without one) changes nothing: it writes no version and needs no right beyond reading the
+room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
 `room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
 (`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
 (`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
@@ -381,23 +383,30 @@ A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
 `<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
 assignment of each of the seat's profiles there. Seating someone is a membership in that group;
 only the kernel writes seat groups, their assignments and memberships (`seat.kernel_only`), no one
-else names a group `seat:…` (`group.name_reserved`), and a seat group is a member or holder
-nowhere else (`seat.holder_invalid`, reason `seat`).
+else names or marks a group like one, whether creating, updating, attaching `base:Group` or
+cloning (`group.name_reserved`, `seat.kernel_only`), and a seat group is a member or holder
+nowhere else (`seat.holder_invalid`, reason `seat`). Only a group of the kernel's that lies in its
+room counts as a seat.
 
 - `profiles`: profiles of the module itself (`seat.foreign_profile`), without rights for a fixed
   room and not `assign: "data"` (`seat.profile_fixed_room`). A profile with `*` or foreign types
   is reported as a warning (`seat.profile_broad`).
 - `single: true`: one holder, an account (`seat.single_taken` when taken).
 - `fill: "grant"` (default): whoever may grant memberships at the room (`grant` on
-  `base:GroupMembership`) and holds the rights of the seat's profiles there seats; every holder
-  leaves on their own. `fill: "operation"`: only the module's code running as its carrier seats
-  (`seat.operation_only`, naming `operation`).
+  `base:GroupMembership`) and holds the rights of the seat's profiles there seats.
+  `fill: "operation"`: only the module's code running as its carrier seats
+  (`seat.operation_only`, naming `operation`). `fill` governs seating only: on any seat, whoever
+  may grant memberships at the room (within the limits of granting) and the module's carrier
+  unseat, and every holder leaves on their own, also at a room it does not read.
 - A carrier of the kind's module takes its own module's assignments and seats back without the
   limit of its own rights (`grant.beyond_own` does not apply to ending them).
-- An agent a person invited seats and unseats nobody (`grant.reserved`, reason `delegated`).
+- An agent a person invited seats and unseats nobody (`rights.denied`, reason `delegated`;
+  through module code `grant.reserved`, reason `delegated`).
 - Deleting a room ends its seat groups, their memberships and assignments as the kernel: the
   right to delete the room is enough (other groups and assignments in the room still need
-  `grant`). Deleting a holder takes it off its seats.
+  `grant`); it runs no `seat` hook. Deleting a holder takes it off its seats as the kernel: the
+  right to delete the holder is enough, and a frozen object's derived reference to it does not
+  stand in the way.
 
 **Derived references.** A reference of the served type may derive from seats:
 
@@ -407,7 +416,9 @@ nowhere else (`seat.holder_invalid`, reason `seat`).
 ```
 
 The kernel writes it at every change of seating, in the same order, from the holders of the seats
-at the room the object serves (the union for several seats); a frozen object keeps its value.
+at the room the object serves (the union for several seats), and whenever the object is linked to
+such a room or let go of it, gets the served type, or is cloned (a clone gets it from its room,
+never from its source); a frozen object keeps its value.
 Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats under
 `derived.seat`. `@seat` belongs to an optional, not part-of reference of the served type, to
 `base:Carrier` (to an account where every seat is `single`); a single reference only for one
