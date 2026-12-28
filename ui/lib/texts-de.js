@@ -107,4 +107,6 @@ export const FOLDER_DE = {
   "New folder": "Neue Mappe", "{name} created.": "{name} angelegt.", "{name} deleted.": "{name} gelöscht.",
   "Nothing can be filed here.": "Hier kann nichts abgelegt werden.", "Select a folder.": "Wähle eine Mappe.",
   "Search in this folder": "In dieser Mappe suchen", "Type a word to search.": "Gib ein Wort ein, um zu suchen.",
+  "The answer of the server could not be read.": "Die Antwort des Servers ist nicht lesbar.", "More subfolders…": "Weitere Untermappen…",
+  "Cancel {name}": "{name} abbrechen", "uploading…": "lädt…",
 };

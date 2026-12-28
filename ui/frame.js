@@ -32,7 +32,8 @@ import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
-import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
+import { referencedRefusal } from "./lib/blockers.js";
+import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
@@ -125,8 +126,8 @@ const UI_DE = {
   "This page is not available.": "Diese Seite ist nicht verfügbar.", "This page is not available in this version of the frame.": "Diese Seite gibt es in dieser Version des Rahmens nicht.",
   "This page of the module is missing:": "Diese Seite des Moduls fehlt:", "Person menu": "Personenmenü",
   "More": "Mehr", "User administration": "Benutzerverwaltung", "Module administration": "Modulverwaltung", "Tenant administration": "Mandantenverwaltung",
-  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht Ihnen nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
-  "This object is not available to you.": "Dieses Objekt steht Ihnen nicht zur Verfügung.",
+  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht dir nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
+  "This object is not available to you.": "Dieses Objekt steht dir nicht zur Verfügung.",
   "The list of pages could not be checked:": "Die Liste der Seiten konnte nicht geprüft werden:",
   "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Laden Sie die Seite neu, um die neue Version zu verwenden.",
   "The new modules could not be loaded:": "Die neuen Module konnten nicht geladen werden:",
@@ -1122,7 +1123,7 @@ function showPage(ns, t, context = null, { navigated = false } = {}) {
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
-  for (const e of page.querySelectorAll("*")) { if ("apiBase" in e) e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
+  for (const e of page.querySelectorAll("*")) { if (e.localName === "base-folder") e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1564,86 +1565,10 @@ async function askDelete(id, here, slot, button, editButton = null) {
   cancel.focus();
 }
 let deleteSeq = 0;
-/**
- * The references in the way of deleting `id` (`view` from lib/blockers.js): the count, a list of
- * links to the referencing objects (type and id, the field beside), the hints on hidden ones and
- * on settings, and "Show all" while the server counts more than shown: it reads the pages of
- * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
- */
-function blockersList(id, view, outer, cancel = null) {
-  // its own controller: the caller's, or the box being gone from the page, stops the reading
-  const reading = new AbortController(), signal = reading.signal;
-  if (outer.aborted) reading.abort(); else outer.addEventListener("abort", () => reading.abort(), { once: true });
-  const n = ++deleteSeq;
-  let items = view.items, last = view;
-  const count = el("div", { id: `blockers-h-${n}` });
-  const list = el("ul", { "aria-labelledby": count.id });
-  const hints = el("div");
-  const msg = el("div");
-  const more = el("fluent-button", { size: "small", onclick: () => showAll() }, T("Show all"));
-  const render = () => {
-    const tx = blockerTexts(last, T);
-    count.textContent = tx.count ?? T("References in the way");
-    count.hidden = !tx.count && items.length === 0;
-    list.hidden = items.length === 0;
-    list.replaceChildren(...items.map((b) => {
-      const detail = blockerDetail(b, id, T);
-      return el("li", {}, el("a", { class: "link", href: objectHref(b.object), title: b.object }, `${b.type ?? T("object")} ${b.object.slice(0, 8)}…`), detail ? ` — ${detail}` : "");
-    }));
-    hints.replaceChildren(...[tx.hidden, tx.settings].filter(Boolean).map((h) => el("div", { class: "error-hint" }, h)));
-    more.hidden = !hasMore(last, items.length);
-  };
-  const page = async (path) => {
-    const r = await api(path, { signal });
-    return { body: await r.json(), next: r.headers.get("I3cm-Next") };
-  };
-  const showAll = async () => {
-    // whether the person started it from the button (disabling it takes the focus away)
-    const had = document.activeElement === more || more.matches(":focus-within");
-    // the focus left nothing behind meanwhile (the person did not move it elsewhere)
-    const lost = () => had && (document.activeElement === document.body || document.activeElement === more || !document.activeElement);
-    // the button is enabled again (Fluent updates `disabled` after a frame): it takes the focus back
-    const back = () => { if (lost()) requestAnimationFrame(() => more.focus()); };
-    more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
-    try {
-      const done = await readBlockers(id, page, { onPage: (v) => {
-        // the box was replaced from outside (the view changed): stop reading
-        if (!list.isConnected) reading.abort();
-        if (signal.aborted) return;
-        items = mergeBlockers(items, v.items);
-        // a hint once shown stays: the flags of all pages and the refusal together
-        last = { ...v, total: Math.max(v.total, items.length), moreHidden: last.moreHidden || v.moreHidden,
-          hiddenSettings: last.hiddenSettings || v.hiddenSettings, capped: last.capped || v.capped };
-        render();
-      } });
-      if (signal.aborted) return;
-      msg.replaceChildren();
-      // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
-      if (done.complete) {
-        // the button goes away: the focus moves to the list's count, else to Cancel
-        more.hidden = true;
-        if (lost()) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
-      }
-      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); back(); }
-    } catch (e) {
-      if (signal.aborted || aborted(e) || !msg.isConnected) return;
-      msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));
-      more.disabled = false; back();
-    }
-  };
-  render();
-  return el("div", {}, count, list, hints, el("div", { class: "of-bar" }, more), msg);
-}
-/** The JSON body of an answer, or undefined when there is none or it is not JSON. */
-async function readAnswer(r) {
-  const v = await r.json().catch(() => undefined);
-  return v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
-}
-/** Whether an object is gone: not found, or read as deleted. Any other failure counts as not gone. */
-async function objectGone(path) {
-  try { return (await (await api(path)).json())?.deleted === true; }
-  catch (e) { return e?.status === 404; }
-}
+/** The references in the way of deleting `id` (lib/delete-dialog.js), read with the frame's api. */
+const blockersList = (id, view, signal, cancel = null) => sharedBlockersList({ api, T, id, view, signal, cancel });
+/** Whether an object is gone (lib/delete-dialog.js). */
+const objectGone = (path) => objectGoneAt(api, path);
 /** The object is gone: read the tree again and show the entry above it, with a note. */
 function deleted(id, here, answer) {
   if (!here) return;
@@ -1938,7 +1863,19 @@ async function start() {
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
 const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
-window.addEventListener("hashchange", () => {
+/**
+ * Leaving the page while a <base-folder> on it uploads files: asked first; confirmed, the uploads
+ * are cancelled; declined, the page stays and its address is written again. Whether it was declined.
+ */
+function leaveRefused(oldURL) {
+  if ($("#page").hidden) return false;
+  const busy = [...$("#page-content").querySelectorAll("base-folder")].filter((f) => f.uploading);
+  if (!busy.length) return false;
+  if (confirm(T("Uploads are still running. Leaving cancels them."))) { for (const f of busy) f.cancelUploads?.(); return false; }
+  if (oldURL) history.pushState(null, "", oldURL);
+  return true;
+}
+window.addEventListener("hashchange", (ev) => {
   // an invitation link opened in a tab that is already open
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv);
@@ -1948,6 +1885,8 @@ window.addEventListener("hashchange", () => {
   if (pageTree()?.owns()) return;
   // Back or Forward between the folders of a <base-folder>: it selects the folder itself (popstate)
   if (!$("#page").hidden && [...$("#page-content").querySelectorAll("base-folder")].some((f) => f.owns?.())) return;
+  // uploads still running on the page: leaving asks first (links, the tree, Back and Forward alike)
+  if (leaveRefused(ev.oldURL)) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);

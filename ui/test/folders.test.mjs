@@ -4,6 +4,7 @@ import {
   addressFolder, withFolder, readerOf, folderView, orderedChildren, chainOf, underRoot, itemOf, listPage, rootOf,
   hiddenLine, listState, offers, folderActions, itemActions, undoable, takesUpload, takesFiling, movePlan, pickerPath,
   pickerRows, rmdirTexts, unfileQuestion, fileQuestion, refusal, focusAfter, moveIndex, folderDetail, actionLabel,
+  folderPage, objectAddress,
 } from "../lib/folders.js";
 import { FOLDER_DE } from "../lib/texts-de.js";
 
@@ -86,6 +87,26 @@ test("under the root: the root itself or a folder whose path holds it", () => {
   assert.equal(underRoot(D, f), false);
   assert.equal(underRoot(null, f), true, "without a root every folder");
   assert.equal(underRoot(A, null), false);
+  // a way climbed through parent (no path in the answer)
+  assert.equal(underRoot(A, [A, B, C]), true);
+  assert.equal(underRoot(D, [A, B, C]), false);
+});
+
+test("the page of an address: p or o, else the fragment without fo", () => {
+  assert.equal(folderPage(`#p=dms/main&q=x&fo=${A}`), "p:dms/main");
+  assert.equal(folderPage(`#o=${B.toUpperCase()}&fo=${A}&t=x/y`), `o:${B}`);
+  assert.equal(folderPage(`#a=_id&n=o:${B}&fo=${A}`), `#a=_id&n=o:${B}`);
+  assert.notEqual(folderPage("#p=dms/one"), folderPage("#p=dms/two"));
+  assert.equal(objectAddress(A.toUpperCase()), `#a=_id&n=o:${A}`);
+  assert.equal(objectAddress("nope"), null);
+});
+
+test("tolerant reading: accepted types as objects with titles, a room that is no id", () => {
+  const f = folderView({ id: A, name: "M", coincident: true, room: "nope", accepts: [{ type: "dms:Document", title: "Dokument" }, "dms:Note", { name: "x:Y", displayName: "Ypsilon" }, 4] });
+  assert.deepEqual(f.accepts, ["dms:Document", "dms:Note", "x:Y"]);
+  assert.deepEqual(f.acceptTitles, { "dms:Document": "Dokument", "x:Y": "Ypsilon" });
+  assert.equal(f.room, null);
+  assert.equal(folderView({ id: A, room: { id: B.toUpperCase() } }).room, B);
 });
 
 test("entries of the list: title, type, folder references, deleted entries", () => {
@@ -93,6 +114,9 @@ test("entries of the list: title, type, folder references, deleted entries", () 
   assert.deepEqual([i.title, i.type, i.types, i.may, i.folder, i.deleted], ["Rechnung", "Dokument", ["dms:Document"], { unfile: false }, false, false]);
   assert.equal(itemOf({ id: B, displayName: "Unter", types: ["base:Folder"] }).folder, true);
   assert.equal(itemOf({ id: B, name: "x", folder: true }).folder, true);
+  assert.equal(itemOf({ id: B, name: "x", types: [{ type: "dms:Binder", supertypes: ["base:Folder"] }] }).folder, true, "a module's folder type");
+  assert.equal(itemOf({ id: B, name: "x", types: ["dms:Binder"], supertypes: ["base:Folder"] }).folder, true);
+  assert.equal(itemOf({ id: B, name: "x", types: ["dms:Document"] }).folder, false);
   assert.equal(itemOf({ id: C, title: "Alt", deleted: true }).deleted, true);
   assert.equal(itemOf({ title: "no id" }), null);
   assert.equal(itemOf({ id: D }).title, D, "without any name: the id");
@@ -174,6 +198,8 @@ test("coincident folders: the module's titles replace the frame's words, never D
   assert.equal(actionLabel(folderView({ id: A, operations: { unfile: { title: "X" } } }), "unfile", "Remove from folder"), "Remove from folder", "an orthogonal folder keeps the frame's words");
   assert.equal(actionLabel(room, "unfile", "Remove from folder", de), "Aussortieren");
   assert.equal(actionLabel(folderView({ id: A, coincident: true }), "unfile", "Remove from folder", de), "Aus Mappe nehmen");
+  const up = folderView({ id: A, coincident: true, operations: { upload: { title: "Einreichen" } } });
+  assert.equal(actionLabel(up, "upload", "Upload…"), "Upload…", "uploading keeps the frame's word");
 });
 
 test("actions of an entry: delete object and the folder group; frozen keeps filing elsewhere", () => {

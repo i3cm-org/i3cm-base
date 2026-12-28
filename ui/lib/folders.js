@@ -25,6 +25,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Whether `id` is an object id (folders are objects). */
 export const isId = (id) => typeof id === "string" && UUID.test(id);
 const str = (v) => (typeof v === "string" && v ? v : null);
+/** The stable address of an object in the frame (`#a=_id&n=o:<id>`), or null for anything that is no object id. */
+export const objectAddress = (id) => (isId(id) ? `#a=_id&n=o:${id.toLowerCase()}` : null);
 
 // ---- the address ---------------------------------------------------------------------------------
 
@@ -62,6 +64,20 @@ export function withFolder(hash, id) {
   }
   if (!placed && value) out.push(value);
   return "#" + out.join("&");
+}
+
+/**
+ * The page an address belongs to, as a <base-folder> remembers its own: `p:<module>/<page>` for a
+ * page of a module, `o:<id>` for an object page, else the fragment without `fo`. Back and Forward
+ * between folders are the block's only on its own page.
+ */
+export function folderPage(hash) {
+  const p = pairs(hash);
+  const get = (k) => { const x = p.find(([key]) => key === k); return x ? decode(x[1]) : null; };
+  const page = get("p"), object = get("o");
+  if (page) return `p:${page}`;
+  if (object) return `o:${object.toLowerCase()}`;
+  return withFolder(hash, null);
 }
 
 /**
@@ -133,10 +149,21 @@ function operationTitles(answer) {
   return out;
 }
 
+/** The type of an entry of `accepts`: a name, or an object with `type` (or `name`). */
+const acceptName = (t) => str(t) ?? str(t?.type) ?? str(t?.name);
+const acceptsOf = (v) => (Array.isArray(v) ? v.map(acceptName).filter(Boolean) : null);
+/** The titles of the accepted types where the answer names them (`{type, title}` or `displayName`), by name. */
+function acceptTitlesOf(v) {
+  const out = {};
+  if (Array.isArray(v)) for (const t of v) { const n = acceptName(t), title = str(t?.title) ?? str(t?.displayName); if (n && title) out[n] = title; }
+  return out;
+}
+
 /**
  * A folder as the block uses it, from `GET /v1/folders/{id}`:
  *   id, title, coincident (also a room), frozen, kind (the room's kind, coincident only),
- *   accepts (types one may file, or null), parent, path (the readable ancestors from the top,
+ *   room (the room's id, or null), accepts (types one may file, or null), acceptTitles (their
+ *   titles where the answer names them), parent, path (the readable ancestors from the top,
  *   without the folder itself), compartment (it is one), may (`_may` or null), titles (of the
  *   module's operations), children (orderedChildren), childrenNext (a cursor of more subfolders).
  * Null for an answer without an id.
@@ -153,8 +180,9 @@ export function folderView(answer, lang) {
     coincident: answer.coincident === true,
     frozen: answer.frozen === true,
     kind: answer.coincident === true ? (str(answer.kind) ?? str(answer.kind?.name)) : null,
-    room: str(answer.room) ?? str(answer.room?.id),
-    accepts: Array.isArray(answer.accepts) ? answer.accepts.filter((t) => typeof t === "string" && t) : null,
+    room: [answer.room, answer.room?.id].find(isId)?.toLowerCase() ?? null,
+    accepts: acceptsOf(answer.accepts),
+    acceptTitles: acceptTitlesOf(answer.accepts),
     parent, path,
     compartment: answer.compartment != null && answer.compartment !== false,
     may: mayOf(answer),
@@ -167,11 +195,16 @@ export function folderView(answer, lang) {
 /** The ids from the top down to the folder itself: its `path` and its id. */
 export const chainOf = (f) => (f ? [...f.path.map((s) => s.id), f.id] : []);
 
-/** Whether folder `f` lies under the root `root` (or is it). Without a root every folder does. */
+/**
+ * Whether a folder lies under the root `root` (or is it). `f` is the folder (folderView: its
+ * `path`) or the chain of ids from the top down to it (a way climbed through `parent`). Without a
+ * root every folder does.
+ */
 export function underRoot(root, f) {
   if (!f) return false;
   if (root == null) return true;
-  return chainOf(f).includes(String(root).toLowerCase());
+  const chain = Array.isArray(f) ? f : chainOf(f);
+  return chain.includes(String(root).toLowerCase());
 }
 
 /** The type of an entry as shown: the display name of its first type, else its name. */
@@ -181,13 +214,19 @@ function typeLabel(x) {
   if (typeof t === "string") return t;
   return str(t?.displayName) ?? str(t?.title) ?? str(t?.type) ?? "";
 }
-const typeNames = (x) => (Array.isArray(x?.types) ? x.types : x?.type ? [x.type] : [])
-  .map((t) => (typeof t === "string" ? t : str(t?.type))).filter(Boolean);
+const typeList = (x) => (Array.isArray(x?.types) ? x.types : x?.type ? [x.type] : []);
+const typeNames = (x) => typeList(x).map((t) => (typeof t === "string" ? t : str(t?.type))).filter(Boolean);
+/** The kernel's folder type; a subtype names it among its `supertypes` (or carries `folder: true`). */
+export const FOLDER_TYPE = "base:Folder";
+const folderType = (t) => t === FOLDER_TYPE || (!!t && typeof t === "object" && (t.type === FOLDER_TYPE || t.folder === true
+  || (Array.isArray(t.supertypes) && t.supertypes.includes(FOLDER_TYPE))));
 
 /**
  * An entry of a folder's list, from `GET /v1/folders/{id}/items`: `{id, title, type, types, may,
  * deleted, folder}`. `folder`: the entry is itself a folder (filed by reference: it opens in the
- * block, the tree does not descend into it). `deleted`: an entry a frozen folder keeps.
+ * block, the tree does not descend into it): `folder: true`, or a type `base:Folder`, or a type
+ * that names it among its `supertypes` (a module's folder type). `deleted`: an entry a frozen
+ * folder keeps.
  */
 export function itemOf(x) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
@@ -195,7 +234,7 @@ export function itemOf(x) {
   return {
     id: x.id.toLowerCase(), title: titleOf(x), type: typeLabel(x), types,
     may: mayOf(x), deleted: x.deleted === true,
-    folder: x.folder === true || types.includes("base:Folder"),
+    folder: x.folder === true || (Array.isArray(x.supertypes) && x.supertypes.includes(FOLDER_TYPE)) || typeList(x).some(folderType),
     icon: str(x.icon),
   };
 }
@@ -252,12 +291,16 @@ export function listState({ rows = 0, hidden = 0, q = "" } = {}, T = (s) => s) {
 
 // ---- actions -------------------------------------------------------------------------------------
 
+/** The operations whose titles replace the frame's words at a coincident folder. */
+export const TITLED_OPERATIONS = Object.freeze(["file", "unfile", "mkdir", "rename", "rmdir"]);
+
 /**
  * The label of an action: at a coincident folder the title of the module's operation replaces the
- * frame's words for `file`, `unfile`, `mkdir`, `rename` and `rmdir`; never for deleting an object.
+ * frame's words for `file`, `unfile`, `mkdir`, `rename` and `rmdir`; never for uploading or
+ * deleting an object.
  */
 export function actionLabel(f, op, fallback, T = (s) => s) {
-  const t = f?.coincident ? f.titles?.[op] : null;
+  const t = f?.coincident && TITLED_OPERATIONS.includes(op) ? f.titles?.[op] : null;
   return t ?? T(fallback);
 }
 
