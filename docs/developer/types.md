@@ -383,8 +383,8 @@ A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
 `<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
 assignment of each of the seat's profiles there. Seating someone is a membership in that group;
 only the kernel writes seat groups, their assignments and memberships (`seat.kernel_only`), no one
-else names or marks a group like one, whether creating, updating, attaching `base:Group` or
-cloning (`group.name_reserved`, `seat.kernel_only`), and a seat group is a member or holder
+else names or marks a group like one, whether creating, updating or attaching `base:Group`
+(`group.name_reserved`, `seat.kernel_only`; groups are not cloned, `object.no_clone`), and a seat group is a member or holder
 nowhere else (`seat.holder_invalid`, reason `seat`). Only a group of the kernel's that lies in its
 room counts as a seat.
 

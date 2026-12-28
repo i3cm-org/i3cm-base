@@ -320,6 +320,8 @@ fn room_kinds_are_checked_at_load() {
                 .unwrap(),
         );
         let mut m = module();
+        // without the types of the locker kind
+        m["roomKinds"].as_array_mut().unwrap().retain(|k| k["name"] != "locker");
         f(&mut m);
         c.modules.push(serde_json::from_value(m).unwrap());
         Model::new(c).map(|_| ()).map_err(|e| e.error_id)
@@ -711,13 +713,13 @@ async fn seat_groups_are_not_forged_by_attach_or_clone() {
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
     let mut o = Order::new();
     o.clone_object("c", sg, Some(env.root));
-    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
-    // a clone of a plain group does not take a seat group's name
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "object.no_clone");
+    // no group is cloned, so a clone of a plain group does not take a seat group's name either
     let plain_g = env.group("plain", &[]).await;
     let (s, v) = env
         .raw(&env.admin, json!([{"op": "clone", "ref": "c", "id": plain_g, "room": env.root, "types": {"base:Group": {"name": name}}}]))
         .await;
-    assert_eq!((s, v["error_id"].as_str()), (422, Some("group.name_reserved")), "{v}");
+    assert_eq!((s, v["error_id"].as_str()), (409, Some("object.no_clone")), "{v}");
     // the seat still has its holder, and only the kernel's group counts
     let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
     assert_eq!(holder_ids(seat_of(&v, "reader")), [anna]);
@@ -868,9 +870,9 @@ async fn a_holder_leaves_a_seat_at_a_room_it_does_not_read() {
     assert_eq!(env.unseat(&anna_c, other, "owner", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, other, "boss", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, Uuid::new_v4(), "owner", anna).await, Err("object.not_found".into()));
-    // a block keeps her from reading the room she holds the seat at: she still leaves it, and
-    // then the room is unknown to her
-    env.admin.assign_in("sx:blind", anna, room).await.unwrap();
+    // a block keeps her from reading the room she holds the seat at (at the root, where the room
+    // lies): she still leaves it, and then the room is unknown to her
+    env.admin.assign_in("sx:blind", anna, env.root).await.unwrap();
     let (s, _) = env.call(&anna_c, reqwest::Method::GET, &format!("/rooms/{room}/seats"), None).await;
     assert_eq!(s, 404);
     assert_eq!(err_id(anna_c.get_object(room, None).await.unwrap_err()), "object.not_found");
