@@ -212,7 +212,8 @@ const jsonInit = (method, body, key) => ({ method, headers: { "Content-Type": "a
  * The request of an action, `{ path, init }`:
  *   "seat"     POST /v1/rooms/{room}/seats/{seat}/holders {holder}
  *   "unseat"   DELETE /v1/rooms/{room}/seats/{seat}/holders/{holder}
- *   "add", "remove"   the seat's operation: POST /v1/modules/{m}/ops/{op} {room, seat, holder, change}
+ *   "add", "remove"   the seat's operation: POST /v1/modules/{m}/ops/{op} {room, seat, holder, change},
+ *                     `change` "seat" for "add" and "unseat" for "remove" (the operation's form)
  * `key` is the Idempotency-Key of an operation.
  */
 export function seatRequest(kind, { room, seat, holder, operation = null, key = null }) {
@@ -223,7 +224,7 @@ export function seatRequest(kind, { room, seat, holder, operation = null, key = 
     // "<module>:<op>" (also "<module>/<op>"): neither part empty, none holds a separator or a space
     const m = /^([^\s:/]+)[:/]([^\s:/]+)$/.exec(operation ?? "");
     if (!m) throw new TypeError(`not an operation: ${operation}`);
-    return { path: `/v1/modules/${enc(m[1])}/ops/${enc(m[2])}`, init: jsonInit("POST", { room, seat, holder, change: kind }, key) };
+    return { path: `/v1/modules/${enc(m[1])}/ops/${enc(m[2])}`, init: jsonInit("POST", { room, seat, holder, change: kind === "add" ? "seat" : "unseat" }, key) };
   }
   throw new TypeError(`unknown seat action: ${kind}`);
 }

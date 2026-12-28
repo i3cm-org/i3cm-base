@@ -1107,7 +1107,7 @@ decides; only `false` leaves it out.
 | `grant` | "Leave seat" for the caller as a direct holder (`_may.unseat` of that holder), instead of "Remove", with the question "Leave seat {seat}?" and "You lose the rights of this seat." | the same `DELETE` |
 | `grant` | "Replace…" only with `single` and exactly one holder the caller can read | one `POST /v1/orders` with `unseat` and `seat` |
 | `grant` with `operation` | the operation as well, under its title (`_may.operation`) | as below |
-| `operation` | the operation under its title (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether `add` replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "add" \| "remove"}` |
+| `operation` | the operation under its title (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether seating replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "seat" \| "unseat"}` |
 | `operation` | "Leave seat" for the caller as a direct holder (its own `_may.unseat`), as with `grant`: `fill` governs seating only | the `DELETE` above |
 | `operation` without an operation | "filled by {module}"; "Leave seat" for the caller and "Remove" for others (`_may.unseat`) | the `DELETE` above |
 
@@ -1116,7 +1116,9 @@ memberships at the room take others off directly. The block deliberately does no
 others are removed only through the module's operation, so the module keeps its seats consistent
 with its own state. Where there is no operation to go through (a seat filled by the module
 without one, or a retired kind or seat), others are taken off directly. The operation is called
-with `{room, seat, holder, change}`, the form the kernel documents for a seat's operation.
+with `{room, seat, holder, change}`, `change` `"seat"` to seat the holder and `"unseat"` to take
+it off, the form the kernel documents for a seat's operation (not the `seat` hook, which says
+`add` and `remove`).
 
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
@@ -1143,7 +1145,8 @@ written then, so nobody left: when the room turns out to have no seats any more 
 kind of a module that is not active), the section goes and the live region says the refusal's
 text; when it is no longer readable, "The room is no longer readable for you."; when the row is
 gone, the refusal is shown above the table (and said once by the alert region) and the focus
-goes to the heading;
+goes to the heading, until the next action or the next reading of the seats ("Try again",
+`i3cm-changed` from elsewhere);
 `seat.holder_invalid` (with `reason`) shows the text only; `seat.operation_only` adds a button for `params.operation` (under its title when it
 is the seat's own operation) that runs it with the same holder; `grant.reserved` with `reason:
 "delegated"` (an invited agent) and `module.upgrade_pending` show the text only. A repeat of the

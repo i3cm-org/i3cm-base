@@ -171,9 +171,9 @@ test("requests: seat and unseat by route, add and remove through the operation, 
   assert.deepEqual([u.path, u.init.method], [`/v1/rooms/r/seats/lead/holders/${A}`, "DELETE"]);
   const add = seatRequest("add", { room: "r", seat: "lead", holder: A, operation: "projects:setLead", key: "k1" });
   assert.equal(add.path, "/v1/modules/projects/ops/setLead");
-  assert.deepEqual(JSON.parse(add.init.body), { room: "r", seat: "lead", holder: A, change: "add" });
+  assert.deepEqual(JSON.parse(add.init.body), { room: "r", seat: "lead", holder: A, change: "seat" }, "the operation's form, not the hook's");
   assert.equal(add.init.headers["Idempotency-Key"], "k1");
-  assert.equal(JSON.parse(seatRequest("remove", { room: "r", seat: "lead", holder: A, operation: "projects/setLead" }).init.body).change, "remove");
+  assert.equal(JSON.parse(seatRequest("remove", { room: "r", seat: "lead", holder: A, operation: "projects/setLead" }).init.body).change, "unseat");
   assert.throws(() => seatRequest("add", { room: "r", seat: "s", holder: A, operation: null }), TypeError);
   assert.throws(() => seatRequest("bogus", { room: "r", seat: "s", holder: A }), TypeError);
   assert.deepEqual(replaceOrder("r", "lead", A, B), { ops: [{ op: "unseat", room: "r", seat: "lead", holder: A }, { op: "seat", room: "r", seat: "lead", holder: B }] });
@@ -360,7 +360,7 @@ test("seat.operation_only offers the named operation with the same holder", asyn
   const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/profiles": { body: [] },
     "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }] },
     "POST /v1/rooms/r1/seats/members/holders": { status: 403, body: { error_id: "seat.operation_only", description: "only through the module", params: { operation: "projects:addMember" } } },
-    "POST /v1/modules/projects/ops/addMember": ({ body }) => { assert.deepEqual(body, { room: "r1", seat: "members", holder: A, change: "add" }); return { body: {} }; } });
+    "POST /v1/modules/projects/ops/addMember": ({ body }) => { assert.deepEqual(body, { room: "r1", seat: "members", holder: A, change: "seat" }); return { body: {} }; } });
   await settle(); await settle();
   await b.openPicker("members", "fill");
   await b.choose("members", { id: A, displayName: "Ada" });
@@ -1075,6 +1075,31 @@ test("<base-room-seats>: seat.unknown with the row gone after reading again: the
   assert.match(text(b), /no such seat/);
   assert.equal(document.activeElement?.getAttribute?.("data-focus"), "head");
 });
+
+const heard = [];
+for (const [how, again] of [["i3cm-changed from elsewhere", () => { for (const f of heard.splice(0)) f({ type: "i3cm-changed", target: {} }); }], ["Try again (load)", (b) => b.load()]]) {
+  test(`<base-room-seats>: the notice of a refusal ends with the next reading: ${how}`, async () => {
+    let reads = 0;
+    const other = { name: "lead", title: "Lead", fill: "grant", profiles: [], holders: [], hiddenHolders: 0, _may: { seat: true } };
+    // the block listens for i3cm-changed on the document: its listener is kept to call it
+    const listen = document.addEventListener;
+    document.addEventListener = (t, f) => { if (t === "i3cm-changed") heard.push(f); };
+    let b;
+    try {
+      b = block({ "GET /v1/rooms/r1/seats": () => ({ body: ++reads > 1 ? answer({ seats: [other] }) : answer({ seats: [other, memberSeat([bob]).seats[0]] }) }),
+        [`DELETE /v1/rooms/r1/seats/members/holders/${B}`]: { status: 404, body: { error_id: "seat.unknown", description: "no such seat" } } });
+    } finally { document.addEventListener = listen; }
+    await settle(); await settle();
+    b.ask("members", B, "remove");
+    await b.confirm("members");
+    assert.match(text(b), /no such seat/, "kept by the reading right after the refusal");
+    const before = reads;
+    await again(b);
+    await settle(); await settle();
+    assert.ok(reads > before, "read again");
+    assert.doesNotMatch(text(b), /no such seat/);
+  });
+}
 
 test("<base-room-seats>: a person's account and an agent's account are said as such", async () => {
   const b = block({ "GET /v1/rooms/r1/seats": { body: memberSeat([{ id: A, type: "account", displayName: "Ada" }, { id: C, type: "account", title: "Bot" }, { id: B, type: "group", title: "Sales" }]) } });

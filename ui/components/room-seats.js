@@ -107,12 +107,14 @@ export class BaseRoomSeats extends HTMLElement {
    * Read the seats. Resolves to "ok", "error" or "absent" (no kind, not readable); a read that a
    * newer one overtakes resolves to the newer one's result.
    */
-  load() {
-    const p = this.#read().then((s) => (s !== STALE ? s : this.#latest !== p ? this.#latest : undefined));
+  load() { return this.#load(false); }
+  /** `keep`: the notice of a refusal stays (the reading again right after that refusal). */
+  #load(keep) {
+    const p = this.#read(keep).then((s) => (s !== STALE ? s : this.#latest !== p ? this.#latest : undefined));
     this.#latest = p;
     return p;
   }
-  async #read() {
+  async #read(keep = false) {
     const room = this.room, api = this.#api;
     if (!room || typeof api !== "function") return undefined;
     const gen = ++this.#gen;
@@ -126,6 +128,8 @@ export class BaseRoomSeats extends HTMLElement {
       // a room without a kind answers with no seats: no section, as for a room not readable
       if (answer.absent) throw NO_KIND;
       this.#answer = answer; this.#error = null; this.#absent = false; this.#absentWhy = null; this.hidden = false;
+      // a read that succeeds ends the notice of an earlier refusal, unless it is that refusal's own
+      if (!keep) this.#notice = null;
       this.#quiet();
       this.dispatchEvent(new CustomEvent("seats-loaded", { detail: this.#answer }));
     } catch (e) {
@@ -331,7 +335,7 @@ export class BaseRoomSeats extends HTMLElement {
       const what = seatRefusal(e);
       // what was shown is out of date: read again. Nothing was written, so nobody left: a room
       // without seats now says the refusal, a room no longer readable says so
-      if (what.reload && (await this.load()) === "absent") {
+      if (what.reload && (await this.#load(true)) === "absent") {
         this.#gone(this.#absentWhy === "kind" ? errorText(e) : this.#T("The room is no longer readable for you."));
         return false;
       }
