@@ -715,7 +715,7 @@ impl Guest for Example {
                         return Err(json!({ "error_id": "example.tx_refused", "description": "the object refuses the transaction", "params": { "kinds": c["kinds"] } }).to_string());
                     }
                     if has("txreport") {
-                        let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"] });
+                        let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"], "deleted": v["deleted"] });
                         return Err(json!({ "error_id": "example.tx_report", "description": "what the transaction hook got", "params": params }).to_string());
                     }
                     // what stands in the way of deleting the object now, as the hook sees the
@@ -736,6 +736,63 @@ impl Guest for Example {
                     }
                 }
                 Ok("{}".into())
+            }
+            // what hooks of a planning module read (a test catalog binds them, tests/hook_cost.rs):
+            // the object and every object its references name
+            "costRead" => {
+                let id = args["id"].as_str().unwrap_or_default();
+                let v: Value = match conn.get(id) {
+                    Ok(v) => serde_json::from_str(&v).map_err(|e| e.to_string())?,
+                    Err(e) if e.contains("object.not_found") => return Ok("{}".into()),
+                    Err(e) => return Err(e),
+                };
+                let mut read = 1;
+                for ids in v["references"].as_object().cloned().unwrap_or_default().values() {
+                    for t in ids.as_array().cloned().unwrap_or_default() {
+                        if conn.get(t.as_str().unwrap_or_default()).is_ok() {
+                            read += 1;
+                        }
+                    }
+                }
+                Ok(json!({ "read": read }).to_string())
+            }
+            // the whole plan of a dependency (`example:Dep`): its step, the step's plan, every
+            // step of the plan and every dependency of each step (`ends`, `get`), then all
+            // dependencies with their references again through `query`
+            "costPlan" => {
+                let from = |r: String| serde_json::from_str::<Value>(&r).map_err(|e| e.to_string());
+                let first = |v: &Value, end: &str| v["references"][end][0].as_str().unwrap_or_default().to_string();
+                let dep = from(conn.get(args["id"].as_str().unwrap_or_default())?)?;
+                let step = from(conn.get(&first(&dep, "step"))?)?;
+                let plan = first(&step, "plan");
+                let mut read = 0;
+                for s in from(conn.ends(&plan, "steps", 0, 500)?)?.as_array().cloned().unwrap_or_default() {
+                    for d in from(conn.ends(s.as_str().unwrap_or_default(), "deps", 0, 500)?)?.as_array().cloned().unwrap_or_default() {
+                        conn.get(d.as_str().unwrap_or_default())?;
+                        read += 1;
+                    }
+                }
+                let mut after = Value::Null;
+                let mut queried = 0;
+                loop {
+                    let f = json!({ "where": "title != ''", "after": after, "limit": 100, "references": true });
+                    let page = from(conn.query("example:Dep", &f.to_string())?)?;
+                    queried += page["items"].as_array().map(|a| a.len()).unwrap_or(0);
+                    if page["next"].is_null() {
+                        break;
+                    }
+                    after = page["next"].clone();
+                }
+                Ok(json!({ "read": read, "queried": queried }).to_string())
+            }
+            // asks twice what stands in the way of deleting `id`, then deletes it (a module's
+            // "remove step")
+            #[cfg(feature = "v13")]
+            "costRemove" => {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                conn.blockers(std::slice::from_ref(&id))?;
+                conn.blockers(std::slice::from_ref(&id))?;
+                conn.order(&json!([{ "op": "delete", "id": id }]).to_string())
             }
             // what lies in a room (only what this identity may read), page by page
             "children" => {
