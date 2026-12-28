@@ -1946,7 +1946,11 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 folders, on the right the list of what is filed in the folder selected, and with `detail="pane"`
 the entry selected beside it. It is built and registered for every page; it appears only where
 the server names the feature `folders` in `GET /v1/version`. Against a server without it the
-block shows "Not available on this server" and asks nothing more. Its decisions are in
+block shows "Not available on this server" and asks nothing more; a version that cannot be read
+(no answer, an error) is a failure with "Try again", not "not available". The features are read
+once per `api` and shared with the search slot (`serverFeatures(api)`, a Set; `hasFeature(api,
+name)`; both from `@i3cm/ui`, `ui/lib/features.js`); only an answer that was read is kept. Its
+decisions are in
 `ui/lib/folders.js` and `ui/lib/uploading.js`, without DOM and unit-tested
 (`ui/test/folders.test.mjs`, `ui/test/uploading.test.mjs`); the element is
 `ui/components/folder.js`.
@@ -1974,33 +1978,46 @@ other. The routes below are those of the kernel under `/v1`.
   read are not in the answer and not counted. Without `folder` the roots come from
   `GET folders?q=&cursor=`, each with the object it belongs to (`of`) as a second line, with a
   search field and "Load more".
+  When an answer names more subfolders than it lists (`childrenNext`), the tree ends them with
+  "More subfolders…", which reads the next ones (`GET folders/{id}?cursor=`; the name of the
+  parameter is an assumption until the kernel documents it).
 * **List:** `GET folders/{id}/items?cursor=&q=`, the entries with icon, title and type, "Load
-  more" while the server names a next page (`I3cm-Next`, else `next` in the body). A folder
-  filed in another one is an entry with a folder mark and an arrow; opening it changes the block
-  to that folder (a history entry), the tree does not descend into it. A deleted entry that a
+  more" right after the list while the server names a next page (`I3cm-Next`, else `next` in the
+  body); after it the focus goes to the first entry added. A folder filed in another one (an
+  entry with `folder: true`, the type `base:Folder`, or a type that names `base:Folder` among its
+  `supertypes`) has a folder mark and an arrow. Opening it changes the block to that folder (a
+  history entry) when it lies under the root; the tree does not descend into it. A folder outside
+  the root opens as an object, as with `detail="page"`. A deleted entry that a
   frozen folder keeps (`deleted: true`) is struck through with "deleted", cannot be opened and
   offers nothing.
 * **Entries the person cannot read** are a line below the list (`role="note"`), never a row:
   "{n} more entries you cannot read" below entries, "{n} entries you cannot read" for an empty
   list, and with a search "In all, {n} entries in this folder you cannot read" (`hidden` is
   always the count of the whole folder). Each has its singular; at 0 there is no line. "This
-  folder is empty." only when the list is empty and nothing is hidden; a search without hits
-  says "No hits for “{q}”".
+  folder is empty." only when the list is empty and nothing is hidden; a search without hits is
+  said by the search slot ("No hits for “{q}”"), the line about hidden entries below it.
 * **Search:** a `<base-search-slot>` above the list. Where the server's lists take `q`
   ([search slot](#the-search-slot)), the server searches; otherwise only the loaded entries are
-  filtered. The text is not in the address.
+  filtered. The text is not in the address; choosing another folder clears it, choosing the same
+  folder again keeps it.
 * **Head:** the folder's title, the way to it from the root as links (`path`), "Frozen" for a
   frozen folder, and for a folder that is a room as well (`coincident: true`) the mark "Room",
-  reachable by Tab and described as "Whatever is filed here is shared with everyone who has rights
-  in this room". A room with a kind gets the link "Seats" to the room's object, where the server
-  names the feature `seats`.
+  reachable by Tab, named "Room" and described as "Whatever is filed here is shared with everyone
+  who has rights in this room" (also its tooltip). A room with a kind gets the link "Seats" to
+  the room's object, where the server names the feature `seats`.
 * **Address:** the folder selected is `fo=<id>`; without `fo` the root is selected. The block
   writes only `fo`: every other parameter keeps its place, also `q` and `v`. Choosing a folder
   adds a history entry (`pushState`, marked in `history.state`); Back and Forward select the
-  folder of the address without building the page anew. Selecting the folder of the address
-  writes nothing. To show a folder of a deep link, the block expands its ancestors from `path`
-  of `GET folders/{id}` (without `path` it climbs `parent`, at most 16 steps). A folder that is
-  not under the root selects the root and the address loses `fo` (`replaceState`). A folder the
+  folder of the address without building the page anew, but only between entries of the page
+  the block stands on (the block keeps the page of its start, `p` or `o` of the address, and
+  `owns()` compares it with the address shown; the frame asks `owns()` before it opens a page).
+  Selecting the folder of the address writes nothing; a newer choice ends an older one still
+  reading. To show a folder of a deep link, the block takes its way from the top from `path` of
+  `GET folders/{id}`, without `path` it climbs `parent` (at most 16 steps); the root and the
+  reading block are decided on that way. A folder that is not under the root selects the root
+  and the address loses `fo` (`replaceState`). Without `folder`, the top of the way is shown in
+  the tree also when it is not among the roots loaded. Deleting a subfolder replaces the entry of
+  the history with that of its parent. A folder the
   person cannot read, or one that is gone (404), shows "This folder is not available to you."
   with the link "To the root". With several blocks on a page, the one whose root lies on the way
   to the folder reads `fo`, else the first; `fo` is written by the block in which a folder was
@@ -2008,7 +2025,10 @@ other. The routes below are those of the kernel under `/v1`.
 * **Detail:** `pane` reads the entry chosen (`GET objects/{id}`) into a region "Details" beside
   the list, with "Open"; `page` opens the object on Enter or a double click; `none` only
   dispatches `select`. The property `context` holds `{id, title, type, types, folder}` of the
-  entry selected (null while none is); `select` carries it as `detail`.
+  entry selected (null while none is); `select` carries it as `detail`. The selection, `context`,
+  `select` and the detail area change together; another folder selects no entry (`select` with
+  null). Further properties: `selected` (the folder selected), `rootId` (the root),
+  `uploading`; methods `owns()` and `cancelUploads()`.
 * **Actions:** until the frame has a ribbon and context menus for all blocks, the block shows
   its actions as buttons above the list in two groups, "Object" and "Folder" (in this order),
   and the same entries in a menu of its own (the menu key, Shift+F10 or a right click).
@@ -2019,7 +2039,11 @@ other. The routes below are those of the kernel under `/v1`.
   * "Remove from folder" and "Delete object…" are always two entries: removing never deletes.
     At a folder that is a room, the titles of the module's operations (`operations` of
     `GET folders/{id}`) replace the frame's words for filing, removing, new subfolder, renaming
-    and deleting a subfolder, never "Delete object…".
+    and deleting a subfolder, never "Upload…" or "Delete object…".
+  * One action at a time: while one runs (also while its question is open) the buttons wait and a
+    second click, a key held down or a second drop does nothing. A key or the menu on a folder of
+    the tree that is not selected selects it first. Another folder closes the menu and an open
+    question; another entry closes a question about the entry before.
 * **`_may`:** the block uses only what the server sends: `_may` of the folder (`file`, `unfile`,
   `upload`, `mkdir`, `rename`, `delete`), of each entry (`unfile`, `delete`) and of each
   subfolder. Only an explicit `false` leaves an entry out; a missing value is unknown, the entry
@@ -2032,31 +2056,44 @@ other. The routes below are those of the kernel under `/v1`.
   target), else filing at the target, then removing at the source ("Now in both folders." when
   the second step fails); New subfolder `POST folders/{id}/children {name}`; Rename
   `PATCH folders/{id} {name}`; Delete subfolder… `DELETE folders/{id}`, after a dry run
-  (`?dry_run=true`) whose lines are shown as for an object; Delete object… the same dry run and
-  delete as the Details tab (see [Object forms](#object-forms), Delete), with the folder line.
-  Dragging an entry onto a folder of the tree files it there in addition.
+  (`?dry_run=true`) whose lines are shown as for an object; Delete object… the same way as the
+  Details tab (see [Object forms](#object-forms), Delete; the parts are shared in
+  `ui/lib/delete-dialog.js`): the dry run, the question naming the object ("Delete {name}?")
+  with its lines and the folder line, an answer that cannot be read checked by reading the
+  object, a refusal with the references in the way and "Show all". Move to… sends its order with
+  an `Idempotency-Key`. Dragging an entry onto a folder of the tree files it there in addition;
+  dropping it on the folder it came from does nothing.
 * **Pickers:** "Add…" lists the types the folder accepts (`accepts`; a selector "Type" when there
   are several) from `GET /v1/types/{t}/objects?q=&prefix=true`, else the search
   (`GET /v1/search?q=`, from the first word: "Type a word to search."). "File in…" and "Move
-  to…" show the roots with a search and their subfolders on request; a folder whose `_may.file`
-  is false cannot be chosen, a room carries the mark "Room".
+  to…" show the roots with a search and "Load more", and their subfolders on request (with "More
+  subfolders…" as in the tree); a folder whose `_may.file` is false cannot be chosen, a room
+  carries the mark "Room". Each picker's list has one tab stop and is moved with the arrows,
+  Home and End; in the folder picker Right and Left expand and collapse. The types of "Add…" show
+  their titles where `accepts` names them (`{type, title}`).
 * **Rooms (coincident folders):** removing asks first ("Remove from {name}? The sharing through
-  this room ends. …"; Delete opens the same question) and offers no Undo; filing, adding and
+  this room ends. …"; Delete opens the same question) and offers no Undo; moving out of a room
+  asks the same question first; filing, adding and
   dragging into a room ask once per action ("File in {name}? Whatever is filed here becomes
   visible to everyone with rights in this room."). Uploading asks nothing: a module builds such a
-  question in its own page. Deleting a subroom is a neutral question without lines. When the
-  object is not readable any more after removing, the status says "Removed from folder. The
-  object is no longer available to you."
+  question in its own page. Deleting a subroom is a neutral question without lines. After
+  removing or moving out of a room the block reads the room and the object again: a room the
+  person cannot read any more shows "This folder is not available to you.", an object the person
+  cannot read any more adds "The object is no longer available to you." to the status.
 * **Undo:** removing from a folder that is not a room says "Removed from folder." and shows the
   button "Undo" beside the status (not inside the live region) while `_may.file` of the folder is
-  not false. It stays until the next own action of the block or another folder is chosen; Undo
-  (or Ctrl+Z) files the entry again ("Filed again.", the focus on it).
-* **Refusals:** every refusal shows the server's text and hint below the list. `folder.coincident`
+  not false. It stays until the next own write of the block (an action cancelled keeps it) or
+  another folder is chosen; Undo (or Ctrl+Z, not Ctrl+Shift+Z) files the entry again ("Filed
+  again.", the focus on it). A refused Undo shows the server's text in place of the status; the
+  button goes, the focus goes to the list.
+* **Refusals:** every refusal shows the server's text and hint below the list (a refused delete of
+  an object in its question). `folder.coincident`
   (an older kernel that refuses a room's folder routes) leaves the folder read only in the block;
   `folder.compartment_fixed` and `object.frozen` read the folder again; `folder.item_unknown`
   reads the list again and says "The entry is gone.".
 * **Changes:** after an own write the block reads the folder and its list again and dispatches
-  `i3cm-changed`; an `i3cm-changed` of another component reads them again as well.
+  `i3cm-changed`; an `i3cm-changed` of another component reads them again as well, after a pause
+  of 250 ms (a burst is read once) and with as many pages as were loaded.
 * **Keyboard:** the tree is `role="tree"`, the list `role="listbox"`; each has one tab stop.
 
 | Key | Tree | List |
@@ -2070,9 +2107,12 @@ other. The routes below are those of the kernel under `/v1`.
 | Menu key, Shift+F10 | the menu of the block | the same |
 
 * **Focus:** after removing or deleting an entry the next entry, else the one before, else the
-  message "empty"; after Undo the entry filed again; after deleting a subfolder its parent in the
-  tree; after a new subfolder the new subfolder; a question cancelled returns the focus to where
-  it was.
+  message "empty" (for an empty list with hidden entries the line about them); after Undo the
+  entry filed again; after deleting a subfolder its parent in the tree; after a new subfolder the
+  new subfolder; a question or picker cancelled returns the focus to what started it (the button,
+  or the entry the menu was opened on). The buttons, the result line, the error line and the
+  rows of an upload are kept from one drawing to the next, so the focus and the live regions
+  stay.
 
 **Uploading into a folder.** "Upload…" (several files) or files dropped on the list upload into
 the folder selected; files dropped on a folder of the tree upload there. No upload is offered
@@ -2084,25 +2124,38 @@ see [api](api.md#uploads)); a file larger than `maxSize` is refused at once ("La
 file, else `application/octet-stream`. The pickup ticket is then filed with
 `POST folders/{id}/upload {ticket, filename}`; the answer names `object` and `readable`.
 
-* One file after the other, each with a row: waiting, uploading {p} % (a `role="progressbar"`),
-  filed, refused; "Cancel" for files waiting or running (a running session is ended, a ticket not
-  filed is given back). At the end the status says "{n} uploaded, {m} refused".
+* One file after the other, each with a row: waiting, uploading {p} % (a `role="progressbar"`
+  with `aria-valuenow`; a file sent in one request has no progress to tell: "uploading…", an
+  indeterminate bar), filed, refused; "Cancel" (named with the file) for files waiting or running:
+  a running session is ended, a ticket not filed is given back; a file whose ticket is being
+  filed cannot be cancelled any more. At the end the status says "{n} uploaded, {m} refused".
+  The rows of a batch that ended go when another folder is chosen.
 * `readable: false`: "Uploaded; filed in a place you cannot read", not an error; the list is read
   again and the line about entries one cannot read grows.
 * A refused filing leaves the ticket valid: the block gives it back
   (`POST /v1/tickets/release`) and shows the server's text at the file; the others go on.
-* `upload.token_expired`: a new token, the file once more; `upload.too_many`: wait, then go on;
-  `upload.staging_full`: the batch halts with the server's text and "Try again".
+* `upload.token_expired`: a new token, and the file goes on where it stopped (a session at the
+  part that failed; again only after progress, at most 5 times a file); `upload.too_many`: wait
+  (2 s), then go on, at most 30 times; `upload.staging_full`: the batch halts with the server's
+  text and "Try again"; files filed so far are read into the list. A halted batch is not running:
+  cancelling its files left ends it, and a new upload cancels them. A session that ends otherwise
+  than complete (a refusal, waiting, a halt) is ended at the server (`DELETE …/sessions/{id}`).
 * The bytes do not go through the frame's `api`: an expired upload token (401) does not end the
-  person's session. The frame gives the block its API prefix (`apiBase`).
-* While a batch runs, a link elsewhere in the frame asks "Uploads are still running. Leaving
-  cancels them.", and closing the window warns (`beforeunload`).
+  person's session. The frame gives the block its API prefix (`apiBase`, only to `<base-folder>`).
+  A `url` of the token that is a path is checked as every path of the API and put after it; an
+  absolute one is used only at the origin of the API. `Accept-Language` goes along.
+* While a batch runs, opening another page in the frame (a link, the tree, Back or Forward) asks
+  "Uploads are still running. Leaving cancels them."; confirmed, the uploads are cancelled,
+  declined, the page stays and its address is written again. A block taken out of the page
+  cancels its uploads (also when signing out), and closing the window warns (`beforeunload`).
 
 **Not yet in `<base-folder>`:** the folder sections on the object page (they come with the
 object page: the folders of an object from `GET folders?of=<id>`, one section per folder,
 collapsed when there are several, and the section whose root holds `fo` expanded); the ribbon
-group "Folder" of the frame (the block shows its own buttons and menu until then); paging of
-subfolders in the tree beyond the answer of `GET folders/{id}`; several entries selected at once.
+group "Folder" of the frame (the block shows its own buttons and menu until then); several
+entries selected at once; titles of attributes in the detail area (it shows their names); after
+another component's change, the subfolders read with "More subfolders…" are read anew from the
+first page.
 
 **`<base-kind-list>`** shows the list of a [display kind](#display-kinds): filter chips, a search,
 grouping, and rows from the default view plus up to two fields, with the links "Object" and the
@@ -2512,7 +2565,8 @@ The lists of devices, drones and modules and the version history have no slot: t
 
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
 searched. The frame therefore asks once per page (`listSearch(api)`). A kernel that names the
-feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked. Otherwise
+feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked (the version
+is read once per `api`, shared with every block that asks for features, `serverFeatures(api)`). Otherwise
 (an older kernel, or no answer to that route) the frame sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame
