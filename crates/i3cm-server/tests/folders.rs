@@ -75,6 +75,11 @@ fn catalog() -> Catalog {
         c.types.push(serde_json::from_value(t).unwrap());
     }
     c.references.push(
+        serde_json::from_value(json!({"name": "fx:Note.about", "holder": {"type": "fx:Note", "end": "about", "min": 0, "max": 1},
+            "target": {"type": "fx:Doc", "end": "notes", "min": 0, "max": null}, "partOf": false, "ordered": false}))
+        .unwrap(),
+    );
+    c.references.push(
         serde_json::from_value(
             json!({"name": "fx:ProjectFolder.project", "holder": {"type": "fx:ProjectFolder", "end": "project", "min": 0, "max": 1},
             "target": {"type": "fx:Project", "end": "folders", "min": 0, "max": null}, "partOf": true, "ordered": false}),
@@ -91,7 +96,12 @@ fn catalog() -> Catalog {
                     {"sign": "+", "art": ["read"], "types": ["base:Folder", "fx:Binder"]}]},
                 {"name": "fx:deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["fx:Doc"]}]},
                 {"name": "fx:rooms", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["base:Room"]}]},
-                {"name": "fx:folders", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Folder"]}]}
+                {"name": "fx:folders", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Folder"]}]},
+                {"name": "fx:folderwriter", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Folder"]}]},
+                {"name": "fx:roombuilder", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"]},
+                    {"sign": "block", "art": ["read", "create"], "types": ["base:Folder"]}]},
+                {"name": "fx:binders", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["fx:Binder"]}]},
+                {"name": "fx:notes", "rights": [{"sign": "+", "art": ["read"], "types": ["fx:Note"]}]}
             ]}))
         .unwrap(),
     );
@@ -134,6 +144,22 @@ impl Env {
         );
         let id = self.admin.order(&o).await.unwrap().created["p"];
         self.admin.assign_in(profile, id, room.unwrap_or(self.root)).await.unwrap();
+        let tok = self.admin.create_token(id).await.unwrap();
+        Client::new(&self.base, &tok)
+    }
+
+    /// A person with a login and several profiles, each assigned in its room.
+    async fn user_in(&self, assigned: &[(&str, Uuid)]) -> Client {
+        let mut o = Order::new();
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": "several"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
+        let id = self.admin.order(&o).await.unwrap().created["p"];
+        for (profile, room) in assigned {
+            self.admin.assign_in(profile, id, *room).await.unwrap();
+        }
         let tok = self.admin.create_token(id).await.unwrap();
         Client::new(&self.base, &tok)
     }
@@ -545,4 +571,229 @@ async fn the_folder_routes() {
     let fx = cat["modules"].as_array().unwrap().iter().find(|m| m["name"] == "fx").unwrap();
     assert_eq!(fx["folderTypes"][0]["type"], "fx:Binder");
     assert_eq!(fx["folderTypes"][0]["compartments"][0]["title"]["de"], "Verträge");
+}
+
+fn listed(v: &[i3cm_client::Summary]) -> Vec<Uuid> {
+    v.iter().map(|s| s.id).collect()
+}
+
+/// Lists over `base:Structure` take the right on the room part of rooms and on the folder part
+/// of the rest: a right on folders lists no room, a right on rooms no folder, and a block on
+/// folders neither hides rooms nor stops creating one.
+#[tokio::test]
+async fn structure_lists_follow_the_part_of_each_object() {
+    let env = env().await;
+    let home = env.room("home").await;
+    let sub = env.make(home, json!({"base:Room": {"name": "sub"}})).await;
+    let f = env.folder(home, "f").await;
+    let q = i3cm_client::ListQuery::default();
+    let folders = env.user("fx:folders", Some(home)).await;
+    let got = listed(&folders.list("base:Structure", &q).await.unwrap());
+    assert!(got.contains(&f) && !got.contains(&sub), "a right on folders lists no room: {got:?}");
+    let rooms = env.user("fx:rooms", Some(home)).await;
+    let got = listed(&rooms.list("base:Structure", &q).await.unwrap());
+    assert!(got.contains(&sub) && !got.contains(&f), "a right on rooms lists no folder: {got:?}");
+    let builder = env.user("fx:roombuilder", Some(home)).await;
+    let got = listed(&builder.list("base:Structure", &q).await.unwrap());
+    assert!(got.contains(&sub) && !got.contains(&f), "a block on folders hides no room: {got:?}");
+    let mut o = Order::new();
+    o.create("r", Some(home), json!({"base:Room": {"name": "new"}}));
+    builder.order(&o).await.expect("a block on folders does not stop creating a room");
+    let mut o = Order::new();
+    o.create("x", Some(home), json!({"base:Folder": {"name": "x"}}));
+    assert_eq!(err_id(builder.order(&o).await.unwrap_err()), "rights.denied");
+}
+
+/// No cycle over any part reference: a folder is no part of itself over `of`, nor of a folder
+/// below it.
+#[tokio::test]
+async fn folders_are_no_part_of_themselves() {
+    let env = env().await;
+    let a = env.folder(env.root, "a").await;
+    let b = env.sub(env.root, a, "b").await;
+    for (from, to) in [(a, b), (a, a)] {
+        let mut o = Order::new();
+        o.link("base:Folder.of", from, to);
+        assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "folder.cycle", "{from} of {to}");
+    }
+}
+
+/// A sub-folder changes its parent: it needs write on the parent folder, and a frozen parent
+/// takes none.
+#[tokio::test]
+async fn a_sub_folder_needs_a_writable_parent() {
+    let env = env().await;
+    let mine = env.room("mine").await;
+    let theirs = env.room("theirs").await;
+    let p = env.folder(theirs, "p").await;
+    let writer = env.user_in(&[("fx:folderwriter", mine), ("fx:folders", theirs)]).await;
+    let mut o = Order::new();
+    o.create("x", Some(mine), json!({"base:Folder": {"name": "x"}}));
+    o.link("base:Folder.parent", "x", p);
+    assert_eq!(err_id(writer.order(&o).await.unwrap_err()), "rights.denied");
+    let (s, v) = env.call(&writer, reqwest::Method::POST, &format!("/folders/{p}/children"), Some(json!({"name": "y"}))).await;
+    assert_eq!((s, v["error_id"].as_str().unwrap()), (404, "rights.denied"), "{v}");
+    // a frozen parent takes no sub-folder, also from who may write it
+    let mut o = Order::new();
+    o.freeze(p);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.create("x", Some(theirs), json!({"base:Folder": {"name": "x"}}));
+    o.link("base:Folder.parent", "x", p);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "object.frozen");
+}
+
+/// A folder is cloned with its compartments (taken over from the source); a compartment given to
+/// the clone is refused.
+#[tokio::test]
+async fn a_folder_is_cloned_with_its_compartments() {
+    let env = env().await;
+    let b = env.make(env.root, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let mut o = Order::new();
+    o.clone_object("c", b, Some(env.root));
+    let c = env.admin.order(&o).await.unwrap().created["c"];
+    let v = env.get(&env.admin, &format!("/folders/{c}")).await;
+    let comps = v["compartments"].as_array().unwrap();
+    assert_eq!(comps.len(), 1, "{v}");
+    assert_eq!(comps[0]["key"], "contracts");
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "clone", "ref": "c", "id": b, "room": env.root, "types": {"base:Folder": {"compartment": "x"}}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "folder.compartment_fixed");
+}
+
+/// The folder routes need read on the folder part: a right on another type of the object is
+/// not enough. A right on a folder type covers the folder part of its folders and their
+/// compartments.
+#[tokio::test]
+async fn folder_routes_need_read_on_the_folder_part() {
+    let env = env().await;
+    let room = env.room("r").await;
+    let f = env.make(room, json!({"base:Folder": {"name": "noted"}, "fx:Note": {"title": "n"}})).await;
+    let notes = env.user("fx:notes", Some(room)).await;
+    notes.get_object(f, None).await.expect("the note is readable");
+    let (s, v) = env.call(&notes, reqwest::Method::GET, &format!("/folders/{f}"), None).await;
+    assert_eq!((s, v["error_id"].as_str().unwrap()), (404, "object.not_found"), "{v}");
+    let v = env.get(&notes, "/folders").await;
+    assert!(!ids(&v["folders"]).contains(&f), "{v}");
+    let (s, _) = env.call(&notes, reqwest::Method::GET, &format!("/folders/{f}/items"), None).await;
+    assert_eq!(s, 404);
+
+    // a right on fx:Binder reads the binder and its compartment, no other folder
+    let b = env.make(room, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let binders = env.user("fx:binders", Some(room)).await;
+    let v = env.get(&binders, &format!("/folders/{b}")).await;
+    assert!(v["types"].as_array().unwrap().iter().any(|t| t == "base:Folder"), "{v}");
+    assert_eq!(v["_may"]["file"], true, "write on the folder type writes the folder part: {v}");
+    let k: Uuid = v["compartments"][0]["id"].as_str().unwrap().parse().unwrap();
+    env.get(&binders, &format!("/folders/{k}")).await;
+    let v = env.get(&binders, "/folders").await;
+    assert_eq!(ids(&v["folders"]), vec![b], "{v}");
+}
+
+/// Sub-folders made through the routes and compartments lie where their folder lies, and move
+/// with it alone; a compartment is neither placed nor taken out on its own.
+#[tokio::test]
+async fn sub_folders_and_compartments_move_with_their_folder() {
+    let env = env().await;
+    let here = env.room("here").await;
+    let there = env.room("there").await;
+    let top = env.folder(here, "top").await;
+    let (s, v) = env.call(&env.admin, reqwest::Method::POST, &format!("/folders/{top}/children"), Some(json!({"name": "d"}))).await;
+    assert_eq!(s, 200, "{v}");
+    let d: Uuid = v["created"]["folder"].as_str().unwrap().parse().unwrap();
+    let b = env.make(here, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let k: Uuid = env.get(&env.admin, &format!("/folders/{b}")).await["compartments"][0]["id"].as_str().unwrap().parse().unwrap();
+    for x in [top, b] {
+        let mut o = Order::new();
+        o.move_to(x, there);
+        env.admin.order(&o).await.unwrap();
+    }
+    for x in [d, k] {
+        let v = env.admin.get_object(x, None).await.unwrap();
+        assert_eq!(v.rooms, vec![there], "{x} moved with its folder");
+    }
+    let mut o = Order::new();
+    o.place(k, here);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "folder.compartment_fixed");
+    let mut o = Order::new();
+    o.move_to(k, here);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "folder.compartment_fixed");
+}
+
+/// An object is filed in a folder once, however often it is filed; taking it out ends the
+/// filing.
+#[tokio::test]
+async fn an_object_is_filed_once() {
+    let env = env().await;
+    let f = env.folder(env.root, "f").await;
+    let doc = env.make(env.root, json!({"fx:Doc": {"title": "d"}})).await;
+    let mut o = Order::new();
+    o.link("base:Folder.items", f, doc);
+    o.link("base:Folder.items", f, doc);
+    env.admin.order(&o).await.unwrap();
+    let (s, v) = env.call(&env.admin, reqwest::Method::POST, &format!("/folders/{f}/items"), Some(json!({"object": doc}))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, _) = env.call(&env.admin, reqwest::Method::DELETE, &format!("/folders/{f}/items/{doc}"), None).await;
+    assert_eq!(s, 200);
+    let v = env.get(&env.admin, &format!("/folders/{f}/items")).await;
+    assert_eq!(v["items"], json!([]), "{v}");
+}
+
+/// What the folder answers carry for the frame: `of` with the object's title for who reads it,
+/// `folder` on entries that are folders (of any folder type), `typeTitles`, and how many folders
+/// file an object that is deleted.
+#[tokio::test]
+async fn folder_answers_name_what_the_frame_shows() {
+    let env = env().await;
+    let room = env.room("work").await;
+    let p = env.make(room, json!({"fx:Project": {"title": "Apollo"}})).await;
+    let mut o = Order::new();
+    o.create("d", Some(room), json!({"base:Folder": {"name": "docs"}}));
+    o.link("base:Folder.of", "d", p);
+    let d = env.admin.order(&o).await.unwrap().created["d"];
+    let v = env.get(&env.admin, &format!("/folders/{d}")).await;
+    assert_eq!(v["of"]["id"].as_str().unwrap(), p.to_string(), "{v}");
+    assert!(v["of"]["title"].is_string(), "{v}");
+    let folders = env.user("fx:folders", Some(room)).await;
+    let v = env.get(&folders, &format!("/folders/{d}")).await;
+    assert_eq!(v["of"]["id"].as_str().unwrap(), p.to_string(), "{v}");
+    assert!(v["of"].get("title").is_none(), "no title of an object the caller cannot read: {v}");
+
+    // entries that are folders, of a folder type too, with their supertypes and type titles
+    let b = env.make(env.root, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let doc = env.make(env.root, json!({"fx:Doc": {"title": "Invoice"}})).await;
+    for x in [b, doc] {
+        let mut o = Order::new();
+        o.link("base:Folder.items", d, x);
+        env.admin.order(&o).await.unwrap();
+    }
+    let v = env.get(&env.admin, &format!("/folders/{d}/items")).await;
+    let entry = |id: Uuid| v["items"].as_array().unwrap().iter().find(|e| e["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(entry(b)["folder"], true, "{v}");
+    assert_eq!(entry(doc)["folder"], false, "{v}");
+    let eb = entry(b);
+    let types: Vec<&str> = eb["types"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(types.contains(&"base:Folder") && types.contains(&"fx:Binder"), "{types:?}");
+    assert!(v["typeTitles"]["base:Folder"].is_string(), "{v}");
+    assert!(v["typeTitles"]["fx:Doc"].is_string(), "{v}");
+    let v = env.get(&env.admin, &format!("/folders/{b}")).await;
+    assert!(v["typeTitles"]["fx:Doc"].is_string(), "the accepted types are titled: {v}");
+    let v = env.get(&env.admin, "/folders").await;
+    assert!(v["typeTitles"]["base:Folder"].is_string(), "{v}");
+
+    // a delete names how many folders file the object, in its dry run and in object.referenced
+    let other = env.folder(env.root, "other").await;
+    let mut o = Order::new();
+    o.link("base:Folder.items", other, doc);
+    env.admin.order(&o).await.unwrap();
+    let (s, v) = env.call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{doc}?dry_run=true"), None).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["params"]["folders"], 2, "{v}");
+    let note = env.make(env.root, json!({"fx:Note": {"title": "about"}})).await;
+    let mut o = Order::new();
+    o.link("fx:Note.about", note, doc);
+    env.admin.order(&o).await.unwrap();
+    let (s, v) = env.call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{doc}"), None).await;
+    assert_eq!((s, v["error_id"].as_str().unwrap()), (409, "object.referenced"), "{v}");
+    assert_eq!(v["params"]["folders"], 2, "{v}");
 }

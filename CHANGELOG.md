@@ -18,6 +18,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `folder.compartment_fixed`, `folder.type_not_accepted`, `folder.attach_room`,
   `folder.item_unknown`, `folderTypes.bad_definition`, `rights.structure_type`; warning
   `rights.folder_broad`.
+- **Folders, after review.** Lists and searches over `base:Structure` ask each object for the
+  right on the part it carries (rooms: `base:Room`, folders: `base:Folder`), so a right on folders
+  no longer lists rooms and a block on folders no longer hides rooms or stops creating one. A
+  right on a module's folder type covers the `base:Folder` part of its folders. The folder routes
+  need read on the folder part. No cycle over `of` either (`folder.cycle`); a sub-folder needs
+  write on its parent, and a frozen parent takes none. Sub-folders made in an order with their
+  parent, and compartments, lie only where their folder lies and move with it; a compartment is
+  not placed or taken out on its own. An object is filed once; taking it out ends every filing.
+  Folders with compartments can be cloned; attaching a folder type creates its compartments,
+  detaching it frees them. Folder answers carry `typeTitles`, `of` as `{id, title}` and `folder`
+  on entries; the dry run of a delete and `object.referenced` carry `params.folders`. Folder list
+  cursors are opaque (name and id: a rename between pages skips nothing); new error ids
+  `folder.bad_cursor`, `folder.coincident_fixed`.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
 
@@ -26,7 +39,9 @@ Upgrade notes:
 - The `name` of rooms moves from the table of `base:Room` to that of `base:Structure`; the kernel
   copies it once at the first start. Writing and reading `base:Room.name` through the API stays as
   it was; an object view shows the name in the part `base:Structure`. Profiles must not name
-  `base:Structure` (the module is refused at load).
+  `base:Structure` (the module is refused at load). The search index finds room names under
+  `base:Structure` after the first start; a restore of a backup of an earlier version moves the
+  names of rooms there as well.
 
 ## 0.13.0-beta.3 (2026-12-26)
 

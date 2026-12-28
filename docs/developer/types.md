@@ -312,7 +312,8 @@ mail-Mail--field-sender = Sender
 
 `base:Structure` is the abstract kernel type of rooms and folders; it holds their `name`. Rights
 never name it (`rights.structure_type`): a right on `base:Room` covers the name of a room, one on
-`base:Folder` the name of a folder. A module type does not derive from `base:Structure`
+`base:Folder` (or on the folder's folder type) the name of a folder; lists over `base:Structure`
+ask each object for the part it carries. A module type does not derive from `base:Structure`
 (`type.structural_subtype`); a module's folder type derives from `base:Folder`:
 
 ```ts

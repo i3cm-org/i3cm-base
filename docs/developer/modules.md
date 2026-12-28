@@ -89,6 +89,15 @@ generic user administration is to offer only `person` profiles); the kernel does
 when a profile is assigned. A module's profile does not include `base:self`, the person's own
 profile, and its carriers do not hold it (`profile.reserved`).
 
+Rights on rooms and folders: a right never names `base:Structure` (`rights.structure_type`); the
+name of a room follows the right on `base:Room`, the name of a folder the right on its folder part.
+A right on one of the module's folder types (a type that derives from `base:Folder`, see
+[folder types](types.md#structures-and-folders)) covers the `base:Folder` part of its folders as
+well: reading and writing `items` and `parent`, renaming, and through the four levels rights reach
+parts, their compartments and sub-folders. A profile that opens the module's binders therefore
+names the folder type alone; `base:Folder` reaches every folder in the room, whatever its type. A
+block on `base:Folder` or on the folder type stops either.
+
 ### Settings, configuration and color
 
 A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
