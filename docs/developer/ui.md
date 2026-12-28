@@ -382,13 +382,53 @@ administration tree. It keeps activating modules; there is no deactivation.
     hint, or the `loadError` itself when it is plain text, and has no "Activate…" button.
   * **Stale:** when a module carries `stale`, a note above the list shows its description and
     hint (this server runs an older module state than another one started later).
+  * **Last sync:** when a module carries `lastSync: {at, report}` (the report of its last module
+    sync in this tenant), a line below its name gives the time in the page's language and counts
+    the withdrawals and the notices (changes and warnings); "Last sync: nothing to report" when
+    there are none. It opens to the report, shown as described under
+    [Reports of a sync](#reports-of-a-sync), and stays open when the list is drawn again. Without
+    `lastSync`, or with a `lastSync` of another form, there is no line.
 * **Preview of an activation:** per module that will be activated, the rooms, the profiles with
   their includes, the carriers with their profiles, the types that imprint themselves on existing
   objects, and every right of the module's profiles. Rights are coloured as the server colours
   them: **red** for a plus right outside the module's own rooms (the root room or a room of another
-  module) or on types of other modules or `*`, **green** otherwise; block rights are
-  always green. A red right names its reason as text. Development-only modules are named in the
+  module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
+  always green (only kernels and module states that still carry them have such rights). A red
+  right names its reason as text. Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
+* **Columns sign and condition:** shown only when at least one row of the table carries `-` or
+  `block` as its sign or a condition (`when`). A plus sign, and no sign (rows only the server
+  lists, shown as "—"), do not count. With a kernel and module states without minus rights, block
+  rights and conditions the columns do not appear; there is no switch for them.
+* **Room kinds and seats** (only on a server that names the feature `room-kinds` or `seats` in
+  `GET /v1/version`; the console reads the features when it loads, through
+  `serverFeatures(api)` of `ui/lib/features.js`, which keeps a good answer and asks again after a
+  failed one; until they are read the console shows what it shows on a server without them, and a
+  preview made before they arrived is made again): per room kind of the module
+  (`roomKinds` of the module in `GET /v1/catalog`) its title in the page's language, "This room
+  kind is no longer used." for a retired kind, and a table of its seats with their profiles, how
+  they are filled (`fill`: "directly or by an operation of the module" for `grant`, "only by an
+  operation of the module" for `operation`, with the operation's name) and "at most one holder"
+  for `single` ("several holders" otherwise). A fixed room of the module that carries a kind
+  (`{path, kind}`) is listed as "path (kind)". On such a server the rights of the preview also
+  change:
+  * the rights of a profile at a seat that name no room act at the room of the seat; the Room
+    column says "room of the seat". Rights of such profiles are red on `*`, on types of other
+    modules and for the reserved kinds `grant`, `place` and `remove`. A right of a seat profile
+    that does name a room (the kernel refuses such profiles) is judged by that room;
+  * a right of the kinds `place`, `remove`, `delete` or `freeze` without types is a right in the
+    whole room: the Types column says "in the whole room, every object" (for `place`, which needs
+    reading the object: "in the whole room, every readable object"), and the right is red with the
+    reason `rights.room_art_broad`;
+  * `write` on `base:Folder` in a profile of people is red with the reason `rights.folder_broad`
+    (it reaches every folder in the room, also folders of other folder types). A profile only
+    the module's carriers hold, and that stands at no seat, counts as no profile of people;
+  * a right without a sign counts as a plus right.
+
+  The colour comes from the server's dry run; the computation in the browser only follows it. A
+  red row of the dry run that names its own reasons (`reasons`, or `reason`) shows those; reasons
+  the console does not know are shown as the server names them. Without the features the console
+  asks nothing more and shows the preview as before.
 * **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
   being a right in the server's answer: a profile with `guardian: true` (may do everything), an
   included profile of another module, and a profile of another module given to one of the
@@ -449,6 +489,18 @@ administration tree. It keeps activating modules; there is no deactivation.
   already"); a refused check stops the chain like a refused activation. A check answered as an
   activation (see above) stops the chain with the message to reload the page; the result lists
   the step as "{name} may be active", not as "not activated".
+* **Refusals at the action:** an error of the activation (or of its dry run) is shown in the
+  panel of the prepared activation or of its result, with the server's text and hint, not only
+  at the top of the page. An error whose id is in a namespace the server uses for its own errors
+  (`lock`, `seat`, `module`, `folder`, `events`, `backup` and the like) is shown as it comes, like
+  `lock.held`, also when it names a module in `params.module` (the server does so when it refuses
+  an activation). Any other error that names its module in `params.module` is introduced as
+  "Refused by module {module}:"; failing that, an error whose id is in the namespace of an
+  installed module other than `base` (`projects.…`, for example from a hook of that module:
+  `place`, `remove`, `seat`) is introduced the same way. Both are approximations: the list of the
+  server's namespaces (`KERNEL_ERROR_NAMESPACES` in `ui/lib/modules.js`) is taken from the server's
+  table of hints and can lag behind it, and a module named like one of them is not recognised by
+  its namespace. The preview of an activation still names no hooks (see Known limits).
 * **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
   `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
   ignored as well.
@@ -514,6 +566,46 @@ secret is valid for the whole instance and also opens the other operator endpoin
 * **Installing:** a confirmation is asked first, and warnings of the install answer are shown. An
   installation takes effect after the next start of the server; the module is then activated per
   tenant.
+* **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` (no secret,
+  for at most 10 seconds) and passes the features on (`features`). While they are unknown, the
+  console reads them itself (for at most 10 seconds) before an installation. On a server that names neither `room-kinds`
+  nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
+  as above and there is no sync view; nothing below is asked. Setting the features does not draw
+  the page again (that would empty a secret being typed); the next drawing shows what they
+  enable. A second click on "Install" while the first one is still being asked about does
+  nothing.
+* **Withdrawals before installing:** on a server with room kinds or seats, "Install" first asks
+  the server for a dry run of the installation for every tenant
+  (`POST /v1/operator/modules/install?dry_run=true` with the operator secret and the same body,
+  `{"name", "version"}`). An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
+  "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
+  its tenant, then per tenant its changes and warnings (see
+  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
+  anything is withdrawn, or a tenant's report cannot be read, a checkbox ("I accept the
+  withdrawals: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
+  installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
+  button. The panel says "Withdrawals only in the report after the start" when the server does
+  not offer the dry run (404, 405), refuses it for this route only (401 other than
+  `operator.denied`, 403), or answers in another form; any other error is shown in the panel with
+  its hint. In all these cases installing stays possible and the secret is kept. Only
+  `operator.denied` forgets the secret, and then nothing else happens. An ok answer without
+  `"dry_run": true` that names `installed` comes from a server that installed instead of checking:
+  the panel closes (the installation is reported also when the panel was cancelled meanwhile), and the page reports the installation as after "Install" (with the note that
+  the server did not answer with a dry run, the module listed as "after the next start", and the
+  event `installed`). A dry run still running when the panel is cancelled, replaced by another
+  one or the secret is forgotten is dropped; while an installation runs, "Install" does nothing.
+* **Module sync of tenants** (only on a server with room kinds or seats): "Show sync state" reads
+  `GET /v1/operator/modules/sync` (background pass done, running and queued syncs, a stale state,
+  the tenants whose sync fails). "Sync this tenant" repeats the sync of the tenant named in the
+  field (kept when the page is drawn again); "Sync all tenants…" asks first and then repeats it
+  for all tenants (`POST /v1/operator/modules/sync`, without a body). "Show result" reads the job
+  (`GET /v1/operator/modules/sync/{job}`): its status, the error of a failed job, and per tenant
+  its changes, warnings, `frozenSkipped` and `requiresUnmet`, and the modules that failed, each
+  as its error with text and hint, introduced by `params.module`. A tenant with a `report` (see
+  below) shows that instead; the withdrawals of all tenants come first as a group of their own.
+  One of these actions runs at a time (the buttons are disabled meanwhile), and an answer for a
+  job that is no longer the last one is dropped. A refused secret is said where the secret is
+  asked for. These calls answer for the container that receives them.
 
 The logic without DOM is in `ui/lib/modules.js`: `rightsPreview(catalog, name)` (rights with
 colour and reasons, the entries beyond the rights marked `extra`), `activationPlan(catalog, name)`
@@ -522,8 +614,16 @@ colour and reasons, the entries beyond the rights marked `extra`), `activationPl
 `mergeRights(preview, answered)` (the preview's rows as a dry run answered them, each with
 `source`: "server" or "catalog"), `versionOf(module)` (`{version, sha256, bundled, pending}`),
 `registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
-its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
-component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
+its prerelease, build metadata does not count). For room kinds and reports:
+`rightsPreview(catalog, name, {rooms})` (with `rooms`, the rules for seats and room rights above),
+`showsConditions(rows)` (whether the columns sign and condition are needed),
+`seatProfiles(module)`, `titleOf(title, lang)`, `normalizeReport(report)` (the fixed form, or
+null), `reportEmpty(report)`, `groupById(items)` (`{id, known, items}` in the order above),
+`dryRunView(answer)` (the operator's dry run, or null for another form), `withdrawalsOf(tenants)`,
+`syncResultView(result)`, `paramLines(params)`, `lastSyncOf(module)` (`{at, report}` or null),
+`moduleOfError(error, modules)`, `featuresOf(version)` and `roomFeatures(features)`;
+`serverFeatures(api)` is in `ui/lib/features.js`. `ui/test/modules.test.mjs` and
+`ui/test/modules-rooms.test.mjs` test these and the component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
 no inline script, that `operator.js` imports no module code and refuses frames and openers, and
 that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
 
@@ -534,6 +634,23 @@ already), so the preview is not a promise; what counts is the answer of the acti
 is why the two are compared. The operator page has no tenant session and cannot ask
 `GET /v1/modules`, so its registry table cannot say which version is installed or whether an
 update is available.
+
+#### Reports of a sync
+
+The dry run of an installation (per tenant), the result of a sync (per tenant, `tenants[].report`)
+and `lastSync` carry a report of a fixed form: `{"changes": [...], "withdraws": [{"id",
+"params"}], "warnings": [...]}`. The **withdrawals** are the list `withdraws` (their ids:
+`seats.removed`, `seats.profile_removed`, `profiles.retired`, `rooms.retired`,
+`rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`); they are shown
+first, under a heading of their own, then the changes and the warnings. An item is a text, or an
+entry with `id` and `params` (and `description` and `hint` where the server gives them), shown
+with its id, its tenant where several tenants are shown together, the text and hint, and its
+`params` as a list (`key: value`). In each list, entries are grouped by id: known ids in the order
+`seats.removed`, `seats.profile_removed`, `seats.single_violated`, `profiles.retired`,
+`rooms.retired`, `rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`,
+`folders.compartment_added`, `folders.compartment_released`, `types.supertype_added`; other ids
+after them as the server names them, in the order they came; texts last. A report of another form
+is not read.
 
 ### Version history
 

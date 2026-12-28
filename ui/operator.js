@@ -38,3 +38,10 @@ const c = document.createElement("base-module-console");
 c.setAttribute("mode", "operator");
 Object.assign(c, { operatorApi, t: T });
 document.querySelector("main").append(c);
+// the server's features (no secret needed) decide whether the console shows withdrawals and the
+// sync view; read after mounting, for at most 10 seconds (the console asks again before an
+// installation while they are unknown, and installs after the plain question when it cannot read them)
+operatorApi("/v1/version", globalThis.AbortSignal?.timeout ? { signal: AbortSignal.timeout(10000) } : {})
+  .then((r) => (r.ok ? r.json() : null))
+  // no render here: it would empty a secret being typed; the next render shows what they enable
+  .then((v) => { if (c.features == null && Array.isArray(v?.features)) c.features = v.features; }, () => {});
