@@ -213,8 +213,9 @@ export function pickerLabel(x, type = "") {
 
 /**
  * The candidates of one page of the holder picker: without seat groups (`seat`), each with its
- * `label` (pickerLabel). A module's carrier account may still be listed; the kernel refuses it as
- * a holder (`seat.holder_invalid`, reason `carrier`) and the refusal is shown.
+ * `label` (pickerLabel). A module's carrier account may be listed: the kernel has announced that
+ * it will refuse such accounts as holders and leave them out of this list; until then the frame
+ * offers them like any account, and any refusal shows its text at the row.
  */
 export function pickerCandidates(page, type = "") {
   return (Array.isArray(page) ? page : [])

@@ -1102,7 +1102,7 @@ right" or "all types"), the holders (person, account or
 group, with a symbol and the kind as text for a screen reader), "at most one holder" for `single`,
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
 is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
-a region of its own (`.rs-scroll`, focusable, named "Table, scrolls sideways"), so the Actions column stays
+a region of its own (`.rs-scroll`, focusable, named "{heading}: table, scrolls sideways"), so the Actions column stays
 reachable; My seats does the same.
 
 **The caller** is the holder that carries `me: true` (or the one the property `me` names). The
@@ -1134,8 +1134,9 @@ it off, the form the kernel documents for a seat's operation (not the `seat` hoo
 
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
-groups are not offered. A module's carrier account may still be listed; the kernel refuses it
-as a holder (`seat.holder_invalid`, reason `carrier`), and the row shows that refusal. An option is named by its `displayName`;
+groups are not offered. A module's carrier account may be listed: the kernel has announced that
+it will refuse such accounts as holders and leave them out of this list; until then the frame
+offers them like any account, and any refusal shows its text at the row. An option is named by its `displayName`;
 where that is missing or only a type name (the listed type or one of its `types`), by its title,
 name or login, else its id, and the announcement after choosing uses the same name; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in

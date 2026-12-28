@@ -473,7 +473,7 @@ export class BaseRoomSeats extends HTMLElement {
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again() : null,
       // a narrow screen scrolls the table in its own region (focusable, with a name of its own)
-      el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": "scroll", "aria-label": T("Table, scrolls sideways") },
+      el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": "scroll", "aria-label": fill(T("{heading}: table, scrolls sideways"), { heading: this.getAttribute("heading") || T("Seats") }) },
       el("table", { class: "rs-table", "aria-labelledby": headId },
         el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, a.seats.map((s) => this.#row(s, a))))),

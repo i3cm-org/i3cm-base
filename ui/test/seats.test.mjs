@@ -1131,7 +1131,7 @@ test("the holder picker: a type name as displayName is no name; registered accou
   assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"], [C, C]]);
 });
 
-test("<base-room-seats>: picker options named by pickerLabel, the live text uses the same name; a carrier refused shows the refusal", async () => {
+test("<base-room-seats>: picker options named by pickerLabel, the live text uses the same name; a refusal of a choice shows its text at the row", async () => {
   let seated = false;
   const b = block({
     "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, type: "account", displayName: "Ada" }] }] } : {}) }),
@@ -1139,17 +1139,17 @@ test("<base-room-seats>: picker options named by pickerLabel, the live text uses
     "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], login: "ada" },
       { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Carrier", "base:Registered"] }] },
     "POST /v1/rooms/r1/seats/members/holders": ({ body }) => (body.holder === C
-      ? { status: 400, body: { error_id: "seat.holder_invalid", description: "a module's carrier holds no seat", params: { reason: "carrier" } } }
+      ? { status: 400, body: { error_id: "seat.holder_invalid", description: "this holder cannot take the seat", params: { reason: "carrier" } } }
       : (seated = true, { status: 201, body: {} })),
   });
   await settle(); await settle();
   await b.openPicker("members", "fill");
   assert.match(text(byFocus(b, `members|opt|${A}`)), /ada/);
-  assert.ok(byFocus(b, `members|opt|${C}`), "a registered account is listed (the kernel decides)");
+  assert.ok(byFocus(b, `members|opt|${C}`), "a registered account is offered like any account");
   assert.doesNotMatch(text(b), /base:Carrier/);
   byFocus(b, `members|opt|${C}`).dispatchEvent(new Event("click"));
   await settle(); await settle(); await settle();
-  assert.match(text(b), /a module's carrier holds no seat/);
+  assert.match(text(b), /this holder cannot take the seat/);
   assert.equal(b.rowState("members").panel, "error");
   b.closePanel("members");
   await b.openPicker("members", "fill");
@@ -1164,4 +1164,10 @@ test("<base-room-seats>: the rights of a profile as the kernel names them", asyn
   byFocus(b, "members|rights").dispatchEvent(new Event("click"));
   assert.match(text(b), /rstest:helper: read — rstest:Desk, base:Room/);
   assert.doesNotMatch(text(b), /\? —/);
+});
+
+test("<base-room-seats>: the scroll region of the table is named after the heading", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() } }, { room: "r1", heading: "Project seats" });
+  await settle(); await settle();
+  assert.equal(byFocus(b, "scroll").getAttribute("aria-label"), "Project seats: table, scrolls sideways");
 });
