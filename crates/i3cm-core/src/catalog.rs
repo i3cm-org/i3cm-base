@@ -54,6 +54,9 @@ pub const FOLDER: &str = "base:Folder";
 /// A sub-folder is a part of its parent folder: a chain without a depth limit (only cycles are
 /// refused, `folder.cycle`).
 pub const FOLDER_PARENT: &str = "base:Folder.parent";
+/// The reference of a room to its parent room; on a room that is a folder too its ends `parent`
+/// and `children` win over the folder's.
+pub const ROOM_PARENT: &str = "base:Room.parent";
 /// A top folder as a part of the object it belongs to.
 pub const FOLDER_OF: &str = "base:Folder.of";
 /// What a folder files: a weak reference to any object.
@@ -1674,7 +1677,8 @@ impl Model {
                 Side::Target => r.target.end == name,
             })
             .collect();
-        found.iter().find(|(r, _)| r.name != CLONED_FROM).or(found.first()).copied()
+        let room = found.iter().any(|(r, _)| r.name == ROOM_PARENT);
+        found.iter().find(|(r, _)| r.name != CLONED_FROM && !(room && r.name == FOLDER_PARENT)).or(found.first()).copied()
     }
 
     /// The end `name` of an object carrying `set` as a read names it (`GET …/ends/{end}`, the
@@ -1695,6 +1699,10 @@ impl Model {
             .collect();
         if found.len() > 1 && found.iter().any(|(r, _)| r.name == CLONED_FROM) {
             found.retain(|(r, _)| r.name != CLONED_FROM);
+        }
+        // a room that is a folder too: `parent` and `children` are the room's ends
+        if found.len() > 1 && found.iter().any(|(r, _)| r.name == ROOM_PARENT) {
+            found.retain(|(r, _)| r.name != FOLDER_PARENT);
         }
         if found.len() > 1
             && let Some(ns) = prefer

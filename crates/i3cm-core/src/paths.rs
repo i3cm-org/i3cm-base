@@ -4,7 +4,7 @@
 //! Names are resolved statically against the catalog; the result is a chain of steps that
 //! the store translates into joins over the reference tables.
 
-use crate::catalog::{ANY, CLONED_FROM, Model};
+use crate::catalog::{ANY, CLONED_FROM, FOLDER_PARENT, Model, ROOM_PARENT};
 use crate::error::{BaseError, Result};
 use crate::fhirpath::{self, Expr};
 use std::collections::BTreeSet;
@@ -85,6 +85,10 @@ pub fn step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Resul
         } else {
             pick.retain(|(s, _)| s.reference == CLONED_FROM);
         }
+    }
+    // a room that is a folder too: `parent` and `children` are the room's ends
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference == ROOM_PARENT) {
+        pick.retain(|(s, _)| s.reference != FOLDER_PARENT);
     }
     if pick.len() > 1
         && let Some(ns) = prefer

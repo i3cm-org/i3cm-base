@@ -295,9 +295,6 @@ pub struct Shown {
 /// Attribute values per object (one type part).
 type AttrsById = std::collections::HashMap<Uuid, Map<String, Value>>;
 
-/// The reference of a room to its parent room.
-const ROOM_PARENT: &str = "base:Room.parent";
-
 /// Most objects one `POST /v1/objects/batch` reads.
 pub const MAX_BATCH_READ: usize = 200;
 /// Objects of one batch read that also asks for their references.
@@ -2982,7 +2979,7 @@ pub(crate) fn end_step<'a>(
     // a room that is also a folder: `parent` and `children` stay the room's ends, as before rooms
     // could be folders (the kernel keeps the folder's parent equal to the room's); the folder
     // routes name the folder's reference themselves
-    if found.len() > 1 && found.iter().any(|f| f.reference == ROOM_PARENT) {
+    if found.len() > 1 && found.iter().any(|f| f.reference == i3cm_core::catalog::ROOM_PARENT) {
         found.retain(|f| f.reference != i3cm_core::catalog::FOLDER_PARENT);
     }
     if found.len() > 1
