@@ -109,4 +109,5 @@ export const FOLDER_DE = {
   "Search in this folder": "In dieser Mappe suchen", "Type a word to search.": "Gib ein Wort ein, um zu suchen.",
   "The answer of the server could not be read.": "Die Antwort des Servers ist nicht lesbar.", "More subfolders…": "Weitere Untermappen…",
   "Cancel {name}": "{name} abbrechen", "uploading…": "lädt…",
+  "The upload address is not one of the API.": "Die Adresse zum Hochladen gehört nicht zur API.",
 };

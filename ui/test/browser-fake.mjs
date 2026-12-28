@@ -59,7 +59,8 @@ export function extendDom() {
     walk(this);
     return out;
   };
-  E.focus = function () { globalThis.document.activeElement = this; };
+  // as in a browser, a disabled element does not take the focus
+  E.focus = function () { if (!this.hasAttribute("disabled")) globalThis.document.activeElement = this; };
   E.click = function () { fire(this, "click"); };
   E.getRootNode = function () { let x = this; while (x.parentNode) x = x.parentNode; return x; };
   E.removeEventListener = function (t, f) { this.listeners[t] = (this.listeners[t] ?? []).filter((x) => x !== f); };

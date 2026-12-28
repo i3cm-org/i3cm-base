@@ -1949,7 +1949,9 @@ the server names the feature `folders` in `GET /v1/version`. Against a server wi
 block shows "Not available on this server" and asks nothing more; a version that cannot be read
 (no answer, an error) is a failure with "Try again", not "not available". The features are read
 once per `api` and shared with the search slot (`serverFeatures(api)`, a Set; `hasFeature(api,
-name)`; both from `@i3cm/ui`, `ui/lib/features.js`); only an answer that was read is kept. Its
+name)`; both from `@i3cm/ui`, `ui/lib/features.js`); only an answer that was read is kept.
+`serverFeatures` rejects when the version cannot be read (callers decide what that means: the
+block shows a failure, the search slot probes); `hasFeature` resolves `false` then. Its
 decisions are in
 `ui/lib/folders.js` and `ui/lib/uploading.js`, without DOM and unit-tested
 (`ui/test/folders.test.mjs`, `ui/test/uploading.test.mjs`); the element is
@@ -2028,7 +2030,7 @@ other. The routes below are those of the kernel under `/v1`.
   entry selected (null while none is); `select` carries it as `detail`. The selection, `context`,
   `select` and the detail area change together; another folder selects no entry (`select` with
   null). Further properties: `selected` (the folder selected), `rootId` (the root),
-  `uploading`; methods `owns()` and `cancelUploads()`.
+  `uploading`; methods `owns()`, `cancelUploads()` and `stay(url)`.
 * **Actions:** until the frame has a ribbon and context menus for all blocks, the block shows
   its actions as buttons above the list in two groups, "Object" and "Folder" (in this order),
   and the same entries in a menu of its own (the menu key, Shift+F10 or a right click).
@@ -2143,11 +2145,17 @@ file, else `application/octet-stream`. The pickup ticket is then filed with
 * The bytes do not go through the frame's `api`: an expired upload token (401) does not end the
   person's session. The frame gives the block its API prefix (`apiBase`, only to `<base-folder>`).
   A `url` of the token that is a path is checked as every path of the API and put after it; an
-  absolute one is used only at the origin of the API. `Accept-Language` goes along.
-* While a batch runs, opening another page in the frame (a link, the tree, Back or Forward) asks
-  "Uploads are still running. Leaving cancels them."; confirmed, the uploads are cancelled,
-  declined, the page stays and its address is written again. A block taken out of the page
-  cancels its uploads (also when signing out), and closing the window warns (`beforeunload`).
+  absolute one is used only at the origin of the API; any other (another origin, `//host`) refuses
+  the file with "The upload address is not one of the API.". `Accept-Language` goes along.
+* While a batch runs, every way the frame leaves the page asks "Uploads are still running. Leaving
+  cancels them." first: a changed address (a link, Back, Forward), a page opened from the tree or
+  the work bar, and a node of an aspect selected in the tree. Confirmed, the uploads are
+  cancelled and the frame goes on; declined, the page stays and the tree goes back to what is
+  shown. After a declined Back or Forward the block writes the page's address again as a new
+  entry of the history, marked as its own (`stay(url)`), so the next Back is again within the
+  page. The question itself is `leaveRefused(blocks, {ask, url})` in `ui/lib/folders.js`. A block
+  taken out of the page cancels its uploads (also when signing out), and closing the window
+  warns (`beforeunload`).
 
 **Not yet in `<base-folder>`:** the folder sections on the object page (they come with the
 object page: the folders of an object from `GET folders?of=<id>`, one section per folder,

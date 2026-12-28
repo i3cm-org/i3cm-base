@@ -25,20 +25,24 @@ export function formatSize(bytes) {
  * with an ApiError (an error answer) or a NetworkError (none). A path is checked as every path of
  * the API (apiPath) and put after `base`, the frame's API prefix; an absolute URL is taken only at
  * the origin of the API (`base` when it is absolute, else the page's), since the upload token and
- * the bytes go with it. `lang` goes along as `Accept-Language` (the server's texts of a refusal).
+ * the bytes go with it; any other address is refused ("The upload address is not one of the API.",
+ * through `T`). `lang` goes along as `Accept-Language` (the server's texts of a refusal).
  * Not the frame's api: a 401 of the upload route (an expired upload token) must not end the
  * person's session.
  */
-export function uploadSender({ fetch = globalThis.fetch, base = "", lang = null, origin = globalThis.location?.origin ?? null } = {}) {
+export function uploadSender({ fetch = globalThis.fetch, base = "", lang = null, origin = globalThis.location?.origin ?? null, T = (s) => s } = {}) {
+  const elsewhere = () => new TypeError(T("The upload address is not one of the API."));
   const absolute = (u) => /^https?:\/\//i.test(u);
   const home = absolute(base) ? new URL(base).origin : origin;
   return async (url, init = {}) => {
     const { retry, ...rest } = init;
     let u;
     if (absolute(url)) {
-      if (!home || new URL(url).origin !== home) throw new TypeError("the upload url is not at the origin of the API");
+      if (!home || new URL(url).origin !== home) throw elsewhere();
       u = url;
-    } else u = base + apiPath(url);
+    } else {
+      try { u = base + apiPath(url); } catch { throw elsewhere(); }
+    }
     let r;
     const headers = { "X-I3cm-Request": "1", ...(lang ? { "Accept-Language": lang } : {}), ...(rest.headers ?? {}) };
     try { r = await fetch(u, { credentials: "same-origin", ...rest, headers }); }

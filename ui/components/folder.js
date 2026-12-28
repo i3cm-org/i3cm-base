@@ -91,6 +91,7 @@ export class BaseFolder extends HTMLElement {
   #status = "";
   #undo = null;           // { folder, object, title }
   #acting = false;        // an action runs (its dialog is open): no second one
+  #refocus = null;        // the key the focus goes back to when the action ends
   #back = null;           // the data-key of what started the action (the focus goes back there on Cancel)
   #dialog = null;         // the element of an open dialog
   #dialogClose = null;    // closes it as cancelled
@@ -148,9 +149,21 @@ export class BaseFolder extends HTMLElement {
   get rootId() { return this.#root; }
   get detail() { return folderDetail(this.getAttribute?.("detail")); }
   /** Whether files are being uploaded (leaving the page cancels them). */
-  get uploading() { return !!this.#batch?.busy; }
+  get uploading() {
+    // files that wait or run (a cancelled batch is not uploading, even before its loop has ended)
+    const b = this.#batch;
+    return !!b && !b.halted && b.rows.some((r) => r.status === WAITING || r.status === UPLOADING);
+  }
   /** Cancel every upload still waiting or running. */
   cancelUploads() { this.#batch?.cancelAll(); }
+  /**
+   * The frame stays on this page after the person declined leaving it (Back or Forward): `url`
+   * becomes a new entry of the history again, marked as this block's, as its own entries are.
+   */
+  stay(url) {
+    const s = String(url ?? ""), i = s.indexOf("#");
+    globalThis.history?.pushState?.({ [FOLDER_STATE]: withFolder(i < 0 ? "" : s.slice(i), null) }, "", s);
+  }
 
   connectedCallback() {
     globalThis.window?.addEventListener?.("popstate", this.#onPop);
@@ -255,7 +268,9 @@ export class BaseFolder extends HTMLElement {
     const siblings = this.#siblings();
     if (siblings.length > 1 && siblings[readerOf(siblings.map((b) => b.rootId), chain)] !== this) {
       // another block reads this address: this one shows its root
+      // the root, else the folder shown read anew (a choice still running was overtaken)
       if (this.#root) this.#choose(this.#root);
+      else if (this.#sel) this.#choose(this.#sel);
       return;
     }
     if (f && !underRoot(this.#root, chain)) {
@@ -560,7 +575,14 @@ export class BaseFolder extends HTMLElement {
     this.#acting = true;
     this.render();
     try { return await fn(); }
-    finally { this.#acting = false; this.render(); }
+    finally {
+      this.#acting = false;
+      this.render();
+      // a question cancelled gives the focus back only now: its buttons were disabled until here
+      const k = this.#refocus;
+      this.#refocus = null;
+      if (k) this.#focusNow(k);
+    }
   }
 
   async #run(id) {
@@ -799,7 +821,7 @@ export class BaseFolder extends HTMLElement {
         over = true; paging.abort();
         if (this.#dialog === box) { this.#dialog = null; this.#dialogClose = null; this.#dialogItem = null; }
         this.render(); resolve();
-        if (refocus && back) this.#focus(back);
+        if (refocus && back) this.#focusBack(back);
       };
       const cancel = el("fluent-button", { size: "small", onclick: () => done() }, T("Cancel"));
       const inFolders = folderLine(folderCount(e), T);
@@ -901,7 +923,7 @@ export class BaseFolder extends HTMLElement {
     this.#batch?.cancelAll();
     this.#undo = null; this.#actionError = null;
     const b = this.#batch = uploadBatch({
-      api: this.#api, send: uploadSender({ base: this.apiBase ?? "", lang: this.lang }), folder: id, files,
+      api: this.#api, send: uploadSender({ base: this.apiBase ?? "", lang: this.lang, T: this.#t }), folder: id, files,
       describe: (e) => this.#describe(e),
       tooLarge: (max) => fill(this.#t("Larger than the {max} allowed here."), { max }),
       onchange: () => { if (this.#batch === b) this.#renderUploads(); },
@@ -913,6 +935,7 @@ export class BaseFolder extends HTMLElement {
   }
   /** After a batch ran (also halted, or ended by cancelling): what was filed is read, the end announced. */
   async #afterBatch(b) {
+    if (!this.isConnected) return;
     const id = b.folder;
     if (b.rows.some((r) => r.status === FILED)) this.#wrote(id);
     if (b.over && b.rows.some((r) => r.status === FILED || r.status === REFUSED)) this.#status = batchSummary(b.rows, this.#t);
@@ -948,7 +971,7 @@ export class BaseFolder extends HTMLElement {
         over = true;
         if (this.#dialog === box) { this.#dialog = null; this.#dialogClose = null; this.#dialogItem = null; }
         this.render(); resolve(v);
-        if (v == null && refocus && back) this.#focus(back);
+        if (v == null && refocus && back) this.#focusBack(back);
       };
       const go = el("fluent-button", { size: "small", appearance: "primary", onclick: () => done(field ? (field.value.trim() || null) : true) }, confirm);
       const cancel = el("fluent-button", { size: "small", onclick: () => done(null) }, this.#t("Cancel"));
@@ -999,7 +1022,7 @@ export class BaseFolder extends HTMLElement {
         over = true;
         if (this.#dialog === box) { this.#dialog = null; this.#dialogClose = null; this.#dialogItem = null; }
         this.render(); resolve(v);
-        if (!v && refocus && back) this.#focus(back);
+        if (!v && refocus && back) this.#focusBack(back);
       };
       const show = async () => {
         const mine = ++seq;
@@ -1059,7 +1082,7 @@ export class BaseFolder extends HTMLElement {
         over = true;
         if (this.#dialog === box) { this.#dialog = null; this.#dialogClose = null; this.#dialogItem = null; }
         this.render(); resolve(v);
-        if (!v && refocus && back) this.#focus(back);
+        if (!v && refocus && back) this.#focusBack(back);
       };
       const choose = async (id, li) => {
         note.textContent = T("Loading…");
@@ -1312,6 +1335,8 @@ export class BaseFolder extends HTMLElement {
   }
 
   #focus(key) { if (key) queueMicrotask(() => this.#focusNow(key)); }
+  /** The focus back to what started an action: at once, or (an action still running) when it ends. */
+  #focusBack(key) { if (this.#acting) this.#refocus = key; else this.#focus(key); }
 
   // ---- rendering -------------------------------------------------------------------------------------
 

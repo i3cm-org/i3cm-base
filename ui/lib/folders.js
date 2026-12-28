@@ -81,6 +81,20 @@ export function folderPage(hash) {
 }
 
 /**
+ * Leaving a page while blocks on it upload files (`blocks`: elements with `uploading`,
+ * `cancelUploads()` and `stay(url)`): `ask()` asks the person. Nothing uploads, or confirmed (the
+ * uploads are cancelled): false, the page may go. Declined: true, the page stays; with `url` (the
+ * address before Back or Forward) a busy block writes it again as a new entry.
+ */
+export function leaveRefused(blocks, { ask, url = null } = {}) {
+  const busy = [...(blocks ?? [])].filter((b) => b?.uploading);
+  if (!busy.length) return false;
+  if (ask()) { for (const b of busy) b.cancelUploads?.(); return false; }
+  if (url) busy[0].stay?.(url);
+  return true;
+}
+
+/**
  * Which of several blocks on a page reads `fo`: the one whose root lies on the way to the folder
  * (`chain`: the ids from the top down to the folder itself), else the first. `roots` are the
  * blocks' roots in page order (null for a block without `folder`). Returns an index, -1 for none.

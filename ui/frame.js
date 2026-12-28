@@ -33,6 +33,7 @@ import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
 import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
 import { referencedRefusal } from "./lib/blockers.js";
+import { leaveRefused as leaveQuestion } from "./lib/folders.js";
 import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
@@ -470,7 +471,7 @@ const activation = treeActivation($("#tree"), {
   pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }),
   entry: (item) => {
     const i = info.get(item);
-    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { treeShown = item; select(i.aspect, i.entry, i.parentName); }
+    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { if (leaveRefused()) { treeBack(); return; } treeShown = item; select(i.aspect, i.entry, i.parentName); }
   },
   acting: (item) => frameSet.delete(item),
 });
@@ -482,6 +483,8 @@ $("#tree").addEventListener("change", (ev) => {
   const i = info.get(item);
   if (i?.page) { if (!activation.activated(item)) selectInTree(treeShown?.isConnected ? treeShown : null); return; }
   if (!i || i.more || !i.entry) return;
+  // uploads still running on the page shown: declined, the tree goes back to what is shown
+  if (leaveRefused()) { treeBack(); return; }
   treeShown = item;
   select(i.aspect, i.entry, i.parentName);
 });
@@ -1067,6 +1070,8 @@ function markShownPage() {
  * the page is opened for (its components get it as `context`).
  */
 async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
+  // uploads still running on the page shown: asked first (an address change asked already)
+  if (push && leaveRefused()) { treeBack(); markCurrent(); return; }
   current = null;
   barMessage("open", null);
   const view = await nav.resolve({ p: key, a, n }, { push });
@@ -1391,6 +1396,8 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
+  // uploads still running on the page shown: asked first; declined, nothing changes
+  if (leaveRefused()) return;
   // the note after a delete belongs to this entry only, and is taken at once (any later return drops it)
   const note = deletedNote?.entry === entry ? deletedNote.text : null;
   deletedNote = null;
@@ -1864,17 +1871,17 @@ async function start() {
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
 const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
 /**
- * Leaving the page while a <base-folder> on it uploads files: asked first; confirmed, the uploads
- * are cancelled; declined, the page stays and its address is written again. Whether it was declined.
+ * Leaving the page shown while a <base-folder> on it uploads files (lib/folders.js leaveRefused):
+ * asked first; confirmed, the uploads are cancelled; declined, the page stays, and after Back or
+ * Forward (`oldURL`) its address is written again as the block's entry. Whether it was declined.
+ * Every way to another page asks: the address (hashchange), openPage with push, select.
  */
-function leaveRefused(oldURL) {
+function leaveRefused(oldURL = null) {
   if ($("#page").hidden) return false;
-  const busy = [...$("#page-content").querySelectorAll("base-folder")].filter((f) => f.uploading);
-  if (!busy.length) return false;
-  if (confirm(T("Uploads are still running. Leaving cancels them."))) { for (const f of busy) f.cancelUploads?.(); return false; }
-  if (oldURL) history.pushState(null, "", oldURL);
-  return true;
+  return leaveQuestion($("#page-content").querySelectorAll("base-folder"), { ask: () => confirm(T("Uploads are still running. Leaving cancels them.")), url: oldURL });
 }
+/** The tree back to the entry of what is shown (after a declined leaving). */
+const treeBack = () => selectInTree(treeShown?.isConnected ? treeShown : null);
 window.addEventListener("hashchange", (ev) => {
   // an invitation link opened in a tab that is already open
   const inv = inviteFromHash(location.hash);

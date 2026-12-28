@@ -7,6 +7,7 @@ import { fakeApi, installDom, settle } from "../lib/testing.js";
 import { extendDom, fakeBrowser, fire } from "./browser-fake.mjs";
 import { serverFeatures, hasFeature } from "../lib/features.js";
 import { listSearch } from "../lib/search-slot.js";
+import { leaveRefused } from "../lib/folders.js";
 
 installDom();
 extendDom();
@@ -236,13 +237,42 @@ test("a folder filed by reference: under the root the block changes to it, outsi
   assert.equal(globalThis.location.hash, `#p=m/x&fo=${C}`);
 });
 
-test("the frame asks a <base-folder> before it opens another page, and lets uploads stop it", () => {
+test("leaving a page: nothing uploads, confirmed (cancelled) or declined (the address written again)", () => {
+  const block = (uploading) => ({ uploading, cancelled: 0, stayed: [], cancelUploads() { this.cancelled++; this.uploading = false; }, stay(url) { this.stayed.push(url); } });
+  let asked = 0;
+  const idle = block(false);
+  assert.equal(leaveRefused([idle], { ask: () => { asked++; return false; } }), false);
+  assert.equal(asked, 0, "nothing uploads: no question");
+  const busy = block(true), other = block(false);
+  assert.equal(leaveRefused([other, busy], { ask: () => { asked++; return true; } }), false, "confirmed: the page may go");
+  assert.equal(busy.cancelled, 1);
+  assert.equal(other.cancelled, 0);
+  const still = block(true);
+  assert.equal(leaveRefused([still], { ask: () => false, url: "http://frame.test/#p=m/x&fo=1" }), true, "declined: the page stays");
+  assert.equal(still.cancelled, 0);
+  assert.deepEqual(still.stayed, ["http://frame.test/#p=m/x&fo=1"]);
+  assert.equal(leaveRefused([block(true)], { ask: () => false }), true);
+});
+
+test("the frame asks before every way to another page", () => {
   const src = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
-  const h = src.slice(src.indexOf('window.addEventListener("hashchange"'));
-  const owns = h.indexOf(".some((f) => f.owns?.())"), leave = h.indexOf("leaveRefused(ev.oldURL)"), open = h.indexOf("openPageSafe(h.p");
-  assert.ok(owns > 0 && leave > owns && open > leave, "owns first, then the question about uploads, then the page");
-  for (const m of ["owns", "cancelUploads"]) assert.equal(typeof BaseFolder.prototype[m], "function", m);
+  const body = (start) => src.slice(src.indexOf(start), src.indexOf("\n}\n", src.indexOf(start)));
+  assert.match(body("async function openPage("), /if \(push && leaveRefused\(\)\)/);
+  assert.match(body("async function select("), /if \(leaveRefused\(\)\) return;/);
+  assert.match(body('window.addEventListener("hashchange"'), /leaveRefused\(ev\.oldURL\)/);
+  for (const m of ["owns", "cancelUploads", "stay"]) assert.equal(typeof BaseFolder.prototype[m], "function", m);
   assert.ok(Object.getOwnPropertyDescriptor(BaseFolder.prototype, "uploading")?.get, "uploading");
+});
+
+test("a block that stays after a declined Back writes the address again as its own entry", async () => {
+  const f = await block(tree(), { hash: "#p=m/x" });
+  fire(byKey(f, `t:${C}`), "click");
+  await until(() => f.selected === C);
+  const n = browser.entries.length;
+  f.stay(`http://frame.test/#p=m/x&fo=${C}`);
+  assert.equal(browser.entries.length, n + 1);
+  assert.equal(globalThis.location.hash, `#p=m/x&fo=${C}`);
+  assert.equal(f.owns(), true, "the entry is marked as the block's");
 });
 
 // ---- actions, keys and focus ---------------------------------------------------------------------
@@ -332,6 +362,22 @@ test("a coincident folder asks before removing; Cancel sends nothing and the foc
   assert.ok(!f.textContent.includes("Remove from Raum 1?"));
   assert.equal(api.calls.filter((c) => c.method === "DELETE").length, 0);
   assert.equal(focused(), `i:${D}`);
+});
+
+test("Cancel of a question started from a button: the focus goes back to the button once it is enabled", async () => {
+  const api = tree({ [`GET /v1/folders/${A}`]: { body: { id: A, name: "Raum 1", coincident: true, path: [] } } });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  await settle();
+  byKey(f, "act:unfile").focus();
+  assert.equal(focused(), "act:unfile");
+  fire(byKey(f, "act:unfile"), "click");
+  await until(() => !!dialog(f));
+  fire(button(dialog(f), "Cancel"), "click");
+  await settle();
+  assert.equal(byKey(f, "act:unfile").hasAttribute("disabled"), false);
+  assert.equal(focused(), "act:unfile");
+  assert.equal(api.calls.filter((c) => c.method === "DELETE").length, 0);
 });
 
 test("moving out of a coincident folder asks about the room first, then files and removes", async () => {
@@ -442,6 +488,18 @@ test("leaving the page cancels the uploads; while they run, closing the window w
   await until(() => !f.uploading);
   assert.equal(aborted, true, "the running file is aborted");
   assert.equal(f.uploading, false);
+});
+
+test("an upload address that is not one of the API: the file is refused, nothing is sent", async () => {
+  for (const url of ["//evil.test/upload", "https://evil.test/upload"]) {
+    const api = tree({ "POST /v1/upload-tokens": { body: { token: "ut", url, maxPartSize: 100, maxSize: 1000 } } });
+    globalThis.fetch = uploadFetch({});
+    const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+    fire(f.querySelectorAll(".bf-list")[0], "drop", { dataTransfer: { files: [FILE("a.pdf")], types: ["Files"], getData: () => "" } });
+    await until(() => f.textContent.includes("The upload address is not one of the API."));
+    assert.ok(f.textContent.includes("The upload address is not one of the API."), url);
+    assert.equal(globalThis.fetch.calls.length, 0, `nothing sent to ${url}`);
+  }
 });
 
 // ---- the texts ---------------------------------------------------------------------------------------
