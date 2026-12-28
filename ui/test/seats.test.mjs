@@ -9,7 +9,7 @@ import {
 } from "../lib/seats.js";
 import { SEATS_DE } from "../lib/texts-de.js";
 import { fieldsOf } from "../lib/forms.js";
-import { fakeApi, installDom, settle } from "../lib/testing.js";
+import { fakeApi, installDom, settle, resetFocus } from "../lib/testing.js";
 import { ApiError } from "../lib/api-error.js";
 
 const de = (en) => SEATS_DE[en] ?? en;
@@ -584,6 +584,7 @@ test("<base-room-seats>: a holder chosen twice, or a question confirmed twice, w
 });
 
 test("<base-room-seats>: the focus stays where it was when the block renders again, caret included", async () => {
+  resetFocus();
   const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/profiles": { body: [] },
     "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: Array.from({ length: 50 }, (_, i) => ({ id: `c${i}`, displayName: `Carrier ${i}` })) },
     "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false&after=c49": { body: [{ id: "z", displayName: "Zed" }] } });
@@ -615,6 +616,7 @@ test("<base-room-seats>: the focus stays where it was when the block renders aga
 });
 
 test("<base-room-seats>: focus after Remove goes to the next holder's button, else Fill seat…; a question takes the focus and gives it back", async () => {
+  resetFocus();
   let holders = [{ id: A, displayName: "Ada" }, { id: B, displayName: "Bob" }];
   const b = block({ "GET /v1/rooms/r1/seats": () => ({ body: answer({ seats: [{ ...answer().seats[1], hiddenHolders: 0, holders }] }) }),
     [`DELETE /v1/rooms/r1/seats/members/holders/${A}`]: () => { holders = holders.filter((h) => h.id !== A); return { status: 204 }; },
@@ -796,4 +798,93 @@ test("seatSections: the object read once by the caller; headings only when more 
   const box4 = document.createElement("div");
   assert.deepEqual(await seatSections(box4, { api: api4, catalog, id: A }), []);
   assert.equal(box4.children.length, 0);
+});
+
+// ---- review, second round ----
+test("<base-room-seats>: Load more keeps its focus; at the end of the list it moves to the first option that came; Escape closes the picker", async () => {
+  resetFocus();
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer() }, "GET /v1/profiles": { body: [] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: Array.from({ length: 50 }, (_, i) => ({ id: `c${i}`, displayName: `Carrier ${i}` })) },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false&after=c49": { body: [{ id: "z", displayName: "Zed" }] } });
+  await settle(); await settle();
+  await b.openPicker("members", "fill", "members|fill");
+  byFocus(b, "members|more").focus();
+  await b.morePicker("members");
+  assert.equal(byFocus(b, "members|more"), undefined, "the list ended");
+  assert.equal(focusKey(), "members|opt|z", "not the body");
+  const picker = all(b).find((e) => e.getAttribute("class")?.includes("of-picker"));
+  picker.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+  assert.equal(b.rowState("members"), null);
+  assert.equal(focusKey(), "members|fill");
+});
+
+test("<base-room-seats>: a focus dropped by the buttons disabled while loading comes back", async () => {
+  resetFocus();
+  let drop = false;
+  const b = block({ "GET /v1/rooms/r1/seats": () => { if (drop) document.activeElement = document.body; return { body: answer() }; } });
+  await settle(); await settle();
+  byFocus(b, "members|fill").focus();
+  drop = true;
+  assert.equal(await b.load(), "ok");
+  assert.equal(focusKey(), "members|fill");
+  // moved elsewhere meanwhile: left there
+  const outside = document.createElement("button");
+  b.api = fakeApi({ "GET /v1/rooms/r1/seats": () => { outside.focus(); return { body: answer() }; } });
+  byFocus(b, "members|fill").focus();
+  await b.load();
+  assert.equal(document.activeElement, outside);
+});
+
+test("<base-room-seats>: a failed read is said once by the alert region and not read again when the block is shown again", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { status: 500, body: { error_id: "internal", description: "boom", hint: "later" } } });
+  await settle(); await settle();
+  const alert = b.children.find((e) => e.getAttribute?.("role") === "alert");
+  assert.equal(alert.textContent, "boom later");
+  assert.equal(all(b).filter((e) => e.getAttribute("role") === "alert").length, 1, "the line itself has no role");
+  const reads = () => b.api.calls.filter((c) => c.path === "/v1/rooms/r1/seats").length;
+  for (let i = 0; i < 3; i++) document.connect(b);
+  await settle();
+  assert.equal(reads(), 1);
+  button(b, "Try again").dispatchEvent(new Event("click"));
+  await settle();
+  assert.equal(reads(), 2);
+});
+
+test("<base-room-seats>: a text being composed is filtered once done; a text typed before the slot came goes on in it", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], profiles: [{ name: "member", assign: null }] }] }) },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "Ada" }, { id: B, displayName: "Bob" }] } });
+  await settle(); await settle();
+  const opening = b.openPicker("members", "fill");
+  const field = byFocus(b, "members|filter");
+  field.value = "Bo";
+  field.dispatchEvent(Object.assign(new Event("input"), { isComposing: true }));
+  assert.equal(b.rowState("members").filter, "", "still composing");
+  field.dispatchEvent(new Event("compositionend"));
+  assert.equal(b.rowState("members").filter, "Bo");
+  await opening;
+  assert.equal(b.rowState("members").slot, null, "this server's lists take no search: the filter stays");
+  assert.ok(!text(b).includes("Ada"), "filtered");
+  // a server whose lists take the search slot: the slot takes over the text
+  const c = block({ "GET /v1/version": version(["seats", "list-search"]), "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], profiles: [{ name: "member", assign: null }] }] }) },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [] } });
+  await settle(); await settle();
+  const open2 = c.openPicker("members", "fill");
+  const f2 = byFocus(c, "members|filter");
+  f2.value = "Bo";
+  f2.dispatchEvent(new Event("input"));
+  await open2;
+  assert.equal(c.rowState("members").slot.value, "Bo");
+});
+
+test("seatSections: Try again after a failed read keeps the focus on the sections", async () => {
+  resetFocus();
+  const api = fakeApi({ "GET /v1/version": version(["seats"]), [`GET /v1/objects/${A}`]: { status: 500, body: { error_id: "internal", description: "object failed" } } });
+  const box = document.createElement("div");
+  await seatSections(box, { api, catalog: {}, id: A });
+  const again = button(box, "Try again");
+  again.focus();
+  again.dispatchEvent(new Event("click"));
+  await settle(); await settle();
+  assert.notEqual(button(box, "Try again"), again, "a new section");
+  assert.equal(document.activeElement, button(box, "Try again"));
 });

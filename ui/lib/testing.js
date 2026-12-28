@@ -2,6 +2,7 @@
 //   import { fakeApi, installDom } from "<frame>/ui/lib/testing.js";
 //   installDom();                         // HTMLElement, customElements, document: just enough for I3cmElement
 //   const { HelloElement } = await import("../ui/hello.js");   // import after installDom
+//   resetFocus();                         // the focus on nothing again, between tests that look at it
 //   const api = fakeApi({ "GET /v1/objects/1": { status: 200, body: { id: "1", _version: 3 } } });
 // fakeApi answers like the frame's api: a Response-like object for 2xx, an ApiError otherwise;
 // unknown routes answer 404 object.not_found. api.calls lists every request.
@@ -69,6 +70,11 @@ export function installDom() {
   globalThis.document = { __i3cmFake: true, activeElement: null, body: new Element_("body"), createElement: (t) => { const C = registry.get(t); const e = C ? new C() : new Element_(t); e.localName = t; return e; }, createElementNS: (_, t) => new Element_(t) };
   /** Put an element "into the document" (connectedCallback, isConnected). */
   globalThis.document.connect = (e) => { e.isConnected = true; e.connectedCallback?.(); return e; };
+}
+
+/** Put the focus on nothing (between tests that look at `document.activeElement`). */
+export function resetFocus() {
+  if (globalThis.document?.__i3cmFake) globalThis.document.activeElement = null;
 }
 
 /** Wait until queued updates of components ran. */

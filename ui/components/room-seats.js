@@ -3,7 +3,7 @@ import { frameTexts, fill } from "../lib/frame-texts.js";
 import { listSearch, slotParams, aborted, serverFeatures } from "../lib/search-slot.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import {
-  seatsAnswer, seatView, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
+  seatsAnswer, seatView, holderKind, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
   seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, alsoFor, roomsAbove,
 } from "../lib/seats.js";
 import "./search-slot.js";
@@ -16,7 +16,10 @@ const ICON = { account: "👤", person: "👤", group: "👥", carrier: "•" };
 const KIND_TEXT = { account: "Account", person: "Person", group: "Group" };
 const STALE = Symbol("stale");
 let seq = 0;
-const errorLine = (e, extra = null) => el("div", { class: "error", role: "alert" }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null, extra);
+const errorText = (e) => [e?.description || e?.message || String(e), e?.hint].filter(Boolean).join(" ");
+// `alert`: a line inserted once (a section of its own); the block itself says its errors through
+// one alert region that stays, since it renders its rows anew
+const errorLine = (e, extra = null, alert = true) => el("div", { class: "error", role: alert ? "alert" : null }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null, extra);
 
 /**
  * <base-room-seats>: the seats of a room with a room kind (GET /v1/rooms/{id}/seats), one row per
@@ -55,6 +58,7 @@ export class BaseRoomSeats extends HTMLElement {
   #gen = 0;
   #uid = `rs${++seq}`;
   #live = null;
+  #alert = null;         // says each new error once (role="alert", stays for the block's life)
   #body = null;
   #onChanged = (ev) => { if (ev.target !== this && !this.contains?.(ev.target) && this.isConnected) this.load(); };
 
@@ -77,12 +81,14 @@ export class BaseRoomSeats extends HTMLElement {
   connectedCallback() {
     if (!this.#live) {
       this.#live = el("div", { class: "sr-only", role: "status", "aria-live": "polite" });
+      this.#alert = el("div", { class: "sr-only", role: "alert" });
       this.#body = el("div", { class: "rs-body" });
-      this.append(this.#body, this.#live);
+      this.append(this.#body, this.#live, this.#alert);
     }
     globalThis.document?.addEventListener?.("i3cm-changed", this.#onChanged);
-    // shown again (a block that renders anew appends its blocks again): read only what was never read
-    if (this.#api && !this.#answer && !this.#loading && !this.#absent) this.load();
+    // shown again (a block that renders anew appends its blocks again): read only what was never
+    // read; a failed read waits for "Try again"
+    if (this.#api && !this.#answer && !this.#loading && !this.#absent && !this.#error) this.load();
   }
   disconnectedCallback() { globalThis.document?.removeEventListener?.("i3cm-changed", this.#onChanged); }
 
@@ -105,6 +111,8 @@ export class BaseRoomSeats extends HTMLElement {
     const room = this.room, api = this.#api;
     if (!room || typeof api !== "function") return undefined;
     const gen = ++this.#gen;
+    // while loading the buttons are disabled and may drop the focus: it comes back afterwards
+    const held = this.#focused();
     this.#loading = true; this.render();
     try {
       const answer = seatsAnswer(await (await api(`/v1/rooms/${enc(room)}/seats`)).json());
@@ -130,7 +138,18 @@ export class BaseRoomSeats extends HTMLElement {
     }
     this.#loading = false;
     this.render();
+    this.#regain(held);
     return this.#error ? "error" : "ok";
+  }
+  /** The `data-focus` of the element of this block that has the focus, else null. */
+  #focused() {
+    const a = globalThis.document?.activeElement;
+    return a && this.#owns(a) ? a.getAttribute?.("data-focus") ?? null : null;
+  }
+  /** Give the focus back to `key` if it fell to nothing meanwhile (not if someone moved it). */
+  #regain(key) {
+    const doc = globalThis.document, a = doc?.activeElement;
+    if (key && !this.#focus && (!a || a === doc.body)) this.#focusKey(key, null);
   }
 
   /** Focus the heading of the block (a link "Seats" or "through seat …" leads here). */
@@ -160,7 +179,13 @@ export class BaseRoomSeats extends HTMLElement {
       if (this.#rows.get(name) !== p) return;
     }
     p.type = holderPickerType(seat, this.#assign ?? {}, this.#answer?.module);
-    const probe = listSearch(this.#api).then((ok) => { if (ok && this.#rows.get(name) === p) { p.slot = this.#slot(name, p); this.render(); } });
+    const probe = listSearch(this.#api).then((ok) => {
+      if (!ok || this.#rows.get(name) !== p) return;
+      p.slot = this.#slot(name, p);
+      // a text typed meanwhile into the filter field goes on in the slot
+      if (p.filter.trim()) p.slot.value = p.filter;
+      this.render();
+    });
     await Promise.all([this.#page(name, p, true), probe]);
   }
   #slot(name, p) {
@@ -203,7 +228,17 @@ export class BaseRoomSeats extends HTMLElement {
       return null;
     }
   }
-  morePicker(name) { const p = this.#rows.get(name); if (p?.panel === "pick" && !p.done && !p.busy) return this.#page(name, p, false); }
+  /** "Load more" of the picker. With the focus on the button and the list ending (the button goes),
+   *  the focus moves to the first option that came. */
+  async morePicker(name) {
+    const p = this.#rows.get(name);
+    if (p?.panel !== "pick" || p.done || p.busy) return;
+    const before = p.items.length, onMore = this.#focused() === `${name}|more`;
+    await this.#page(name, p, false);
+    if (!onMore || this.#rows.get(name) !== p || this.#find(`${name}|more`)) return;
+    const first = p.items.slice(before).map((x) => this.#find(`${name}|opt|${x.id}`)).find(Boolean);
+    (first ?? this.#find(`${name}|filter`))?.focus?.();
+  }
 
   /** Close the open panel of a row; the focus goes back to what opened it. */
   closePanel(name) {
@@ -311,7 +346,7 @@ export class BaseRoomSeats extends HTMLElement {
     const message = this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you.");
     this.#rows.clear();
     this.hidden = false; this.#body.replaceChildren(); this.#say(message);
-    this.dispatchEvent(new CustomEvent("seats-gone", { detail: { message }, bubbles: true }));
+    this.dispatchEvent(new CustomEvent("seats-gone", { detail: { message }, bubbles: true, composed: true }));
   }
 
   /** `seat.operation_only`: run the operation the server named with the same holder. */
@@ -375,12 +410,15 @@ export class BaseRoomSeats extends HTMLElement {
     target?.focus?.();
     if (caret && target?.setSelectionRange) try { target.setSelectionRange(...caret); } catch { /* not a text field */ }
   }
-  /** The line of an error: the same error keeps its element over renders, so that its alert is
-   *  inserted, and said, once. */
+  /** The line of an error (without a role of its own: rendering anew would say it again); a new
+   *  error is said once by the block's alert region. */
   #error$(e) {
-    if (!e || typeof e !== "object") return errorLine(e);
+    if (!e || typeof e !== "object") return errorLine(e, null, false);
     let line = this.#errors.get(e);
-    if (!line) this.#errors.set(e, line = errorLine(e));
+    if (!line) {
+      this.#errors.set(e, line = errorLine(e, null, false));
+      if (this.#alert) this.#alert.textContent = errorText(e);
+    }
     return line;
   }
   #level() { const n = Number(this.getAttribute("level")); return n >= 2 && n <= 6 ? `h${n}` : "h3"; }
@@ -487,25 +525,25 @@ export class BaseRoomSeats extends HTMLElement {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); this.choose(name, x); }
       else if (ev.key === "ArrowDown") { ev.preventDefault?.(); ev.target?.nextElementSibling?.focus?.(); }
       else if (ev.key === "ArrowUp") { ev.preventDefault?.(); ev.target?.previousElementSibling?.focus?.(); }
-      else if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); }
     };
+    // a text being composed (an input method) is filtered once it is done
+    const filtered = () => { r.filter = filterIn.value ?? ""; this.render(); };
     const filterIn = el("input", { class: "of-input", "data-focus": `${name}|filter`, "aria-label": T("Filter loaded entries…"), placeholder: T("Filter loaded entries…"), value: r.filter ?? "",
-      oninput: () => { r.filter = filterIn.value ?? ""; this.render(); },
-      onkeydown: (ev) => {
-        if (ev.key === "Escape") { ev.preventDefault?.(); this.closePanel(name); }
-        else if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.#firstOption(name)?.focus?.(); }
-      } });
+      oninput: (ev) => { if (!ev?.isComposing) filtered(); },
+      oncompositionend: () => filtered(),
+      onkeydown: (ev) => { if (ev.key === "ArrowDown") { ev.preventDefault?.(); this.#firstOption(name)?.focus?.(); } } });
     // the accessible name says what choosing does: fill, the operation under its title, or replace
     const label = r.mode === "replace" ? fill(T("Replace: {seat}"), { seat: v.title })
       : r.mode === "operation" && seat.operationTitle ? fill(T("{title}: {seat}"), { title: seat.operationTitle, seat: v.title })
         : fill(T("Fill: {seat}"), { seat: v.title });
-    return el("div", { class: "rs-panel of-picker", role: "group", "aria-label": label, "aria-busy": r.busy ? "true" : "false" },
+    // Escape anywhere in the picker closes it (the search slot clears its text first and keeps that key)
+    return el("div", { class: "rs-panel of-picker", role: "group", "aria-label": label, "aria-busy": r.busy ? "true" : "false", onkeydown: escape },
       r.slot ?? filterIn,
       r.error ? this.#error$(r.error) : null,
       el("ul", { class: "of-options", role: "listbox", "aria-label": T("Holders"), "aria-disabled": r.busy ? "true" : null }, items.map((x) => el("li", { role: "option", tabindex: "0", "aria-selected": "false", "aria-disabled": r.busy ? "true" : null, "data-focus": `${name}|opt|${x.id}`,
-        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKindOf(x), T), x.displayName || x.title || x.id))),
+        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKind(x), T), x.displayName || x.title || x.id))),
       el("div", { class: "of-bar" },
-        !r.done ? el("fluent-button", { size: "small", disabled: !!r.busy, onclick: () => this.morePicker(name) }, T("Load more")) : null,
+        !r.done ? el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|more`, onclick: () => this.morePicker(name) }, T("Load more")) : null,
         el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));
   }
 
@@ -521,14 +559,6 @@ export class BaseRoomSeats extends HTMLElement {
   }
 }
 
-/** What kind of carrier an entry of the picker is (from its type, when the list says it). */
-function holderKindOf(x) {
-  const types = [].concat(x?.type ?? [], x?.types ?? []).map((t) => (typeof t === "string" ? t : t?.type)).filter(Boolean);
-  if (types.some((t) => /:Group$/.test(t))) return "group";
-  if (types.some((t) => /:Account$/.test(t))) return "account";
-  if (types.some((t) => /:Person$/.test(t))) return "person";
-  return "carrier";
-}
 /** The symbol of a holder's kind (hidden from a screen reader) and its kind as text for one. */
 function kindMark(kind, T) {
   return [el("span", { class: "rs-icon", "aria-hidden": "true" }, ICON[kind] ?? ICON.carrier),
@@ -581,7 +611,15 @@ export async function seatSections(box, { api, catalog, id, object = null, t = f
   let rooms;
   try { rooms = await roomsOf(api, catalog, id, object); }
   catch (e) {
-    const again = el("fluent-button", { size: "small", onclick: () => { box.replaceChildren(); seatSections(box, { api, catalog, id, t, onGone, onLoaded }).catch(() => {}); } }, t("Try again"));
+    const again = el("fluent-button", { size: "small", onclick: async () => {
+      // the focus stays with the sections: on the new "Try again" or on the first section
+      const had = globalThis.document?.activeElement === again;
+      box.replaceChildren();
+      const blocks = await seatSections(box, { api, catalog, id, t, onGone, onLoaded }).catch(() => []);
+      if (!had) return;
+      if (blocks.length) sectionFor(box)?.focusHeading();
+      else box.querySelector?.("fluent-button")?.focus?.();
+    } }, t("Try again"));
     box.append(el("section", { class: "rs-failed" }, el("h3", {}, t("Seats")), errorLine(e, again)));
     return [];
   }

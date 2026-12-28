@@ -858,22 +858,29 @@ document.addEventListener("i3cm-changed", (ev) => {
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (!current) return;
   const { aspect, entry, parentName } = current;
-  // the tree too: names and counts of the entries that show the node, and what lies below it;
-  // writes in quick succession (a component that saves as one types) read the tree once
+  treeAfterWrite(aspect, entry);
+  // a block of seats a module put into its template reads its seats again itself: showing the
+  // node anew would take its focus and its announcement
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-room-seats") return;
+  select(aspect, entry, parentName);
+});
+/** After a write on the node shown: the tree too, names and counts of the entries that show the
+ *  node, and what lies below it; writes in quick succession (a component that saves as one types)
+ *  read the tree once. */
+function treeAfterWrite(aspect, entry) {
   const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
-  // a block of seats a module put into its template reads its seats again itself: showing the
-  // node anew would take its focus and its announcement
-  if (ev.target?.localName === "base-room-seats") return;
-  select(aspect, entry, parentName);
-});
-// a block of seats a module put into its template: the room is gone for the caller after a write
-// (the sections of the Details tab handle this themselves); the focus goes to the heading
+}
+// a block of seats a module put into its template or page: the room is gone for the caller after
+// a write (the sections of the Details tab handle this themselves); the focus goes to the heading
+// of the node, or to the first heading of the page
 document.addEventListener("seats-gone", () => {
-  if (!$("#page").hidden || !current) return;
-  const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
+  const h = !$("#page").hidden ? $("#page-content").querySelector("h1, h2, h3") ?? $("#page-content").firstElementChild : current ? $("#title") : null;
+  if (!h) return;
+  if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
+  h.focus();
 });
 /** Tree items to read again after components wrote, collected over a short pause. */
 const treeAfterChange = new Set();
@@ -1432,6 +1439,8 @@ async function select(aspect, entry, parentName) {
   // the entry shown after deleting an object below it says so once
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
+  // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1522,7 +1531,7 @@ function detailsView(detail, id) {
  */
 function objectSeats(id, here, object, reread) {
   const box = el("div", { class: "seat-sections" }), titles = new Map();
-  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) reread(); });
+  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) { treeAfterWrite(here.aspect, here.entry); reread(); } });
   // handled here (onGone), not by the frame's listener for blocks of modules
   box.addEventListener("seats-gone", (ev) => ev.stopPropagation());
   seatSections(box, { api, catalog: catalogOnce, id, object, t: T,

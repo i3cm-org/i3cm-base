@@ -895,17 +895,19 @@ both):
   `GET /v1/objects/{id}/ends/{via}`), one section per room. With more than one section shown each
   is titled with its room kind (`kindTitle`), otherwise "Seats". `via` empty, a room without a kind
   (`seat.unknown`) or one the caller cannot read (404): no section, no error. Any other failure to
-  read the object, the catalog or the reference end shows the error with "Try again". When the
+  read the object, the catalog or the reference end shows the error with "Try again" (the focus
+  stays with the sections). When the
   room serves other objects too, "Also for:" links them;
 * at a room (`base:Room`) with a kind: the section, and "Room of:" with links to the objects it
   serves (one link, or a list; none when it serves none the caller can read).
 
-A module can put the block into a template of its own (`room="<id>"`, optionally
-`object="<id>"`). Its writes do not show the node anew (that would take the block's focus and
-its announcement): the block reads its seats again, and the frame reads the tree again. A
-template that shows a derived field next to the block therefore shows its new value only when the
-node is shown again. When the room is gone for the caller after a write in such a block, the frame
-moves the focus to the heading of the node.
+A module can put the block into a template of its own or into a page (`room="<id>"`, optionally
+`object="<id>"`); the frame gives it `api` and its texts there (a node's template) or `api` (a
+page). Its writes do not show the node anew (that would take the block's focus and its
+announcement): the block reads its seats again, and the frame reads the tree again. A template
+that shows a derived field next to the block therefore shows its new value only when the node is
+shown again. When the room is gone for the caller after a write in such a block, the frame moves
+the focus to the heading of the node, on a page to the page's first heading.
 
 **Rows.** The source is the room's seats route (`GET` on `rooms/{id}/seats` under `/v1`): the
 room kind with its title and module, `retired`, the objects it serves, and every declared seat,
@@ -941,7 +943,10 @@ decides; only `false` leaves it out.
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
 groups are not offered; with a search slot where the server's lists take one (Arrow Down moves
-from the field into the list). `assign` comes from the profiles of the answer; only a profile
+from the field into the list; a text typed into the filter field before the slot came goes on in
+it; a text still being composed by an input method is filtered once it is done). Escape anywhere
+in the picker closes it. When "Load more" brings the end of the list, the button goes and its
+focus moves to the first option that came. `assign` comes from the profiles of the answer; only a profile
 that does not carry it is looked up in `GET /v1/profiles` (under its name and under
 "{module}:{name}"), and a failed read of that is asked again next time. The picker is named after
 what choosing does ("Fill: {seat}", "{operation title}: {seat}", "Replace: {seat}"); while a
@@ -950,7 +955,8 @@ kind is no longer used." and offers no actions. More holders than `single` allow
 update) are all shown, with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
 
 **Refusals.** Every refusal shows the server's text and hint at the row; the focus goes to its
-first button, Escape closes it. `seat.not_holder` and `seat.single_taken` read the seats again
+first button, Escape closes it. A new error is said once by an alert region of the block (the
+lines themselves carry no role, since the block renders its rows anew). `seat.not_holder` and `seat.single_taken` read the seats again
 first; `seat.operation_only` adds a button for `params.operation` (under `operationTitle` when it
 is the seat's own operation) that runs it with the same holder; `grant.reserved` with `reason:
 "delegated"` (an invited agent) and `module.upgrade_pending` show the text only. A repeat of the
@@ -958,9 +964,11 @@ same request (after an error) carries the same `Idempotency-Key`.
 
 **States.** Loading: `aria-busy` and "Loading…"; an error: text, hint and "Try again". After an
 own write the block reads the seats again and dispatches `i3cm-changed`; in the Details tab the
-frame then reads only the attributes again (not while a form is open or once another node is
-shown), so the focus and the announcement stay. Rendering anew keeps the focus where it was,
-the caret of a text field included. The live region (`role="status"`) says "{holder} now holds
+frame then reads the tree and only the attributes again (the attributes not while a form is open
+or once another node is shown), so the focus and the announcement stay. Rendering anew keeps the
+focus where it was, the caret of a text field included; a focus that a button disabled while
+loading drops comes back to it. A failed read waits for "Try again" (a block that is shown again
+does not read again by itself). The live region (`role="status"`) says "{holder} now holds
 {seat}." or "{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
 the button of the next holder, else to "Fill seat…", else to the row header. A question takes the
 focus itself (a group named by the question), not the button that takes rights away; cancelled,
@@ -1009,6 +1017,8 @@ Known limits:
 * "My seats" (the seats of the caller across rooms) is not part of this block.
 * Rooms are not treated specially in search hits or in the version comparison; their kind and
   seats appear only in the Details tab.
+* The link "Seats" in the header of the folder block, for a folder that is a room with a kind,
+  comes with the folder block; it is not part of this block.
 
 ## Actions
 
