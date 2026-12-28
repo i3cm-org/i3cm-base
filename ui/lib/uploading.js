@@ -2,6 +2,9 @@
 // of each file to the token's `url` (one request up to `maxPartSize`, else a session in parts),
 // the pickup ticket filed with `POST /v1/folders/{id}/upload`. One file after the other; a refusal
 // of one file does not stop the others. ui/components/folder.js shows the rows of a batch.
+// The kernel has no route for filing a ticket in a folder yet and answers `_may.upload: false` for
+// every folder, so the block offers no upload; the route and its answer (`object`, `readable`) are
+// the frame's expectation.
 import { fill, plural } from "./frame-texts.js";
 import { ApiError } from "./api-error.js";
 import { NetworkError } from "./failure.js";

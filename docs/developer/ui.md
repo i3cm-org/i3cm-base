@@ -806,9 +806,10 @@ In the frame (`ui/frame.js`):
   part, and an open transaction), a hint when references the caller cannot see stand in the way
   as well (`more_hidden`, without number) and one when people chose the object in their settings
   (`hidden_settings`: they have to choose something else). The objects are not read for the
-  list. A server with folders (feature `folders`) names in how many folders (`base:Folder`) the
-  object lies: `folders` at the top of the dry run's answer, `params.folders` in a refusal
-  `object.referenced`. The dialog then says "Lies in {n} folders. Frozen folders keep it as a
+  list. Where a server names in how many folders (`base:Folder`) the object lies (`folders` at
+  the top of the dry run's answer, `params.folders` in a refusal `object.referenced`; the kernel
+  with the feature `folders` does not name it yet, and the dialog then shows no such line), the
+  dialog says "Lies in {n} folders. Frozen folders keep it as a
   deleted entry." (one folder: "Lies in 1 folder. …"; no line at 0). The count includes folders
   the caller cannot read; folders never stand in the way of a delete. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
   by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
@@ -1960,7 +1961,7 @@ decisions are in
 Words: a **folder** here is a `base:Folder` of the kernel, with compartments, subfolders and
 filed objects. An **aspect folder** is a sub node of an object in an aspect tree
 (`f:<id>:<key>`, see [Detail pane](#frame-and-modules)); the two have nothing to do with each
-other. The routes below are those of the kernel under `/v1`.
+other. The routes below are the kernel's, written without their prefix `/v1`.
 
 | Attribute | Syntax | Meaning |
 |---|---|---|
@@ -1974,20 +1975,22 @@ other. The routes below are those of the kernel under `/v1`.
 ```
 
 * **Tree:** the root from `folder` (`GET folders/{id}`), expanded, below it first the
-  compartments in the order of the folder type (their `title` in the person's language), then
-  the free subfolders by name. A subfolder is shown expandable until it is read, unless the
-  answer says `hasChildren: false`; it is read when it is expanded. Subfolders the person cannot
-  read are not in the answer and not counted. Without `folder` the roots come from
-  `GET folders?q=&cursor=`, each with the object it belongs to (`of`) as a second line, with a
-  search field and "Load more".
-  When an answer names more subfolders than it lists (`childrenNext`), the tree ends them with
-  "More subfolders…", which reads the next ones (`GET folders/{id}?cursor=`; the name of the
-  parameter is an assumption until the kernel documents it).
-* **List:** `GET folders/{id}/items?cursor=&q=`, the entries with icon, title and type, "Load
-  more" right after the list while the server names a next page (`I3cm-Next`, else `next` in the
-  body); after it the focus goes to the first entry added. A folder filed in another one (an
-  entry with `folder: true`, the type `base:Folder`, or a type that names `base:Folder` among its
-  `supertypes`) has a folder mark and an arrow. Opening it changes the block to that folder (a
+  compartments in the order of the folder type (`compartments`, their `title` in the person's
+  language), then the free subfolders by title. A folder is read with `GET folders/{id}` and,
+  where it says `hasChildren: true`, the first page of its subfolders
+  (`GET folders/{id}/children`, `{children, next}`; the compartments are among them, each naming
+  its `compartment` key). A subfolder is shown expandable unless its entry says
+  `hasChildren: false`; it is read when it is expanded. Subfolders the person cannot read are not
+  in the answer and not counted. Without `folder` the roots come from `GET folders?q=&cursor=`
+  (`{folders, next}`), with a search field and "Load more". The object a root belongs to (`of`)
+  comes as an id only and is not shown.
+  When a page of subfolders names a `next`, the tree ends them with "More subfolders…", which
+  reads the next page (`GET folders/{id}/children?cursor=<next>`).
+* **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next}`), the entries with
+  icon, title and type (the name of the first of `types`), "Load more" right after the list while
+  `next` names a next page (the `cursor` of the next request); after it the focus goes to the
+  first entry added. A folder filed in another one (an entry with `base:Folder` among its
+  `types`, which every folder type carries) has a folder mark and an arrow. Opening it changes the block to that folder (a
   history entry) when it lies under the root; the tree does not descend into it. A folder outside
   the root opens as an object, as with `detail="page"`. A deleted entry that a
   frozen folder keeps (`deleted: true`) is struck through with "deleted", cannot be opened and
@@ -2015,8 +2018,8 @@ other. The routes below are those of the kernel under `/v1`.
   `owns()` compares it with the address shown; the frame asks `owns()` before it opens a page).
   Selecting the folder of the address writes nothing; a newer choice ends an older one still
   reading. To show a folder of a deep link, the block takes its way from the top from `path` of
-  `GET folders/{id}`, without `path` it climbs `parent` (at most 16 steps); the root and the
-  reading block are decided on that way. A folder that is not under the root selects the root
+  `GET folders/{id}` (the readable ancestors, without the folder itself) and the folder; the root
+  and the reading block are decided on that way. A folder that is not under the root selects the root
   and the address loses `fo` (`replaceState`). Without `folder`, the top of the way is shown in
   the tree also when it is not among the roots loaded. Deleting a subfolder replaces the entry of
   the history with that of its parent. A folder the
@@ -2048,7 +2051,7 @@ other. The routes below are those of the kernel under `/v1`.
     question; another entry closes a question about the entry before.
 * **`_may`:** the block uses only what the server sends: `_may` of the folder (`file`, `unfile`,
   `upload`, `mkdir`, `rename`, `delete`), of each entry (`unfile`, `delete`) and of each
-  subfolder. Only an explicit `false` leaves an entry out; a missing value is unknown, the entry
+  subfolder and root (`rename`, `delete`, `mkdir`; while the folder itself is not read). Only an explicit `false` leaves an entry out; a missing value is unknown, the entry
   is offered and the server decides. A frozen folder offers no filing, removing, uploading, new
   subfolder, renaming or deleting. A target not read yet (in the folder picker, under the pointer
   while dragging) is read when it is chosen or after 300 ms over it.
@@ -2056,7 +2059,8 @@ other. The routes below are those of the kernel under `/v1`.
   `DELETE folders/{id}/items/{object}`; Move to… between two folders that are not rooms is one
   order (`POST /v1/orders`: `unlink` at `items` of the source, `link` of `base:Folder.items` at the
   target), else filing at the target, then removing at the source ("Now in both folders." when
-  the second step fails); New subfolder `POST folders/{id}/children {name}`; Rename
+  the second step fails); New subfolder `POST folders/{id}/children {name}` (the order's answer
+  names the new folder as `created.folder`, which gets the focus); Rename
   `PATCH folders/{id} {name}`; Delete subfolder… `DELETE folders/{id}`, after a dry run
   (`?dry_run=true`) whose lines are shown as for an object; Delete object… the same way as the
   Details tab (see [Object forms](#object-forms), Delete; the parts are shared in
@@ -2071,8 +2075,8 @@ other. The routes below are those of the kernel under `/v1`.
   to…" show the roots with a search and "Load more", and their subfolders on request (with "More
   subfolders…" as in the tree); a folder whose `_may.file` is false cannot be chosen, a room
   carries the mark "Room". Each picker's list has one tab stop and is moved with the arrows,
-  Home and End; in the folder picker Right and Left expand and collapse. The types of "Add…" show
-  their titles where `accepts` names them (`{type, title}`).
+  Home and End; in the folder picker Right and Left expand and collapse. The selector "Type" of
+  "Add…" shows the type names of `accepts`.
 * **Rooms (coincident folders):** removing asks first ("Remove from {name}? The sharing through
   this room ends. …"; Delete opens the same question) and offers no Undo; moving out of a room
   asks the same question first; filing, adding and
@@ -2090,7 +2094,8 @@ other. The routes below are those of the kernel under `/v1`.
   button goes, the focus goes to the list.
 * **Refusals:** every refusal shows the server's text and hint below the list (a refused delete of
   an object in its question). `folder.coincident`
-  (an older kernel that refuses a room's folder routes) leaves the folder read only in the block;
+  (the kernel changes a folder that is a room only through the room, and its `_may` offers
+  nothing there) leaves the folder read only in the block;
   `folder.compartment_fixed` and `object.frozen` read the folder again; `folder.item_unknown`
   reads the list again and says "The entry is gone.".
 * **Changes:** after an own write the block reads the folder and its list again and dispatches
@@ -2124,7 +2129,9 @@ see [api](api.md#uploads)); a file larger than `maxSize` is refused at once ("La
 `Authorization: Upload <token>`: up to `maxPartSize` in one request (`?single=1&mediaType=`,
 `X-Filename`), larger ones in a session with parts. `mediaType` is the browser's type of the
 file, else `application/octet-stream`. The pickup ticket is then filed with
-`POST folders/{id}/upload {ticket, filename}`; the answer names `object` and `readable`.
+`POST folders/{id}/upload {ticket, filename}`; the answer names `object` and `readable`. The
+kernel has no such route yet and answers `_may.upload: false` for every folder, so the block
+offers no upload until it has one; the route and its answer are the frame's expectation.
 
 * One file after the other, each with a row: waiting, uploading {p} % (a `role="progressbar"`
   with `aria-valuenow`; a file sent in one request has no progress to tell: "uploading…", an

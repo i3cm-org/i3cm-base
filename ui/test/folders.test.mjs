@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  addressFolder, withFolder, readerOf, folderView, orderedChildren, chainOf, underRoot, itemOf, listPage, rootOf,
+  addressFolder, withFolder, readerOf, folderView, orderedChildren, childrenPage, childrenPath, chainOf, underRoot, itemOf, listPage, rootOf,
   hiddenLine, listState, offers, folderActions, itemActions, undoable, takesUpload, takesFiling, movePlan, pickerPath,
   pickerRows, rmdirTexts, unfileQuestion, fileQuestion, refusal, focusAfter, moveIndex, folderDetail, actionLabel,
   folderPage, objectAddress,
@@ -42,42 +42,57 @@ test("several blocks: the one whose root lies on the way reads fo, else the firs
 });
 
 test("the tree's order: compartments first in their order, then free subfolders by title", () => {
+  // `compartments` of the folder answer, `children` of a page of the subfolders (compartments included)
   const ans = {
-    id: A,
-    compartments: [{ id: C, title: "Verträge", hasChildren: false }, { id: B, title: "Gehaltsnachweise" }],
-    children: [{ id: D, name: "zeta" }, { id: "55555555-5555-4555-8555-555555555555", name: "Alpha", hasChildren: true }, { id: C, title: "dup" }, { id: "bad" }],
+    compartments: [{ id: C, key: "contracts", title: "Verträge", name: "Contracts" }, { id: B, key: "pay", title: "Gehaltsnachweise", name: "Pay slips" }],
+    children: [{ id: D, name: "zeta", title: "zeta", compartment: null, hasChildren: false }, { id: "55555555-5555-4555-8555-555555555555", name: "Alpha", title: "Alpha", compartment: null, hasChildren: true },
+      { id: C, name: "Contracts", title: "Verträge", compartment: "contracts", hasChildren: false }, { id: "bad" }],
   };
   const kids = orderedChildren(ans, "de");
   assert.deepEqual(kids.map((k) => k.title), ["Verträge", "Gehaltsnachweise", "Alpha", "zeta"]);
   assert.deepEqual(kids.map((k) => k.compartment), [true, true, false, false]);
-  assert.equal(kids[0].hasChildren, false);
-  assert.equal(kids[1].hasChildren, null, "unknown until read: shown expandable");
-  // compartments may also come among the children, naming their key
-  const mixed = orderedChildren({ children: [{ id: D, name: "b" }, { id: C, name: "Fach", compartment: "contracts" }] });
-  assert.deepEqual(mixed.map((k) => [k.title, k.compartment]), [["Fach", true], ["b", false]]);
+  assert.equal(kids[1].hasChildren, null, "an entry of compartments: unknown until read, shown expandable");
+  assert.equal(kids[3].hasChildren, false);
+  // compartments come among the children too, naming their key
+  const page = childrenPage({ children: [{ id: D, title: "b", compartment: null }, { id: C, title: "Fach", compartment: "contracts" }], next: D });
+  assert.deepEqual(page.children.map((k) => [k.title, k.compartment]), [["Fach", true], ["b", false]]);
+  assert.equal(page.next, D);
+  assert.equal(childrenPage({ children: [], next: null }).next, null);
+  assert.equal(childrenPath(A), `/v1/folders/${A}/children`);
+  assert.equal(childrenPath(A, D), `/v1/folders/${A}/children?cursor=${D}`);
 });
 
 test("a folder answer as the block uses it", () => {
   const f = folderView({
-    id: C.toUpperCase(), name: "Akte", coincident: true, kind: "projects:area", room: C, frozen: false, accepts: ["dms:Document", 3],
-    parent: B, path: [{ id: A, title: "Top" }, { id: B, title: "Mid" }, { id: C, title: "Akte" }],
-    operations: { unfile: { title: "Herausnehmen" }, file: { title: "Ablegen" } }, _may: { file: true, upload: false },
-    children: [],
-  });
+    id: C.toUpperCase(), name: "Akte", title: "Akte", displayName: "Akte", types: ["base:Folder", "base:Room", "base:Structure"],
+    coincident: true, room: C.toUpperCase(), kind: "projects:area", compartment: null, compartments: [], parent: B,
+    path: [{ id: A, title: "Top" }, { id: B, title: "Mid" }], of: null, accepts: ["dms:Document"], frozen: false, hasChildren: true,
+    operations: { unfile: { title: "Herausnehmen" }, file: { title: "Ablegen" } },
+    _may: { file: true, unfile: true, upload: false, mkdir: true, rename: true, delete: true },
+  }, "de", { children: [{ id: D, name: "Sub", title: "Sub", compartment: null, hasChildren: false }], next: A });
   assert.equal(f.id, C);
   assert.equal(f.title, "Akte");
   assert.equal(f.coincident, true);
+  assert.equal(f.room, C);
   assert.equal(f.kind, "projects:area");
   assert.deepEqual(f.accepts, ["dms:Document"]);
-  assert.deepEqual(f.path.map((s) => s.id), [A, B], "the folder itself is not its own ancestor");
+  assert.deepEqual(f.path.map((s) => s.id), [A, B], "the path holds the ancestors only");
   assert.deepEqual(chainOf(f), [A, B, C]);
   assert.equal(f.parent, B);
+  assert.equal(f.hasChildren, true);
+  assert.deepEqual(f.children.map((c) => c.id), [D], "the first page of the subfolders");
+  assert.equal(f.childrenNext, A, "the cursor of the next page");
   assert.deepEqual(f.titles, { unfile: "Herausnehmen", file: "Ablegen" });
   assert.equal(folderView({ name: "x" }), null);
-  const plain = folderView({ id: A, name: "Mappe", kind: "x" });
-  assert.equal(plain.kind, null, "a kind only for a coincident folder");
-  assert.equal(plain.may, null, "no _may: every value unknown");
-  assert.equal(plain.accepts, null);
+  const plain = folderView({ id: A, name: "Mappe", title: "Mappe", coincident: false, room: null, kind: null, compartment: "contracts",
+    compartments: [], parent: null, path: [], accepts: [], frozen: true, hasChildren: false, operations: {}, _may: {} });
+  assert.equal(plain.kind, null);
+  assert.equal(plain.room, null);
+  assert.equal(plain.compartment, true, "a compartment names its key");
+  assert.equal(plain.frozen, true);
+  assert.equal(plain.accepts, null, "no accepted types: any type");
+  assert.deepEqual([plain.children, plain.childrenNext], [[], null], "without a page: no subfolders");
+  assert.equal(folderView({ id: A }).may, null, "no _may: every value unknown");
 });
 
 test("under the root: the root itself or a folder whose path holds it", () => {
@@ -87,7 +102,7 @@ test("under the root: the root itself or a folder whose path holds it", () => {
   assert.equal(underRoot(D, f), false);
   assert.equal(underRoot(null, f), true, "without a root every folder");
   assert.equal(underRoot(A, null), false);
-  // a way climbed through parent (no path in the answer)
+  // a chain of ids
   assert.equal(underRoot(A, [A, B, C]), true);
   assert.equal(underRoot(D, [A, B, C]), false);
 });
@@ -101,40 +116,32 @@ test("the page of an address: p or o, else the fragment without fo", () => {
   assert.equal(objectAddress("nope"), null);
 });
 
-test("tolerant reading: accepted types as objects with titles, a room that is no id", () => {
-  const f = folderView({ id: A, name: "M", coincident: true, room: "nope", accepts: [{ type: "dms:Document", title: "Dokument" }, "dms:Note", { name: "x:Y", displayName: "Ypsilon" }, 4] });
-  assert.deepEqual(f.accepts, ["dms:Document", "dms:Note", "x:Y"]);
-  assert.deepEqual(f.acceptTitles, { "dms:Document": "Dokument", "x:Y": "Ypsilon" });
-  assert.equal(f.room, null);
-  assert.equal(folderView({ id: A, room: { id: B.toUpperCase() } }).room, B);
-});
-
 test("entries of the list: title, type, folder references, deleted entries", () => {
-  const i = itemOf({ id: A, title: "Rechnung", types: [{ type: "dms:Document", displayName: "Dokument" }], _may: { unfile: false } });
-  assert.deepEqual([i.title, i.type, i.types, i.may, i.folder, i.deleted], ["Rechnung", "Dokument", ["dms:Document"], { unfile: false }, false, false]);
-  assert.equal(itemOf({ id: B, displayName: "Unter", types: ["base:Folder"] }).folder, true);
-  assert.equal(itemOf({ id: B, name: "x", folder: true }).folder, true);
-  assert.equal(itemOf({ id: B, name: "x", types: [{ type: "dms:Binder", supertypes: ["base:Folder"] }] }).folder, true, "a module's folder type");
-  assert.equal(itemOf({ id: B, name: "x", types: ["dms:Binder"], supertypes: ["base:Folder"] }).folder, true);
-  assert.equal(itemOf({ id: B, name: "x", types: ["dms:Document"] }).folder, false);
-  assert.equal(itemOf({ id: C, title: "Alt", deleted: true }).deleted, true);
+  const i = itemOf({ id: A, title: "Rechnung", types: ["dms:Document"], _may: { unfile: false, delete: true } });
+  assert.deepEqual([i.title, i.type, i.types, i.may, i.folder, i.deleted], ["Rechnung", "dms:Document", ["dms:Document"], { unfile: false, delete: true }, false, false]);
+  assert.equal(itemOf({ id: B, title: "Unter", types: ["base:Folder", "base:Structure"] }).folder, true);
+  assert.equal(itemOf({ id: B, title: "Mappe", types: ["dms:Binder", "base:Folder", "base:Structure"] }).folder, true, "a module's folder type carries base:Folder");
+  assert.equal(itemOf({ id: B, title: "x", types: ["dms:Document"] }).folder, false);
+  assert.equal(itemOf({ id: C, title: "Alt", types: ["dms:Document"], deleted: true, _may: { unfile: false, delete: false } }).deleted, true);
   assert.equal(itemOf({ title: "no id" }), null);
-  assert.equal(itemOf({ id: D }).title, D, "without any name: the id");
+  assert.equal(itemOf({ id: D, title: "" }).title, D, "without any title: the id");
+  assert.equal(itemOf({ id: D, title: "t" }).type, "", "no types: no type");
 });
 
-test("a page of a list: rows, hidden, the next cursor from the header or the body", () => {
+test("a page of a list: rows, hidden, the next cursor of the body", () => {
   assert.deepEqual(listPage({ items: [1], hidden: 3, next: "c2" }), { rows: [1], hidden: 3, next: "c2" });
-  assert.deepEqual(listPage({ items: [], hidden: 2 }, "h1"), { rows: [], hidden: 2, next: "h1" });
-  assert.deepEqual(listPage([1, 2], null), { rows: [1, 2], hidden: 0, next: null });
-  assert.deepEqual(listPage({ folders: [1], cursor: "x" }), { rows: [1], hidden: 0, next: "x" });
+  assert.deepEqual(listPage({ items: [], hidden: 2, next: null }), { rows: [], hidden: 2, next: null });
+  assert.deepEqual(listPage({ folders: [1], next: "x" }), { rows: [1], hidden: 0, next: "x" });
   assert.equal(listPage({ items: [], hidden: -1 }).hidden, 0);
   assert.equal(listPage({ items: [], hidden: "2" }).hidden, 0);
   assert.deepEqual(listPage(null), { rows: [], hidden: 0, next: null });
 });
 
-test("roots of GET /v1/folders carry the object they belong to as a second line", () => {
-  assert.deepEqual(rootOf({ id: A, name: "Akte", of: { id: B, title: "Projekt X" } }), { id: A, title: "Akte", of: "Projekt X", coincident: false, may: null });
-  assert.equal(rootOf({ id: A, name: "Frei" }).of, null);
+test("roots of GET /v1/folders: the id of the object they belong to, hasChildren", () => {
+  assert.deepEqual(rootOf({ id: A, name: "Akte", title: "Akte", coincident: false, compartment: null, of: B.toUpperCase(), hasChildren: true, _may: { rename: true, delete: false, mkdir: true } }),
+    { id: A, title: "Akte", of: B, coincident: false, hasChildren: true, may: { rename: true, delete: false, mkdir: true } });
+  assert.equal(rootOf({ id: A, name: "Frei", of: null }).of, null);
+  assert.equal(rootOf({ id: A, name: "Frei" }).hasChildren, null);
   assert.equal(rootOf({ id: A, name: "R", coincident: true }).coincident, true);
   assert.equal(rootOf(null), null);
 });

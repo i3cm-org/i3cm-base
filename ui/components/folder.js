@@ -8,8 +8,8 @@ import { deleteSummary, deleteLines, folderCount, folderLine } from "../lib/dele
 import { referencedRefusal } from "../lib/blockers.js";
 import { blockersList, objectGone, readAnswer } from "../lib/delete-dialog.js";
 import {
-  FOLDER_FEATURE, FOLDER_STATE, MAX_CLIMB, folderDetail, isId, objectAddress, addressFolder, withFolder, folderPage, readerOf,
-  folderView, chainOf, underRoot, itemOf, listPage, rootOf, listState, folderActions, itemActions,
+  FOLDER_FEATURE, FOLDER_STATE, folderDetail, isId, objectAddress, addressFolder, withFolder, folderPage, readerOf,
+  folderView, childrenPath, childrenPage, chainOf, underRoot, itemOf, listPage, rootOf, listState, folderActions, itemActions,
   undoable, takesUpload, takesFiling, movePlan, pickerPath, pickerRows, rmdirTexts, unfileQuestion, fileQuestion,
   refusal, focusAfter, moveIndex,
 } from "../lib/folders.js";
@@ -263,9 +263,8 @@ export class BaseFolder extends HTMLElement {
     let f = null, error = null;
     try { f = await this.#read(fo); } catch (e) { error = e; }
     if (!live()) return;
-    // the way from the top: `path`, else climbed through `parent`
-    const chain = f ? await this.#chainTo(f) : [fo];
-    if (!live()) return;
+    // the way from the top: `path` and the folder itself
+    const chain = f ? chainOf(f) : [fo];
     const siblings = this.#siblings();
     if (siblings.length > 1 && siblings[readerOf(siblings.map((b) => b.rootId), chain)] !== this) {
       // another block reads this address: this one shows its root
@@ -282,24 +281,6 @@ export class BaseFolder extends HTMLElement {
     }
     if (f) { await this.#openTo(chain); if (!live()) return; }
     this.#choose(fo, { error });
-  }
-
-  /**
-   * The ids from the top down to folder `f`: its `path`, else climbed through `parent` (at most
-   * MAX_CLIMB steps, a folder on the way with a `path` ends the climb, the root ends it too).
-   */
-  async #chainTo(f) {
-    if (f.path.length || !f.parent) return chainOf(f);
-    const up = [f.id];
-    let p = f.parent;
-    for (let i = 0; p && i < MAX_CLIMB; i++) {
-      up.unshift(p);
-      if (p === this.#root) break;
-      const v = this.#folders.get(p) ?? await this.#read(p).catch(() => null);
-      if (v?.path?.length) { up.unshift(...v.path.map((s) => s.id)); break; }
-      p = v?.parent ?? null;
-    }
-    return up;
   }
 
   /** Expand the tree along `chain` (ids from the top) down to the folder before its last. */
@@ -323,16 +304,21 @@ export class BaseFolder extends HTMLElement {
     this.#nodes.set(n.id, before ? { ...before, ...n, title: n.title || before.title, compartment: !!n.compartment || !!before.compartment } : n);
   }
 
-  /** Read a folder (`GET /v1/folders/{id}`), keep it and its children as tree entries. */
+  /**
+   * Read a folder (`GET /v1/folders/{id}`) and, where it has any, the first page of its subfolders
+   * (`GET /v1/folders/{id}/children`); keep it and its children as tree entries.
+   */
   async #read(id) {
     const gen = this.#gen;
     try {
-      const f = folderView(await (await this.#api(`/v1/folders/${enc(id)}`)).json(), this.lang);
+      const answer = await (await this.#api(`/v1/folders/${enc(id)}`)).json();
+      const page = answer?.hasChildren === true ? await (await this.#api(childrenPath(id))).json() : null;
+      const f = folderView(answer, this.lang, page);
       if (!f) throw new Error(this.#t("The answer of the server could not be read."));
       if (gen !== this.#gen) return f;
       this.#folders.set(f.id, f);
       this.#fail.delete(f.id);
-      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.children.length > 0 || !!f.childrenNext, may: f.may });
+      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.hasChildren || f.children.length > 0, may: f.may });
       for (const c of f.children) this.#node(c);
       return f;
     } catch (e) {
@@ -341,22 +327,18 @@ export class BaseFolder extends HTMLElement {
     }
   }
 
-  /**
-   * More subfolders of `id` than its answer listed (`childrenNext`): the next page of them. The
-   * name of the cursor parameter is an assumption until the kernel documents one (`cursor`).
-   */
+  /** More subfolders of `id` than the first page listed (`childrenNext`): the next page of them. */
   async #moreChildren(id) {
     const f = this.#folders.get(id);
     if (!f?.childrenNext) return;
     this.#moreFail.delete(id);
     try {
-      const more = folderView(await (await this.#api(`/v1/folders/${enc(id)}?${new URLSearchParams({ cursor: f.childrenNext })}`)).json(), this.lang);
-      if (!more) throw new Error(this.#t("The answer of the server could not be read."));
+      const more = childrenPage(await (await this.#api(childrenPath(id, f.childrenNext))).json(), this.lang);
       const now = this.#folders.get(id) ?? f;
       const seen = new Set(now.children.map((c) => c.id));
       const added = more.children.filter((c) => !seen.has(c.id));
       for (const c of added) this.#node(c);
-      this.#folders.set(id, { ...now, children: [...now.children, ...added], childrenNext: more.childrenNext });
+      this.#folders.set(id, { ...now, children: [...now.children, ...added], childrenNext: more.next });
       if (added[0]) { this.#focusTree = added[0].id; this.render(); this.#focus(`t:${added[0].id}`); return; }
     } catch (e) { this.#moreFail.set(id, e); }
     this.render();
@@ -369,11 +351,10 @@ export class BaseFolder extends HTMLElement {
     this.render();
     try {
       const qs = new URLSearchParams({ ...(q.trim() ? { q: q.trim() } : {}), ...(r.next && !fresh ? { cursor: r.next } : {}) });
-      const res = await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`);
-      const page = listPage(await res.json(), res.headers?.get?.("I3cm-Next"));
+      const page = listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
       if (this.#roots !== r) return;
       const rows = page.rows.map(rootOf).filter(Boolean);
-      for (const x of rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: null, may: x.may, of: x.of, coincident: x.coincident });
+      for (const x of rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: x.hasChildren, may: x.may, coincident: x.coincident });
       this.#roots = { ...r, rows: [...r.rows, ...rows.filter((x) => !r.rows.some((y) => y.id === x.id))], next: page.next, loading: false };
     } catch (e) {
       if (this.#roots === r) this.#roots = { ...r, loading: false, error: e };
@@ -399,8 +380,7 @@ export class BaseFolder extends HTMLElement {
       for (let k = 0; k < pages; k++) {
         const cursor = k === 0 ? (fresh ? null : l.next) : next;
         const qs = new URLSearchParams({ ...(this.#search && q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
-        const res = await this.#api(`/v1/folders/${enc(id)}/items${qs.toString() ? `?${qs}` : ""}`, signal ? { signal } : {});
-        const page = listPage(await res.json(), res.headers?.get?.("I3cm-Next"));
+        const page = listPage(await (await this.#api(`/v1/folders/${enc(id)}/items${qs.toString() ? `?${qs}` : ""}`, signal ? { signal } : {})).json());
         if (seq !== this.#listSeq || this.#sel !== id) return null;
         const seen = new Set(rows.map((r) => r.id));
         rows = [...rows, ...page.rows.map(itemOf).filter((r) => r && !seen.has(r.id))];
@@ -525,8 +505,7 @@ export class BaseFolder extends HTMLElement {
     try { f = await this.#read(id); } catch (e) { error = e; }
     if (!live()) return;
     if (!f) { this.#choose(id, { write: true, focus: true, error }); return; }
-    const chain = await this.#chainTo(f);
-    if (!live()) return;
+    const chain = chainOf(f);
     if (!underRoot(this.#root, chain)) { this.#openObject(id); return; }
     // the tree does not descend into a reference: it opens to the folder's own place
     await this.#openTo(chain);
@@ -848,7 +827,8 @@ export class BaseFolder extends HTMLElement {
     this.#wrote(f.id);
     await this.#read(f.id).catch(() => null);
     this.#open.add(f.id);
-    const id = [answer?.id, answer?.created?.new, answer?.folder].find(isId)?.toLowerCase() ?? null;
+    // the order's answer names the new folder as `created.folder`
+    const id = isId(answer?.created?.folder) ? answer.created.folder.toLowerCase() : null;
     if (id) this.#focusTree = id;
     this.#say(fill(this.#t("{name} created."), { name }));
     this.#focus(`t:${id ?? f.id}`);
@@ -1045,7 +1025,7 @@ export class BaseFolder extends HTMLElement {
         oninput: () => { clearTimeout(timer); timer = setTimeout(show, 150); }, onselect: (ev) => ev.stopPropagation?.() });
       const typeSel = accepts && accepts.length > 1
         ? el("label", {}, T("Type"), " ", el("select", { onchange: (ev) => { type = ev.target.value; show(); } },
-          ...accepts.map((t) => el("option", { value: t }, f.acceptTitles?.[t] ?? t))))
+          ...accepts.map((t) => el("option", { value: t }, t))))
         : null;
       const box = el("div", { class: "of-note bf-dialog", role: "group", "aria-label": T("Add…"),
         onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); done(null); } } },
@@ -1106,7 +1086,7 @@ export class BaseFolder extends HTMLElement {
           try { f = await this.#read(x.id); }
           catch (e) { if (!over) note.textContent = this.#describe(e); return; }
           if (over) return;
-          const children = f.children ?? [];
+          const children = f.children;
           if (!children.length && !f.childrenNext) { li.removeAttribute("aria-expanded"); expand.hidden = true; return; }
           kids.replaceChildren(...children.map((c) => entry(c, level + 1)), ...(f.childrenNext ? [moreEntry(x.id, f.childrenNext, level + 1)] : []));
           kids.hidden = false; li.setAttribute("aria-expanded", "true");
@@ -1114,7 +1094,7 @@ export class BaseFolder extends HTMLElement {
         const expand = el("button", { type: "button", class: "bf-expander", "aria-hidden": "true", tabindex: "-1", hidden: leaf ? true : null,
           onclick: (ev) => { ev.stopPropagation?.(); toggle(); } }, "›");
         li.append(expand, el("span", { onclick: () => choose(x.id, li) }, x.title), x.coincident ? el("span", { class: "bf-badge" }, T("Room")) : "",
-          x.of ? el("span", { class: "bf-of" }, ` ${x.of}`) : "", kids);
+          kids);
         li.addEventListener("keydown", (ev) => {
           if (ev.target !== li) return;
           if (ev.key === "Enter") { ev.preventDefault?.(); choose(x.id, li); }
@@ -1123,16 +1103,16 @@ export class BaseFolder extends HTMLElement {
         });
         return li;
       };
-      // more subfolders than the answer listed: read on (the name of the cursor parameter is an assumption)
+      // more subfolders than the first page listed: read on
       const moreEntry = (id, cursor, level) => {
         const m = el("li", { role: "treeitem", class: "bf-more", "aria-level": String(level), tabindex: "-1" }, T("More subfolders…"));
         const go = async () => {
           let v;
-          try { v = folderView(await (await this.#api(`/v1/folders/${enc(id)}?${new URLSearchParams({ cursor })}`)).json(), this.lang); }
+          try { v = childrenPage(await (await this.#api(childrenPath(id, cursor))).json(), this.lang); }
           catch (e) { if (!over) note.textContent = this.#describe(e); return; }
-          if (over || !v) return;
+          if (over) return;
           const added = v.children.map((c) => entry(c, level));
-          m.replaceWith(...added, ...(v.childrenNext ? [moreEntry(id, v.childrenNext, level)] : []));
+          m.replaceWith(...added, ...(v.next ? [moreEntry(id, v.next, level)] : []));
           const first = added[0];
           if (first) { for (const x of items()) x.setAttribute("tabindex", x === first ? "0" : "-1"); first.focus?.(); }
         };
@@ -1146,8 +1126,7 @@ export class BaseFolder extends HTMLElement {
         try {
           const q = String(input.value ?? "").trim();
           const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(append && next ? { cursor: next } : {}) });
-          const res = await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`);
-          const page = listPage(await res.json(), res.headers?.get?.("I3cm-Next"));
+          const page = listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
           if (mine !== seq || over) return;
           const rows = page.rows.map(rootOf).filter(Boolean);
           next = page.next;
@@ -1415,7 +1394,7 @@ export class BaseFolder extends HTMLElement {
     const tree = el("ul", { role: "tree", class: "bf-nodes", "aria-label": T("Folders"), "aria-busy": this.#roots?.loading ? "true" : null });
     for (const v of vis) {
       if (v.more) {
-        // more subfolders than the answer listed: read on
+        // more subfolders than the first page listed: read on
         const failed = this.#moreFail.get(v.more);
         const li = el("li", { role: "treeitem", class: "bf-node bf-more", "data-key": v.id, "aria-level": String(v.level), tabindex: v.id === focusId ? "0" : "-1",
           style: `padding-inline-start: ${(v.level - 1) * 16}px`,
@@ -1438,8 +1417,6 @@ export class BaseFolder extends HTMLElement {
         ondrop: (ev) => this.#drop(ev, v.id) },
       el("span", { class: "bf-expander", "aria-hidden": "true", onclick: (ev) => { ev.stopPropagation?.(); if (exp) this.#toggle(v.id); } }, exp ? (open ? "⌄" : "›") : ""),
       el("span", { class: "bf-node-title" }, n.title || "…"),
-      // a root of the tree of all folders: the object it belongs to as a second line
-      n.of ? el("span", { class: "bf-of" }, ` ${n.of}`) : null,
       this.#fail.has(v.id) && v.id !== this.#sel && open ? el("span", { class: "error" }, ` ${this.#describe(this.#fail.get(v.id))}`) : null);
       tree.append(li);
     }

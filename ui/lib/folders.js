@@ -13,8 +13,6 @@ export const FOLDER_FEATURE = "folders";
 export const FOLDER_PARAM = "fo";
 /** The key in `history.state` that marks an entry a <base-folder> wrote (its page's key as value). */
 export const FOLDER_STATE = "i3cmFolder";
-/** At most this many steps up through `parent` when an answer names no `path`. */
-export const MAX_CLIMB = 16;
 /** The reference of filed objects (`items` of `base:Folder`), for orders. */
 export const ITEMS_REFERENCE = "base:Folder.items";
 /** The values of `detail`; anything else is `pane`. */
@@ -120,12 +118,15 @@ export const offers = (may, key) => !(may && typeof may === "object" && may[key]
 /** The text shown for a folder or an entry: `title`, else `name`, `displayName`, else the id. */
 export const titleOf = (x) => str(x?.title) ?? str(x?.name) ?? str(x?.displayName) ?? String(x?.id ?? "");
 
-/** A subfolder or compartment as the tree keeps it: `{id, title, compartment, hasChildren, may}`. */
+/**
+ * A subfolder or compartment as the tree keeps it: `{id, title, compartment, hasChildren, may}`.
+ * `compartment`: the entry is one (an entry of `compartments`, or a subfolder naming its key).
+ */
 export function subfolder(x, compartment = false) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
   return {
     id: x.id.toLowerCase(), title: titleOf(x),
-    compartment: compartment || x.compartment != null && x.compartment !== false,
+    compartment: compartment || str(x.compartment) != null,
     // unknown (null) until the subfolder is read: it is shown expandable until then
     hasChildren: typeof x.hasChildren === "boolean" ? x.hasChildren : null,
     may: mayOf(x),
@@ -134,8 +135,9 @@ export function subfolder(x, compartment = false) {
 
 /**
  * The children of a folder in the order of the tree: the compartments first, in the order of the
- * folder type (as the answer lists them), then the free subfolders by title. Compartments come as
- * `compartments` or as entries of `children` that name their `compartment`; each id once.
+ * folder type (`compartments` of `GET /v1/folders/{id}`), then the free subfolders by title (a page
+ * of `GET /v1/folders/{id}/children`, which lists the compartments too, each naming its
+ * `compartment` key); each id once.
  */
 export function orderedChildren(answer, lang) {
   const comps = [], free = [], seen = new Set();
@@ -163,46 +165,51 @@ function operationTitles(answer) {
   return out;
 }
 
-/** The type of an entry of `accepts`: a name, or an object with `type` (or `name`). */
-const acceptName = (t) => str(t) ?? str(t?.type) ?? str(t?.name);
-const acceptsOf = (v) => (Array.isArray(v) ? v.map(acceptName).filter(Boolean) : null);
-/** The titles of the accepted types where the answer names them (`{type, title}` or `displayName`), by name. */
-function acceptTitlesOf(v) {
-  const out = {};
-  if (Array.isArray(v)) for (const t of v) { const n = acceptName(t), title = str(t?.title) ?? str(t?.displayName); if (n && title) out[n] = title; }
-  return out;
+/** The accepted types (`accepts`, type names), or null when the folder takes any type. */
+const acceptsOf = (v) => { const a = Array.isArray(v) ? v.filter((t) => str(t)) : []; return a.length ? a : null; };
+const idOf = (v) => (isId(v) ? v.toLowerCase() : null);
+
+/** The path of the subfolders of a folder (`GET /v1/folders/{id}/children`), with the cursor of a next page. */
+export const childrenPath = (id, cursor = null) =>
+  `/v1/folders/${encodeURIComponent(id)}/children${cursor ? `?${new URLSearchParams({ cursor })}` : ""}`;
+
+/**
+ * A page of `GET /v1/folders/{id}/children` (`{children, next}`): `{children, next}` with the
+ * children in the order of the tree (orderedChildren) and `next` the cursor of the next page.
+ */
+export function childrenPage(body, lang) {
+  return { children: orderedChildren({ children: body?.children }, lang), next: str(body?.next) };
 }
 
 /**
- * A folder as the block uses it, from `GET /v1/folders/{id}`:
+ * A folder as the block uses it, from `GET /v1/folders/{id}` and the first page of its subfolders
+ * (`page`, the body of `GET /v1/folders/{id}/children`; null when the folder has none):
  *   id, title, coincident (also a room), frozen, kind (the room's kind, coincident only),
- *   room (the room's id, or null), accepts (types one may file, or null), acceptTitles (their
- *   titles where the answer names them), parent, path (the readable ancestors from the top,
- *   without the folder itself), compartment (it is one), may (`_may` or null), titles (of the
- *   module's operations), children (orderedChildren), childrenNext (a cursor of more subfolders).
+ *   room (the room's id, or null), accepts (types one may file, or null for any), parent (the
+ *   parent folder where readable), path (the readable ancestors from the top, without the folder
+ *   itself), compartment (it is one), hasChildren, may (`_may` or null), titles (of the module's
+ *   operations), children (orderedChildren), childrenNext (the cursor of more subfolders).
  * Null for an answer without an id.
  */
-export function folderView(answer, lang) {
+export function folderView(answer, lang, page = null) {
   if (!answer || typeof answer !== "object" || !isId(answer.id)) return null;
   const id = answer.id.toLowerCase();
   const path = (Array.isArray(answer.path) ? answer.path : [])
-    .filter((s) => s && isId(s.id)).map((s) => ({ id: s.id.toLowerCase(), title: titleOf(s) }))
-    .filter((s) => s.id !== id);
-  const parent = isId(answer.parent) ? answer.parent.toLowerCase() : isId(answer.parent?.id) ? answer.parent.id.toLowerCase() : null;
+    .filter((s) => s && isId(s.id)).map((s) => ({ id: s.id.toLowerCase(), title: titleOf(s) }));
   return {
     id, title: titleOf(answer),
     coincident: answer.coincident === true,
     frozen: answer.frozen === true,
-    kind: answer.coincident === true ? (str(answer.kind) ?? str(answer.kind?.name)) : null,
-    room: [answer.room, answer.room?.id].find(isId)?.toLowerCase() ?? null,
+    kind: answer.coincident === true ? str(answer.kind) : null,
+    room: idOf(answer.room),
     accepts: acceptsOf(answer.accepts),
-    acceptTitles: acceptTitlesOf(answer.accepts),
-    parent, path,
-    compartment: answer.compartment != null && answer.compartment !== false,
+    parent: idOf(answer.parent), path,
+    compartment: str(answer.compartment) != null,
+    hasChildren: answer.hasChildren === true,
     may: mayOf(answer),
     titles: operationTitles(answer),
-    children: orderedChildren(answer, lang),
-    childrenNext: str(answer.childrenNext) ?? str(answer.children_next) ?? null,
+    children: orderedChildren({ compartments: answer.compartments, children: page?.children }, lang),
+    childrenNext: str(page?.next),
   };
 }
 
@@ -221,56 +228,47 @@ export function underRoot(root, f) {
   return chain.includes(String(root).toLowerCase());
 }
 
-/** The type of an entry as shown: the display name of its first type, else its name. */
-function typeLabel(x) {
-  if (str(x?.typeTitle)) return x.typeTitle;
-  const t = Array.isArray(x?.types) ? x.types[0] : x?.type;
-  if (typeof t === "string") return t;
-  return str(t?.displayName) ?? str(t?.title) ?? str(t?.type) ?? "";
-}
-const typeList = (x) => (Array.isArray(x?.types) ? x.types : x?.type ? [x.type] : []);
-const typeNames = (x) => typeList(x).map((t) => (typeof t === "string" ? t : str(t?.type))).filter(Boolean);
-/** The kernel's folder type; a subtype names it among its `supertypes` (or carries `folder: true`). */
+/** The kernel's folder type: every folder, also one of a module's folder type, carries it among its `types`. */
 export const FOLDER_TYPE = "base:Folder";
-const folderType = (t) => t === FOLDER_TYPE || (!!t && typeof t === "object" && (t.type === FOLDER_TYPE || t.folder === true
-  || (Array.isArray(t.supertypes) && t.supertypes.includes(FOLDER_TYPE))));
 
 /**
- * An entry of a folder's list, from `GET /v1/folders/{id}/items`: `{id, title, type, types, may,
- * deleted, folder}`. `folder`: the entry is itself a folder (filed by reference: it opens in the
- * block, the tree does not descend into it): `folder: true`, or a type `base:Folder`, or a type
- * that names it among its `supertypes` (a module's folder type). `deleted`: an entry a frozen
- * folder keeps.
+ * An entry of a folder's list, from `GET /v1/folders/{id}/items` (`{id, title, types, _may,
+ * deleted}`): `{id, title, type, types, may, deleted, folder}`. `type` is the first type name.
+ * `folder`: the entry is itself a folder (filed by reference: it opens in the block, the tree does
+ * not descend into it), told by the type `base:Folder` among its `types`. `deleted`: an entry a
+ * frozen folder keeps.
  */
 export function itemOf(x) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
-  const types = typeNames(x);
+  const types = Array.isArray(x.types) ? x.types.filter((t) => str(t)) : [];
   return {
-    id: x.id.toLowerCase(), title: titleOf(x), type: typeLabel(x), types,
-    may: mayOf(x), deleted: x.deleted === true,
-    folder: x.folder === true || (Array.isArray(x.supertypes) && x.supertypes.includes(FOLDER_TYPE)) || typeList(x).some(folderType),
-    icon: str(x.icon),
+    id: x.id.toLowerCase(), title: titleOf(x), type: types[0] ?? "", types,
+    may: mayOf(x), deleted: x.deleted === true, folder: types.includes(FOLDER_TYPE),
   };
 }
 
 /**
- * A page of a list (`items`, or the roots of `GET /v1/folders`): `{rows, hidden, next}`. The rows
- * are the answer itself (an array) or its `items`; `hidden` is the number of entries the person
- * cannot read (the whole folder's, also with a search; 0 when not given); `next` the cursor of the
- * next page: the header `I3cm-Next`, else `next` (or `cursor`) of the body, null at the end.
+ * A page of a folder list, `{items, hidden, next}` of `GET /v1/folders/{id}/items` or `{folders,
+ * next}` of `GET /v1/folders`: `{rows, hidden, next}`. `hidden` is the number of entries the person
+ * cannot read (the whole folder's, also with a search; 0 when not given); `next` the `cursor` of
+ * the next page, null on the last.
  */
-export function listPage(body, header = null) {
-  const raw = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : Array.isArray(body?.folders) ? body.folders : [];
+export function listPage(body) {
+  const raw = Array.isArray(body?.items) ? body.items : Array.isArray(body?.folders) ? body.folders : [];
   const hidden = Number.isInteger(body?.hidden) && body.hidden > 0 ? body.hidden : 0;
-  const next = str(header) ?? str(body?.next) ?? str(body?.cursor) ?? null;
-  return { rows: raw, hidden, next };
+  return { rows: raw, hidden, next: str(body?.next) };
 }
 
-/** A root folder of `GET /v1/folders`: `{id, title, of, coincident, may}`; `of` the title of the object it belongs to, or null. */
+/**
+ * A root folder of `GET /v1/folders`: `{id, title, of, coincident, hasChildren, may}`; `of` the id
+ * of the object it belongs to (where readable), or null.
+ */
 export function rootOf(x) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
-  const of = x.of == null ? null : typeof x.of === "string" ? x.of : str(x.of.title) ?? str(x.of.displayName) ?? str(x.of.id);
-  return { id: x.id.toLowerCase(), title: titleOf(x), of, coincident: x.coincident === true, may: mayOf(x) };
+  return {
+    id: x.id.toLowerCase(), title: titleOf(x), of: idOf(x.of), coincident: x.coincident === true,
+    hasChildren: typeof x.hasChildren === "boolean" ? x.hasChildren : null, may: mayOf(x),
+  };
 }
 
 // ---- the line about entries one cannot read ------------------------------------------------------

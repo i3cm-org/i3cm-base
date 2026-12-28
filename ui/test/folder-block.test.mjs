@@ -43,15 +43,28 @@ async function block(api, { folder = A, detail = "none", hash = "#p=m/x", ready 
   return f;
 }
 
+/** A folder answer of `GET /v1/folders/{id}` as the kernel gives it; `x` overrides. */
+const folder = (id, name, x = {}) => ({
+  id, name, title: name, displayName: name, types: ["base:Folder", "base:Structure"], coincident: false, room: null, kind: null,
+  compartment: null, compartments: [], parent: null, path: [], of: null, accepts: [], frozen: false, hasChildren: false,
+  operations: {}, ...x,
+});
+/** An entry of `GET /v1/folders/{id}/children` or `GET /v1/folders`. */
+const sub = (id, name, x = {}) => ({ id, name, title: name, displayName: name, types: ["base:Folder", "base:Structure"], coincident: false, compartment: null, of: null, hasChildren: false, ...x });
+/** An entry of `GET /v1/folders/{id}/items`. */
+const item = (id, title, x = {}) => ({ id, title, types: ["dms:Document"], ...x });
+const items = (list, hidden = 0, next = null) => ({ body: { items: list, hidden, next } });
+
 /** A root A with the compartment B and the subfolder C; A lists D and E. */
 const tree = (extra = {}) => fakeApi({
   ...VERSION,
-  [`GET /v1/folders/${A}`]: { body: { id: A, name: "Projektmappe", path: [], compartments: [{ id: B, title: "Verträge", hasChildren: false }], children: [{ id: C, name: "Zeichnungen" }] } },
-  [`GET /v1/folders/${B}`]: { body: { id: B, name: "Verträge", path: [{ id: A, name: "Projektmappe" }], compartment: true } },
-  [`GET /v1/folders/${C}`]: { body: { id: C, name: "Zeichnungen", path: [{ id: A, name: "Projektmappe" }] } },
-  [`GET /v1/folders/${A}/items`]: { body: { items: [{ id: D, title: "Angebot", type: "dms:Document" }, { id: E, title: "Brief", type: "dms:Document" }] } },
-  [`GET /v1/folders/${B}/items`]: { body: { items: [] } },
-  [`GET /v1/folders/${C}/items`]: { body: { items: [{ id: R, title: "Plan" }] } },
+  [`GET /v1/folders/${A}`]: { body: folder(A, "Projektmappe", { hasChildren: true, compartments: [{ id: B, key: "contracts", title: "Verträge", name: "Contracts" }] }) },
+  [`GET /v1/folders/${A}/children`]: { body: { children: [sub(B, "Contracts", { title: "Verträge", compartment: "contracts" }), sub(C, "Zeichnungen")], next: null } },
+  [`GET /v1/folders/${B}`]: { body: folder(B, "Contracts", { title: "Verträge", parent: A, path: [{ id: A, title: "Projektmappe" }], compartment: "contracts" }) },
+  [`GET /v1/folders/${C}`]: { body: folder(C, "Zeichnungen", { parent: A, path: [{ id: A, title: "Projektmappe" }] }) },
+  [`GET /v1/folders/${A}/items`]: items([item(D, "Angebot"), item(E, "Brief")]),
+  [`GET /v1/folders/${B}/items`]: items([]),
+  [`GET /v1/folders/${C}/items`]: items([item(R, "Plan")]),
   ...extra,
 });
 
@@ -91,13 +104,14 @@ test("a version that cannot be read: the failure and Try again, not 'not availab
 test("with the feature: the root's tree, the list with its hidden line and the actions", async () => {
   const api = fakeApi({
     ...VERSION,
-    [`GET /v1/folders/${A}`]: { body: { id: A, name: "Projektmappe", path: [], _may: { file: true, upload: false },
-      compartments: [{ id: B, title: "Verträge", hasChildren: false }], children: [{ id: C, name: "Zeichnungen" }] } },
-    [`GET /v1/folders/${A}/items`]: { body: { items: [{ id: D, title: "Angebot", types: [{ type: "dms:Document", displayName: "Dokument" }], _may: { delete: false } }], hidden: 2 } },
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Projektmappe", { hasChildren: true, compartments: [{ id: B, key: "contracts", title: "Verträge", name: "Contracts" }],
+      _may: { file: true, unfile: true, upload: false, mkdir: true, rename: true, delete: true } }) },
+    [`GET /v1/folders/${A}/children`]: { body: { children: [sub(C, "Zeichnungen"), sub(B, "Contracts", { title: "Verträge", compartment: "contracts" })], next: null } },
+    [`GET /v1/folders/${A}/items`]: items([item(D, "Angebot", { _may: { unfile: true, delete: false } })], 2),
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
   const text = f.textContent;
-  for (const s of ["Projektmappe", "Verträge", "Zeichnungen", "Angebot", "Dokument", "2 more entries you cannot read"]) assert.ok(text.includes(s), s);
+  for (const s of ["Projektmappe", "Verträge", "Zeichnungen", "Angebot", "dms:Document", "2 more entries you cannot read"]) assert.ok(text.includes(s), s);
   assert.ok(text.indexOf("Verträge") < text.indexOf("Zeichnungen"), "compartments first");
   assert.ok(text.includes("Add…"));
   assert.ok(!text.includes("Upload…"), "upload left out by _may");
@@ -111,8 +125,8 @@ test("with the feature: the root's tree, the list with its hidden line and the a
 test("an empty folder with hidden entries: no 'empty', the line without 'more'", async () => {
   const api = fakeApi({
     ...VERSION,
-    [`GET /v1/folders/${A}`]: { body: { id: A, name: "Leer", frozen: true, coincident: true, kind: "k" } },
-    [`GET /v1/folders/${A}/items`]: { body: { items: [], hidden: 1 } },
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Leer", { frozen: true, coincident: true, room: A, kind: "k" }) },
+    [`GET /v1/folders/${A}/items`]: items([], 1),
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("you cannot read") });
   assert.ok(f.textContent.includes("1 entry you cannot read"));
@@ -129,15 +143,19 @@ test("a folder that is not available: the state, no actions", async () => {
   assert.ok(!f.textContent.includes("Add…"));
 });
 
-test("without folder: the readable roots with the object they belong to", async () => {
+test("without folder: the readable roots, paged by the cursor of the body", async () => {
   const api = fakeApi({
     "GET /v1/version": { body: { features: ["folders"] } },
-    "GET /v1/folders": { body: [{ id: A, name: "Akte 1", of: { id: D, title: "Projekt X" } }, { id: B, name: "Frei" }], headers: { "I3cm-Next": "c2" } },
+    "GET /v1/folders": { body: { folders: [sub(A, "Akte 1", { of: D }), sub(B, "Frei")], next: B } },
+    [`GET /v1/folders?cursor=${B}`]: { body: { folders: [sub(C, "Später")], next: null } },
   });
   const f = await block(api, { folder: null, ready: (x) => x.textContent.includes("Akte 1") });
   assert.ok(f.textContent.includes("Frei"));
-  assert.ok(f.textContent.includes("Projekt X"), "the object it belongs to");
+  assert.ok(!f.textContent.includes(D), "the id of the object it belongs to is not shown");
   assert.ok(f.textContent.includes("Load more"));
+  fire(byKey(f, "roots-more"), "click");
+  await until(() => f.textContent.includes("Später"));
+  assert.ok(!f.textContent.includes("Load more"), "the last page");
   assert.ok(f.textContent.includes("Select a folder."));
 });
 
@@ -182,18 +200,19 @@ test("Back to another page's entry is not the block's (its page key differs)", a
 });
 
 test("a folder of the address outside the root: the root, the address without fo (replaced)", async () => {
-  const api = tree({ [`GET /v1/folders/${X}`]: { body: { id: X, name: "Fremd", path: [{ id: D, name: "Andere" }] } } });
+  const api = tree({ [`GET /v1/folders/${X}`]: { body: folder(X, "Fremd", { parent: D, path: [{ id: D, title: "Andere" }] }) } });
   const f = await block(api, { hash: `#p=m/x&fo=${X}`, ready: (x) => x.selected === A });
   assert.equal(f.selected, A);
   assert.equal(globalThis.location.hash, "#p=m/x");
   assert.equal(browser.entries.length, 1);
 });
 
-test("a deep link without path: the block climbs through parent and opens the tree down to it", async () => {
+test("a deep link: the block takes the way from path and opens the tree down to it", async () => {
   const api = tree({
-    [`GET /v1/folders/${C}`]: { body: { id: C, name: "Zeichnungen", parent: A, children: [{ id: X, name: "Details" }] } },
-    [`GET /v1/folders/${X}`]: { body: { id: X, name: "Details", parent: { id: C } } },
-    [`GET /v1/folders/${X}/items`]: { body: { items: [{ id: R, title: "Skizze" }] } },
+    [`GET /v1/folders/${C}`]: { body: folder(C, "Zeichnungen", { parent: A, path: [{ id: A, title: "Projektmappe" }], hasChildren: true }) },
+    [`GET /v1/folders/${C}/children`]: { body: { children: [sub(X, "Details")], next: null } },
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Details", { parent: C, path: [{ id: A, title: "Projektmappe" }, { id: C, title: "Zeichnungen" }] }) },
+    [`GET /v1/folders/${X}/items`]: items([item(R, "Skizze")]),
   });
   const f = await block(api, { hash: `#p=m/x&fo=${X}`, ready: (x) => x.selected === X });
   await until(() => f.textContent.includes("Skizze"));
@@ -203,11 +222,40 @@ test("a deep link without path: the block climbs through parent and opens the tr
   assert.equal(byKey(f, `t:${C}`).getAttribute("aria-expanded"), "true");
 });
 
+test("subfolders a page at a time: More subfolders… reads children with the cursor of the page before", async () => {
+  const api = tree({
+    [`GET /v1/folders/${A}/children`]: { body: { children: [sub(C, "Zeichnungen")], next: C } },
+    [`GET /v1/folders/${A}/children?cursor=${C}`]: { body: { children: [sub(X, "Zusätze")], next: null } },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("More subfolders…") });
+  assert.ok(f.textContent.includes("Verträge"), "the compartment from the folder answer");
+  fire(byKey(f, `more:${A}`), "click");
+  await until(() => f.textContent.includes("Zusätze"));
+  assert.ok(!f.textContent.includes("More subfolders…"), "the last page");
+  assert.ok(api.calls.some((c) => c.path === `/v1/folders/${A}/children?cursor=${C}`));
+});
+
+test("a new subfolder: the id from created.folder of the order's answer gets the focus", async () => {
+  const api = tree({
+    [`POST /v1/folders/${A}/children`]: { body: { txn: 7, created: { folder: X.toUpperCase() } } },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(button(f, "New subfolder"), "click");
+  await until(() => dialog(f));
+  const input = dialog(f).querySelectorAll("input")[0];
+  input.value = "Neu";
+  fire(button(dialog(f), "Create"), "click");
+  await until(() => api.calls.some((c) => c.method === "POST"));
+  await until(() => f.textContent.includes("Neu created."));
+  const post = api.calls.find((c) => c.method === "POST");
+  assert.deepEqual([post.path, post.body], [`/v1/folders/${A}/children`, { name: "Neu" }]);
+});
+
 test("two blocks on a page: fo is read by the block whose root is on its way, the other shows its root", async () => {
   browser = fakeBrowser(`#p=m/x&fo=${C}`);
   const api = tree({
-    [`GET /v1/folders/${X}`]: { body: { id: X, name: "Zweite", path: [] } },
-    [`GET /v1/folders/${X}/items`]: { body: { items: [] } },
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Zweite") },
+    [`GET /v1/folders/${X}/items`]: items([]),
   });
   const page = document.createElement("div");
   const first = document.createElement("base-folder"), second = document.createElement("base-folder");
@@ -222,8 +270,8 @@ test("two blocks on a page: fo is read by the block whose root is on its way, th
 
 test("a folder filed by reference: under the root the block changes to it, outside it opens as an object", async () => {
   const api = tree({
-    [`GET /v1/folders/${A}/items`]: { body: { items: [{ id: C, title: "Zeichnungen", types: ["base:Folder"] }, { id: R, title: "Fremdmappe", types: [{ type: "dms:Binder", supertypes: ["base:Folder"] }] }] } },
-    [`GET /v1/folders/${R}`]: { body: { id: R, name: "Fremdmappe", path: [{ id: X, name: "Anderswo" }] } },
+    [`GET /v1/folders/${A}/items`]: items([item(C, "Zeichnungen", { types: ["base:Folder", "base:Structure"] }), item(R, "Fremdmappe", { types: ["dms:Binder", "base:Folder", "base:Structure"] })]),
+    [`GET /v1/folders/${R}`]: { body: folder(R, "Fremdmappe", { types: ["dms:Binder", "base:Folder", "base:Structure"], parent: X, path: [{ id: X, title: "Anderswo" }] }) },
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("Fremdmappe") });
   fire(byKey(f, `i:${R}`), "keydown", { key: "Enter" });
@@ -281,7 +329,7 @@ test("a block that stays after a declined Back writes the address again as its o
 test("Delete removes at once with Undo beside the result; Ctrl+Z files again; the focus follows", async () => {
   const filed = new Set([D, E]);
   const api = tree({
-    [`GET /v1/folders/${A}/items`]: () => ({ body: { items: [{ id: D, title: "Angebot" }, { id: E, title: "Brief" }].filter((x) => filed.has(x.id)) } }),
+    [`GET /v1/folders/${A}/items`]: () => items([item(D, "Angebot"), item(E, "Brief")].filter((x) => filed.has(x.id))),
     [`DELETE /v1/folders/${A}/items/${D}`]: () => { filed.delete(D); return { body: {} }; },
     [`POST /v1/folders/${A}/items`]: ({ body }) => { filed.add(body.object); return { body: {} }; },
   });
@@ -351,7 +399,7 @@ test("a refusal folder.item_unknown reads the list again and says the entry is g
 });
 
 test("a coincident folder asks before removing; Cancel sends nothing and the focus goes back to the entry", async () => {
-  const api = tree({ [`GET /v1/folders/${A}`]: { body: { id: A, name: "Raum 1", coincident: true, path: [] } } });
+  const api = tree({ [`GET /v1/folders/${A}`]: { body: folder(A, "Raum 1", { coincident: true, room: A, types: ["base:Folder", "base:Room", "base:Structure"] }) } });
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
   fire(byKey(f, `i:${D}`), "click");
   byKey(f, `i:${D}`).focus();
@@ -366,7 +414,7 @@ test("a coincident folder asks before removing; Cancel sends nothing and the foc
 });
 
 test("Cancel of a question started from a button: the focus goes back to the button once it is enabled", async () => {
-  const api = tree({ [`GET /v1/folders/${A}`]: { body: { id: A, name: "Raum 1", coincident: true, path: [] } } });
+  const api = tree({ [`GET /v1/folders/${A}`]: { body: folder(A, "Raum 1", { coincident: true, room: A, types: ["base:Folder", "base:Room", "base:Structure"] }) } });
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
   fire(byKey(f, `i:${D}`), "click");
   await settle();
@@ -383,9 +431,9 @@ test("Cancel of a question started from a button: the focus goes back to the but
 
 test("moving out of a coincident folder asks about the room first, then files and removes", async () => {
   const api = tree({
-    [`GET /v1/folders/${A}`]: { body: { id: A, name: "Raum 1", coincident: true, path: [] } },
-    "GET /v1/folders": { body: [{ id: X, name: "Ablage" }] },
-    [`GET /v1/folders/${X}`]: { body: { id: X, name: "Ablage", path: [] } },
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Raum 1", { coincident: true, room: A, types: ["base:Folder", "base:Room", "base:Structure"] }) },
+    "GET /v1/folders": { body: { folders: [sub(X, "Ablage")], next: null } },
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Ablage") },
     [`POST /v1/folders/${X}/items`]: { body: {} },
     [`DELETE /v1/folders/${A}/items/${D}`]: { body: {} },
     [`GET /v1/objects/${D}`]: { body: { id: D } },
