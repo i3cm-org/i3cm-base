@@ -9121,7 +9121,7 @@ fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
 /// In a long transaction, module code's `get` answers an object an earlier request of the
 /// transaction created and a later one deleted with `object.not_found`, as for an object the same
 /// order created: the after hook of the delete does not read it, so its children keep pointing at
-/// it and the request is refused (as the end would be). A note from before the transaction is read and released.
+/// it and the end is refused. A note from before the transaction is read and released.
 #[test]
 fn after_delete_hooks_do_not_read_what_the_transaction_created() {
     rt().block_on(async {
@@ -9140,9 +9140,10 @@ fn after_delete_hooks_do_not_read_what_the_transaction_created() {
         let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": family("release new")})).await;
         assert_eq!(code, 200, "{v}");
         let p = v["created"]["p"].as_str().unwrap().to_string();
-        // the request is refused at once, as the end would be
         let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
-        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "the child still points at the note: {v}");
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 409, "the child still points at the note: {v}");
 
         // from before the transaction: read in the request that deletes it, and released
         let (code, v) = e.post("/v1/orders", json!({"ops": family("release old")})).await;
@@ -10151,8 +10152,7 @@ fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
 /// `blockers` and an explicit transaction of module code: a request links a holder to an old
 /// part, the open order asks what stands in the way of deleting the part, a later request
 /// deletes it. The answer names the link pending in the transaction (as the end would see it),
-/// the delete in the transaction is refused at once with the same blocker, and the end commits
-/// nothing of it. A transaction hook asks `blockers` on the end state (of an order and of an
+/// the delete request passes, and the end refuses with the same blocker and commits nothing. A transaction hook asks `blockers` on the end state (of an order and of an
 /// explicit transaction). An operation that runs as a request of the transaction sees the links
 /// of earlier requests and of its own order.
 #[test]
@@ -10183,14 +10183,14 @@ fn blockers_see_the_links_of_an_open_transaction() {
         let want = json!([{"object": h, "type": "example:Note", "field": "parent", "target": p, "transaction": t}]);
         assert_eq!(v["asked"]["blockers"], want, "the link pending in the transaction stands in the way: {v}");
         assert_eq!(v["asked"]["more_hidden"], json!(false), "{v}");
-        assert_eq!(v["deleted"]["error"]["error_id"], "object.referenced", "the delete in the transaction is refused at once: {v}");
+        // the delete request passes; the end decides, as `blockers` said
+        assert!(v["deleted"].get("error").is_none(), "the delete request passes: {v}");
+        assert_eq!(v["ended"]["error"]["error_id"], "object.referenced", "{v}");
         assert_eq!(
-            v["deleted"]["error"]["params"]["blockers"],
+            v["ended"]["error"]["params"]["blockers"],
             json!([{"object": h, "type": "example:Note", "field": "parent", "target": p}]),
             "{v}"
         );
-        // the refused request aborted the transaction: nothing of it is committed
-        assert!(v["ended"].get("error").is_some(), "{v}");
         assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 200, "the part is still there");
 
         // a transaction hook asks `blockers` on the end state: the link the order made is named
@@ -10236,7 +10236,7 @@ fn blockers_see_the_links_of_an_open_transaction() {
 
         // an operation that runs as a request of the transaction asks: the link of an earlier
         // request and the one its own order just made both count; a later request that deletes
-        // the target is refused at once
+        // the target passes and the end refuses with that link
         let (p2, h2) = (e.note_in_room("part 2", json!({})).await, e.note_in_room("holder 2", json!({})).await);
         let (p3, h3) = (e.note_in_room("part 3", json!({})).await, e.note_in_room("holder 3", json!({})).await);
         let (code, t) = e.post("/v1/transactions", json!({})).await;
@@ -10268,6 +10268,8 @@ fn blockers_see_the_links_of_an_open_transaction() {
         want.sort();
         assert_eq!(got, want, "{v}");
         let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p2}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
         assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
         assert_eq!(v["params"]["blockers"], json!([{"object": h2, "type": "example:Note", "field": "parent", "target": p2}]), "{v}");
     });

@@ -186,12 +186,9 @@ links once more: one that is gone or lacks the type its reference needs refuses 
 (`integrity.violated` with `reference.target_deleted` or `reference.type_lost`). What the
 transaction deletes is checked at its end like the deletes of any order: a live reference from
 outside that points at it refuses the end with `object.referenced` (see
-[Deleting](api.md#references-rights-and-deletion)). The request that deletes it is checked the
-same way at once, against the state of the transaction (the links of its earlier requests and its
-own included): a reference that would refuse the end refuses the request (409
-`object.referenced`, which aborts the transaction). An object the request took out of a filter
-bound by a `leave` hook is checked at the end only, after that hook, which may release what points
-at it. An object the transaction only holds, without a
+[Deleting](api.md#references-rights-and-deletion)). The request that deletes it is not refused for
+such a reference: a later request may still unlink it. Module code asks `blockers` inside the
+transaction to learn beforehand what the end will refuse. An object the transaction only holds, without a
 link, is protected by its delete lock alone; the end does not check it again. `GET /v1/locks` names
 the transaction's lock once, with the strongest mode it holds on any object.
 
