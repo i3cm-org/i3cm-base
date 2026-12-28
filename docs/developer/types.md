@@ -308,6 +308,45 @@ mail-Mail--field-sender = Sender
 * The example module's `example:Note` names `describeNote`: the title of the note above it and
   the number of notes below it.
 
+## Structures and folders
+
+`base:Structure` is the abstract kernel type of rooms and folders; it holds their `name`. Rights
+never name it (`rights.structure_type`): a right on `base:Room` covers the name of a room, one on
+`base:Folder` the name of a folder. A module type does not derive from `base:Structure`
+(`type.structural_subtype`); a module's folder type derives from `base:Folder`:
+
+```ts
+/** @ns acme */
+export interface Binder extends Folder {}
+```
+
+`base:Folder` has `parent` (`@partOf`, the parent folder), `of` (`@partOf`, the object a top folder
+belongs to, reverse end `_ownFolders`), `items` (`@weak`, what it files, reverse end `_folders`)
+and `compartment` (set by the kernel). `of` points to any type and so passes no rights; a folder
+type that wants the rights of its object declares its own narrower `@partOf` reference. Folders
+nest without a depth limit; rights reach parts over four levels, as everywhere.
+
+A module names its folder types in `module.ts`:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [
+  { type: "Binder",
+    compartments: [{ key: "contracts", title: { en: "Contracts", de: "Verträge" } }],
+    accepts: ["Contract"] },
+];
+```
+
+`type` is a type of the module that derives from `base:Folder`; `compartments` are sub-folders
+the kernel creates with every new folder of the type (named by the English title, shown in the
+caller's language); `accepts` limits what the folder and every folder below it file; `upload`
+names an operation of the module for uploads and `itemsFrom` a reference whose links a folder
+takes over (both used in a later release). A declaration that does not fit is
+`folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is reported
+as a warning (`rights.folder_broad`).
+
+A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
+the same time. It is created with both types in one `create`; see [folders](api.md#folders).
+
 ## Profiles
 
 ```ts

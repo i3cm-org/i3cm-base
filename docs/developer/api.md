@@ -935,6 +935,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
 | `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree; `/objects` pages with `limit` and `offset` (the next offset in `I3cm-Next`) and takes the [search slot](#search-slot-of-lists) `q` and `prefix` |
+| `GET /v1/folders`, `GET`/`PATCH`/`DELETE /v1/folders/{id}`, `GET`/`POST /v1/folders/{id}/children`, `GET`/`POST /v1/folders/{id}/items`, `DELETE /v1/folders/{id}/items/{object}` | folders, see [Folders](#folders) |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
@@ -1604,6 +1605,46 @@ right at room R covers every object with a placement in R or in a room below R.
 * A carrier of an assignment may read the room the assignment lies in.
 
 The details are in [Profiles, rooms and rights](../tenant-admin/profiles-and-rights.md).
+
+## Folders
+
+A folder (`base:Folder`) files objects that lie elsewhere; a room decides who may do what, a
+folder only orders. Rooms and folders share `base:Structure`, which holds their `name`. The types
+are described in [type notation](types.md#structures-and-folders).
+
+* Folders form trees over `base:Folder.parent` (`@partOf`): a sub-folder lies where its top folder
+  lies and goes with it when it is deleted. There is no depth limit for folders in folders. A
+  folder is hung below itself never (`folder.cycle`), and has one whole only: its parent folder,
+  or as a top folder the object it belongs to over `of` or a narrower reference of its folder type
+  (`folder.two_wholes`).
+* What a folder files is `base:Folder.items` (`@weak`, reverse end `_folders` on every object):
+  filing needs write on the folder and read on the object. Filing protects nothing: deleting an
+  object ends its filing in every folder, also in folders the deleting caller cannot read.
+* A **coincident structure** carries `base:Room` and `base:Folder` and is created as one
+  (attaching a folder type to an existing room is `folder.attach_room`). Its content is what lies
+  in its room, never `items` (`folder.coincident_items`); its parent folder is the kernel's and
+  follows the room's parent when the room moves (linking it is `folder.coincident_parent`, and so
+  is hanging an orthogonal folder below a coincident one). The folder routes that change something
+  refuse a coincident structure with `folder.coincident`: it changes through its room.
+* A module declares **folder types** in `module.ts` (`folderTypes`): compartments the kernel
+  creates with every new folder of the type, and the types the folder and every folder below it
+  accept (`folder.type_not_accepted`). A compartment is neither renamed, moved nor deleted on its
+  own (`folder.compartment_fixed`); it goes with its folder.
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/folders?q=&of=&cursor=&limit=` | `{folders, next}`: the readable folders without a parent folder, by name; `q` keeps names that contain it (ignoring case), `of` the folders of one object; `next` is the `cursor` of the next page (`null` on the last) |
+| `GET /v1/folders/{id}` | `id`, `name`, `title` (a compartment's title in the caller's language), `displayName`, `types`, `coincident`, `room` (the structure itself when coincident), `kind` (`null`), `compartment`, `compartments` `[{id, key, title, name}]`, `parent`, `path` `[{id, title}]` from the top (readable steps only), `of`, `accepts`, `frozen`, `hasChildren`, `operations` (`{}`), `_may` `{file, unfile, upload, mkdir, rename, delete}` |
+| `GET /v1/folders/{id}/children?cursor=&limit=` | `{children, next}`: readable sub-folders by name, each with `hasChildren` |
+| `GET /v1/folders/{id}/items?cursor=&q=&limit=` | `{items, hidden, next}`: readable entries by id, each `{id, title, types, _may: {unfile, delete}}`; entries of objects deleted since (a frozen folder keeps them) carry `deleted: true`; `hidden` counts every entry the caller cannot read, whatever `q` says |
+| `POST /v1/folders/{id}/items` `{"object": "<id>"}` | files the object (an order answer) |
+| `DELETE /v1/folders/{id}/items/{object}` | takes it out; an object not filed there or unreadable is `folder.item_unknown` (404) |
+| `POST /v1/folders/{id}/children` `{"name": "…"}` | a new sub-folder in the folder's own rooms, `created.folder` |
+| `PATCH /v1/folders/{id}` `{"name": "…"}` | renames the folder |
+| `DELETE /v1/folders/{id}` | deletes the folder with its sub-folders; what it files stays |
+
+Every changing route takes `?dry_run=true`. A folder the caller cannot read is `object.not_found`.
+Folder operations of a coincident structure come with room kinds in a later release.
 
 ## References, rights and deletion
 

@@ -4,6 +4,30 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Folders.** The new abstract kernel type `base:Structure` holds the `name` of rooms and of the
+  new `base:Folder`. A folder files objects that lie elsewhere (`items`, `@weak`: deleting an
+  object ends its filing everywhere, a folder protects nothing), forms trees over `parent` without
+  a depth limit, and belongs to an object over `of`. A structure with `base:Room` and
+  `base:Folder` is coincident: created as one, its parent folder follows its room. Modules declare
+  folder types in `module.ts` (`folderTypes`: compartments, accepted types). New routes under
+  `/v1/folders` list, read, file, take out, create, rename and delete folders; the catalog lists
+  the folder types; feature `folders`. New error ids: `folder.cycle`, `folder.two_wholes`,
+  `folder.coincident_parent`, `folder.coincident_items`, `folder.coincident`,
+  `folder.compartment_fixed`, `folder.type_not_accepted`, `folder.attach_room`,
+  `folder.item_unknown`, `folderTypes.bad_definition`, `rights.structure_type`; warning
+  `rights.folder_broad`.
+- **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
+  silently after 10,000 visited objects.
+
+Upgrade notes:
+
+- The `name` of rooms moves from the table of `base:Room` to that of `base:Structure`; the kernel
+  copies it once at the first start. Writing and reading `base:Room.name` through the API stays as
+  it was; an object view shows the name in the part `base:Structure`. Profiles must not name
+  `base:Structure` (the module is refused at load).
+
 ## 0.13.0-beta.3 (2026-12-26)
 
 Pre-release of milestone 0.13, the third beta: the interfaces of 0.13 should now change only where
