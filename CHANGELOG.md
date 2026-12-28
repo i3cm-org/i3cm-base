@@ -28,7 +28,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the hook. `blockers` in module code asks against the state of the transaction when the open order
   is a request of one, and against the end state in a transaction hook; before, a transaction hook
   got `blockers.unavailable` (the transaction's own locks counted as someone else's).
-
 - **A save the kernel refuses becomes a save conflict.** When an online office's regular save
   (not an autosave) of an edit session is refused (the document is gone or unreadable, the right
   to write is gone, it was frozen, the lock was lost, the office saw an outdated state, or a
