@@ -6,6 +6,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **An end runs on when its client goes.** `POST /v1/transactions/{id}/end` used to stop with
+  the client's connection: a client that stopped waiting for a long end (thousands of objects)
+  left the transaction `ending` until its deadline, holding its locks, and then `aborted` with
+  cause `expired`, without a word in the log. The end now runs to `committed` or `aborted` in
+  any case; the client reads the outcome with `GET /v1/transactions/{id}`.
+  Upgrade: nothing to do.
 - **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
   object an order wrote or deleted read each `@partOf` table of the catalog on its own, several
   times; with many module types a module order of a few dozen objects sent about 20,000

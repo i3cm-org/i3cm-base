@@ -78,7 +78,8 @@ The transaction as answered:
   is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
   to `committed` or `aborted`, or back to `open` when the end ran into a lock (`order.retry`, see
   [End](#end)). A caller that lost the answer of `end` reads the transaction until it is one of
-  them: `open` again means repeat the end.
+  them: `open` again means repeat the end. An end over HTTP runs on when its client closes the
+  connection (a client that stops waiting for a long end): it still reaches its outcome.
 - `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
   `description`, `params`) or `broken`.
 - `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
