@@ -14,7 +14,7 @@
 //   derivedSeats(field)                the seats a derived field follows ("kind/seat" keys)
 //   derivedNote(field, titles, T)      "through seat {title}" / "through the seats {list}"
 //   seatGroupIcon(item)                the icon of an entry of a list: a seat group shows as a seat
-//   mySeatsAnswer(raw)                 the answer of GET /v1/me/seats, normalized ("My seats")
+//   mySeatsAnswer(raw)                 the answer of GET /v1/me/seats ({seats}), normalized ("My seats")
 //   mySeatView(row, T)                 one row of "My seats": links, via, whether "Leave seat" is offered
 //   focusAfterLeave(rows, key, left)   where the focus goes after leaving a seat in "My seats"
 import { fill, plural } from "./frame-texts.js";
@@ -33,8 +33,14 @@ export function holderName(h) {
   return str(h?.displayName || h?.title || h?.name || h?.id);
 }
 
-/** What kind of carrier a holder is ("account", "person", "group" or "carrier"), from its type(s). */
+/**
+ * What kind of carrier a holder is ("account", "person", "group" or "carrier"). A holder of the
+ * seats answer says it in `type` ("group" or "account"; a person's account carries `displayName`,
+ * an agent's `title`); an entry of a list says it in its type names (`type`, `types`).
+ */
 export function holderKind(h) {
+  if (h?.type === "group") return "group";
+  if (h?.type === "account") return h.displayName ? "person" : "account";
   const types = [].concat(h?.type ?? [], h?.types ?? []).map((t) => (typeof t === "string" ? t : t?.type)).filter(Boolean);
   if (types.some((t) => /:Group$/.test(t))) return "group";
   if (types.some((t) => /:Account$/.test(t))) return "account";
@@ -52,13 +58,23 @@ function profileOf(p) {
   return { name, title: str(p?.title || name), rights: Array.isArray(p?.rights) ? p.rights : [], assign };
 }
 
+/** The operation of a seat: `{name, title}` in the answer (`"<module>:<op>"`); a bare name is taken too. */
+function operationOf(s) {
+  const o = s?.operation;
+  if (typeof o === "string" && o) return { name: o, title: str(s.operationTitle) };
+  if (o && typeof o === "object" && typeof o.name === "string" && o.name) return { name: o.name, title: str(o.title || s.operationTitle) };
+  return { name: null, title: "" };
+}
+
 /**
- * The answer of `GET /v1/rooms/{id}/seats`, normalized: `{ kind, kindTitle, module, retired,
- * serves: [{id, title}], seats: [...], meKnown }`, each seat `{ name, title, description, profiles,
- * single, fill, operation, operationTitle, holders, hiddenHolders, _may }`. Declared seats come in
- * the order of the answer, vacant ones too. Anything not shaped as expected is left out. A holder
- * that is the caller carries `me: true`; `meKnown` says whether any holder does (else the caller
- * is not a readable holder, or the server does not mark it).
+ * The answer of `GET /v1/rooms/{id}/seats`, normalized: `{ room, kind, kindTitle, module,
+ * retired, absent, serves: [{id, title}], seats: [...], meKnown }`, each seat `{ name, title,
+ * description, profiles, single, fill, operation, operationTitle, retired, holders, hiddenHolders,
+ * _may }` (`operation` the name `"<module>:<op>"` of the answer's `{name, title}`, its title as
+ * `operationTitle`). Declared seats come in the order of the answer, vacant ones too. Anything not
+ * shaped as expected is left out. `absent`: the room has no kind (`kind: null`) or one of a module
+ * that is not active (`unknownKind`): the block shows nothing. A holder that is the caller carries
+ * `me: true`; `meKnown` says whether any holder does.
  */
 export function seatsAnswer(raw) {
   const a = raw && typeof raw === "object" ? raw : {};
@@ -69,13 +85,16 @@ export function seatsAnswer(raw) {
     profiles: (Array.isArray(s.profiles) ? s.profiles : []).map(profileOf).filter((p) => p.name),
     single: s.single === true,
     fill: s.fill === "operation" ? "operation" : "grant",
-    operation: typeof s.operation === "string" && s.operation ? s.operation : null,
-    operationTitle: str(s.operationTitle),
+    operation: operationOf(s).name,
+    operationTitle: operationOf(s).title,
+    retired: s.retired === true,
     holders: (Array.isArray(s.holders) ? s.holders : []).filter((h) => h && typeof h === "object" && h.id),
     hiddenHolders: num(s.hiddenHolders),
     _may: s._may && typeof s._may === "object" ? s._may : {},
   }));
   return {
+    room: str(a.room),
+    absent: !a.kind || a.unknownKind === true,
     kind: str(a.kind), kindTitle: str(a.kindTitle || a.kind), module: str(a.module || str(a.kind).split(":")[0]),
     retired: a.retired === true,
     serves: (Array.isArray(a.serves) ? a.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.displayName || s.id) })),
@@ -93,7 +112,7 @@ export function hiddenHoldersText(n, T) {
  * One row of the table: what it shows and which actions it offers.
  *   opts.me        the caller's account id, null when not known: a holder is the caller when it
  *                  carries `me: true` or has this id (for "Leave seat")
- *   opts.retired   the room kind is retired: no actions
+ *   opts.retired   the room kind is retired (or the seat says `retired`): no actions
  *   opts.readonly  the block shows seats only (rooms above): no actions
  * Actions follow `fill`, `single` and `_may` (absent is unknown: offered):
  *   fill "grant":     "Fill seat…" (`_may.seat`), "Remove" per holder (`_may.unseat` of the holder,
@@ -103,13 +122,15 @@ export function hiddenHoldersText(n, T) {
  *                     operation is offered as well, under its title (`_may.operation`)
  *   fill "operation": the operation under its title (else "Fill seat…") and "Remove" through it
  *                     (`_may.operation`), never "Replace…": the module decides; without an
- *                     operation only "filled by {module}"
+ *                     operation only "filled by {module}". `fill` governs seating only: the
+ *                     caller as a direct holder gets "Leave seat" here too (its own `_may.unseat`)
  * A single seat that is taken offers no "Fill seat…" (the kernel would refuse it): "Replace…" where
  * the holder is readable. More holders than `single` allows (an update made it single) show all,
  * with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
  */
 export function seatView(seat, { me = null, retired = false, readonly = false, module = "" } = {}, T) {
   const t = id(T);
+  retired = retired || seat.retired === true;
   const holders = seat.holders.map((h) => {
     const self = h.me === true || (me != null && str(h.id) === str(me));
     const own = h._may && typeof h._may === "object" ? h._may : {};
@@ -139,13 +160,14 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
     view.replace = seat.single && !violated && holders.length === 1 && canSeat && holders[0].unseat;
     if (seat.operation && !violated && may(seat._may, "operation"))
       view.operation = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
-  } else if (seat.operation) {
-    if (may(seat._may, "operation")) {
-      if (!violated) view.fill = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
-      for (const h of view.holders) h.remove = "operation";
-    }
   } else {
-    view.filledBy = fill(t("filled by {module}"), { module: module || "?" });
+    // `fill` governs seating only: the caller leaves any seat it holds directly, here too
+    for (const h of view.holders) if (h.self && h.unseat) h.leave = true;
+    if (!seat.operation) view.filledBy = fill(t("filled by {module}"), { module: module || "?" });
+    else if (may(seat._may, "operation")) {
+      if (!violated) view.fill = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
+      for (const h of view.holders) if (!h.leave) h.remove = "operation";
+    }
   }
   return view;
 }
@@ -212,15 +234,17 @@ export function confirmTexts(kind, { holder = "", seat = "", self = false } = {}
   return { title: fill(t("Remove {holder} from {seat}?"), { holder, seat }), text: self ? t("You lose the rights of this seat.") : "", confirm: t("Remove") };
 }
 
+const RELOAD = new Set(["seat.not_holder", "seat.single_taken", "seat.retired", "seat.unknown"]);
 /**
  * What to do after an action failed (the error is always shown with the server's text and hint):
- * `reload` the seats (`seat.not_holder`, `seat.single_taken`: what was shown is out of date), and
+ * `reload` the seats (`seat.not_holder`, `seat.single_taken`, `seat.retired`, `seat.unknown`:
+ * what was shown is out of date), and
  * `operation`, the operation to offer instead (`seat.operation_only` with `params.operation`).
  */
 export function seatRefusal(e) {
   const eid = e?.error_id ?? "";
   return {
-    reload: eid === "seat.not_holder" || eid === "seat.single_taken",
+    reload: RELOAD.has(eid),
     operation: eid === "seat.operation_only" && typeof e?.params?.operation === "string" && e.params.operation ? e.params.operation : null,
   };
 }
@@ -308,45 +332,43 @@ export function roomsAbove(path, room) {
   return list.filter((r) => !(Object.hasOwn(r, "kind") && !r.kind)).reverse();
 }
 
-const titleOf = (v) => (typeof v === "string" ? v : str(v?.displayName || v?.title || v?.name || v?.id));
-
 /**
- * The answer of `GET /v1/me/seats` (a list, or `{seats}` / `{items}`), normalized: one entry per
- * seat the caller holds, directly or through a group, at rooms the caller can read:
- * `{ key, room, roomTitle, serves: [{id, title}], seat, seatTitle, kind, kindTitle, module, via,
- * viaTitle, holder, _may }`. `via` is the group (`{id, title}` in the answer; an id or name is
- * taken too; null for a direct seat) and `viaTitle` its title as shown; `holder` the id of the
- * carrier that sits on the seat directly (the caller, or with `via` the group), null when the
- * entry does not name it. `_may.unseat` is about that holder. An entry without room or seat is
- * left out. `key` tells the rows apart (a seat held directly and through a group is two rows).
+ * The answer of `GET /v1/me/seats` (`{seats}`), normalized: one entry per seat the caller holds,
+ * itself or through a group: `{ key, room, readable, roomTitle, serves: [{id, title}], seat,
+ * seatTitle, kind, kindTitle, module, via, viaTitle, holder, _may }`. `readable`: the answer
+ * names the room's title (`roomTitle`); a room the caller does not read comes without it and
+ * without `serves`. `via` is the id of the group the seat is held through (`{id, title?}` in the
+ * answer, the title only for a group the caller reads; null for a seat held directly), `viaTitle`
+ * its title or null. `holder` is the caller (the answer names it in every entry), `_may.unseat`
+ * whether the caller leaves the seat here (false through a group). An entry without room or seat
+ * is left out. `key` tells the rows apart (a seat held directly and through a group is two rows).
  */
 export function mySeatsAnswer(raw) {
-  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.seats) ? raw.seats : Array.isArray(raw?.items) ? raw.items : [];
+  const list = Array.isArray(raw?.seats) ? raw.seats : [];
   const out = [], seen = new Set();
   for (const r of list) {
     if (!r || typeof r !== "object") continue;
-    const room = asId(r.room) ?? (typeof r.roomId === "string" ? r.roomId : null);
-    const seatName = typeof r.seat === "string" ? r.seat : typeof r.seat?.name === "string" ? r.seat.name : null;
+    const room = asId(r.room);
+    const seatName = typeof r.seat === "string" && r.seat ? r.seat : null;
     if (!room || !seatName) continue;
     const viaRaw = r.via ?? null;
-    // any via that is there counts as a group (fail closed: a group holder is never offered "Leave seat")
-    const via = viaRaw == null || viaRaw === "" || viaRaw === false ? null
-      : typeof viaRaw === "string" ? viaRaw
-        : typeof viaRaw === "object" ? asId(viaRaw) ?? (str(viaRaw.name || viaRaw.title) || "?") : String(viaRaw);
+    // any via that is there counts as a group (fail closed: a seat held through a group never
+    // offers "Leave seat"), also one without an id
+    const via = viaRaw == null || viaRaw === "" || viaRaw === false ? null : asId(viaRaw) ?? "?";
+    const viaTitle = via == null ? null : str(typeof viaRaw === "object" ? viaRaw.title : "") || null;
     const kind = str(r.kind);
     const key = `${room}|${seatName}|${via ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const roomTitle = str(r.roomTitle);
     out.push({
-      key, room,
-      roomTitle: str(r.roomTitle || (typeof r.room === "object" ? titleOf(r.room) : "") || room),
-      serves: (Array.isArray(r.serves) ? r.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.displayName || s.id) })),
+      key, room, readable: !!roomTitle, roomTitle,
+      serves: (Array.isArray(r.serves) ? r.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.id) })),
       seat: seatName,
-      seatTitle: str(r.seatTitle || r.seat?.title || seatName),
+      seatTitle: str(r.seatTitle || seatName),
       kind, kindTitle: str(r.kindTitle || kind),
       module: str(r.module || kind.split(":")[0]),
-      via,
-      viaTitle: via == null ? null : str(r.viaTitle || (typeof viaRaw === "object" ? titleOf(viaRaw) : "") || via),
+      via, viaTitle,
       holder: asId(r.holder),
       _may: r._may && typeof r._may === "object" ? r._may : {},
     });
@@ -355,20 +377,23 @@ export function mySeatsAnswer(raw) {
 }
 
 /**
- * One row of "My seats": `{ key, links: [{id, title}], seatTitle, label, kindTitle, module, viaText,
- * leave, aria }`. The room links to the objects it serves (`serves`), else to the room itself.
- * `label` names the seat with its room ("{seat} at {room}") for the question and the
- * announcement. "Leave seat" (`leave`) only for a direct seat that names its holder and whose
+ * One row of "My seats": `{ key, links: [{id, title}], roomText, seatTitle, label, kindTitle,
+ * module, viaText, leave, aria }`. The room links to the objects it serves (`serves`), else to the
+ * room itself; a room the caller does not read has no link, only `roomText` "a room you cannot
+ * read". `label` names the seat with its room ("{seat} at {room}") for the question and the
+ * announcement. `viaText` "via group {g}", or "via a group you cannot read" without its title.
+ * "Leave seat" (`leave`) only for a direct seat (no `via`) that names its holder and whose
  * `_may.unseat` is not false: who sits through a group does not leave here.
  */
 export function mySeatView(row, T) {
   const t = id(T);
-  const links = row.serves.length ? row.serves : [{ id: row.room, title: row.roomTitle }];
-  const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.map((l) => l.title).join(", ") });
+  const links = row.serves.length ? row.serves : row.readable ? [{ id: row.room, title: row.roomTitle }] : [];
+  const roomText = links.length ? null : t("a room you cannot read");
+  const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.length ? links.map((l) => l.title).join(", ") : roomText });
   const leave = row.via == null && !!row.holder && may(row._may, "unseat");
   return {
-    key: row.key, links, seatTitle: row.seatTitle, label, kindTitle: row.kindTitle, module: row.module,
-    viaText: row.via == null ? null : fill(t("via group {g}"), { g: row.viaTitle }),
+    key: row.key, links, roomText, seatTitle: row.seatTitle, label, kindTitle: row.kindTitle, module: row.module,
+    viaText: row.via == null ? null : row.viaTitle ? fill(t("via group {g}"), { g: row.viaTitle }) : t("via a group you cannot read"),
     leave, aria: leave ? fill(t("Leave seat: {seat}"), { seat: label }) : null,
   };
 }

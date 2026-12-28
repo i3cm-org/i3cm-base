@@ -13,11 +13,12 @@ const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.mess
 
 /**
  * <base-my-seats>: the seats the caller holds across rooms ("My seats", a tab of "My settings"),
- * from GET /v1/me/seats: direct seats and seats through a group, at rooms the caller can read. One
- * row per seat: the room (a link to the object it serves, else to the room), the seat, its room
- * kind, the module, "via group {g}" for a seat held through a group, and "Leave seat" for a
- * direct seat that names its `holder` and whose `_may.unseat` is not false (the question of the
- * seats block; lib/seats.js).
+ * from GET /v1/me/seats: direct seats and seats through a group. One row per seat: the room (a
+ * link to the object it serves, else to the room; "a room you cannot read" without a link where
+ * the answer names no title), the seat, its room kind, the module, "via group {g}" (or "via a
+ * group you cannot read") for a seat held through a group, and "Leave seat" for a direct seat
+ * that names its `holder` and whose `_may.unseat` is not false (the question of the seats block;
+ * lib/seats.js).
  * Only where the server names the feature `seats`; otherwise it asks nothing more and stays hidden
  * (`unavailable`).
  * Attributes: `heading` (default "My seats"), `level` (of the heading, 2 to 6; default 3),
@@ -30,8 +31,8 @@ const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.mess
 export class BaseMySeats extends HTMLElement {
   #t = frameTexts;
   #api = null;
-  #notice = null;
-  #held = null;          // the focus key to give back after loading        // a refusal whose row is gone after reading again: shown above the table
+  #notice = null;        // a refusal whose row is gone after reading again: shown above the table
+  #held = null;          // the focus key to give back after loading
   #rows = null;          // the normalized answer (null before the first read)
   #error = null;
   #loading = false;
@@ -248,7 +249,8 @@ export class BaseMySeats extends HTMLElement {
     const T = this.#T, p = this.#panel?.key === v.key ? this.#panel : null;
     const busy = !!this.#panel?.busy || this.#loading;
     const link = (l) => { try { return el("a", { href: objectHref(l.id) }, l.title); } catch { return l.title; } };
-    const room = el("td", {}, v.links.length === 1 ? link(v.links[0]) : el("ul", { class: "rs-serves" }, v.links.map((l) => el("li", {}, link(l)))));
+    const room = el("td", {}, !v.links.length ? el("span", { class: "gv-info" }, v.roomText)
+      : v.links.length === 1 ? link(v.links[0]) : el("ul", { class: "rs-serves" }, v.links.map((l) => el("li", {}, link(l)))));
     const seat = el("th", { scope: "row", tabindex: "-1", "data-focus": `${v.key}|head` }, v.seatTitle,
       v.viaText ? el("div", { class: "gv-info ms-via" }, v.viaText) : null);
     const actions = el("td", {},

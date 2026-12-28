@@ -140,6 +140,10 @@ test("entries of the list: title, type and its title, folder references, deleted
   assert.equal(itemOf({ id: D, title: "t" }).typeTitle, "");
   assert.equal(itemOf({ id: D, type: "dms:Binder", types: ["base:Folder", "base:Structure", "dms:Binder", "dms:Record"] }).type, "dms:Binder", "the server's type first");
   assert.equal(itemOf({ id: D, type: "", types: ["dms:Record"] }).type, "dms:Record", "an empty type: the guess");
+  // a folder entry as GET /v1/folders and /children give it: `type` beside `types`, null where none is readable
+  const entry = { id: D, name: "Acme", title: "Acme", displayName: "Acme", types: ["base:Folder", "base:Structure", "dms:Binder"], type: "dms:Binder", coincident: false, compartment: null, folder: true, of: null, hasChildren: true, _may: { rename: true, delete: false, mkdir: true } };
+  assert.equal(itemOf(entry).type, "dms:Binder");
+  assert.equal(itemOf({ ...entry, type: null }).type, "dms:Binder", "type null: the guess");
   assert.equal(mainType(["base:Folder", "base:Room", "base:Structure"]), "base:Folder", "only structure types: the first");
   assert.equal(mainType(["base:Folder", "base:Room", "base:Structure", "proj:Area"]), "proj:Area", "a module type before kernel types");
   assert.equal(mainType(["base:Folder", "base:Person", "base:Structure"]), "base:Person", "a kernel type that is no structure type");

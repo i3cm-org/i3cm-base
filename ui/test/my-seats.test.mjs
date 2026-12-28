@@ -12,38 +12,60 @@ const de = (en) => DE[en] ?? en;
 const R1 = "11111111-1111-4111-8111-111111111111", R2 = "22222222-2222-4222-8222-222222222222";
 const P1 = "33333333-3333-4333-8333-333333333333", G = "44444444-4444-4444-8444-444444444444", ME = "55555555-5555-4555-8555-555555555555";
 
+const my = (list) => mySeatsAnswer({ seats: list });
 const rows = () => [
   { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "lead", seatTitle: "Lead", kind: "projects:project", kindTitle: "Project room", module: "projects", holder: ME, _may: { unseat: true } },
-  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "members", seatTitle: "Members", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G, title: "Sales" }, holder: G, _may: { unseat: false } },
+  { room: R1, roomTitle: "Room X", serves: [{ id: P1, title: "Project X" }], seat: "members", seatTitle: "Members", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G, title: "Sales" }, holder: ME, _may: { unseat: false } },
   { room: R2, roomTitle: "Team room", seat: "member", seatTitle: "Member", kind: "teams:team", kindTitle: "Team", module: "teams", holder: ME },
 ];
 
-test("mySeatsAnswer: a list or {seats}, via as id, name or object, entries without room or seat left out", () => {
-  const a = mySeatsAnswer(rows());
+test("mySeatsAnswer: the entries of {seats}, via as {id, title?}, entries without room or seat left out", () => {
+  const a = my(rows());
   assert.deepEqual(a.map((r) => r.key), [`${R1}|lead|`, `${R1}|members|${G}`, `${R2}|member|`]);
   assert.equal(a[0].via, null);
   assert.equal(a[1].via, G);
   assert.equal(a[1].viaTitle, "Sales");
+  assert.equal(a[1].holder, ME, "the holder is the caller, also through a group");
   assert.deepEqual(a[0].serves, [{ id: P1, title: "Project X" }]);
   assert.deepEqual(a[2].serves, []);
   assert.equal(a[2].roomTitle, "Team room");
-  assert.deepEqual(mySeatsAnswer({ seats: rows() }).length, 3);
-  assert.deepEqual(mySeatsAnswer({ items: rows() }).length, 3);
-  const loose = mySeatsAnswer([{ room: { id: R1, title: "Room X" }, seat: "lead", kind: "projects:project", via: "sales", holder: { id: ME } },
-    { room: R1 }, { seat: "lead" }, null, "x", { room: R1, seat: "lead", kind: "projects:project", via: "sales" }]);
+  assert.equal(a[2].readable, true);
+  assert.deepEqual(mySeatsAnswer(rows()), [], "a bare list is not the answer");
+  assert.deepEqual(mySeatsAnswer({ items: rows() }), []);
+  const loose = my([{ room: R1, seat: "lead", kind: "projects:project", holder: ME },
+    { room: R1 }, { seat: "lead" }, null, "x", { room: R1, seat: "lead", kind: "projects:project" }, { room: R1, seat: { name: "x" } }]);
   assert.equal(loose.length, 1, "incomplete and repeated entries are left out");
-  assert.equal(loose[0].roomTitle, "Room X");
   assert.equal(loose[0].seatTitle, "lead", "a seat without a title shows its name");
   assert.equal(loose[0].kindTitle, "projects:project");
   assert.equal(loose[0].module, "projects", "the module from the kind");
-  assert.equal(loose[0].viaTitle, "sales");
   assert.equal(loose[0].holder, ME);
   assert.deepEqual(mySeatsAnswer(null), []);
   assert.deepEqual(mySeatsAnswer({}), []);
 });
 
+test("mySeatsAnswer: a room the caller does not read and a group without its title", () => {
+  const [hidden, untitled] = my([
+    { room: R2, seat: "owner", seatTitle: "Owner", kind: "teams:team", kindTitle: "Team", module: "teams", holder: ME, _may: { unseat: true } },
+    { room: R1, roomTitle: "Room X", seat: "members", seatTitle: "Members", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G }, holder: ME, _may: { unseat: false } },
+  ]);
+  assert.equal(hidden.readable, false);
+  const hv = mySeatView(hidden);
+  assert.deepEqual(hv.links, [], "no link to a room the caller does not read");
+  assert.equal(hv.roomText, "a room you cannot read");
+  assert.equal(hv.label, "Owner at a room you cannot read");
+  assert.equal(hv.leave, true, "the holder leaves a seat also at a room it does not read");
+  assert.equal(mySeatView(hidden, de).roomText, "ein für dich nicht lesbarer Raum");
+  assert.equal(untitled.via, G);
+  assert.equal(untitled.viaTitle, null);
+  const uv = mySeatView(untitled);
+  assert.equal(uv.viaText, "via a group you cannot read");
+  assert.equal(uv.leave, false, "through a group: never Leave seat");
+  assert.equal(mySeatView({ ...untitled, _may: { unseat: true } }).leave, false, "not even when _may says yes");
+  assert.equal(mySeatView(untitled, de).viaText, "über eine für dich nicht lesbare Gruppe");
+});
+
 test("mySeatView: the room links to what it serves, else to itself; via group; Leave seat only for a direct seat", () => {
-  const [lead, members, member] = mySeatsAnswer(rows()).map((r) => mySeatView(r));
+  const [lead, members, member] = my(rows()).map((r) => mySeatView(r));
   assert.deepEqual(lead.links, [{ id: P1, title: "Project X" }]);
   assert.equal(lead.label, "Lead at Project X");
   assert.equal(lead.leave, true);
@@ -54,13 +76,13 @@ test("mySeatView: the room links to what it serves, else to itself; via group; L
   assert.equal(members.aria, null);
   assert.deepEqual(member.links, [{ id: R2, title: "Team room" }]);
   assert.equal(member.leave, true, "_may absent: offered, the server decides");
-  const refused = mySeatView(mySeatsAnswer([{ ...rows()[0], _may: { unseat: false } }])[0]);
+  const refused = mySeatView(my([{ ...rows()[0], _may: { unseat: false } }])[0]);
   assert.equal(refused.leave, false);
   const { holder, ...noHolder } = rows()[0];
-  assert.equal(mySeatView(mySeatsAnswer([noHolder])[0]).leave, false, "without its holder an entry cannot be left");
-  const german = mySeatView(mySeatsAnswer(rows())[1], de);
+  assert.equal(mySeatView(my([noHolder])[0]).leave, false, "without its holder an entry cannot be left");
+  const german = mySeatView(my(rows())[1], de);
   assert.equal(german.viaText, "über Gruppe Sales");
-  assert.equal(mySeatView(mySeatsAnswer(rows())[0], de).aria, "Platz verlassen: Lead an Project X");
+  assert.equal(mySeatView(my(rows())[0], de).aria, "Platz verlassen: Lead an Project X");
 });
 
 test("focusAfterLeave: the next row that offers Leave seat, else the heading", () => {
@@ -102,7 +124,7 @@ test("<base-my-seats>: without the feature seats nothing is asked but the versio
 });
 
 test("<base-my-seats>: one row per seat, room as link, via group, Leave seat only on direct seats", async () => {
-  const b = block({ "GET /v1/me/seats": { body: rows() } });
+  const b = block({ "GET /v1/me/seats": { body: { seats: rows() } } });
   await settle(); await settle();
   assert.equal(b.getAttribute("aria-busy"), "false");
   const trs = all(b).filter((e) => e.localName === "tr" && e.getAttribute("data-key"));
@@ -125,7 +147,7 @@ test("<base-my-seats>: one row per seat, room as link, via group, Leave seat onl
 test("<base-my-seats>: Leave seat asks, cancelled goes back; confirmed it leaves, the row goes, the focus moves on", async () => {
   resetFocus();
   let list = rows();
-  const b = block({ "GET /v1/me/seats": () => ({ body: list }),
+  const b = block({ "GET /v1/me/seats": () => ({ body: { seats: list } }),
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "lead"); return { status: 204 }; },
     [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = list.filter((r) => r.seat !== "member"); return { status: 204 }; } });
   await settle(); await settle();
@@ -154,7 +176,7 @@ test("<base-my-seats>: Leave seat asks, cancelled goes back; confirmed it leaves
 
 test("<base-my-seats>: a refusal shows the server's text and hint at the row; a stale row is read again", async () => {
   resetFocus();
-  const b = block({ "GET /v1/me/seats": { body: rows() },
+  const b = block({ "GET /v1/me/seats": { body: { seats: rows() } },
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 403, body: { error_id: "grant.reserved", description: "Invited agents cannot leave seats.", hint: "Ask the person." } } });
   await settle(); await settle();
   b.ask(K.lead);
@@ -167,7 +189,7 @@ test("<base-my-seats>: a refusal shows the server's text and hint at the row; a 
   assert.equal(focusKey(), `${K.lead}|leave`);
   // seat.not_holder: what was shown is out of date; read again, the row is gone
   let reads = 0;
-  const s = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
+  const s = block({ "GET /v1/me/seats": () => ({ body: { seats: ++reads > 1 ? [rows()[2]] : rows() } }),
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 409, body: { error_id: "seat.not_holder", description: "not a holder" } } });
   await settle(); await settle();
   s.ask(K.lead);
@@ -178,11 +200,11 @@ test("<base-my-seats>: a refusal shows the server's text and hint at the row; a 
 });
 
 test("<base-my-seats>: no seats, and a failed read with Try again", async () => {
-  const empty = block({ "GET /v1/me/seats": { body: [] } });
+  const empty = block({ "GET /v1/me/seats": { body: { seats: [] } } });
   await settle(); await settle();
   assert.match(text(empty), /You hold no seats\./);
   let fail = true;
-  const b = block({ "GET /v1/me/seats": () => (fail ? { status: 500, body: { error_id: "internal", description: "boom", hint: "later" } } : { body: rows() }) });
+  const b = block({ "GET /v1/me/seats": () => (fail ? { status: 500, body: { error_id: "internal", description: "boom", hint: "later" } } : { body: { seats: rows() } }) });
   await settle(); await settle();
   assert.match(text(b), /boom/);
   assert.ok(byFocus(b, "again"));
@@ -195,7 +217,7 @@ test("<base-my-seats>: German, informal; every text of the block has a German en
   const b = document.createElement("base-my-seats");
   b.t = de;
   document.connect(b);
-  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: rows() } });
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: { seats: rows() } } });
   await settle(); await settle();
   assert.match(text(b), /Meine Plätze/);
   assert.match(text(b), /über Gruppe Sales/);
@@ -214,16 +236,27 @@ test("<base-my-seats>: the heading can be for a screen reader only; non-object r
   const b = document.createElement("base-my-seats");
   b.setAttribute("hide-heading", "");
   document.connect(b);
-  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: [{ ...rows()[2], room: "not-a-uuid", roomTitle: "Odd room" }] } });
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": { body: { seats: [{ ...rows()[2], room: "not-a-uuid", roomTitle: "Odd room" }] } } });
   await settle(); await settle();
   assert.equal(all(b).find((e) => e.localName === "h3").getAttribute("class"), "sr-only");
   assert.equal(all(b).filter((e) => e.localName === "a").length, 0, "no link for an id that is not an object id");
   assert.match(text(b), /Odd room/);
 });
 
+test("<base-my-seats>: a room the caller does not read shows as text, and its seat can be left", async () => {
+  const b = block({ "GET /v1/me/seats": { body: { seats: [{ room: R2, seat: "owner", seatTitle: "Owner", kind: "teams:team", kindTitle: "Team", module: "teams", holder: ME, _may: { unseat: true } },
+    { room: R1, roomTitle: "Room X", seat: "m", seatTitle: "M", kind: "projects:project", kindTitle: "Project room", module: "projects", via: { id: G }, holder: ME, _may: { unseat: false } }] } } });
+  await settle(); await settle();
+  assert.equal(all(b).filter((e) => e.localName === "a").length, 1, "only the readable room links");
+  assert.match(text(b), /a room you cannot read/);
+  assert.match(text(b), /via a group you cannot read/);
+  assert.ok(byFocus(b, `${R2}|owner||leave`));
+  assert.equal(byFocus(b, `${R1}|m|${G}|leave`), undefined);
+});
+
 test("<base-my-seats>: Escape in the question closes it and gives the focus back", async () => {
   resetFocus();
-  const b = block({ "GET /v1/me/seats": { body: rows() } });
+  const b = block({ "GET /v1/me/seats": { body: { seats: rows() } } });
   await settle(); await settle();
   b.ask(K.lead);
   const q = byFocus(b, `${K.lead}|question`);
@@ -236,7 +269,7 @@ test("<base-my-seats>: Escape in the question closes it and gives the focus back
 
 test("<base-my-seats>: a failed read after leaving keeps the other rows with the error and Try again", async () => {
   let reads = 0;
-  const b = block({ "GET /v1/me/seats": () => (++reads > 1 ? { status: 503, body: { error_id: "server.busy", description: "busy" } } : { body: rows() }),
+  const b = block({ "GET /v1/me/seats": () => (++reads > 1 ? { status: 503, body: { error_id: "server.busy", description: "busy" } } : { body: { seats: rows() } }),
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 204 } });
   await settle(); await settle();
   b.ask(K.lead);
@@ -253,7 +286,7 @@ test("<base-my-seats>: 404, seat.unknown and seat.retired on leaving read the li
     { status: 409, body: { error_id: "seat.retired", description: "kind retired" } }]) {
     resetFocus();
     let reads = 0;
-    const b = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
+    const b = block({ "GET /v1/me/seats": () => ({ body: { seats: ++reads > 1 ? [rows()[2]] : rows() } }),
       [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: refusal });
     await settle(); await settle();
     b.ask(K.lead);
@@ -265,7 +298,7 @@ test("<base-my-seats>: 404, seat.unknown and seat.retired on leaving read the li
   }
   // a refusal that does not make the list stale is not followed by a read
   let reads = 0;
-  const b = block({ "GET /v1/me/seats": () => { reads++; return { body: rows() }; },
+  const b = block({ "GET /v1/me/seats": () => { reads++; return { body: { seats: rows() } }; },
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 503, body: { error_id: "module.upgrade_pending", description: "update running" } } });
   await settle(); await settle();
   b.ask(K.lead);
@@ -281,7 +314,7 @@ test("<base-my-seats>: i3cm-changed from elsewhere reads again, its own does not
   document.removeEventListener = () => {};
   try {
     let reads = 0;
-    const b = block({ "GET /v1/me/seats": () => { reads++; return { body: rows() }; } });
+    const b = block({ "GET /v1/me/seats": () => { reads++; return { body: { seats: rows() } }; } });
     await settle(); await settle();
     assert.equal(reads, 1);
     for (const f of listeners) f({ target: b });
@@ -300,8 +333,8 @@ test("<base-my-seats>: a newer load() overtakes a running one", async () => {
   let reads = 0;
   const b = block({ "GET /v1/me/seats": async () => {
     const n = ++reads;
-    if (n === 2) { await held; return { body: rows() }; }
-    return { body: n === 1 ? rows() : [rows()[2]] };
+    if (n === 2) { await held; return { body: { seats: rows() } }; }
+    return { body: { seats: n === 1 ? rows() : [rows()[2]] } };
   } });
   await settle(); await settle();
   const first = b.load();
@@ -316,7 +349,7 @@ test("<base-my-seats>: a newer load() overtakes a running one", async () => {
 
 test("<base-my-seats>: a refusal shown above the table goes with the next read that succeeds", async () => {
   let reads = 0;
-  const b = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
+  const b = block({ "GET /v1/me/seats": () => ({ body: { seats: ++reads > 1 ? [rows()[2]] : rows() } }),
     [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 409, body: { error_id: "seat.not_holder", description: "not a holder" } } });
   await settle(); await settle();
   b.ask(K.lead);
@@ -332,7 +365,7 @@ test("<base-my-seats>: with hide-heading the focus goes to the table, or to the 
   const b = document.createElement("base-my-seats");
   b.setAttribute("hide-heading", "");
   document.connect(b);
-  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => ({ body: list }),
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => ({ body: { seats: list } }),
     [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = []; return { status: 204 }; } });
   await settle(); await settle();
   b.focusHeading();
@@ -346,16 +379,16 @@ test("<base-my-seats>: with hide-heading the focus goes to the table, or to the 
 
 test("mySeatsAnswer: any via that is there is a group (fail closed)", () => {
   for (const via of [{}, { title: "Sales" }, { name: "sales" }, 7, true]) {
-    const [r] = mySeatsAnswer([{ ...rows()[0], via }]);
+    const [r] = my([{ ...rows()[0], via }]);
     assert.notEqual(r.via, null, JSON.stringify(via));
     assert.equal(mySeatView(r).leave, false);
   }
-  for (const via of [null, undefined, "", false]) assert.equal(mySeatsAnswer([{ ...rows()[0], via }])[0].via, null);
+  for (const via of [null, undefined, "", false]) assert.equal(my([{ ...rows()[0], via }])[0].via, null);
 });
 
 test("<base-my-seats>: a focus dropped while reading comes back; with hide-heading a target that is gone falls back to the table", async () => {
   resetFocus();
-  const b = block({ "GET /v1/me/seats": { body: rows() } });
+  const b = block({ "GET /v1/me/seats": { body: { seats: rows() } } });
   await settle(); await settle();
   byFocus(b, `${K.lead}|leave`).focus();
   const p = b.load();
@@ -374,7 +407,7 @@ test("<base-my-seats>: a focus dropped while reading comes back; with hide-headi
   const h = document.createElement("base-my-seats");
   h.setAttribute("hide-heading", "");
   document.connect(h);
-  h.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => (fail ? { status: 500, body: { description: "boom" } } : { body: rows() }) });
+  h.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => (fail ? { status: 500, body: { description: "boom" } } : { body: { seats: rows() } }) });
   await settle(); await settle();
   byFocus(h, "again").focus();
   fail = false;

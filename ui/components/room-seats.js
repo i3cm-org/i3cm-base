@@ -16,6 +16,7 @@ const ICON = { account: "👤", person: "👤", group: "👥", carrier: "•" };
 // what a holder is, said to a screen reader (the symbol is hidden from it)
 const KIND_TEXT = { account: "Account", person: "Person", group: "Group" };
 const STALE = Symbol("stale");
+const NO_KIND = Symbol("no kind");
 let seq = 0;
 const errorText = (e) => [e?.description || e?.message || String(e), e?.hint].filter(Boolean).join(" ");
 // `alert`: a line inserted once (a section of its own); the block itself says its errors through
@@ -31,9 +32,9 @@ const errorLine = (e, extra = null, alert = true) => el("div", { class: "error",
  * `heading` (the heading; default "Seats"), `level` (of the heading, 2 to 6; default 3),
  * `readonly` (seats only, no actions, no rooms above).
  * Properties: `api`, `t` (texts; default the frame's), `me` (the caller's account id; normally not
- * needed: the holder that is the caller carries `me: true`, and only an answer where no holder
- * does reads GET /v1/me, once per block). A room without a kind or one the caller cannot read
- * shows nothing (`hidden`, `absent`, event `seats-absent`). After its own writes it reads the
+ * needed: the holder that is the caller carries `me: true`). A room without a kind (`kind: null`
+ * in the answer, or a kind of a module that is not active) or one the caller cannot read shows
+ * nothing (`hidden`, `absent`, event `seats-absent`). After its own writes it reads the
  * seats again and dispatches `i3cm-changed`; `i3cm-changed` from elsewhere makes it read again.
  * Event `seats-loaded` (detail: the normalized answer) after every read; `seats-gone` when the
  * room is no longer readable after an own write (detail: { message }).
@@ -41,9 +42,7 @@ const errorLine = (e, extra = null, alert = true) => el("div", { class: "error",
 export class BaseRoomSeats extends HTMLElement {
   #t = frameTexts;
   #api = null;
-  #me;                   // set by the property: the caller's account id
-  #meId = null;          // read from GET /v1/me (only when no holder carries `me`)
-  #meRead = null;
+  #me = null;            // set by the property: the caller's account id (the answer marks it with `me`)
   #answer = null;
   #error = null;
   #loading = false;
@@ -67,7 +66,7 @@ export class BaseRoomSeats extends HTMLElement {
   get t() { return this.#t; }
   set t(fn) { this.#t = typeof fn === "function" ? fn : frameTexts; if (this.#answer) this.render(); }
   get api() { return this.#api; }
-  set api(fn) { this.#api = fn; this.#meRead = null; this.#meId = null; if (this.isConnected) this.load(); }
+  set api(fn) { this.#api = fn; if (this.isConnected) this.load(); }
   get me() { return this.#me; }
   set me(v) { this.#me = v; if (this.#answer) this.render(); }
   get room() { return this.getAttribute("room"); }
@@ -98,8 +97,8 @@ export class BaseRoomSeats extends HTMLElement {
   #say(text) { if (this.#live) this.#live.textContent = text ?? ""; }
   /** Empty the alert region (after a read or write that succeeded). */
   #quiet() { if (this.#alert) this.#alert.textContent = ""; }
-  /** The caller's id for the rows: the property, else what GET /v1/me said. */
-  #mine() { return this.#me !== undefined ? this.#me : this.#meId; }
+  /** The caller's id for the rows, where the property gives it (else only `me: true` of a holder counts). */
+  #mine() { return this.#me ?? null; }
   #view(seat, a = this.#answer) { return seatView(seat, { me: this.#mine(), retired: a?.retired, readonly: this.readonly, module: a?.module }, this.#t); }
 
   /**
@@ -122,22 +121,17 @@ export class BaseRoomSeats extends HTMLElement {
     try {
       const answer = seatsAnswer(await (await api(`/v1/rooms/${enc(room)}/seats`)).json());
       if (gen !== this.#gen) return STALE;
-      // the caller is the holder with `me: true`; only when none carries it, GET /v1/me (once per block)
-      if (this.#me === undefined && !this.readonly && !answer.meKnown) {
-        this.#meRead ??= api("/v1/me").then((r) => r.json()).then((m) => m?.id ?? null, () => { this.#meRead = null; return null; });
-        const mine = await this.#meRead;
-        if (gen !== this.#gen) return STALE;
-        this.#meId = mine;
-      }
+      // a room without a kind answers with no seats: no section, as for a room not readable
+      if (answer.absent) throw NO_KIND;
       this.#answer = answer; this.#error = null; this.#absent = false; this.hidden = false;
       this.#quiet();
       this.dispatchEvent(new CustomEvent("seats-loaded", { detail: this.#answer }));
     } catch (e) {
       if (gen !== this.#gen) return STALE;
-      if (seatsAbsent(e)) {
+      if (e === NO_KIND || seatsAbsent(e)) {
         this.#answer = null; this.#error = null; this.#loading = false; this.#absent = true; this.hidden = true; this.#held = null;
         this.render();
-        this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e } }));
+        this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e === NO_KIND ? null : e } }));
         return "absent";
       }
       this.#error = e;

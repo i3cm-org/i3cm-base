@@ -1058,7 +1058,9 @@ both):
   `GET /v1/catalog`): the room the object names in `via` (from the object's answer, else from
   `GET /v1/objects/{id}/ends/{via}`), one section per room. With more than one section shown each
   is titled with its room kind (`kindTitle`), otherwise "Seats". `via` empty, a room without a kind
-  (`seat.unknown`) or one the caller cannot read (404): no section, no error. Any other failure to
+  (the answer says `kind: null` with no seats, or names a kind of a module that is not active
+  with `unknownKind`; an older answer `seat.unknown`) or one the caller cannot read (404): no
+  section, no error. Any other failure to
   read the object, the catalog or the reference end shows the error with "Try again" (the focus
   stays with the sections). When the
   room serves other objects too, "Also for:" links them;
@@ -1073,12 +1075,16 @@ that shows a derived field next to the block therefore shows its new value only 
 shown again. When the room is gone for the caller after a write in such a block, the frame moves
 the focus to the heading of the node, on a page to the page's first heading.
 
-**Rows.** The source is the room's seats route (`GET` on `rooms/{id}/seats` under `/v1`): the
-room kind with its title and module, `retired`, the objects it serves, and every declared seat,
-vacant ones too, with `title`, `description`, `profiles` (each with its rights), `single`, `fill`
-(`grant` or `operation`), `operation` and `operationTitle`, `holders` (those the caller may read,
-each with `id`, `type`, `displayName` or `title`, `_may.unseat`, and `me: true` for the caller),
-`hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). The block is a table named by its
+**Rows.** The source is the room's seats route (`GET` on `rooms/{id}/seats` under `/v1`):
+`{room, kind, kindTitle, module, retired, serves, seats}`, the room kind with its title and
+module, `retired`, the objects it serves that the caller reads (`[{id, title}]`), and every
+declared seat, vacant ones too, with `title`, `description`, `profiles` (each `{name, title,
+rights, assign}`), `single`, `fill` (`grant` or `operation`), `operation` (`{name, title}`, the
+name `"<module>:<op>"`, or `null`; a bare name with `operationTitle` is read too), `retired`,
+`holders` (those the caller may read, each with `id`, `type` (`account` or `group`), `displayName`
+for a person or `title` for a group or agent, `_may.unseat`, and `me: true` for the caller),
+`hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). A holder of `type` `account` with a
+`displayName` shows as a person, one with a `title` as an account (an agent). The block is a table named by its
 heading: one row per seat with the title as row header (`th scope="row"`; the description in a
 toggletip "ⓘ" that opens with Enter and closes with Escape and is said by the live region, and as
 the header's `aria-describedby` from a hidden element, so it is not part of the header's name),
@@ -1087,9 +1093,9 @@ group, with a symbol and the kind as text for a screen reader), "at most one hol
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
 is named and none is hidden, and the actions.
 
-**The caller** is the holder that carries `me: true`. Only when no holder of the answer carries it
-does the block read `GET /v1/me`, once per block (a block belongs to one view of one session;
-nothing about the caller is kept beyond it).
+**The caller** is the holder that carries `me: true` (or the one the property `me` names). The
+block does not read the caller's account: a caller that holds a seat it cannot read itself is
+among `hiddenHolders`, where nothing could be offered anyway.
 
 **Actions.** A value of `_may` that is missing is unknown: the action is offered and the server
 decides; only `false` leaves it out.
@@ -1100,9 +1106,10 @@ decides; only `false` leaves it out.
 | `grant` | "Remove" per holder (`_may.unseat` of the holder, else of the seat), with the question "Remove {holder} from {seat}?" | `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` |
 | `grant` | "Leave seat" for the caller as a direct holder (`_may.unseat` of that holder), instead of "Remove", with the question "Leave seat {seat}?" and "You lose the rights of this seat." | the same `DELETE` |
 | `grant` | "Replace…" only with `single` and exactly one holder the caller can read | one `POST /v1/orders` with `unseat` and `seat` |
-| `grant` with `operation` | the operation as well, under `operationTitle` (`_may.operation`) | as below |
-| `operation` | the operation under `operationTitle` (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether `add` replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "add" \| "remove"}` |
-| `operation` without an operation | "filled by {module}", no buttons | — |
+| `grant` with `operation` | the operation as well, under its title (`_may.operation`) | as below |
+| `operation` | the operation under its title (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether `add` replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "add" \| "remove"}` |
+| `operation` | "Leave seat" for the caller as a direct holder (its own `_may.unseat`), as with `grant`: `fill` governs seating only | the `DELETE` above |
+| `operation` without an operation | "filled by {module}"; only "Leave seat" for the caller | — |
 
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
@@ -1115,13 +1122,14 @@ that does not carry it is looked up in `GET /v1/profiles` (under its name and un
 "{module}:{name}"), and a failed read of that is asked again next time. The picker is named after
 what choosing does ("Fill: {seat}", "{operation title}: {seat}", "Replace: {seat}"); while a
 choice is being written the list takes no other. A retired room kind (`retired`) says "This room
-kind is no longer used." and offers no actions. More holders than `single` allows (after an
+kind is no longer used." and offers no actions; a seat that says `retired` offers none either. More holders than `single` allows (after an
 update) are all shown, with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
 
 **Refusals.** Every refusal shows the server's text and hint at the row; the focus goes to its
 first button, Escape closes it. A new error is said once by an alert region of the block (the
-lines themselves carry no role, since the block renders its rows anew). `seat.not_holder` and `seat.single_taken` read the seats again
-first; `seat.operation_only` adds a button for `params.operation` (under `operationTitle` when it
+lines themselves carry no role, since the block renders its rows anew). `seat.not_holder`,
+`seat.single_taken`, `seat.retired` and `seat.unknown` read the seats again first;
+`seat.holder_invalid` (with `reason`) shows the text only; `seat.operation_only` adds a button for `params.operation` (under its title when it
 is the seat's own operation) that runs it with the same holder; `grant.reserved` with `reason:
 "delegated"` (an invited agent) and `module.upgrade_pending` show the text only. A repeat of the
 same request (after an error) carries the same `Idempotency-Key`.
@@ -1177,7 +1185,9 @@ kind or not readable; the block is `hidden`), `seats-gone` (`detail: {message}`)
 Known limits:
 
 * The block follows the kernel's description of the seats routes; its tests run against a fake
-  api.
+  api with answers of that shape.
+* The seats a given person or group holds (the kernel answers them per carrier, in the rooms the
+  caller reads) have no place in the frame yet; only the caller's own appear, in My seats.
 * "My seats" (the seats of the caller across rooms) is not part of this block, but a tab of "My
   settings" (see [My settings and My seats](#my-settings-and-my-seats)).
 * Rooms are not treated specially in search hits or in the version comparison; their kind and
@@ -1209,21 +1219,23 @@ The pages of the level `self` stay in the person menu until 0.13 (see
 **My seats** is the building block `<base-my-seats>` (`ui/components/my-seats.js`; the decisions
 without DOM in `ui/lib/seats.js`, tested in `ui/test/my-seats.test.mjs` with `fakeApi`). Without
 the feature `seats` it asks nothing but the version and stays hidden (`unavailable`). Its source
-is `GET` on `me/seats` under `/v1`: the seats the caller holds directly and through a group, only
-at rooms the caller can read, each entry `{room, roomTitle?, serves?: [{id, title}], seat,
-seatTitle, kind, kindTitle, module, via?, holder, _may: {unseat}}`. `holder` is the carrier that
-sits on the seat directly (the caller, or with `via` the group), `via` the group as `{id, title}`,
-and `_may.unseat` is about that holder. Any `via` that is there counts as a group (an unexpected
-shape too), so such a row never offers "Leave seat". The block reads the answer tolerantly (a list, or the
-list under `seats` or `items`); an entry without room or seat is left out. A seat held directly
-and through a group is two rows. A room id that is not an object id shows as text, not as a link.
+is `GET` on `me/seats` under `/v1`: `{seats}`, the seats the caller holds directly and through a
+group, each entry `{room, roomTitle?, serves?: [{id, title}], seat, seatTitle, kind, kindTitle,
+module, via?: {id, title?}, holder, _may: {unseat}}`. `holder` is the caller in every entry;
+`via` is the caller's own group the seat is held through, its `title` only where the caller reads
+the group; `_may.unseat` says whether the caller leaves the seat here (`false` through a group).
+`roomTitle` and `serves` come only for a room the caller reads: a seat at a room the caller does
+not read is listed too, without them. Any `via` that is there counts as a group (an unexpected
+shape too), so such a row never offers "Leave seat", whatever `_may` says. An entry without room
+or seat is left out. A seat held directly and through a group is two rows. A room id that is not
+an object id shows as text, not as a link.
 
 It is a table named by its heading ("My seats"), one row per seat:
 
 | Column | Shows |
 |---|---|
-| Room | a link to the object the room serves (`serves`; several: a list of links), else to the room |
-| Seat (row header) | the seat's title; "via group {g}" (the title of `via`) when it is held through a group |
+| Room | a link to the object the room serves (`serves`; several: a list of links), else to the room; "a room you cannot read" (no link) without `roomTitle` |
+| Seat (row header) | the seat's title; "via group {g}" (the title of `via`), or "via a group you cannot read" without its title, when it is held through a group |
 | Kind | the room kind's title (`kindTitle`) |
 | Module | the module of the room kind |
 | Actions | "Leave seat" for a direct seat that names its `holder` and whose `_may.unseat` is not `false` |
@@ -1232,7 +1244,8 @@ It is a table named by its heading ("My seats"), one row per seat:
 block: "Leave seat {seat} at {room}?" and "You lose the rights of this seat."; the question takes
 the focus (a group named by it), cancelled (or Escape) the focus goes back to the button.
 Confirmed, the block sends `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` with the
-entry's `holder`. The row
+entry's `holder`; this works also at a room the caller does not read (its question then names
+"a room you cannot read"). The row
 goes at once, the block dispatches `i3cm-changed`, reads its list again (a failed read keeps the
 other rows and shows the error with "Try again"), and the live region (`role="status"`) says "You
 left {seat} at {room}.". The focus goes to "Leave seat" of the next row that offers it, else to
@@ -2412,8 +2425,10 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
 * **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next, typeTitles}`), the
   entries with icon, title and type, "Load more" right after the list while `next` names a next
   page (the `cursor` of the next request); after it the focus goes to the first entry added. The
-  type shown is the entry's `type` where the answer names it. The kernel does not name it yet;
-  until it does, the type is a guess from `types`, which the kernel lists by name with the
+  type shown is the entry's `type` where the answer names it. The kernel names it on the folder
+  entries of the folder lists (top folders and sub-folders: the first type of its own the caller
+  reads), not yet on the entries of `items`; there, and with an older server, the type is a guess
+  from `types`, which the kernel lists by name with the
   supertypes: the first type of a module (not `base:`), else the first kernel type other than
   `base:Folder`, `base:Structure` and `base:Room`, else the first. An object with several module
   types may so show one that is not its own; the entry's `type` will end that. The type is

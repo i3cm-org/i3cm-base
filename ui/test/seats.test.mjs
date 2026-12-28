@@ -41,6 +41,29 @@ test("seatsAnswer keeps every declared seat, vacant ones too, and drops what is 
   assert.deepEqual(seatsAnswer(null).seats, []);
 });
 
+test("seatsAnswer reads the kernel's shape: operation as {name, title}, retired per seat, holders with type", () => {
+  const a = seatsAnswer({ room: "r1", kind: "projects:project", kindTitle: "Project room", module: "projects", retired: false, serves: [],
+    seats: [{ name: "lead", title: "Lead", description: null, profiles: [{ name: "manager", title: "manager", rights: [], assign: "person" }], single: true, fill: "operation",
+      operation: { name: "projects:setLead", title: "Set lead" }, retired: false,
+      holders: [{ id: A, type: "account", displayName: "Ada", me: true, _may: { unseat: true } }, { id: B, type: "group", title: "Sales", _may: { unseat: false } }, { id: C, type: "account", title: "Bot" }],
+      hiddenHolders: 1, _may: { seat: false, unseat: false, operation: true } },
+    { name: "free", title: "Free", profiles: [], single: false, fill: "grant", operation: null, retired: true, holders: [], hiddenHolders: 0, _may: { seat: false, unseat: false, operation: false } }] });
+  assert.equal(a.room, "r1");
+  assert.equal(a.absent, false);
+  assert.equal(a.meKnown, true);
+  assert.deepEqual([a.seats[0].operation, a.seats[0].operationTitle], ["projects:setLead", "Set lead"]);
+  assert.equal(a.seats[0].description, "", "a seat without a description");
+  assert.deepEqual([a.seats[1].operation, a.seats[1].retired], [null, true]);
+  const v = seatView(a.seats[0]);
+  assert.deepEqual(v.holders.map((h) => [h.kind, h.self, h.leave, h.remove]), [["person", true, true, false], ["group", false, false, "operation"], ["account", false, false, "operation"]]);
+  assert.equal(v.fill, null, "a single seat with more holders: nothing to add");
+  assert.equal(seatView({ ...a.seats[0], holders: [], hiddenHolders: 0 }).fill.label, "Set lead", "the operation under its title");
+  assert.equal(seatView(a.seats[1]).fill, null, "a retired seat offers nothing");
+  // a room without a kind, or of a module that is not active: no section
+  assert.equal(seatsAnswer({ room: "r1", kind: null, seats: [] }).absent, true);
+  assert.equal(seatsAnswer({ room: "r1", kind: "old:box", kindTitle: null, module: "old", seats: [], unknownKind: true }).absent, true);
+});
+
 test("holders: names, the hidden-holders line with singular, vacant only without any holder", () => {
   assert.equal(hiddenHoldersText(0), null);
   assert.equal(hiddenHoldersText(1), "and 1 more you cannot read");
@@ -94,20 +117,22 @@ test("fill operation: the operation under its title, Remove through it, never Re
   const v = seatView(s, { me: A });
   assert.deepEqual([v.fill.via, v.fill.label, v.fill.aria], ["operation", "Set lead", "Set lead: Lead"]);
   assert.equal(v.replace, false);
-  assert.equal(v.holders[0].remove, "operation", "also for myself, through the operation");
-  assert.equal(v.holders[0].leave, false);
+  assert.equal(v.holders[0].remove, false, "the caller does not remove itself through the operation");
+  assert.equal(v.holders[0].leave, true, "fill governs seating only: the caller leaves");
+  const other = seatView(s, { me: B });
+  assert.deepEqual([other.holders[0].remove, other.holders[0].leave], ["operation", false]);
   assert.equal(seatView(seat({ fill: "operation", operation: "projects:setLead" })).fill.label, "Fill seat…", "no title: Fill seat…");
-  const none = seatView(seat({ fill: "operation", holders: [{ id: A }] }), { module: "projects" }, de);
+  const none = seatView(seat({ fill: "operation", holders: [{ id: A }, { id: B, me: true, _may: { unseat: true } }] }), { module: "projects" }, de);
   assert.equal(none.fill, null);
   assert.equal(none.filledBy, "wird von projects besetzt");
-  assert.equal(none.holders[0].remove, false);
+  assert.deepEqual(none.holders.map((h) => [h.remove, h.leave]), [[false, false], [false, true]], "without an operation the caller still leaves");
   const denied = seatView(seat({ fill: "operation", operation: "projects:setLead", _may: { operation: false } }));
   assert.equal(denied.fill, null);
 });
 
 test("a retired room kind and the read-only block offer no actions", () => {
-  for (const opts of [{ retired: true }, { readonly: true }]) {
-    const v = seatView(seat({ holders: [{ id: A }], operation: "m:op" }), opts);
+  for (const [opts, o] of [[{ retired: true }, {}], [{ readonly: true }, {}], [{}, { retired: true }]]) {
+    const v = seatView(seat({ holders: [{ id: A }], operation: "m:op", ...o }), opts);
     assert.equal(v.fill, null); assert.equal(v.operation, null); assert.equal(v.replace, false);
     assert.equal(v.holders[0].remove, false);
   }
@@ -149,6 +174,9 @@ test("questions: Remove, Remove myself, Leave seat", () => {
 test("refusals: reload for stale rows, the named operation for operation_only, nothing special otherwise", () => {
   assert.deepEqual(seatRefusal(new ApiError(409, { error_id: "seat.single_taken" })), { reload: true, operation: null });
   assert.deepEqual(seatRefusal(new ApiError(404, { error_id: "seat.not_holder" })), { reload: true, operation: null });
+  assert.deepEqual(seatRefusal(new ApiError(409, { error_id: "seat.retired" })), { reload: true, operation: null });
+  assert.deepEqual(seatRefusal(new ApiError(404, { error_id: "seat.unknown" })), { reload: true, operation: null });
+  assert.deepEqual(seatRefusal(new ApiError(400, { error_id: "seat.holder_invalid", params: { reason: "group" } })), { reload: false, operation: null });
   assert.deepEqual(seatRefusal(new ApiError(403, { error_id: "seat.operation_only", params: { operation: "projects:setLead" } })), { reload: false, operation: "projects:setLead" });
   assert.deepEqual(seatRefusal(new ApiError(403, { error_id: "grant.reserved", params: { reason: "delegated" } })), { reload: false, operation: null });
   assert.equal(seatsAbsent(new ApiError(404, {})), true);
@@ -526,22 +554,30 @@ test("<base-room-seats>: buttons follow _may of the seat and of its holders", as
   assert.match(text(byFocus(b, `b|h|${B}`)), /Bob/);
 });
 
-test("<base-room-seats>: the caller from `me` of the holders, GET /v1/me only without it, once per block", async () => {
+test("<base-room-seats>: the caller is the holder marked `me` (or the `me` property); GET /v1/me is never read", async () => {
   const routes = (holders) => ({ "GET /v1/version": version(["seats"]), "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ name: "m", title: "M", fill: "grant", holders }] }) }, "GET /v1/me": { body: { id: A } } });
-  const mk = (holders) => { const b = document.createElement("base-room-seats"); b.setAttribute("room", "r1"); document.connect(b); b.api = fakeApi(routes(holders)); return b; };
+  const mk = (holders, me) => { const b = document.createElement("base-room-seats"); b.setAttribute("room", "r1"); if (me) b.me = me; document.connect(b); b.api = fakeApi(routes(holders)); return b; };
   const marked = mk([{ id: A, displayName: "Ada", me: true }]);
   await settle(); await settle();
   assert.ok(byFocus(marked, `m|leave|${A}`));
-  assert.equal(marked.api.calls.filter((c) => c.path === "/v1/me").length, 0);
   const unmarked = mk([{ id: A, displayName: "Ada" }]);
   await settle(); await settle();
-  assert.ok(byFocus(unmarked, `m|leave|${A}`), "the id of GET /v1/me");
-  await unmarked.load();
-  assert.equal(unmarked.api.calls.filter((c) => c.path === "/v1/me").length, 1, "once per block");
-  // a new block (a new view, another session) asks again
-  const again = mk([{ id: A }]);
+  assert.equal(byFocus(unmarked, `m|leave|${A}`), undefined, "not marked: someone else");
+  assert.ok(byFocus(unmarked, `m|remove|${A}`));
+  const byProperty = mk([{ id: A, displayName: "Ada" }], A);
   await settle(); await settle();
-  assert.equal(again.api.calls.filter((c) => c.path === "/v1/me").length, 1);
+  assert.ok(byFocus(byProperty, `m|leave|${A}`), "the property names the caller");
+  for (const b of [marked, unmarked, byProperty]) assert.equal(b.api.calls.filter((c) => c.path === "/v1/me").length, 0);
+});
+
+test("<base-room-seats>: a room without a kind answers with no seats: no section, no error", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: { room: "r1", kind: null, seats: [] } } });
+  const absent = [];
+  b.addEventListener("seats-absent", (e) => absent.push(e.detail.error));
+  assert.equal(await b.load(), "absent");
+  assert.equal(b.absent, true);
+  assert.equal(b.hidden, true);
+  assert.ok(absent.length >= 1 && absent.every((x) => x === null), "the event names no error");
 });
 
 test("<base-room-seats>: assign of the answer chooses accounts without GET /v1/profiles; a failed read of it is asked again", async () => {
