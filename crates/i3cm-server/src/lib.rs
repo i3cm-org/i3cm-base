@@ -380,7 +380,11 @@ pub fn operator_router(op: Operator) -> axum::Router {
                 }
                 // a dry run of an install is not offered yet: refuse it rather than install for real
                 if uri.query().is_some_and(|q| q.split('&').any(|kv| kv == "dry_run" || kv.starts_with("dry_run="))) {
-                    return fail(StatusCode::BAD_REQUEST, "install.dry_run_unsupported", "this kernel offers no dry run of an install".into());
+                    return fail(
+                        StatusCode::BAD_REQUEST,
+                        "install.dry_run_unsupported",
+                        "this kernel offers no dry run of an install".into(),
+                    );
                 }
                 let Some(src) = &op.registry else {
                     return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
