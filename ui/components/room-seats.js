@@ -47,6 +47,8 @@ export class BaseRoomSeats extends HTMLElement {
   #error = null;
   #loading = false;
   #absent = false;
+  #absentWhy = null;     // why the last read was absent: "kind" (no kind, a module not active) or "unreadable"
+  #notice = null;        // a refusal whose row is gone after reading again: shown above the table
   #latest = null;        // the newest load(): an older one that is overtaken resolves to its result
   #rows = new Map();     // seat name → its open panel: { panel: "pick"|"confirm"|"error", busy, … }
   #flags = new Map();    // seat name → { tip, rights }: the toggletip and the rights shown
@@ -123,13 +125,14 @@ export class BaseRoomSeats extends HTMLElement {
       if (gen !== this.#gen) return STALE;
       // a room without a kind answers with no seats: no section, as for a room not readable
       if (answer.absent) throw NO_KIND;
-      this.#answer = answer; this.#error = null; this.#absent = false; this.hidden = false;
+      this.#answer = answer; this.#error = null; this.#absent = false; this.#absentWhy = null; this.hidden = false;
       this.#quiet();
       this.dispatchEvent(new CustomEvent("seats-loaded", { detail: this.#answer }));
     } catch (e) {
       if (gen !== this.#gen) return STALE;
       if (e === NO_KIND || seatsAbsent(e)) {
         this.#answer = null; this.#error = null; this.#loading = false; this.#absent = true; this.hidden = true; this.#held = null;
+        this.#absentWhy = e === NO_KIND ? "kind" : "unreadable";
         this.render();
         this.dispatchEvent(new CustomEvent("seats-absent", { detail: { error: e === NO_KIND ? null : e } }));
         return "absent";
@@ -321,12 +324,25 @@ export class BaseRoomSeats extends HTMLElement {
     const row = this.#rows.get(name);
     if (row?.busy) return false;
     if (row) { row.busy = true; this.render(); }
+    this.#notice = null;
     try {
       await call();
     } catch (e) {
       const what = seatRefusal(e);
-      // what was shown is out of date: read again; a room gone meanwhile goes as after a write
-      if (what.reload && (await this.load()) === "absent") { this.#gone(self); return false; }
+      // what was shown is out of date: read again. Nothing was written, so nobody left: a room
+      // without seats now says the refusal, a room no longer readable says so
+      if (what.reload && (await this.load()) === "absent") {
+        this.#gone(this.#absentWhy === "kind" ? errorText(e) : this.#T("The room is no longer readable for you."));
+        return false;
+      }
+      if (!this.#seat(name)) {
+        // the row is gone after reading again: the refusal is said above the table
+        this.#rows.delete(name);
+        this.#notice = e;
+        this.#focus = "head";
+        this.render();
+        return false;
+      }
       this.#rows.set(name, { panel: "error", error: e, retryOp: what.operation, input, change, said, focus, self, trigger: row?.trigger });
       this.#focus = what.operation ? `${name}|retry` : `${name}|close`;
       this.render();
@@ -336,17 +352,20 @@ export class BaseRoomSeats extends HTMLElement {
     this.#quiet();
     this.#rows.delete(name);
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { room: this.room }, bubbles: true, composed: true }));
-    if ((await this.load()) === "absent") { this.#gone(self); return true; }
+    if ((await this.load()) === "absent") {
+      // written; the room has no seats any more (its kind gone): what was done, else not readable
+      this.#gone(this.#absentWhy === "kind" ? said : this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you."));
+      return true;
+    }
     this.#say(said);
     this.#focus = typeof focus === "function" ? focus() : focus;
     this.render();
     return true;
   }
 
-  /** After an own write the room is no longer readable (the caller left it, or the group through
-   *  which they read it): the block says so and goes; the frame moves the focus (`seats-gone`). */
-  #gone(self) {
-    const message = this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you.");
+  /** After an own action the room shows no seats any more (no longer readable, or without a
+   *  kind): the block says `message` and goes; the frame moves the focus (`seats-gone`). */
+  #gone(message) {
     this.#rows.clear();
     this.#quiet();
     this.hidden = false; this.#body.replaceChildren(); this.#say(message);
@@ -446,6 +465,7 @@ export class BaseRoomSeats extends HTMLElement {
       head,
       !this.readonly && others.length ? el("p", { class: "rs-serves-line" }, `${T(this.object ? "Also for:" : "Room of:")} `, safeLinks(others)) : null,
       a.retired ? el("p", { class: "rs-retired", role: "note" }, T("This room kind is no longer used.")) : null,
+      this.#notice ? this.#error$(this.#notice) : null,
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again() : null,
       el("table", { class: "rs-table", "aria-labelledby": headId },

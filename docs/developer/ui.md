@@ -1109,11 +1109,14 @@ decides; only `false` leaves it out.
 | `grant` with `operation` | the operation as well, under its title (`_may.operation`) | as below |
 | `operation` | the operation under its title (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether `add` replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "add" \| "remove"}` |
 | `operation` | "Leave seat" for the caller as a direct holder (its own `_may.unseat`), as with `grant`: `fill` governs seating only | the `DELETE` above |
-| `operation` without an operation | "filled by {module}"; only "Leave seat" for the caller | — |
+| `operation` without an operation | "filled by {module}"; "Leave seat" for the caller and "Remove" for others (`_may.unseat`) | the `DELETE` above |
 
-On a seat the module fills, the kernel also lets whoever may grant memberships at the room take
-others off directly. The block deliberately does not offer that: others are removed only through
-the module's operation, so the module keeps its seats consistent with its own state.
+On a seat the module fills through an operation, the kernel also lets whoever may grant
+memberships at the room take others off directly. The block deliberately does not offer that:
+others are removed only through the module's operation, so the module keeps its seats consistent
+with its own state. Where there is no operation to go through (a seat filled by the module
+without one, or a retired kind or seat), others are taken off directly. The operation is called
+with `{room, seat, holder, change}`, the form the kernel documents for a seat's operation.
 
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
@@ -1126,15 +1129,21 @@ that does not carry it is looked up in `GET /v1/profiles` (under its name and un
 "{module}:{name}"), and a failed read of that is asked again next time. The picker is named after
 what choosing does ("Fill: {seat}", "{operation title}: {seat}", "Replace: {seat}"); while a
 choice is being written the list takes no other. A retired room kind (`retired`) says "This room
-kind is no longer used."; there, and at a seat that says `retired`, nobody is seated or removed,
-but the caller still leaves a seat it holds directly ("Leave seat", its own `_may.unseat`), as the
-kernel allows. More holders than `single` allows (after an
+kind is no longer used."; there, and at a seat that says `retired`, nobody is seated (no "Fill
+seat…", no operation, no "Replace…"), but the caller still leaves a seat it holds directly ("Leave
+seat", its own `_may.unseat`) and others are taken off directly ("Remove", the `DELETE`, by
+`_may.unseat`), as the kernel allows. More holders than `single` allows (after an
 update) are all shown, with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
 
 **Refusals.** Every refusal shows the server's text and hint at the row; the focus goes to its
 first button, Escape closes it. A new error is said once by an alert region of the block (the
 lines themselves carry no role, since the block renders its rows anew). `seat.not_holder`,
-`seat.single_taken`, `seat.retired` and `seat.unknown` read the seats again first;
+`seat.single_taken`, `seat.retired` and `seat.unknown` read the seats again first. Nothing was
+written then, so nobody left: when the room turns out to have no seats any more (no kind, or a
+kind of a module that is not active), the section goes and the live region says the refusal's
+text; when it is no longer readable, "The room is no longer readable for you."; when the row is
+gone, the refusal is shown above the table (and said once by the alert region) and the focus
+goes to the heading;
 `seat.holder_invalid` (with `reason`) shows the text only; `seat.operation_only` adds a button for `params.operation` (under its title when it
 is the seat's own operation) that runs it with the same holder; `grant.reserved` with `reason:
 "delegated"` (an invited agent) and `module.upgrade_pending` show the text only. A repeat of the
@@ -1155,7 +1164,8 @@ the focus returns to the button that asked. If the room is no longer readable af
 also when a stale row is read again), the section goes, the live region says "You left the seat.
 The room is no longer readable for you." (the caller's own seat) or "The room is no longer
 readable for you.", and the frame reads the attributes again and moves the focus to the object's
-heading. `i3cm-changed` from elsewhere reads the seats again.
+heading. A room that has no seats any more after an own write (its kind gone) goes the same way
+with the announcement of what was done. `i3cm-changed` from elsewhere reads the seats again.
 
 **Below the table** the fixed hint "Further people may have access through rooms above or direct
 assignments." and the button "Seats of rooms above" (`aria-expanded`): it reads
@@ -2431,13 +2441,12 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
 * **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next, typeTitles}`), the
   entries with icon, title and type, "Load more" right after the list while `next` names a next
   page (the `cursor` of the next request); after it the focus goes to the first entry added. The
-  type shown is the entry's `type` where the answer names it. The kernel names it on the folder
-  entries of the folder lists (top folders and sub-folders: the first type of its own the caller
-  reads), not yet on the entries of `items`; there, and with an older server, the type is a guess
-  from `types`, which the kernel lists by name with the
+  type shown is the entry's `type` where the answer names it (the kernel names it on every entry
+  of the folder lists and of `items`: the first type of its own the caller reads). With an older
+  server, or where it is `null`, the type is a guess from `types`, which the kernel lists by name with the
   supertypes: the first type of a module (not `base:`), else the first kernel type other than
   `base:Folder`, `base:Structure` and `base:Room`, else the first. An object with several module
-  types may so show one that is not its own; the entry's `type` will end that. The type is
+  types may so show one that is not its own; the entry's `type` avoids that. The type is
   labelled with its title from `typeTitles` (the type name where the answer gives none); the
   filter over loaded entries matches that title. A folder filed in another one (`folder: true`, which the kernel sends
   for a folder of any folder type) has a folder mark and an arrow. Opening it changes the block to that folder (a

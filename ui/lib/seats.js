@@ -68,13 +68,13 @@ function operationOf(s) {
 
 /**
  * The answer of `GET /v1/rooms/{id}/seats`, normalized: `{ room, kind, kindTitle, module,
- * retired, absent, serves: [{id, title}], seats: [...], meKnown }`, each seat `{ name, title,
+ * retired, absent, serves: [{id, title}], seats: [...] }`, each seat `{ name, title,
  * description, profiles, single, fill, operation, operationTitle, retired, holders, hiddenHolders,
  * _may }` (`operation` the name `"<module>:<op>"` of the answer's `{name, title}`, its title as
  * `operationTitle`). Declared seats come in the order of the answer, vacant ones too. Anything not
  * shaped as expected is left out. `absent`: the room has no kind (`kind: null`) or one of a module
  * that is not active (`unknownKind`): the block shows nothing. A holder that is the caller carries
- * `me: true`; `meKnown` says whether any holder does.
+ * `me: true`.
  */
 export function seatsAnswer(raw) {
   const a = raw && typeof raw === "object" ? raw : {};
@@ -99,7 +99,6 @@ export function seatsAnswer(raw) {
     retired: a.retired === true,
     serves: (Array.isArray(a.serves) ? a.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.displayName || s.id) })),
     seats,
-    meKnown: seats.some((s) => s.holders.some((h) => h.me === true)),
   };
 }
 
@@ -112,8 +111,9 @@ export function hiddenHoldersText(n, T) {
  * One row of the table: what it shows and which actions it offers.
  *   opts.me        the caller's account id, null when not known: a holder is the caller when it
  *                  carries `me: true` or has this id (for "Leave seat")
- *   opts.retired   the room kind is retired (or the seat says `retired`): no seating and no
- *                  removing; only the caller's own "Leave seat" (its `_may.unseat`)
+ *   opts.retired   the room kind is retired (or the seat says `retired`): no seating, no
+ *                  operation, no "Replace…"; "Leave seat" for the caller and "Remove" (direct)
+ *                  for others by `_may.unseat`
  *   opts.readonly  the block shows seats only (rooms above): no actions
  * Actions follow `fill`, `single` and `_may` (absent is unknown: offered):
  *   fill "grant":     "Fill seat…" (`_may.seat`), "Remove" per holder (`_may.unseat` of the holder,
@@ -123,8 +123,9 @@ export function hiddenHoldersText(n, T) {
  *                     operation is offered as well, under its title (`_may.operation`)
  *   fill "operation": the operation under its title (else "Fill seat…") and "Remove" through it
  *                     (`_may.operation`), never "Replace…": the module decides; without an
- *                     operation only "filled by {module}". `fill` governs seating only: the
- *                     caller as a direct holder gets "Leave seat" here too (its own `_may.unseat`)
+ *                     operation only "filled by {module}", with "Remove" (direct) for others by
+ *                     `_may.unseat`. `fill` governs seating only: the caller as a direct holder
+ *                     gets "Leave seat" here too (its own `_may.unseat`)
  * A single seat that is taken offers no "Fill seat…" (the kernel would refuse it): "Replace…" where
  * the holder is readable. More holders than `single` allows (an update made it single) show all,
  * with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
@@ -150,8 +151,10 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
     fill: null, operation: null, replace: false, filledBy: null,
   };
   if (readonly) return view;
-  // retired: nobody is seated or removed, but the caller still leaves a seat it holds directly
-  if (retired) { for (const h of view.holders) if (h.self && h.unseat) h.leave = true; return view; }
+  // the caller leaves a seat it holds directly, others are taken off directly (`_may.unseat`)
+  const direct = () => { for (const h of view.holders) if (h.unseat) { if (h.self) h.leave = true; else h.remove = "grant"; } };
+  // retired: nobody is seated any more; leaving and taking off go on as the kernel allows
+  if (retired) { direct(); return view; }
   const opTitle = seat.operationTitle || t("Fill seat…");
   if (seat.fill === "grant") {
     const canSeat = may(seat._may, "seat");
@@ -165,9 +168,12 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
       view.operation = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
   } else {
     // `fill` governs seating only: the caller leaves any seat it holds directly, here too
-    for (const h of view.holders) if (h.self && h.unseat) h.leave = true;
-    if (!seat.operation) view.filledBy = fill(t("filled by {module}"), { module: module || "?" });
-    else if (may(seat._may, "operation")) {
+    if (!seat.operation) {
+      // no operation to go through: others are taken off directly, as the kernel allows
+      direct();
+      view.filledBy = fill(t("filled by {module}"), { module: module || "?" });
+    } else for (const h of view.holders) if (h.self && h.unseat) h.leave = true;
+    if (seat.operation && may(seat._may, "operation")) {
       if (!violated) view.fill = { via: "operation", label: opTitle, aria: fill(t("{title}: {seat}"), { title: opTitle, seat: seat.title }) };
       for (const h of view.holders) if (!h.leave) h.remove = "operation";
     }
@@ -214,7 +220,8 @@ export function seatRequest(kind, { room, seat, holder, operation = null, key = 
   if (kind === "seat") return { path: base, init: jsonInit("POST", { holder }) };
   if (kind === "unseat") return { path: `${base}/${enc(holder)}`, init: { method: "DELETE" } };
   if (kind === "add" || kind === "remove") {
-    const m = /^([\w-]+)[/:]([\w-]+)$/.exec(operation ?? "");
+    // "<module>:<op>" (also "<module>/<op>"): neither part empty, none holds a separator or a space
+    const m = /^([^\s:/]+)[:/]([^\s:/]+)$/.exec(operation ?? "");
     if (!m) throw new TypeError(`not an operation: ${operation}`);
     return { path: `/v1/modules/${enc(m[1])}/ops/${enc(m[2])}`, init: jsonInit("POST", { room, seat, holder, change: kind }, key) };
   }
@@ -339,10 +346,10 @@ export function roomsAbove(path, room) {
  * The answer of `GET /v1/me/seats` (`{seats}`), normalized: one entry per seat the caller holds,
  * itself or through a group: `{ key, room, readable, roomTitle, serves: [{id, title}], seat,
  * seatTitle, kind, kindTitle, module, via, viaTitle, holder, _may }`. `readable`: the answer
- * names the room's title (`roomTitle`); a room the caller does not read comes without it and
- * without `serves`. `via` is the id of the group the seat is held through (`{id, title?}` in the
+ * carries `roomTitle` (an empty one shows the room's id); a room the caller does not read comes
+ * without it and without `serves`. `via` is the id of the group the seat is held through (`{id, title?}` in the
  * answer, the title only for a group the caller reads; null for a seat held directly), `viaTitle`
- * its title or null. `holder` is the caller (the answer names it in every entry), `_may.unseat`
+ * its title (the id for an empty one) or null. `holder` is the caller (the answer names it in every entry), `_may.unseat`
  * whether the caller leaves the seat here (false through a group). An entry without room or seat
  * is left out. `key` tells the rows apart (a seat held directly and through a group is two rows).
  */
@@ -358,14 +365,16 @@ export function mySeatsAnswer(raw) {
     // any via that is there counts as a group (fail closed: a seat held through a group never
     // offers "Leave seat"), also one without an id
     const via = viaRaw == null || viaRaw === "" || viaRaw === false ? null : asId(viaRaw) ?? "?";
-    const viaTitle = via == null ? null : str(typeof viaRaw === "object" ? viaRaw.title : "") || null;
+    // a group the caller reads comes with `title` (an empty one shows the id), one it does not without
+    const viaTitle = via == null || !(typeof viaRaw === "object" && Object.hasOwn(viaRaw, "title")) ? null : str(viaRaw.title) || via;
     const kind = str(r.kind);
     const key = `${room}|${seatName}|${via ?? ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const roomTitle = str(r.roomTitle);
+    // a room the caller reads comes with `roomTitle` (an empty one shows the id), one it does not without
+    const readable = Object.hasOwn(r, "roomTitle");
     out.push({
-      key, room, readable: !!roomTitle, roomTitle,
+      key, room, readable, roomTitle: readable ? str(r.roomTitle) || room : "",
       serves: (Array.isArray(r.serves) ? r.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.id) })),
       seat: seatName,
       seatTitle: str(r.seatTitle || seatName),
@@ -383,8 +392,8 @@ export function mySeatsAnswer(raw) {
  * One row of "My seats": `{ key, links: [{id, title}], roomText, seatTitle, label, kindTitle,
  * module, viaText, leave, aria }`. The room links to the objects it serves (`serves`), else to the
  * room itself; a room the caller does not read has no link, only `roomText` "a room you cannot
- * read". `label` names the seat with its room ("{seat} at {room}") for the question and the
- * announcement. `viaText` "via group {g}", or "via a group you cannot read" without its title.
+ * read". `label` names the seat with its room ("{seat} at {room}"; for a room the caller does not
+ * read "a room you cannot read ({kind})") for the question and the announcement. `viaText` "via group {g}", or "via a group you cannot read" without its title.
  * "Leave seat" (`leave`) only for a direct seat (no `via`) that names its holder and whose
  * `_may.unseat` is not false: who sits through a group does not leave here.
  */
@@ -392,7 +401,9 @@ export function mySeatView(row, T) {
   const t = id(T);
   const links = row.serves.length ? row.serves : row.readable ? [{ id: row.room, title: row.roomTitle }] : [];
   const roomText = links.length ? null : t("a room you cannot read");
-  const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.length ? links.map((l) => l.title).join(", ") : roomText });
+  // without the room's title the label names the room kind, so rows at such rooms stay apart
+  const unread = row.kindTitle ? fill(t("a room you cannot read ({kind})"), { kind: row.kindTitle }) : roomText;
+  const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.length ? links.map((l) => l.title).join(", ") : unread });
   const leave = row.via == null && !!row.holder && may(row._may, "unseat");
   return {
     key: row.key, links, roomText, seatTitle: row.seatTitle, label, kindTitle: row.kindTitle, module: row.module,

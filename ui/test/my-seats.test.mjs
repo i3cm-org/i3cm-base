@@ -52,7 +52,8 @@ test("mySeatsAnswer: a room the caller does not read and a group without its tit
   const hv = mySeatView(hidden);
   assert.deepEqual(hv.links, [], "no link to a room the caller does not read");
   assert.equal(hv.roomText, "a room you cannot read");
-  assert.equal(hv.label, "Owner at a room you cannot read");
+  assert.equal(hv.label, "Owner at a room you cannot read (Team)", "the label names the room kind");
+  assert.equal(mySeatView({ ...hidden, kindTitle: "" }).label, "Owner at a room you cannot read");
   assert.equal(hv.leave, true, "the holder leaves a seat also at a room it does not read");
   assert.equal(mySeatView(hidden, de).roomText, "ein für dich nicht lesbarer Raum");
   assert.equal(untitled.via, G);
@@ -62,6 +63,12 @@ test("mySeatsAnswer: a room the caller does not read and a group without its tit
   assert.equal(uv.leave, false, "through a group: never Leave seat");
   assert.equal(mySeatView({ ...untitled, _may: { unseat: true } }).leave, false, "not even when _may says yes");
   assert.equal(mySeatView(untitled, de).viaText, "über eine für dich nicht lesbare Gruppe");
+  assert.equal(mySeatView(hidden, de).label, "Owner an ein für dich nicht lesbarer Raum (Team)");
+  // an empty title of a readable room or group shows the id
+  const [emptyRoom, emptyGroup] = my([{ room: R2, roomTitle: "", seat: "s", kind: "teams:team", holder: ME },
+    { room: R1, roomTitle: "Room X", seat: "m", kind: "projects:project", via: { id: G, title: "" }, holder: ME }]);
+  assert.deepEqual([emptyRoom.readable, emptyRoom.roomTitle], [true, R2]);
+  assert.equal(emptyGroup.viaTitle, G);
 });
 
 test("mySeatView: the room links to what it serves, else to itself; via group; Leave seat only for a direct seat", () => {

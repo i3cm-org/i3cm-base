@@ -159,5 +159,5 @@ export const SEATS_DE = {
   "seat changed": "Platz geändert", "changed by the system": "vom System umgestellt",
   "My settings": "Meine Einstellungen", "My seats": "Meine Plätze", "via group {g}": "über Gruppe {g}",
   "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
-  "a room you cannot read": "ein für dich nicht lesbarer Raum", "via a group you cannot read": "über eine für dich nicht lesbare Gruppe",
+  "a room you cannot read": "ein für dich nicht lesbarer Raum", "via a group you cannot read": "über eine für dich nicht lesbare Gruppe", "a room you cannot read ({kind})": "ein für dich nicht lesbarer Raum ({kind})",
 };

@@ -6,7 +6,7 @@ import { mySeatsAnswer, mySeatView, focusAfterLeave, seatRequest, confirmTexts, 
 
 const STALE = Symbol("stale");
 /** A refusal after which the list is read again: what was shown is out of date. */
-const stale = (e) => seatRefusal(e).reload || e?.status === 404 || e?.error_id === "seat.unknown" || e?.error_id === "seat.retired";
+const stale = (e) => seatRefusal(e).reload || e?.status === 404;
 let seq = 0;
 const errorText = (e) => [e?.description || e?.message || String(e), e?.hint].filter(Boolean).join(" ");
 const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);

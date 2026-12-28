@@ -298,8 +298,8 @@ export const FOLDER_TYPE = "base:Folder";
 const BEHIND = Object.freeze([FOLDER_TYPE, "base:Structure", "base:Room"]);
 
 /**
- * The type shown for an entry without a `type` of its own (the entries of `items` today, and
- * every entry of an older server). The kernel lists `types` in the order of their names,
+ * The type shown for an entry without a `type` of its own (an entry of an older server, or one
+ * whose `type` is null). The kernel lists `types` in the order of their names,
  * supertypes included, so this is a guess: the first type of a module (not
  * `base:`), else the first kernel type other than `base:Folder`, `base:Structure` and
  * `base:Room`, else the first; "" for none.
@@ -309,7 +309,7 @@ export const mainType = (types) =>
 
 /**
  * An entry of a folder's list, from `GET /v1/folders/{id}/items` (`{id, title, types, folder,
- * _may, deleted}`; a folder entry of `GET /v1/folders` or `/children` names `type` as well, the
+ * type, _may, deleted}`; a folder entry of `GET /v1/folders` or `/children` as well; `type` the
  * first type of its own the caller reads): `{id, title, type, typeTitle, types, may, deleted,
  * folder}`. `type` is the entry's type name (its `type` where the server names it, else
  * mainType), `typeTitle` its title
