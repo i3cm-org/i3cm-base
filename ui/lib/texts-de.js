@@ -157,4 +157,6 @@ export const SEATS_DE = {
   "Try again": "Erneut versuchen", "Close": "Schließen",
   "through seat {title}": "über Platz {title}", "through the seats {list}": "über die Plätze {list}", "read-only field": "nur lesbar",
   "seat changed": "Platz geändert", "changed by the system": "vom System umgestellt",
+  "My settings": "Meine Einstellungen", "My seats": "Meine Plätze", "via group {g}": "über Gruppe {g}",
+  "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
 };

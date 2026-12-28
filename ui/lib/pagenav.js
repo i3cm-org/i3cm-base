@@ -14,6 +14,8 @@ export const HIDDEN_RECHECK_MS = 60000;
 
 /** The overview of the administration: not in the list, there when an administration page is. */
 export const ADMIN_PAGE = Object.freeze({ key: "_/admin", frame: true, module: null, name: "admin", level: null, title: "Administration", moduleTitle: null });
+/** "My settings": not in the list, there when the frame has a tab for it (`settings()` of pageNav). */
+export const SETTINGS_PAGE = Object.freeze({ key: "_/settings", frame: true, module: null, name: "settings", level: "self", title: "My settings", moduleTitle: null });
 
 // `/` and `:` stay as they are: an address reads as it is documented (#p=tasks/main&a=tasks:mine)
 const enc = (v) => encodeURIComponent(String(v)).replace(/%2F/gi, "/").replace(/%3A/gi, ":");
@@ -141,17 +143,22 @@ export function moduleLoads(loadNow) {
  *   unauthorized a 401 on the list: the session ends
  *   readable     () => the aspects the caller may read (default: those of the start); the root
  *                of one of them gets its context without a request
+ *   settings     () => whether "My settings" has a tab (its address is accepted only then)
+ *   readSettings () => promise: read the tabs of My settings; awaited by an address of My
+ *                settings while it has none (the open is stale when overtaken meanwhile)
  */
 export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () => Date.now(), history, location,
   loadModule = async () => true, templates = () => [], framePages = [], changed = () => {}, failed = () => {},
-  warn = () => {}, unauthorized = () => {}, readable = null }) {
+  warn = () => {}, unauthorized = () => {}, readable = null, settings = () => false, readSettings = null }) {
   const list = pageListLoader({ fetch, url: `${base}/v1/ui/pages`, headers, now });
   let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null, startAspects = [];
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
   let ready = Promise.resolve();
 
+  // the server's list first; "My settings" (not listed today) when the frame has a tab for it
   const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
-    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name) ?? null);
+    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name)
+      ?? (k.frame && !k.module && k.name === "settings" && settings() ? SETTINGS_PAGE : null));
   const listedKey = (key) => { const k = parsePageKey(key); return k ? listed(k) : null; };
   const pageModules = (list) => [...new Set(list.filter((p) => !p.frame && p.module).map((p) => p.module))];
   const loadAll = (list) => Promise.all(pageModules(list).map((m) => Promise.resolve(loadModule(m)).catch(() => false)));
@@ -269,6 +276,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      * the session), else `{show, page, bar, …}` with `show`:
      *   "not-available"  malformed or not listed
      *   "admin"          the overview of the administration
+     *   "settings"       "My settings" (the frame's tabs)
      *   "frame"          a frame page this frame has code for
      *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
      *   "missing"        a listed module page without template
@@ -282,6 +290,12 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       shown = null;
       const k = parsePageKey(p);
       if (!k) return { show: "not-available" };
+      const isSettings = k.frame && !k.module && k.name === "settings";
+      // My settings waits for its tabs; a newer open, a node or the end of the session wins
+      if (isSettings && !settings() && readSettings) {
+        try { await readSettings(); } catch { /* no tab: the address is refused below */ }
+        if (stale()) return { stale: true };
+      }
       let page = listed(k);
       if (!page && !list.fresh()) {
         await recheck();
@@ -294,6 +308,9 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
+      // My settings, also when the server lists it itself; listed without a tab of the frame it
+      // is a frame page this frame does not have
+      if (isSettings && settings()) { shown = page.key; return { show: "settings", page, bar: null }; }
       if (page.frame) {
         shown = page.key;
         if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };

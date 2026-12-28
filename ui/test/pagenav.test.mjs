@@ -3,7 +3,7 @@
 // invitation link, the module a container belongs to.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pageNav, pageAddress, readAddress, scopeOf, setScope, startError, moduleLoads, nodeContext, aspectModule, HIDDEN_RECHECK_MS } from "../lib/pagenav.js";
+import { pageNav, SETTINGS_PAGE, pageAddress, readAddress, scopeOf, setScope, startError, moduleLoads, nodeContext, aspectModule, HIDDEN_RECHECK_MS } from "../lib/pagenav.js";
 import { apiCaller } from "../lib/api-call.js";
 import { describeFailure, NetworkError } from "../lib/failure.js";
 import { ApiError } from "../lib/api-error.js";
@@ -55,7 +55,7 @@ const startRoutes = (list = LIST, extra = {}) => ({
 });
 
 /** A navigation over the fake network, with a clock, history and location. */
-function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadModule, headers } = {}) {
+function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadModule, headers, settings, readSettings } = {}) {
   let t = 1000;
   const log = [];
   const fetch = fakeFetch(routes, log);
@@ -73,7 +73,7 @@ function setup({ routes = startRoutes(), hash = "", templates = TEMPLATES, loadM
     api, fetch, ...(headers ? { headers } : {}), now: () => t, history, location, templates: () => templates, framePages: ["devices", "drones", "modules"],
     loadModule: loadModule ?? (async (m) => { loaded.push(m); return true; }),
     changed: () => events.push("changed"), failed: (e) => events.push(e ? `failed: ${describeFailure(e)}` : "ok"),
-    warn: (d) => events.push(`warn ${d.length}`), unauthorized,
+    warn: (d) => events.push(`warn ${d.length}`), unauthorized, ...(settings ? { settings } : {}), ...(readSettings ? { readSettings } : {}),
   });
   return { nav, fetch, log, events, loaded, location, history, routes, tick: (ms) => (t += ms) };
 }
@@ -250,6 +250,61 @@ test("the line back to Administration names the module's group; pages of other l
   const admin = await s.nav.resolve({ p: "_/admin" });
   assert.equal(admin.show, "admin");
   assert.equal(s.nav.shown, "_/admin");
+});
+
+test("My settings (_/settings) is not in the list: there only while the frame has a tab for it", async () => {
+  let tabs = 0;
+  const s = setup({ settings: () => tabs > 0 });
+  await s.nav.start();
+  assert.equal((await s.nav.resolve({ p: "_/settings" })).show, "not-available", "no tab: not available");
+  tabs = 1;
+  const v = await s.nav.resolve({ p: "_/settings" }, { push: true });
+  assert.equal(v.show, "settings");
+  assert.equal(v.page, SETTINGS_PAGE);
+  assert.equal(v.bar, null, "no line back to Administration");
+  assert.equal(s.nav.shown, "_/settings");
+  assert.deepEqual(s.history.entries.at(-1), ["push", "#p=_/settings"]);
+  assert.equal(s.nav.gone(), false);
+  tabs = 0;
+  assert.equal(s.nav.gone(), true, "without a tab the page shown is gone");
+  // a frame without the option has no My settings
+  const plain = setup();
+  await plain.nav.start();
+  assert.equal((await plain.nav.resolve({ p: "_/settings" })).show, "not-available");
+});
+
+test("My settings waits for its tabs; an open overtaken meanwhile is stale", async () => {
+  let tabs = 0, reads = 0, release;
+  const s = setup({ settings: () => tabs > 0, readSettings: () => { reads++; return new Promise((r) => (release = () => { tabs = 1; r(); })); } });
+  await s.nav.start();
+  const waiting = s.nav.resolve({ p: "_/settings" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(reads, 1);
+  release();
+  assert.equal((await waiting).show, "settings", "the tabs came: shown");
+  // read while no tab: a node selected meanwhile wins
+  tabs = 0;
+  const overtaken = s.nav.resolve({ p: "_/settings" });
+  await new Promise((r) => setTimeout(r, 0));
+  s.nav.hide();
+  release();
+  assert.deepEqual(await overtaken, { stale: true });
+  // a failed read refuses the address
+  const failing = setup({ settings: () => false, readSettings: async () => { throw new Error("no version"); } });
+  await failing.nav.start();
+  assert.equal((await failing.nav.resolve({ p: "_/settings" })).show, "not-available");
+});
+
+test("_/settings listed by the server: My settings with a tab of the frame, else a frame page it does not have", async () => {
+  const listed = [...LIST, { frame: true, name: "settings", level: "self", title: "Settings of the server" }];
+  let tabs = 1;
+  const s = setup({ routes: startRoutes(listed), settings: () => tabs > 0 });
+  await s.nav.start();
+  const v = await s.nav.resolve({ p: "_/settings" });
+  assert.equal(v.show, "settings");
+  assert.equal(v.page.title, "Settings of the server", "the server's entry");
+  tabs = 0;
+  assert.equal((await s.nav.resolve({ p: "_/settings" })).show, "frame-missing");
 });
 
 test("the overview needs a page of an administration level", async () => {

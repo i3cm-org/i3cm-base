@@ -14,6 +14,9 @@
 //   derivedSeats(field)                the seats a derived field follows ("kind/seat" keys)
 //   derivedNote(field, titles, T)      "through seat {title}" / "through the seats {list}"
 //   seatGroupIcon(item)                the icon of an entry of a list: a seat group shows as a seat
+//   mySeatsAnswer(raw)                 the answer of GET /v1/me/seats, normalized ("My seats")
+//   mySeatView(row, T)                 one row of "My seats": links, via, whether "Leave seat" is offered
+//   focusAfterLeave(rows, key, left)   where the focus goes after leaving a seat in "My seats"
 import { fill, plural } from "./frame-texts.js";
 
 const id = (T) => (typeof T === "function" ? T : (s) => s);
@@ -303,4 +306,81 @@ export function alsoFor(serves, self) {
 export function roomsAbove(path, room) {
   const list = (Array.isArray(path) ? path : Array.isArray(path?.path) ? path.path : []).filter((r) => r && r.id && r.id !== room);
   return list.filter((r) => !(Object.hasOwn(r, "kind") && !r.kind)).reverse();
+}
+
+const titleOf = (v) => (typeof v === "string" ? v : str(v?.displayName || v?.title || v?.name || v?.id));
+
+/**
+ * The answer of `GET /v1/me/seats` (a list, or `{seats}` / `{items}`), normalized: one entry per
+ * seat the caller holds, directly or through a group, at rooms the caller can read:
+ * `{ key, room, roomTitle, serves: [{id, title}], seat, seatTitle, kind, kindTitle, module, via,
+ * viaTitle, holder, _may }`. `via` is the group (`{id, title}` in the answer; an id or name is
+ * taken too; null for a direct seat) and `viaTitle` its title as shown; `holder` the id of the
+ * carrier that sits on the seat directly (the caller, or with `via` the group), null when the
+ * entry does not name it. `_may.unseat` is about that holder. An entry without room or seat is
+ * left out. `key` tells the rows apart (a seat held directly and through a group is two rows).
+ */
+export function mySeatsAnswer(raw) {
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.seats) ? raw.seats : Array.isArray(raw?.items) ? raw.items : [];
+  const out = [], seen = new Set();
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const room = asId(r.room) ?? (typeof r.roomId === "string" ? r.roomId : null);
+    const seatName = typeof r.seat === "string" ? r.seat : typeof r.seat?.name === "string" ? r.seat.name : null;
+    if (!room || !seatName) continue;
+    const viaRaw = r.via ?? null;
+    // any via that is there counts as a group (fail closed: a group holder is never offered "Leave seat")
+    const via = viaRaw == null || viaRaw === "" || viaRaw === false ? null
+      : typeof viaRaw === "string" ? viaRaw
+        : typeof viaRaw === "object" ? asId(viaRaw) ?? (str(viaRaw.name || viaRaw.title) || "?") : String(viaRaw);
+    const kind = str(r.kind);
+    const key = `${room}|${seatName}|${via ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key, room,
+      roomTitle: str(r.roomTitle || (typeof r.room === "object" ? titleOf(r.room) : "") || room),
+      serves: (Array.isArray(r.serves) ? r.serves : []).filter((s) => s && s.id).map((s) => ({ id: str(s.id), title: str(s.title || s.displayName || s.id) })),
+      seat: seatName,
+      seatTitle: str(r.seatTitle || r.seat?.title || seatName),
+      kind, kindTitle: str(r.kindTitle || kind),
+      module: str(r.module || kind.split(":")[0]),
+      via,
+      viaTitle: via == null ? null : str(r.viaTitle || (typeof viaRaw === "object" ? titleOf(viaRaw) : "") || via),
+      holder: asId(r.holder),
+      _may: r._may && typeof r._may === "object" ? r._may : {},
+    });
+  }
+  return out;
+}
+
+/**
+ * One row of "My seats": `{ key, links: [{id, title}], seatTitle, label, kindTitle, module, viaText,
+ * leave, aria }`. The room links to the objects it serves (`serves`), else to the room itself.
+ * `label` names the seat with its room ("{seat} at {room}") for the question and the
+ * announcement. "Leave seat" (`leave`) only for a direct seat that names its holder and whose
+ * `_may.unseat` is not false: who sits through a group does not leave here.
+ */
+export function mySeatView(row, T) {
+  const t = id(T);
+  const links = row.serves.length ? row.serves : [{ id: row.room, title: row.roomTitle }];
+  const label = fill(t("{seat} at {room}"), { seat: row.seatTitle, room: links.map((l) => l.title).join(", ") });
+  const leave = row.via == null && !!row.holder && may(row._may, "unseat");
+  return {
+    key: row.key, links, seatTitle: row.seatTitle, label, kindTitle: row.kindTitle, module: row.module,
+    viaText: row.via == null ? null : fill(t("via group {g}"), { g: row.viaTitle }),
+    leave, aria: leave ? fill(t("Leave seat: {seat}"), { seat: label }) : null,
+  };
+}
+
+/**
+ * Where the focus goes after the row `left` was left in "My seats": the "Leave seat" of the next
+ * row (in the order shown before) that still offers it, else the heading (null). `before` are the
+ * views shown before, `after` those shown now.
+ */
+export function focusAfterLeave(before, left, after) {
+  const now = new Map((after ?? []).map((v) => [v.key, v]));
+  const i = (before ?? []).findIndex((v) => v.key === left);
+  for (const v of (before ?? []).slice(i + 1)) if (now.get(v.key)?.leave) return v.key;
+  return null;
 }

@@ -14,6 +14,7 @@ import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
 import { seatSections, sectionFor } from "./components/room-seats.js";
+import "./components/my-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -27,8 +28,8 @@ import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE } from "./lib/tex
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
-import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
+import { placePages, ADMIN_LEVELS, settingsTabs } from "./lib/pages.js";
+import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE, SETTINGS_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
@@ -38,7 +39,7 @@ import { leaveRefused as leaveQuestion } from "./lib/folders.js";
 import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter, serverFeatures } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon } from "./lib/seats.js";
@@ -269,7 +270,7 @@ function clearSession() {
   nav.clear(); moduleFiles.clear();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
@@ -302,6 +303,8 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
+// a person menu opened after a failed read of the tabs of My settings asks again
+$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings(); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -874,6 +877,8 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
+  // a seat left in My seats can take pages away: the list is checked again
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
@@ -967,6 +972,9 @@ const nav = pageNav({
   changed: () => { if (!$("#app").hidden) pagesChanged(); },
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
   warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
+  settings: () => mySettings.length > 0,
+  // while it waits, the page area says so
+  readSettings: () => { pageArea().replaceChildren(el("p", { class: "gv-info", "aria-busy": "true" }, T("Loading…"))); return readSettings(); },
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -1005,11 +1013,43 @@ function pageLink(p, attrs = {}) {
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
+/** The tabs of "My settings" (lib/pages.js settingsTabs), read at the start; none: no "My settings". */
+let mySettings = [];
+let settingsRead = null;
+/**
+ * Read the tabs of "My settings" from the features of GET /v1/version (shared with the search slot;
+ * nothing waits for it but an address of My settings). Resolves to whether there is a tab. A failed
+ * read of the version is asked again (when the person menu opens and before the address of My
+ * settings is refused); an answer is kept for the session (`serverFeatures`).
+ */
+function readSettings() {
+  const session = nav.session;
+  settingsRead ??= serverFeatures(api).then((f) => {
+    if (session !== nav.session) return false;
+    const tabs = settingsTabs(f), had = mySettings.length;
+    mySettings = tabs;
+    if (!tabs.length) settingsRead = null;
+    if (tabs.length !== had && !$("#app").hidden) {
+      // a header button or menu entry that has the focus keeps it (a button may move into "More")
+      const boxes = ["#self-pages", "#pages", "#more-pages"], a = document.activeElement;
+      const box = boxes.find((b) => $(b).contains(a)), key = box ? a.closest?.("[data-key]")?.dataset.key : null;
+      renderPages();
+      if (key) {
+        const at = (b) => $(b).querySelector(`[data-key="${CSS.escape(key)}"]`);
+        (at(box) ?? boxes.map(at).find(Boolean))?.focus();
+      }
+    }
+    return tabs.length > 0;
+  });
+  return settingsRead;
+}
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
-  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
+  // "My settings" first in the person menu, when the frame has a tab for it
+  const own = mySettings.length && !self.some((p) => p.key === SETTINGS_PAGE.key) ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
+  $("#self-pages").replaceChildren(...[...own, ...self].map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
   markCurrent();
 }
@@ -1120,6 +1160,7 @@ async function openPage(key, { push = false, a = null, n = null, navigated = fal
   pageBar = view.bar ? adminBar(view.bar) : null;
   if (view.show === "not-available") pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available.")));
   else if (view.show === "admin") showAdmin();
+  else if (view.show === "settings") showSettings();
   else if (view.show === "frame") FRAME_PAGES[p.name]();
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
@@ -1938,6 +1979,8 @@ async function start() {
   $("#new").hidden = false;
   show("#app");
   fitHeader();
+  // the tabs of "My settings" follow the server's features: read beside the start, not before it
+  readSettings();
   const h = readAddress(location.hash);
   if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
@@ -2037,6 +2080,38 @@ function redeemInvite(secret) {
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
   }).catch(refused);
+}
+/**
+ * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
+ * filled when it is first chosen. Today: "My seats" (<base-my-seats>), with the feature `seats`.
+ */
+function showSettings() {
+  current = null;
+  const page = pageArea();
+  // the tab names the block: its heading is there for a screen reader and as a focus target only
+  const make = { seats: () => el("base-my-seats", { level: "3", "hide-heading": true }) };
+  const tl = el("fluent-tablist", { class: "settings-tabs", "aria-label": T("My settings") });
+  const panels = el("div", { class: "settings-panels" });
+  for (const tab of mySettings) {
+    const id = `settings-tab-${tab.name}`;
+    tl.append(el("fluent-tab", { id }, T(tab.title)));
+    panels.append(el("div", { class: "panel", id: `${id}-panel`, role: "tabpanel", "aria-labelledby": id, "data-tab": tab.name, hidden: true }));
+  }
+  const activate = (id) => {
+    for (const p of panels.children) {
+      p.hidden = p.id !== `${id}-panel`;
+      if (p.hidden || p.firstElementChild) continue;
+      const block = make[p.dataset.tab]?.();
+      if (!block) continue;
+      block.t = T;
+      p.append(block);
+      block.api = api;
+    }
+  };
+  tl.addEventListener("change", () => activate(tl.activeid));
+  page.replaceChildren(el("h2", {}, T("My settings")), tl, panels);
+  activate(tl.firstElementChild?.id);
+  requestAnimationFrame(() => (tl.activeid = tl.firstElementChild?.id));
 }
 const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
 /** Devices of this account, an invitation for another device, open invitations. */
