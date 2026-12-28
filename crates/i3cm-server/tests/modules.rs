@@ -1327,7 +1327,16 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
             .collect();
         assert_eq!(
             profiles,
-            vec!["example:configurator".to_string(), "example:failures".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]
+            [
+                "example:configurator",
+                "example:deskAdmin",
+                "example:deskReader",
+                "example:failures",
+                "example:roomReader",
+                "example:writer"
+            ]
+            .map(String::from)
+            .to_vec()
         );
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
@@ -5732,6 +5741,7 @@ fn twin_catalog() -> (PathBuf, PathBuf) {
         twin["schedules"] = json!([]);
         twin["i18n"] = json!({});
         twin["aspects"] = json!([]);
+        twin["roomKinds"] = json!([]);
         twin["mandatory"] = json!(false);
         if let Some(o) = twin.as_object_mut() {
             o.remove("filters");

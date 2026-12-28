@@ -18,6 +18,13 @@
 //! Each change is noted for the `seat` hooks (run by the module runtime after the operation) and
 //! rewrites the references the kind's module derives from the seats (`@seat`) at the objects the
 //! room serves, in the same order, without hooks; frozen objects keep their value.
+//!
+//! TODO(module update): what an update of a module does to its kinds and their rooms (a kind or a
+//! seat dropped, profiles of a seat changed, rooms named in `rooms` with a kind) and the report of
+//! it come with the module sync of room kinds.
+//! TODO(rights): conditions of seat profiles on the served object, and `fill` beyond seating.
+//! TODO(versions): the version list could name seating as the reason of a derived reference's
+//! change; it shows as a change of the reference for now.
 
 use super::{Exec, GROUP, GROUP_MEMBERSHIP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ROOM, delegated_refusal, denied};
 use crate::context::db;
