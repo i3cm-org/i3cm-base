@@ -9,7 +9,10 @@
 //! 2. cloning a step with 20 dependencies: an after-create hook on the step and on each
 //!    dependency reads the object and what it names (21 runs);
 //! 3. adding the n-th dependency to a plan: a link hook reads the whole plan (`ends` and `get`
-//!    over every step and dependency, then all dependencies through `query` with references).
+//!    over every step and dependency, then all dependencies through `query` with references);
+//! 4. detaching a working type (`example:Pending`: no references, no placement rule, a named
+//!    filter, an after-detach hook and a transaction hook that each read a little) from a plan
+//!    with 2,000 steps, as a plain order.
 //!
 //! The statements are counted by the server (`pg_stat_statements`), as a field measurement counts
 //! them. Each case prints its count and time; the bounds below hold the measured counts with
@@ -130,7 +133,7 @@ fn plan_catalog(c: &mut Value, extra: usize) {
         json!({"name": name, "holder": {"type": holder, "end": end, "min": 0, "max": 1},
             "target": {"type": target, "end": back, "min": 0, "max": null}, "partOf": part, "ordered": false})
     };
-    let mut types = vec!["example:Plan".to_string(), "example:Step".into(), "example:Dep".into()];
+    let mut types = vec!["example:Plan".to_string(), "example:Step".into(), "example:Dep".into(), "example:Pending".into()];
     for i in 0..extra {
         types.push(format!("example:PlanExtra{i}"));
     }
@@ -150,7 +153,8 @@ fn plan_catalog(c: &mut Value, extra: usize) {
     for t in &types {
         writer["rights"][0]["types"].as_array_mut().unwrap().push(json!(t));
     }
-    for op in ["costRead", "costPlan", "costRemove"] {
+    ex["filters"].as_array_mut().unwrap().push(json!({"name": "example:unpack", "type": "example:Pending", "where": "title != ''"}));
+    for op in ["costRead", "costPlan", "costRemove", "costGet"] {
         ex["operations"].as_array_mut().unwrap().push(json!({"name": op, "impersonates": []}));
     }
     let hooks = ex["hooks"].as_array_mut().unwrap();
@@ -158,6 +162,8 @@ fn plan_catalog(c: &mut Value, extra: usize) {
     hooks.push(json!({"type": "example:Dep", "on": "create", "phase": "after", "op": "costRead"}));
     hooks.push(json!({"type": "example:Dep", "on": "delete", "phase": "after", "op": "costRead"}));
     hooks.push(json!({"type": "example:Dep", "on": "link", "end": "needs", "phase": "after", "op": "costPlan"}));
+    hooks.push(json!({"type": "example:Pending", "on": "detach", "phase": "after", "op": "costGet"}));
+    hooks.push(json!({"type": "example:Pending", "phase": "transaction", "op": "costGet"}));
 }
 
 struct Env {
@@ -165,6 +171,7 @@ struct Env {
     rt: i3cm_wasm::Runtime,
     tenant: Uuid,
     root: Uuid,
+    admin: Uuid,
     /// A person with `example:writer` at the root: the caller of the orders measured.
     user: Uuid,
     /// The connection that reads the counters.
@@ -196,7 +203,7 @@ impl Env {
         pg.batch_execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements").await.unwrap();
         let admin = store.ctx(init.tenant, init.admin_account).await.unwrap();
         store.activate_module_with(&admin, "example", false).await.unwrap();
-        let mut e = Env { store, rt, tenant: init.tenant, root: init.root_room, user: init.admin_account, pg };
+        let mut e = Env { store, rt, tenant: init.tenant, root: init.root_room, admin: init.admin_account, user: init.admin_account, pg };
         let r = e
             .run_as(
                 init.admin_account,
@@ -263,16 +270,19 @@ impl Env {
 
     /// A plan in a room of its own with `steps` steps: (plan, room, steps).
     async fn plan(&self, steps: usize) -> (Uuid, Uuid, Vec<Uuid>) {
-        let mut ops = vec![
-            json!({"op": "create", "ref": "r", "room": self.root.to_string(), "types": {"base:Room": {"name": format!("plan {}", Uuid::new_v4())}}}),
-            json!({"op": "create", "ref": "p", "room": "r", "types": {"example:Plan": {"title": "plan"}}}),
-        ];
+        let room = self
+            .run_as(
+                self.admin,
+                vec![json!({"op": "create", "ref": "r", "room": self.root.to_string(), "types": {"base:Room": {"name": format!("plan {}", Uuid::new_v4())}}})],
+            )
+            .await["r"];
+        let mut ops = vec![json!({"op": "create", "ref": "p", "room": room.to_string(), "types": {"example:Plan": {"title": "plan"}}})];
         for i in 0..steps {
             ops.push(json!({"op": "create", "ref": format!("s{i}"), "types": {"example:Step": {"title": format!("s{i}")}}}));
             ops.push(json!({"op": "link", "reference": "example:Step.plan", "from": format!("s{i}"), "to": "p"}));
         }
         let r = self.run_as(self.user, ops).await;
-        (r["p"], r["r"], (0..steps).map(|i| r[&format!("s{i}")]).collect())
+        (r["p"], room, (0..steps).map(|i| r[&format!("s{i}")]).collect())
     }
 
     /// The operations that add `n` dependencies to `step`, each needing `needs`.
@@ -341,9 +351,29 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             add.push(c);
         }
         let (first, last) = (add[0], add[39]);
+
+        // 4. detach a working type from a plan with 2,000 steps (in orders of 500)
+        let e = Env::new().await;
+        let (plan, _, _) = e.plan(0).await;
+        e.run_as(e.user, vec![json!({"op": "attach", "id": plan.to_string(), "types": {"example:Pending": {"title": "unpack"}}})]).await;
+        for k in 0..4 {
+            let mut ops = vec![];
+            for i in 0..500 {
+                let s = format!("s{k}_{i}");
+                ops.push(json!({"op": "create", "ref": s, "types": {"example:Step": {"title": s}}}));
+                ops.push(json!({"op": "link", "reference": "example:Step.plan", "from": s, "to": plan.to_string()}));
+            }
+            // without module code (no after-create hooks of steps): setting up is not measured
+            let mut ctx = e.ctx(e.user).await;
+            e.store.execute(&mut ctx, &order(ops)).await.unwrap();
+        }
+        let mut ctx = e.ctx(e.user).await;
+        let o = order(vec![json!({"op": "detach", "id": plan.to_string(), "type": "example:Pending"})]);
+        let (detach, r) = e.measure("detach a working type from a plan with 2,000 steps (2 hooks)", false, e.rt.execute(&mut ctx, &o)).await;
+        r.unwrap();
         let per_dep = (last.statements - first.statements) as f64 / 39.0;
         println!(
-            "summary: remove {} statements {} ms; clone {} statements {} ms; dependency #1 {} statements {} ms, #40 {} statements {} ms, {per_dep:.1} more per existing dependency",
+            "summary: remove {} statements {} ms; clone {} statements {} ms; dependency #1 {} statements {} ms, #40 {} statements {} ms, {per_dep:.1} more per existing dependency; detach {} statements {} ms",
             remove.statements,
             remove.took.as_millis(),
             clone.statements,
@@ -351,7 +381,9 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             first.statements,
             first.took.as_millis(),
             last.statements,
-            last.took.as_millis()
+            last.took.as_millis(),
+            detach.statements,
+            detach.took.as_millis()
         );
         // measured before host reads were cached per frame and read per page (0.13.0-beta.4):
         // see BOUNDS; a bound is the measured count after, plus 5 % and 10
@@ -362,6 +394,7 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
         within("clone", clone.statements, BOUNDS.clone);
         within("dependency #1", first.statements, BOUNDS.first);
         within("dependency #40", last.statements, BOUNDS.last);
+        within("detach", detach.statements, BOUNDS.detach);
         assert!(per_dep <= BOUNDS.per_dep, "the n-th dependency costs {per_dep:.1} statements more per existing one");
     });
 }
@@ -373,6 +406,8 @@ struct Bounds {
     first: i64,
     last: i64,
     per_dep: f64,
+    detach: i64,
 }
 
-const BOUNDS: Bounds = Bounds { remove: i64::MAX / 2, clone: i64::MAX / 2, first: i64::MAX / 2, last: i64::MAX / 2, per_dep: f64::MAX };
+const BOUNDS: Bounds =
+    Bounds { remove: i64::MAX / 2, clone: i64::MAX / 2, first: i64::MAX / 2, last: i64::MAX / 2, per_dep: f64::MAX, detach: i64::MAX / 2 };

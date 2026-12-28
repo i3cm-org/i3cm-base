@@ -739,6 +739,19 @@ impl Guest for Example {
             }
             // what hooks of a planning module read (a test catalog binds them, tests/hook_cost.rs):
             // the object and every object its references name
+            // one `get` of the object a hook names (or of each object a transaction hook names)
+            // and one small query: what a hook of a working type reads
+            "costGet" => {
+                let mut ids: Vec<String> = args["changed"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+                if let Some(id) = args["id"].as_str() {
+                    ids.push(id.to_string());
+                }
+                for id in &ids {
+                    conn.get(id)?;
+                }
+                conn.query("example:Pending", &json!({ "where": "title = 'none'", "limit": 10 }).to_string())?;
+                Ok(json!({ "read": ids.len() }).to_string())
+            }
             "costRead" => {
                 let id = args["id"].as_str().unwrap_or_default();
                 let v: Value = match conn.get(id) {
