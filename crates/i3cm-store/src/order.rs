@@ -5006,9 +5006,10 @@ pub(crate) struct UniqueCheck {
 pub(crate) async fn frozen_whole_left<C: GenericClient>(m: &Model, c: &C, tenant: Uuid, all: &[Uuid]) -> Result<Option<Uuid>> {
     let taken: BTreeSet<Uuid> = all.iter().copied().collect();
     let mut seen: BTreeSet<Uuid> = taken.clone();
-    // level by level: the wholes of a level in one statement, which of them are frozen in another
+    // level by level: the wholes of a level in one statement, which of them are frozen in another.
+    // No cap: `seen` ends cycles, and a cap would let a large delete skip the check
     let mut level: Vec<Uuid> = all.to_vec();
-    while !level.is_empty() && seen.len() <= 10_000 {
+    while !level.is_empty() {
         let mut next: Vec<Uuid> = vec![];
         for l in crate::parts::links(c, m, tenant, By::Part, &level, Other::Any, Valid::Current).await? {
             if seen.insert(l.whole) {
