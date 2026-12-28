@@ -199,7 +199,8 @@ globalThis.CSS ??= { escape: (s) => s };
 HTMLElement.prototype.focus ??= function () {};
 HTMLElement.prototype.contains ??= function (x) { for (let e = x; e; e = e.parentNode) if (e === this) return true; return false; };
 const { BaseRoomSeats, seatSections, sectionFor } = await import("../components/room-seats.js");
-const { serverFeatures, listSearch } = await import("../lib/search-slot.js");
+const { listSearch } = await import("../lib/search-slot.js");
+const { serverFeatures } = await import("../lib/features.js");
 
 const answer = (o = {}) => ({ kind: "projects:project", kindTitle: "Project room", module: "projects", serves: [{ id: A, title: "Project X" }, { id: B, title: "Project Y" }],
   seats: [
@@ -376,7 +377,7 @@ test("seatSections: a server without `seats` is asked nothing but its version, o
   assert.equal(await listSearch(api), true);
   assert.deepEqual(api.calls.map((c) => c.path), ["/v1/version"], "one read of the version, shared with the search slot");
   assert.equal(box.children.length, 0);
-  assert.deepEqual(await serverFeatures(null), []);
+  assert.deepEqual([...await serverFeatures(null)], []);
 });
 
 test("seatSections: the room of a served object, and a room itself", async () => {

@@ -7,13 +7,12 @@
 //   slotParams(text, opts)            the query parameters `q` and `prefix` of a list's route
 //   withSlot(path, text, opts)        a list's path with them
 //   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
-//   serverFeatures(api)               the features of GET /v1/version (asked once per `api`)
 //   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
 //   aborted(error)                    whether an error is only the abort of a stale request
 //   matchesLoaded(item, text)         whether an entry already loaded shows every word of a text
 //   loadedFilter(text)                that as a predicate for a list's `filter` (null: show all)
 //   loadedCount({ n, loaded }, T)     the line of a slot that filters loaded entries only
-import { serverFeatures as readFeatures } from "./features.js";
+import { hasFeature } from "./features.js";
 
 /** Characters a slot needs before it asks (a list, a tree, a picker). */
 export const SLOT_MIN = 2;
@@ -158,15 +157,6 @@ export function probeVerdict(outcome) {
   return status === 400 && /^(query|request)\./.test(String(id ?? ""));
 }
 
-/**
- * The features the server names in `GET /v1/version` as a list, for the blocks that ask here (the
- * seats of rooms): read through lib/features.js, one read per `api` shared with every block that
- * asks. An answer without them is []; a failed read is [] this time and asked again next time.
- */
-export function serverFeatures(api) {
-  return readFeatures(api).then((s) => [...s], () => []);
-}
-
 const support = new WeakMap();
 /**
  * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
@@ -191,8 +181,7 @@ export function listSearch(api) {
       });
     // a kernel that names the feature is asked nothing more; one that does not (older, or no
     // answer) is probed, since kernels took the slot before they named it
-    p = readFeatures(api)
-      .then((features) => features.has("list-search"), () => false)
+    p = hasFeature(api, "list-search")
       .then((named) => named || probe());
     support.set(api, p);
   }

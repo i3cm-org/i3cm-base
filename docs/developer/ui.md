@@ -353,6 +353,36 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   every row. `loaded` is the rows of the page shown; a page shown under a filter fires `filtered`
   (detail: `{n, loaded}`).
 
+### Features of the server
+
+What the server offers it names in `features` of `GET /v1/version` (no token needed). The frame
+has one reader for them, `ui/lib/features.js` (also exported from `@i3cm/ui`); every part that
+depends on a feature asks there: the [search slot](#the-search-slot) (`list-search`),
+[`<base-folder>`](#building-blocks) (`folders`, `seats`), the [seats of a room](#seats-of-a-room)
+and [My settings](#my-settings-and-my-seats) (`seats`), and the [module console](#module-console)
+in both modes (`room-kinds`, `seats`).
+
+* `serverFeatures(api)` resolves to a Set of names. `api` is the frame's `api(path, init)` or a
+  fetch-like function such as the operator page's (an answer that is not ok counts as an error
+  answer, an `ApiError`). The version is read once, without retry, and cut off after 10 seconds
+  (`FEATURES_TIMEOUT`, through `AbortSignal.timeout` where the browser has it); callers that ask
+  at the same time share the read.
+* A **successful answer is kept per `api` for the session**: nothing asks again, also not when a
+  feature is missing. A **failed read** (no answer, the timeout, an error answer, a body that is
+  not JSON) **rejects with its error and is not kept**: the next caller reads again. A caller can
+  thus tell "the server lacks the feature" from "the server could not be asked" and decides what
+  that means for it, failing closed where it must.
+* `hasFeature(api, name)` resolves to a boolean; a failed read is `false` (and asked again next
+  time). `featuresOf(version)` gives the names of a version answer (strings only, `[]` without a
+  list); `ui/lib/modules.js` re-exports it. Without an `api` function nothing is asked and the
+  answer is empty.
+
+What each caller does with a failure: the search slot then probes the lists (see there); the
+seats of a room and My seats show nothing, as without the feature; My settings asks again when
+the person menu opens or its address is used; `<base-folder>` shows the failure with "Try
+again"; the module console shows what it shows on a server without the features and reads them
+again at the next load or before an installation. Tested in `ui/test/features.test.mjs`.
+
 ### Module console
 
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
@@ -401,8 +431,8 @@ administration tree. It keeps activating modules; there is no deactivation.
   lists, shown as "—"), do not count. With a kernel and module states without minus rights, block
   rights and conditions the columns do not appear; there is no switch for them.
 * **Room kinds and seats** (only on a server that names the feature `room-kinds` or `seats` in
-  `GET /v1/version`; the console reads the features when it loads, through
-  `serverFeatures(api)` of `ui/lib/features.js`, which keeps a good answer and asks again after a
+  `GET /v1/version`; the console reads the features when it loads, through the
+  [features reader](#features-of-the-server), which keeps a good answer and asks again after a
   failed one; until they are read the console shows what it shows on a server without them, and a
   preview made before they arrived is made again): per room kind of the module
   (`roomKinds` of the module in `GET /v1/catalog`) its title in the page's language, "This room
@@ -566,9 +596,10 @@ secret is valid for the whole instance and also opens the other operator endpoin
 * **Installing:** a confirmation is asked first, and warnings of the install answer are shown. An
   installation takes effect after the next start of the server; the module is then activated per
   tenant.
-* **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` (no secret,
-  for at most 10 seconds) and passes the features on (`features`). While they are unknown, the
-  console reads them itself (for at most 10 seconds) before an installation. On a server that names neither `room-kinds`
+* **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` through the
+  [features reader](#features-of-the-server) (no secret, at most 10 seconds) and passes the
+  features on (`features`). While they are unknown, the console asks the same reader before an
+  installation (a read still running is shared, a failed one is sent again). On a server that names neither `room-kinds`
   nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
   as above and there is no sync view; nothing below is asked. Setting the features does not draw
   the page again (that would empty a secret being typed); the next drawing shows what they
@@ -621,8 +652,9 @@ its prerelease, build metadata does not count). For room kinds and reports:
 null), `reportEmpty(report)`, `groupById(items)` (`{id, known, items}` in the order above),
 `dryRunView(answer)` (the operator's dry run, or null for another form), `withdrawalsOf(tenants)`,
 `syncResultView(result)`, `paramLines(params)`, `lastSyncOf(module)` (`{at, report}` or null),
-`moduleOfError(error, modules)`, `featuresOf(version)` and `roomFeatures(features)`;
-`serverFeatures(api)` is in `ui/lib/features.js`. `ui/test/modules.test.mjs` and
+`moduleOfError(error, modules)`, `featuresOf(version)` (from `ui/lib/features.js`) and
+`roomFeatures(features)`; `serverFeatures(api)` is in `ui/lib/features.js` (see
+[Features of the server](#features-of-the-server)). `ui/test/modules.test.mjs` and
 `ui/test/modules-rooms.test.mjs` test these and the component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
 no inline script, that `operator.js` imports no module code and refuses frames and openers, and
 that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
@@ -1004,9 +1036,9 @@ seat is not who may act: people can have access through rooms above or a profile
 directly, and neither appears here. The decisions without DOM are in `ui/lib/seats.js`, tested
 in `ui/test/seats.test.mjs` together with the component (`fakeApi`).
 
-**Only with the feature.** The frame reads `features` of `GET /v1/version` once per session,
-shared with the [search slot](#the-search-slot) (`serverFeatures` in `ui/lib/search-slot.js`).
-Without `seats` it asks nothing more and shows no sections. (The seat icon in lists and the
+**Only with the feature.** The frame asks the [features reader](#features-of-the-server)
+(`hasFeature(api, "seats")`). Without `seats`, or when the version cannot be read, it asks nothing
+more and shows no sections. (The seat icon in lists and the
 read-only derived fields follow the answers themselves: `seat` on an item, `derived` in a type.)
 
 **Where it stands.** Below the attributes of the **Details** tab (which reads the object once for
@@ -1148,8 +1180,8 @@ Known limits:
 **My settings** (`#p=_/settings`) is a page of the frame with tabs (`fluent-tablist`), each
 filled when it is first chosen; the tab names its block, whose heading is then only for a screen
 reader and as a focus target. It is not in the list of pages: the frame has it while it has a
-tab for it (`settingsTabs` in `ui/lib/pages.js`, from the `features` of `GET /v1/version`, shared
-with the search slot). The features are read beside the start, which does not wait for them;
+tab for it (`settingsTabs` in `ui/lib/pages.js`, from the
+[features of the server](#features-of-the-server)). The features are read beside the start, which does not wait for them;
 only an address of My settings waits (`readSettings` of `pageNav`), with "Loading…" in the page
 area; a page or node chosen meanwhile, or the end of the session, wins. Tabs that arrive while
 the person menu is open leave the focus on its entry (and on a header button or an entry of
@@ -2315,11 +2347,8 @@ folders, on the right the list of what is filed in the folder selected, and with
 the entry selected beside it. It is built and registered for every page; it appears only where
 the server names the feature `folders` in `GET /v1/version`. Against a server without it the
 block shows "Not available on this server" and asks nothing more; a version that cannot be read
-(no answer, an error) is a failure with "Try again", not "not available". The features are read
-once per `api` and shared with the search slot (`serverFeatures(api)`, a Set; `hasFeature(api,
-name)`; both from `@i3cm/ui`, `ui/lib/features.js`); only an answer that was read is kept.
-`serverFeatures` rejects when the version cannot be read (callers decide what that means: the
-block shows a failure, the search slot probes); `hasFeature` resolves `false` then. Its
+(no answer, an error) is a failure with "Try again", not "not available" (it reads through
+`serverFeatures(api)`, see [Features of the server](#features-of-the-server)). Its
 decisions are in
 `ui/lib/folders.js` and `ui/lib/uploading.js`, without DOM and unit-tested
 (`ui/test/folders.test.mjs`, `ui/test/uploading.test.mjs`); the element is
@@ -2973,7 +3002,7 @@ The lists of devices, drones and modules and the version history have no slot: t
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
 searched. The frame therefore asks once per page (`listSearch(api)`). A kernel that names the
 feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked (the version
-is read once per `api`, shared with every block that asks for features, `serverFeatures(api)`). Otherwise
+is read once per `api` through the [features reader](#features-of-the-server)). Otherwise
 (an older kernel, or no answer to that route) the frame sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame

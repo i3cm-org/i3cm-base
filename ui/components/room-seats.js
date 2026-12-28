@@ -1,6 +1,7 @@
 import { el } from "../lib/dom.js";
 import { frameTexts, fill } from "../lib/frame-texts.js";
-import { listSearch, slotParams, aborted, serverFeatures } from "../lib/search-slot.js";
+import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
+import { hasFeature } from "../lib/features.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import {
   seatsAnswer, seatView, holderKind, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
@@ -617,7 +618,7 @@ async function roomsOf(api, catalog, id, object) {
  */
 export async function seatSections(box, { api, catalog, id, object = null, t = frameTexts, onGone = null, onLoaded = null } = {}) {
   if (!box || typeof api !== "function" || !id) return [];
-  if (!(await serverFeatures(api)).includes("seats")) return [];
+  if (!(await hasFeature(api, "seats"))) return [];
   let rooms;
   try { rooms = await roomsOf(api, catalog, id, object); }
   catch (e) {

@@ -1,7 +1,7 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
 import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions,
-  showsConditions, titleOf, paramLines, lastSyncOf, moduleOfError, featuresOf, roomFeatures, ROOM_ARTS,
+  showsConditions, titleOf, paramLines, lastSyncOf, moduleOfError, roomFeatures, ROOM_ARTS,
   dryRunView, withdrawalsOf, groupById, syncResultView, reportEmpty } from "../lib/modules.js";
 import { serverFeatures } from "../lib/features.js";
 
@@ -306,8 +306,8 @@ export class BaseModuleConsole extends HTMLElement {
   async reviewInstall(name, version) {
     if (this.#busy) return false;
     if (this.features == null) {
-      // at most 10 seconds: the buttons wait for this question
-      try { const res = await this.operatorApi("/v1/version", globalThis.AbortSignal?.timeout ? { signal: AbortSignal.timeout(10000) } : {}); if (res.ok) this.features = featuresOf(await res.json()); } catch {}
+      // at most 10 seconds (lib/features.js): the buttons wait for this question
+      try { const f = [...await serverFeatures(this.operatorApi)]; this.features ??= f; } catch {}
     }
     if (!this.#rooms) return null;
     if (this.#busy) return false;

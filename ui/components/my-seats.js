@@ -1,6 +1,6 @@
 import { el } from "../lib/dom.js";
 import { frameTexts, fill } from "../lib/frame-texts.js";
-import { serverFeatures } from "../lib/search-slot.js";
+import { hasFeature } from "../lib/features.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import { mySeatsAnswer, mySeatView, focusAfterLeave, seatRequest, confirmTexts, seatRefusal } from "../lib/seats.js";
 
@@ -88,9 +88,9 @@ export class BaseMySeats extends HTMLElement {
     // (a read that overtakes another keeps the key the first one took)
     this.#held ??= this.#focused();
     this.#loading = true; this.render();
-    const features = await serverFeatures(api);
+    const seats = await hasFeature(api, "seats");
     if (gen !== this.#gen) return STALE;
-    if (!features.includes("seats")) {
+    if (!seats) {
       this.#loading = false; this.#unavailable = true; this.hidden = true; this.#held = null; this.render();
       return "unavailable";
     }

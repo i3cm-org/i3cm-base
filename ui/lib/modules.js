@@ -381,9 +381,7 @@ export function moduleOfError(e, modules) {
   return ns && ns !== "base" && (modules ?? []).includes(ns) ? ns : null;
 }
 
-/** The features a server names in GET /v1/version (an empty list when it names none). */
-export function featuresOf(version) {
-  return Array.isArray(version?.features) ? version.features.filter((f) => typeof f === "string") : [];
-}
+/** The features a server names in GET /v1/version (an empty list when it names none; see lib/features.js). */
+export { featuresOf } from "./features.js";
 /** Whether the features name room kinds or seats: the activation preview shows seats and the new reasons. */
 export const roomFeatures = (features) => (features ?? []).some((f) => f === "room-kinds" || f === "seats");

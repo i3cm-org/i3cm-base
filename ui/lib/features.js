@@ -1,24 +1,41 @@
-// The features a server names in `GET /v1/version` (`features: [...]`), read once per api and
-// shared by everything that asks (the search slot of lists, <base-folder>). A building block that
-// needs a feature asks here; without it the block shows a note and asks the server nothing more.
-// Nothing here runs unless a block asks.
+// The features a server names in `GET /v1/version` (`features: [...]`): the one reader of the
+// browser frame. Every caller asks here (the search slot of lists, <base-folder>, the seats of rooms,
+// My settings, the module console, the operator page), so a session reads the version once per api.
+// Nothing here runs unless a caller asks.
+import { ApiError } from "./api-error.js";
+
+/** How long one read of the version may take before it counts as failed (milliseconds). */
+export const FEATURES_TIMEOUT = 10000;
 
 const known = new WeakMap();
 
+/** The features a version answer names (strings only; an empty list when it names none). */
+export function featuresOf(version) {
+  return Array.isArray(version?.features) ? version.features.filter((f) => typeof f === "string") : [];
+}
+
 /**
- * The features of the server behind `api` (the frame's `api(path, init)`): a Promise of a Set of
- * names. Only an answer that was read is kept (one request per api); a failed read (no answer, an
- * error answer, a body that is not JSON) rejects with its error and is read again next time, so a
- * caller can tell "the server lacks the feature" from "the server could not be asked".
+ * The features of the server behind `api`: a Promise of a Set of names. `api(path, init)` is the
+ * frame's api (throws an ApiError on an error answer) or a fetch-like function (resolves to a
+ * Response; one that is not ok counts as an error answer). The read is sent once, without retry,
+ * and is cut off after FEATURES_TIMEOUT. A successful answer is kept per api for the session; a
+ * failed read (no answer, a timeout, an error answer, a body that is not JSON) rejects with its
+ * error and is not kept, so the next caller asks again. A caller can thus tell "the server lacks
+ * the feature" (resolves without it) from "the server could not be asked" (rejects) and decide
+ * what that means for it; `hasFeature` treats it as "without".
  */
 export function serverFeatures(api) {
   if (typeof api !== "function") return Promise.resolve(new Set());
   let p = known.get(api);
   if (!p) {
+    const init = { retry: false };
+    if (globalThis.AbortSignal?.timeout) init.signal = AbortSignal.timeout(FEATURES_TIMEOUT);
     p = Promise.resolve()
-      .then(() => api("/v1/version", { retry: false }))
-      .then((r) => r.json())
-      .then((v) => new Set(Array.isArray(v?.features) ? v.features.filter((f) => typeof f === "string") : []))
+      .then(() => api("/v1/version", init))
+      .then(async (r) => {
+        if (r?.ok === false) throw await ApiError.from(r);
+        return new Set(featuresOf(await r.json()));
+      })
       .catch((e) => { if (known.get(api) === p) known.delete(api); throw e; });
     known.set(api, p);
   }

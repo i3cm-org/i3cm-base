@@ -39,7 +39,8 @@ import { leaveRefused as leaveQuestion } from "./lib/folders.js";
 import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted, loadedFilter, serverFeatures } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
+import { serverFeatures } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon } from "./lib/seats.js";
@@ -1017,18 +1018,18 @@ let workButtons = [];
 let mySettings = [];
 let settingsRead = null;
 /**
- * Read the tabs of "My settings" from the features of GET /v1/version (shared with the search slot;
- * nothing waits for it but an address of My settings). Resolves to whether there is a tab. A failed
- * read of the version is asked again (when the person menu opens and before the address of My
- * settings is refused); an answer is kept for the session (`serverFeatures`).
+ * Read the tabs of "My settings" from the features of GET /v1/version (lib/features.js, shared with
+ * every caller; nothing waits for it but an address of My settings). Resolves to whether there is a
+ * tab. Only a failed read of the version is asked again (when the person menu opens and before the
+ * address of My settings is refused); an answer is kept for the session.
  */
 function readSettings() {
   const session = nav.session;
-  settingsRead ??= serverFeatures(api).then((f) => {
+  if (settingsRead) return settingsRead;
+  const read = settingsRead = serverFeatures(api).then((f) => {
     if (session !== nav.session) return false;
-    const tabs = settingsTabs(f), had = mySettings.length;
+    const tabs = settingsTabs([...f]), had = mySettings.length;
     mySettings = tabs;
-    if (!tabs.length) settingsRead = null;
     if (tabs.length !== had && !$("#app").hidden) {
       // a header button or menu entry that has the focus keeps it (a button may move into "More")
       const boxes = ["#self-pages", "#pages", "#more-pages"], a = document.activeElement;
@@ -1040,8 +1041,11 @@ function readSettings() {
       }
     }
     return tabs.length > 0;
+  }, () => {
+    if (settingsRead === read) settingsRead = null;
+    return false;
   });
-  return settingsRead;
+  return read;
 }
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
