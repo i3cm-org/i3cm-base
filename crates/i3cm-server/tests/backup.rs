@@ -130,7 +130,7 @@ fn model() -> Model {
 }
 
 fn tmp(what: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("i3cm-backup-{what}-{}", Uuid::new_v4()))
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("backup-{what}-{}", Uuid::new_v4()))
 }
 
 /// A store with a file store on a database, served.
