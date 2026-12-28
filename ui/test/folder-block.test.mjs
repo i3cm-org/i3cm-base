@@ -155,6 +155,7 @@ test("without folder: the readable roots, paged by the cursor of the body", asyn
   assert.ok(f.textContent.includes("Frei"));
   assert.ok(f.textContent.includes("Akte 1 · Kunde Meier"), "the title of the object it belongs to");
   assert.ok(!f.textContent.includes(D) && !f.textContent.includes(X), "never its id, also not without a title");
+  assert.ok(!f.textContent.includes("Fremd ·"), "without a title nothing is added");
   assert.ok(f.textContent.includes("Load more"));
   fire(byKey(f, "roots-more"), "click");
   await until(() => f.textContent.includes("Später"));
@@ -238,24 +239,77 @@ test("subfolders a page at a time: More subfolders… reads children with the cu
   assert.ok(api.calls.some((c) => c.path === `/v1/folders/${A}/children?cursor=${C}`));
 });
 
-test("a cursor the server does not know any more: the list once from its start, merged; a second failure is shown", async () => {
+test("a cursor the server does not know any more: the list anew from its start, as many pages as were shown", async () => {
   let first = 0;
   const api = tree({
-    [`GET /v1/folders/${A}/items`]: () => (first++ ? items([item(D, "Angebot"), item(X, "Neu")], 0, "c2") : items([item(D, "Angebot")], 0, "c1")),
-    [`GET /v1/folders/${A}/items?cursor=c1`]: BAD,
-    [`GET /v1/folders/${A}/items?cursor=c2`]: items([item(E, "Brief")]),
+    [`GET /v1/folders/${A}/items`]: () => (first++ ? items([item(X, "Neu")], 0, "n1") : items([item(D, "Angebot")], 0, "c1")),
+    [`GET /v1/folders/${A}/items?cursor=c1`]: items([item(E, "Brief")], 0, "c2"),
+    [`GET /v1/folders/${A}/items?cursor=c2`]: BAD,
+    [`GET /v1/folders/${A}/items?cursor=n1`]: items([item(E, "Brief")], 0, "n2"),
+    [`GET /v1/folders/${A}/items?cursor=n2`]: items([item(R, "Plan")], 0, "n3"),
+    [`GET /v1/folders/${A}/items?cursor=n3`]: items([item(C, "Später")]),
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
-  const before = api.calls.length;
-  fire(byKey(f, "list-more"), "click");
-  await until(() => f.textContent.includes("Neu"));
-  assert.equal(f.querySelectorAll("li").filter((li) => li.getAttribute("data-key") === `i:${D}`).length, 1, "each entry once");
-  assert.ok(!f.textContent.includes("page marker"), "no failure shown");
-  assert.deepEqual(api.calls.slice(before).filter((c) => c.path.includes("/items")).map((c) => c.path),
-    [`/v1/folders/${A}/items?cursor=c1`, `/v1/folders/${A}/items`], "the refused cursor, then the start once");
   fire(byKey(f, "list-more"), "click");
   await until(() => f.textContent.includes("Brief"));
-  // the roots: the first page again fails as well, the failure is shown
+  const before = api.calls.length;
+  fire(byKey(f, "list-more"), "click");
+  await until(() => f.textContent.includes("Plan"));
+  assert.deepEqual(api.calls.slice(before).map((c) => c.path),
+    [`/v1/folders/${A}/items?cursor=c2`, `/v1/folders/${A}/items`, `/v1/folders/${A}/items?cursor=n1`, `/v1/folders/${A}/items?cursor=n2`],
+    "the refused cursor, then three pages from the start: the two shown and the one asked for");
+  const keys = f.querySelectorAll("li").map((li) => li.getAttribute("data-key")).filter((k) => k?.startsWith("i:"));
+  assert.deepEqual(keys, [`i:${X}`, `i:${E}`, `i:${R}`], "replaced in the server's order: the entry gone is gone");
+  assert.ok(!f.textContent.includes("page marker"), "no failure shown");
+  assert.equal(focused(), `i:${R}`, "the focus on the first entry of the page asked for");
+  // the next click reads on from the new cursor: no dead click
+  fire(byKey(f, "list-more"), "click");
+  await until(() => f.textContent.includes("Später"));
+  assert.ok(!byKey(f, "list-more"), "the last page");
+});
+
+test("a reading anew of several pages (a change elsewhere) with a cursor refused at page 2: the same count of pages", async () => {
+  let n = 0;
+  const api = tree({
+    [`GET /v1/folders/${A}/items`]: () => [items([item(D, "Angebot")], 0, "c1"), items([item(D, "Angebot")], 0, "c9"), items([item(X, "Neu")], 0, "d1")][Math.min(n++, 2)],
+    [`GET /v1/folders/${A}/items?cursor=c1`]: items([item(E, "Brief")], 0, "c2"),
+    [`GET /v1/folders/${A}/items?cursor=c9`]: BAD,
+    [`GET /v1/folders/${A}/items?cursor=d1`]: items([item(R, "Plan")], 0, "d2"),
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, "list-more"), "click");
+  await until(() => f.textContent.includes("Brief"));
+  const before = api.calls.length;
+  globalThis.document.dispatchEvent({ type: "i3cm-changed", target: {} });
+  await new Promise((r) => setTimeout(r, 300));
+  await until(() => f.textContent.includes("Plan"));
+  assert.deepEqual(api.calls.slice(before).filter((c) => c.path.includes("/items")).map((c) => c.path),
+    [`/v1/folders/${A}/items`, `/v1/folders/${A}/items?cursor=c9`, `/v1/folders/${A}/items`, `/v1/folders/${A}/items?cursor=d1`],
+    "two pages, as before; the cursor after them is not read");
+  assert.ok(!f.textContent.includes("Angebot") && !f.textContent.includes("Brief"), "what was shown is replaced");
+  assert.ok(byKey(f, "list-more"), "more pages are still offered");
+});
+
+test("another folder chosen while the list is read anew: the late answer is dropped", async () => {
+  let release, n = 0;
+  const late = new Promise((r) => { release = r; });
+  const api = tree({
+    [`GET /v1/folders/${A}/items`]: async () => (n++ ? (await late, items([item(X, "Neu")])) : items([item(D, "Angebot")], 0, "c1")),
+    [`GET /v1/folders/${A}/items?cursor=c1`]: BAD,
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, "list-more"), "click");
+  await until(() => n === 2);
+  fire(byKey(f, `t:${C}`), "click");
+  await until(() => f.selected === C && f.textContent.includes("Plan"));
+  release();
+  await settle(); await settle();
+  assert.ok(!f.textContent.includes("Neu"), "the answer for the folder before is not shown");
+  assert.ok(f.textContent.includes("Plan"));
+  assert.ok(!f.textContent.includes("page marker"));
+});
+
+test("the roots: a failure while reading anew after a refused cursor is shown with Try again", async () => {
   let n = 0;
   const roots = fakeApi({
     ...VERSION,
@@ -268,17 +322,60 @@ test("a cursor the server does not know any more: the list once from its start, 
   assert.ok(g.textContent.includes("Try again"));
 });
 
-test("a subfolder page with a cursor the server does not know: the subfolders from the first page, each once", async () => {
+test("a subfolder page with a cursor the server does not know: the subfolders anew from the first page", async () => {
   let n = 0;
   const api = tree({
-    [`GET /v1/folders/${A}/children`]: () => (n++ ? { body: { children: [sub(C, "Zeichnungen"), sub(X, "Zusätze")], next: null } } : { body: { children: [sub(C, "Zeichnungen")], next: "c.1" } }),
+    [`GET /v1/folders/${A}/children`]: () => (n++ ? { body: { children: [sub(B, "Contracts", { title: "Verträge", compartment: "contracts" }), sub(X, "Zusätze"), sub(C, "Zeichnungen")], next: null } }
+      : { body: { children: [sub(B, "Contracts", { title: "Verträge", compartment: "contracts" }), sub(C, "Zeichnungen")], next: "c.1" } }),
     [`GET /v1/folders/${A}/children?cursor=c.1`]: BAD,
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("More subfolders…") });
   fire(byKey(f, `more:${A}`), "click");
   await until(() => f.textContent.includes("Zusätze"));
-  assert.equal(f.querySelectorAll("li").filter((li) => li.getAttribute("data-key") === `t:${C}`).length, 1);
+  const keys = f.querySelectorAll("li").map((li) => li.getAttribute("data-key")).filter((k) => k?.startsWith("t:"));
+  assert.deepEqual(keys, [`t:${A}`, `t:${B}`, `t:${C}`, `t:${X}`], "the compartment first, then by title, each once");
   assert.ok(!f.textContent.includes("More subfolders…"));
+  assert.equal(focused(), `t:${X}`, "the focus on the subfolder not shown before");
+});
+
+test("the folder picker: refused cursors read the roots and the subfolders anew; the focus stays in the picker", async () => {
+  let r = 0, k = 0;
+  const api = tree({
+    "GET /v1/folders": () => (r++ ? { body: { folders: [sub(X, "Ablage", { hasChildren: true }), sub(R, "Neuer Ordner")], next: null } }
+      : { body: { folders: [sub(X, "Ablage", { hasChildren: true }), sub(E, "Alt")], next: "r1" } }),
+    "GET /v1/folders?cursor=r1": BAD,
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Ablage", { hasChildren: true }) },
+    [`GET /v1/folders/${X}/children`]: () => (k++ < 1 ? { body: { children: [sub(C, "Eins")], next: "k1" } } : { body: { children: [sub(C, "Eins")], next: null } }),
+    [`GET /v1/folders/${X}/children?cursor=k1`]: BAD,
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, "act:fileIn"), "click");
+  await until(() => dialog(f)?.textContent.includes("Alt"));
+  // the button's `hidden` is a property here, not an attribute
+  const loadMore = buttons(dialog(f)).find((x) => x.textContent === "Load more");
+  assert.equal(loadMore.hidden, false);
+  fire(loadMore, "click");
+  await until(() => dialog(f).textContent.includes("Neuer Ordner"));
+  const roots = () => dialog(f).querySelectorAll("li").filter((li) => li.getAttribute("aria-level") === "1");
+  assert.deepEqual(roots().map((li) => li._id), [X, R], "replaced: the root gone is gone");
+  assert.equal(globalThis.document.activeElement?._id, R, "the focus on the root not shown before");
+  // the subfolders of Ablage: a refused cursor, nothing new: the focus on the last subfolder
+  const ablage = roots()[0];
+  // the fake DOM does not reflect the attribute `hidden` into the property: the first click on the
+  // expander only marks the group closed, the second opens it
+  fire(ablage.children[0], "click");
+  fire(ablage.children[0], "click");
+  // the text of an element is taken when it is appended: look for the entries themselves
+  const moreOf = () => dialog(f).querySelectorAll("li").find((li) => li.getAttribute("class") === "bf-more") ?? null;
+  await until(() => moreOf());
+  fire(moreOf(), "click");
+  await until(() => !moreOf());
+  const eins = dialog(f).querySelectorAll("li").filter((li) => li._id === C);
+  assert.equal(eins.length, 1, "each subfolder once");
+  assert.equal(globalThis.document.activeElement, eins[0], "nothing new: the last subfolder");
+  assert.equal(eins[0].getAttribute("tabindex"), "0", "it is the tab stop");
+  assert.ok(!dialog(f).querySelectorAll("div").some((d) => d.textContent.includes("page marker")));
 });
 
 test("type titles: the list shows the title of an entry's type; folder: true marks a folder", async () => {
@@ -293,6 +390,19 @@ test("type titles: the list shows the title of an entry's type; folder: true mar
   assert.ok(byKey(f, `i:${E}`).textContent.includes("→"), "folder: true marks a folder");
   fire(byKey(f, `i:${D}`), "click");
   assert.deepEqual([f.context.type, f.context.typeTitle], ["dms:Document", "Dokument"]);
+});
+
+test("type titles in Add…: the selector and the candidates show the titles of the folder's typeTitles", async () => {
+  const api = tree({
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Projektmappe", { accepts: ["dms:Document", "dms:Binder"], typeTitles: { "dms:Document": "Dokument", "dms:Binder": "Aktenordner" } }) },
+    "GET /v1/types/dms%3ADocument/objects": { body: { items: [{ id: X, title: "Vertrag", types: ["dms:Document"] }] } },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(button(f, "Add…"), "click");
+  await until(() => dialog(f)?.textContent.includes("Vertrag"));
+  const options = dialog(f).querySelectorAll("option");
+  assert.deepEqual(options.map((o) => [o.getAttribute("value"), o.textContent]), [["dms:Document", "Dokument"], ["dms:Binder", "Aktenordner"]]);
+  assert.ok(dialog(f).textContent.includes("Vertrag Dokument"), "a candidate's type by its title");
 });
 
 test("a new subfolder: the id from created.folder of the order's answer gets the focus", async () => {

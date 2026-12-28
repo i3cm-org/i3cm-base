@@ -11,7 +11,7 @@ import {
   FOLDER_FEATURE, FOLDER_STATE, folderDetail, isId, objectAddress, addressFolder, withFolder, folderPage, readerOf,
   folderView, childrenPath, childrenPage, chainOf, underRoot, itemOf, listPage, rootOf, listState, folderActions, itemActions,
   undoable, takesUpload, takesFiling, movePlan, pickerPath, pickerRows, rmdirTexts, unfileQuestion, fileQuestion,
-  refusal, focusAfter, moveIndex, pageFrom, typeLabel,
+  refusal, focusAfter, moveIndex, readPages, typeLabel,
 } from "../lib/folders.js";
 import { uploadBatch, uploadSender, statusText, batchSummary, UPLOADING, WAITING, FILED, REFUSED } from "../lib/uploading.js";
 
@@ -72,7 +72,7 @@ export class BaseFolder extends HTMLElement {
   #seats = false;         // the server has seats (the link "Seats" of a coincident folder with a kind)
   #search = false;        // the server's lists take `q`
   #root = null;           // the id of the attribute `folder`, or null (the roots)
-  #roots = null;          // without `folder`: { rows, next, q, error, loading }
+  #roots = null;          // without `folder`: { rows, next, pages, q, error, loading }
   #pinned = new Set();    // without `folder`: tops of folders opened by address that are not among the roots loaded
   #folders = new Map();   // id -> folderView (read)
   #nodes = new Map();     // id -> tree entry {id, title, compartment, hasChildren, may}
@@ -318,7 +318,7 @@ export class BaseFolder extends HTMLElement {
       if (gen !== this.#gen) return f;
       this.#folders.set(f.id, f);
       this.#fail.delete(f.id);
-      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.hasChildren || f.children.length > 0, may: f.may });
+      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.hasChildren || f.children.length > 0, may: f.may, of: f.of });
       for (const c of f.children) this.#node(c);
       return f;
     } catch (e) {
@@ -332,35 +332,43 @@ export class BaseFolder extends HTMLElement {
     const f = this.#folders.get(id);
     if (!f?.childrenNext) return;
     this.#moreFail.delete(id);
+    let last = null;
     try {
-      // a cursor the server does not know any more: the subfolders from the first page, merged by id
-      const { page: more } = await pageFrom(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang), f.childrenNext);
-      const now = this.#folders.get(id) ?? f;
-      const seen = new Set(now.children.map((c) => c.id));
-      const added = more.children.filter((c) => !seen.has(c.id));
-      for (const c of added) this.#node(c);
-      this.#folders.set(id, { ...now, children: [...now.children, ...added], childrenNext: more.next });
+      // a cursor the server does not know any more: the subfolders anew from the first page, as many
+      // pages as were shown (the compartments of the folder answer stay first)
+      const pages = f.childrenPages ?? 1;
+      const got = await readPages(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang),
+        { rows: f.children, next: f.childrenNext, pages, upTo: pages + 1, rowsOf: (p) => p.children, base: f.children.filter((c) => c.compartment),
+          stale: () => this.#folders.get(id) !== f });
+      if (!got) return;
+      const shown = new Set(f.children.map((c) => c.id));
+      const added = got.rows.filter((c) => !shown.has(c.id));
+      for (const c of got.rows) this.#node(c);
+      this.#folders.set(id, { ...f, children: got.rows, childrenNext: got.next, childrenPages: got.pages });
       if (added[0]) { this.#focusTree = added[0].id; this.render(); this.#focus(`t:${added[0].id}`); return; }
+      last = got.next ? null : got.rows.at(-1)?.id ?? null;
     } catch (e) { this.#moreFail.set(id, e); }
     this.render();
-    this.#focus(`more:${id}`);
+    // nothing new: the entry "More subfolders…" again, else the last subfolder
+    if (last) { this.#focusTree = last; this.render(); this.#focus(`t:${last}`); } else this.#focus(`more:${id}`);
   }
 
   /** The roots of `GET /v1/folders` (without `folder`), the first page anew or the next one. */
   async #loadRoots(fresh, q = this.#roots?.q ?? "") {
-    const r = this.#roots = fresh ? { rows: [], next: null, q, error: null, loading: true } : { ...this.#roots, loading: true, error: null };
+    const r = this.#roots = fresh ? { rows: [], next: null, pages: 0, q, error: null, loading: true } : { ...this.#roots, loading: true, error: null };
     this.render();
     try {
       const read = async (cursor) => {
         const qs = new URLSearchParams({ ...(q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
         return listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
       };
-      // a cursor the server does not know any more: the roots from the first page, merged by id
-      const { page } = await pageFrom(read, fresh ? null : r.next);
-      if (this.#roots !== r) return;
-      const rows = page.rows.map(rootOf).filter(Boolean);
-      for (const x of rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: x.hasChildren, may: x.may, coincident: x.coincident, of: x.of });
-      this.#roots = { ...r, rows: [...r.rows, ...rows.filter((x) => !r.rows.some((y) => y.id === x.id))], next: page.next, loading: false };
+      // a cursor the server does not know any more: the roots anew from the first page, as many pages as were shown
+      const pages = fresh ? 0 : (r.pages ?? 1);
+      const got = await readPages(read, { rows: fresh ? [] : r.rows, next: fresh ? null : r.next, pages, upTo: pages + 1,
+        rowsOf: (p) => p.rows.map(rootOf), stale: () => this.#roots !== r });
+      if (!got) return;
+      for (const x of got.rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: x.hasChildren, may: x.may, coincident: x.coincident, of: x.of });
+      this.#roots = { ...r, rows: got.rows, next: got.next, pages: got.pages, loading: false };
     } catch (e) {
       if (this.#roots === r) this.#roots = { ...r, loading: false, error: e };
     }
@@ -380,26 +388,20 @@ export class BaseFolder extends HTMLElement {
     const l = this.#list = fresh ? { rows: before?.rows ?? [], hidden: before?.hidden ?? 0, next: null, pages: 0, q, loading: true, error: null, moreError: null }
       : { ...before, loading: true, moreError: null };
     this.render();
-    let rows = fresh ? [] : l.rows, next = fresh ? null : l.next, hidden = l.hidden, n = fresh ? 0 : (l.pages ?? 1);
     const read = async (cursor) => {
       const qs = new URLSearchParams({ ...(this.#search && q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
       return listPage(await (await this.#api(`/v1/folders/${enc(id)}/items${qs.toString() ? `?${qs}` : ""}`, signal ? { signal } : {})).json());
     };
-    // a cursor the server does not know any more reads the list from its start, once per reading
-    let restarted = false;
+    // `pages` pages anew, or one more; a cursor the server does not know any more reads the list
+    // from its start up to the same count, once (what was shown is replaced)
+    const had = fresh ? 0 : (l.pages ?? 1);
     try {
-      for (let k = 0; k < pages; k++) {
-        const cursor = k === 0 ? (fresh ? null : l.next) : next;
-        const got = await pageFrom(read, cursor, { retry: !restarted });
-        const page = got.page;
-        restarted ||= got.restarted;
-        if (seq !== this.#listSeq || this.#sel !== id) return null;
-        const seen = new Set(rows.map((r) => r.id));
-        rows = [...rows, ...page.rows.map((x) => itemOf(x, page.typeTitles)).filter((r) => r && !seen.has(r.id))];
-        hidden = page.hidden; next = page.next; n++;
-        if (!next) break;
-      }
-      this.#list = { ...l, rows, hidden, next, pages: n, loading: false };
+      const got = await readPages(read, { rows: fresh ? [] : l.rows, next: fresh ? null : l.next, pages: had, upTo: fresh ? pages : had + 1,
+        rowsOf: (p) => p.rows.map((x) => itemOf(x, p.typeTitles)), stale: () => seq !== this.#listSeq || this.#sel !== id });
+      if (!got) return null;
+      const { rows, next } = got;
+      const hidden = got.last ? got.last.hidden : l.hidden;
+      this.#list = { ...l, rows, hidden, next, pages: got.pages, loading: false };
       this.#gone = false;
       if (!keepItem && this.#item && !rows.some((r) => r.id === this.#item)) this.#selectItem(null);
     } catch (e) {
@@ -1060,7 +1062,8 @@ export class BaseFolder extends HTMLElement {
     return new Promise((resolve) => {
       const list = el("ul", { class: "bf-pick", role: "tree", "aria-label": T(title) });
       const note = el("div", { class: "bf-pick-note", role: "status" });
-      let over = false, next = null, seq = 0;
+      // the roots shown: their rows, the cursor after them, the pages read
+      let over = false, roots = { rows: [], next: null, pages: 0 }, seq = 0;
       const more = el("fluent-button", { size: "small", hidden: true, onclick: () => show(true) }, T("Load more"));
       // the entries shown, in order: an expanded entry's subfolders after it
       const items = () => {
@@ -1100,7 +1103,8 @@ export class BaseFolder extends HTMLElement {
           if (over) return;
           const children = f.children;
           if (!children.length && !f.childrenNext) { li.removeAttribute("aria-expanded"); expand.hidden = true; return; }
-          kids.replaceChildren(...children.map((c) => entry(c, level + 1)), ...(f.childrenNext ? [moreEntry(x.id, f.childrenNext, level + 1)] : []));
+          const sub = { rows: children, next: f.childrenNext, pages: 1, base: children.filter((c) => c.compartment) };
+          kids.replaceChildren(...children.map((c) => entry(c, level + 1)), ...(f.childrenNext ? [moreEntry(x.id, sub, level + 1)] : []));
           kids.hidden = false; li.setAttribute("aria-expanded", "true");
         };
         const expand = el("button", { type: "button", class: "bf-expander", "aria-hidden": "true", tabindex: "-1", hidden: leaf ? true : null,
@@ -1116,20 +1120,27 @@ export class BaseFolder extends HTMLElement {
         });
         return li;
       };
-      // more subfolders than the first page listed: read on
-      const moreEntry = (id, cursor, level) => {
+      /** The tab stop and the focus on entry `x` of the picker's tree. */
+      const stop = (x) => { for (const y of items()) y.setAttribute("tabindex", y === x ? "0" : "-1"); x.focus?.(); };
+      // more subfolders than the pages read (`sub`: rows, next, pages, base): read on
+      const moreEntry = (id, sub, level) => {
         const m = el("li", { role: "treeitem", class: "bf-more", "aria-level": String(level), tabindex: "-1" }, T("More subfolders…"));
         const go = async () => {
-          let v, restarted;
-          try { ({ page: v, restarted } = await pageFrom(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang), cursor)); }
-          catch (e) { if (!over) note.textContent = this.#describe(e); return; }
-          if (over) return;
-          // read from the first page again (the cursor was not known any more): only what is not shown yet
-          const shown = new Set(restarted ? [...(m.parentNode?.children ?? [])].map((x) => x._id).filter(Boolean) : []);
-          const added = v.children.filter((c) => !shown.has(c.id)).map((c) => entry(c, level));
-          m.replaceWith(...added, ...(v.next ? [moreEntry(id, v.next, level)] : []));
-          const first = added[0];
-          if (first) { for (const x of items()) x.setAttribute("tabindex", x === first ? "0" : "-1"); first.focus?.(); }
+          let got;
+          try {
+            got = await readPages(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang),
+              { rows: sub.rows, next: sub.next, pages: sub.pages, upTo: sub.pages + 1, rowsOf: (p) => p.children, base: sub.base, stale: () => over });
+          } catch (e) { if (!over) note.textContent = this.#describe(e); return; }
+          if (!got || over) return;
+          const ul = m.parentNode, shown = new Set(sub.rows.map((c) => c.id));
+          const after = got.next ? moreEntry(id, { ...sub, rows: got.rows, next: got.next, pages: got.pages }, level) : null;
+          // read from the first page again (the cursor was not known any more): the subfolders as the server lists them now
+          if (got.restarted && ul) ul.replaceChildren(...got.rows.map((c) => entry(c, level)), ...(after ? [after] : []));
+          else m.replaceWith(...got.rows.filter((c) => !shown.has(c.id)).map((c) => entry(c, level)), ...(after ? [after] : []));
+          // the first subfolder not shown before, else "More subfolders…" again, else the last subfolder
+          const mine = [...(ul?.children ?? [])].filter((x) => x.getAttribute?.("role") === "treeitem");
+          const target = mine.find((x) => x._id && !shown.has(x._id)) ?? after ?? mine.at(-1);
+          if (target) stop(target);
         };
         m.addEventListener("click", go);
         m.addEventListener("keydown", (ev) => { if (ev.target === m && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault?.(); go(); } });
@@ -1144,19 +1155,26 @@ export class BaseFolder extends HTMLElement {
             const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(cursor ? { cursor } : {}) });
             return listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
           };
-          // a cursor the server does not know any more: the roots anew from the first page
-          const got = await pageFrom(read, append ? next : null);
-          const page = got.page;
-          if (got.restarted) append = false;
-          if (mine !== seq || over) return;
-          const rows = page.rows.map(rootOf).filter(Boolean);
-          next = page.next;
-          more.hidden = !next;
-          const had = append ? items().length : 0;
-          if (append) list.append(...rows.map((r) => entry(r, 1))); else list.replaceChildren(...rows.map((r) => entry(r, 1)));
+          // a cursor the server does not know any more: the roots anew from the first page, as many pages as were shown
+          const st = append ? roots : { rows: [], next: null, pages: 0 };
+          const got = await readPages(read, { rows: st.rows, next: st.next, pages: st.pages, upTo: st.pages + 1,
+            rowsOf: (p) => p.rows.map(rootOf), stale: () => mine !== seq || over });
+          if (!got) return;
+          const shown = new Set(st.rows.map((r) => r.id));
+          roots = { rows: got.rows, next: got.next, pages: got.pages };
+          more.hidden = !got.next;
+          if (append && !got.restarted) list.append(...got.rows.filter((r) => !shown.has(r.id)).map((r) => entry(r, 1)));
+          else list.replaceChildren(...got.rows.map((r) => entry(r, 1)));
           note.textContent = list.children.length ? "" : T("No entries.");
           if (!append) this.#firstStop(items);
-          else { const first = items()[had]; if (first) { for (const x of items()) x.setAttribute("tabindex", x === first ? "0" : "-1"); first.focus?.(); } }
+          else {
+            // the first root not shown before, else "Load more" again, else the last root
+            const top = [...list.children];
+            const first = top.find((x) => !shown.has(x._id));
+            if (first) stop(first);
+            else if (!more.hidden) more.focus?.();
+            else if (top.length) stop(top.at(-1));
+          }
         } catch (e) { if (mine === seq && !over) note.textContent = this.#describe(e); }
       };
       let timer = null;

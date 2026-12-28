@@ -4,7 +4,7 @@ import {
   addressFolder, withFolder, readerOf, folderView, orderedChildren, childrenPage, childrenPath, chainOf, underRoot, itemOf, listPage, rootOf,
   hiddenLine, listState, offers, folderActions, itemActions, undoable, takesUpload, takesFiling, movePlan, pickerPath,
   pickerRows, rmdirTexts, unfileQuestion, fileQuestion, refusal, focusAfter, moveIndex, folderDetail, actionLabel,
-  folderPage, objectAddress, typeTitlesOf, typeLabel, ofOf, mainType, pageFrom, BAD_CURSOR,
+  folderPage, objectAddress, typeTitlesOf, typeLabel, ofOf, mainType, readPages, BAD_CURSOR,
 } from "../lib/folders.js";
 import { FOLDER_DE } from "../lib/texts-de.js";
 
@@ -138,7 +138,12 @@ test("entries of the list: title, type and its title, folder references, deleted
   assert.equal(itemOf({ id: D, title: "" }).title, D, "without any title: the id");
   assert.equal(itemOf({ id: D, title: "t" }).type, "", "no types: no type");
   assert.equal(itemOf({ id: D, title: "t" }).typeTitle, "");
-  assert.equal(mainType(["base:Structure", "base:Room", "base:Folder"]), "base:Room");
+  assert.equal(itemOf({ id: D, type: "dms:Binder", types: ["base:Folder", "base:Structure", "dms:Binder", "dms:Record"] }).type, "dms:Binder", "the server's type first");
+  assert.equal(itemOf({ id: D, type: "", types: ["dms:Record"] }).type, "dms:Record", "an empty type: the guess");
+  assert.equal(mainType(["base:Folder", "base:Room", "base:Structure"]), "base:Folder", "only structure types: the first");
+  assert.equal(mainType(["base:Folder", "base:Room", "base:Structure", "proj:Area"]), "proj:Area", "a module type before kernel types");
+  assert.equal(mainType(["base:Folder", "base:Person", "base:Structure"]), "base:Person", "a kernel type that is no structure type");
+  assert.equal(mainType(["base:Room", "base:Structure"]), "base:Room");
   assert.equal(mainType([]), "");
 });
 
@@ -158,17 +163,40 @@ test("of: {id, title}, the title only where given, null for no object", () => {
   assert.equal(ofOf(A), null, "a bare id is not the kernel's shape");
 });
 
-test("an opaque cursor the server does not know: the list once from its start, else the failure", async () => {
+test("pages of a list: one more after those loaded, each id once", async () => {
+  const pages = { "": { rows: [{ id: 1 }], next: "a" }, a: { rows: [{ id: 1 }, { id: 2 }], next: "b" }, b: { rows: [{ id: 3 }], next: null } };
+  const calls = [];
+  const read = async (c) => { calls.push(c); return pages[c ?? ""]; };
+  const rowsOf = (p) => p.rows;
+  const one = await readPages(read, { rows: [{ id: 1 }], next: "a", pages: 1, rowsOf });
+  assert.deepEqual([one.rows.map((r) => r.id), one.next, one.pages, one.restarted], [[1, 2], "b", 2, false]);
+  assert.deepEqual(calls, ["a"]);
+  const all = await readPages(read, { upTo: 5, rowsOf });
+  assert.deepEqual([all.rows.map((r) => r.id), all.next, all.pages, all.last], [[1, 2, 3], null, 3, pages.b], "up to the end of the list");
+});
+
+test("an opaque cursor the server does not know: the list anew from its start up to the same count, once", async () => {
   const bad = Object.assign(new Error("bad"), { error_id: BAD_CURSOR });
   const calls = [];
-  const read = async (c) => { calls.push(c); if (c) throw bad; return { rows: [1], next: "n" }; };
-  assert.deepEqual(await pageFrom(read, "x.6162"), { page: { rows: [1], next: "n" }, restarted: true });
-  assert.deepEqual(calls, ["x.6162", null]);
-  await assert.rejects(pageFrom(read, "x.6162", { retry: false }), (e) => e === bad, "a second time: the failure");
-  await assert.rejects(pageFrom(async () => { throw bad; }, null), (e) => e === bad, "without a cursor: the failure");
+  // the list changed: page 1 now holds 7 and 8, page 2 holds 9, page 3 holds 10
+  const fresh = { "": { rows: [{ id: 7 }, { id: 8 }], next: "n1" }, n1: { rows: [{ id: 9 }], next: "n2" }, n2: { rows: [{ id: 10 }], next: "n3" } };
+  const read = async (c) => { calls.push(c); if (c === "old") throw bad; return fresh[c ?? ""]; };
+  const got = await readPages(read, { rows: [{ id: 1 }, { id: 2 }], next: "old", pages: 2, upTo: 3, rowsOf: (p) => p.rows, base: [{ id: 0 }] });
+  assert.deepEqual(got.rows.map((r) => r.id), [0, 7, 8, 9, 10], "replaced, in the server's order, after the base");
+  assert.deepEqual([got.pages, got.next, got.restarted], [3, "n3", true], "the same count of pages as wanted");
+  assert.deepEqual(calls, ["old", null, "n1", "n2"]);
+  // a second refusal while reading anew: the failure
+  const twice = async (c) => { if (c) throw bad; return { rows: [{ id: 1 }], next: "x" }; };
+  await assert.rejects(readPages(twice, { next: "y", pages: 1, upTo: 3, rowsOf: (p) => p.rows }), (e) => e === bad);
+  await assert.rejects(readPages(async () => { throw bad; }, { rowsOf: (p) => p.rows }), (e) => e === bad, "without a cursor: the failure");
   const other = Object.assign(new Error("gone"), { error_id: "object.not_found" });
-  await assert.rejects(pageFrom(async () => { throw other; }, "c"), (e) => e === other, "another refusal is not retried");
-  assert.deepEqual(await pageFrom(async (c) => c, "c"), { page: "c", restarted: false });
+  await assert.rejects(readPages(async () => { throw other; }, { next: "c", pages: 1, rowsOf: (p) => p.rows }), (e) => e === other, "another refusal is not retried");
+  // an answer that came too late is dropped
+  let late = false;
+  assert.equal(await readPages(async () => { late = true; return { rows: [{ id: 1 }], next: null }; }, { rowsOf: (p) => p.rows, stale: () => late }), null);
+  let gone = false;
+  assert.equal(await readPages(async (c) => { if (c) { gone = true; throw bad; } return { rows: [], next: null }; }, { next: "c", pages: 1, rowsOf: (p) => p.rows, stale: () => gone }), null,
+    "stale before reading anew: nothing more is read");
 });
 
 test("a page of a list: rows, hidden, the next cursor of the body, the type titles", () => {

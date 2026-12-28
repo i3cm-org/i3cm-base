@@ -195,16 +195,34 @@ export function ofOf(v) {
 export const BAD_CURSOR = "folder.bad_cursor";
 
 /**
- * A page of a folder list read with `read(cursor)`. A cursor the server does not know any more
- * (`folder.bad_cursor`) reads the list from its start once (`restarted: true`; the caller merges
- * the rows by id); with `retry` false, or a refusal without a cursor, the failure is thrown.
+ * Reads pages of a folder list with `read(cursor)` (a page `{next, …}`) after the `pages` pages
+ * loaded so far (`rows`, `next` the cursor after them) until `upTo` pages are loaded or the list
+ * ends. `rowsOf(page)` gives the rows of a page (each with `id`; an id already read is skipped).
+ * A cursor the server does not know any more (`folder.bad_cursor`) discards what was loaded and
+ * reads from the first page again, up to the same count (`restarted: true`; the rows are `base`
+ * and the server's pages, in the server's order); only once: a second refusal, or any other
+ * failure, is thrown. `stale()` true after an answer: null, the answer is dropped.
+ * Returns `{rows, next, pages, last, restarted}` (`last`: the last page read, or null).
  */
-export async function pageFrom(read, cursor, { retry = true } = {}) {
-  try { return { page: await read(cursor ?? null), restarted: false }; }
-  catch (e) {
-    if (!retry || !cursor || e?.error_id !== BAD_CURSOR) throw e;
-    return { page: await read(null), restarted: true };
+export async function readPages(read, { rows = [], next = null, pages = 0, upTo = pages + 1, rowsOf, base = [], stale = () => false }) {
+  let restarted = false, last = null;
+  while (pages < upTo) {
+    const cursor = pages === 0 ? null : next;
+    let page;
+    try { page = await read(cursor); }
+    catch (e) {
+      if (restarted || !cursor || e?.error_id !== BAD_CURSOR) throw e;
+      if (stale()) return null;
+      restarted = true; rows = [...base]; next = null; pages = 0;
+      continue;
+    }
+    if (stale()) return null;
+    const seen = new Set(rows.map((r) => r.id));
+    for (const r of rowsOf(page) ?? []) if (r && !seen.has(r.id)) { seen.add(r.id); rows = [...rows, r]; }
+    next = str(page?.next); pages++; last = page;
+    if (!next) break;
   }
+  return { rows, next, pages, last, restarted };
 }
 
 /** The path of the subfolders of a folder (`GET /v1/folders/{id}/children`), with the cursor of a next page. */
@@ -270,22 +288,29 @@ export function underRoot(root, f) {
   return chain.includes(String(root).toLowerCase());
 }
 
-/** The kernel's folder type: every folder, also one of a module's folder type, carries it among its `types`. */
+/**
+ * The kernel's folder type. Whether an entry is a folder the server says (`folder: true`); the
+ * block does not tell it from `types`.
+ */
 export const FOLDER_TYPE = "base:Folder";
 
-/** Kernel types an entry carries beside its own (supertypes of folders): not shown as its type. */
-const BEHIND = Object.freeze([FOLDER_TYPE, "base:Structure"]);
+/** Kernel types an entry carries as supertypes or facets of structures: shown only when nothing else is. */
+const BEHIND = Object.freeze([FOLDER_TYPE, "base:Structure", "base:Room"]);
 
 /**
- * The type shown for an entry: its first type that is not `base:Folder` or `base:Structure` (the
- * kernel lists supertypes too, and a binder carries `base:Folder`), else the first; "" for none.
+ * The type shown for an entry without a `type` of its own. The kernel lists `types` in the order
+ * of their names, supertypes included, so this is a guess: the first type of a module (not
+ * `base:`), else the first kernel type other than `base:Folder`, `base:Structure` and
+ * `base:Room`, else the first; "" for none.
  */
-export const mainType = (types) => types.find((t) => !BEHIND.includes(t)) ?? types[0] ?? "";
+export const mainType = (types) =>
+  types.find((t) => !t.startsWith("base:")) ?? types.find((t) => !BEHIND.includes(t)) ?? types[0] ?? "";
 
 /**
  * An entry of a folder's list, from `GET /v1/folders/{id}/items` (`{id, title, types, folder,
  * _may, deleted}`): `{id, title, type, typeTitle, types, may, deleted, folder}`. `type` is the
- * entry's type name (mainType), `typeTitle` its title from `titles` (the list's `typeTitles`),
+ * entry's type name (its `type` where the server names it, else mainType), `typeTitle` its title
+ * from `titles` (the list's `typeTitles`),
  * else the name. `folder`: the entry is itself a folder (filed by reference: it opens in the
  * block, the tree does not descend into it), as the server says (`folder: true`). `deleted`: an
  * entry a frozen folder keeps.
@@ -293,7 +318,7 @@ export const mainType = (types) => types.find((t) => !BEHIND.includes(t)) ?? typ
 export function itemOf(x, titles = null) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
   const types = Array.isArray(x.types) ? x.types.filter((t) => str(t)) : [];
-  const type = mainType(types);
+  const type = str(x.type) ?? mainType(types);
   return {
     id: x.id.toLowerCase(), title: titleOf(x), type, typeTitle: typeLabel(type, titles), types,
     may: mayOf(x), deleted: x.deleted === true, folder: x.folder === true,
@@ -455,7 +480,8 @@ export function pickerPath(accepts, type, text) {
 
 /**
  * The candidates of a picker answer: hits of the search or rows of a list, as itemOf; `titles`
- * (the folder's `typeTitles`, which name the types of `accepts`) label their types.
+ * (the folder's `typeTitles`, which name the types of `accepts`) label their types. Search hits
+ * and type lists carry no `folder`: `folder` is false for every candidate.
  */
 export function pickerRows(body, titles = null) {
   const raw = Array.isArray(body) ? body : Array.isArray(body?.hits) ? body.hits : Array.isArray(body?.items) ? body.items : Array.isArray(body?.objects) ? body.objects : [];

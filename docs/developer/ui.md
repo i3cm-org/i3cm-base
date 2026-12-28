@@ -1990,17 +1990,27 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   is added, never the id.
   When a page of subfolders names a `next`, the tree ends them with "More subfolders…", which
   reads the next page (`GET folders/{id}/children?cursor=<next>`).
-* **Cursors** of the folder lists (roots, subfolders, entries) are opaque: the block passes on
-  `next` as it came. A cursor the server does not know any more (`folder.bad_cursor`) reads that
-  list once from its first page, merged by id with what is shown (`pageFrom` in
-  `ui/lib/folders.js`); a failure of that reading is shown as any other.
+* **Cursors** of the folder lists (roots, subfolders, entries, also in the folder picker) are
+  opaque: the block passes on `next` as it came and counts the pages it has read of each list. A
+  cursor the server does not know any more (`folder.bad_cursor`) discards what is shown of that
+  list and reads it again from its first page, as many pages as were wanted (those shown and the
+  one asked for; reading anew after a change elsewhere the same count as before), in the server's
+  order: entries gone since are gone, and the next "Load more" reads on from the new cursor. The
+  compartments of a folder stay first. This happens once per reading; a second refusal, or any
+  other failure of that reading, is shown as any other (`readPages` in `ui/lib/folders.js`). An
+  answer for a list no longer shown (another folder chosen meanwhile) is dropped. The focus goes
+  to the first entry not shown before, else to "Load more" or "More subfolders…" again, else to
+  the last entry.
 * **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next, typeTitles}`), the
   entries with icon, title and type, "Load more" right after the list while `next` names a next
   page (the `cursor` of the next request); after it the focus goes to the first entry added. The
-  type shown is the entry's first type other than `base:Folder` and `base:Structure` (the kernel
-  lists supertypes as well, a binder carries `base:Folder`), else the first, labelled with its
-  title from `typeTitles` (the type name where the answer gives none); the filter over loaded
-  entries matches that title. A folder filed in another one (`folder: true`, which the kernel sends
+  type shown is the entry's `type` where the answer names it. The kernel does not name it yet;
+  until it does, the type is a guess from `types`, which the kernel lists by name with the
+  supertypes: the first type of a module (not `base:`), else the first kernel type other than
+  `base:Folder`, `base:Structure` and `base:Room`, else the first. An object with several module
+  types may so show one that is not its own; the entry's `type` will end that. The type is
+  labelled with its title from `typeTitles` (the type name where the answer gives none); the
+  filter over loaded entries matches that title. A folder filed in another one (`folder: true`, which the kernel sends
   for a folder of any folder type) has a folder mark and an arrow. Opening it changes the block to that folder (a
   history entry) when it lies under the root; the tree does not descend into it. A folder outside
   the root opens as an object, as with `detail="page"`. A deleted entry that a
