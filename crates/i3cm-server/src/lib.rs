@@ -374,9 +374,13 @@ pub fn operator_router(op: Operator) -> axum::Router {
         )
         .route(
             "/v1/operator/modules/install",
-            post(|State(op): State<Operator>, h: HeaderMap, Json(b): Json<Value>| async move {
+            post(|State(op): State<Operator>, h: HeaderMap, uri: axum::http::Uri, Json(b): Json<Value>| async move {
                 if !ok(&op, &h) {
                     return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
+                }
+                // a dry run of an install is not offered yet: refuse it rather than install for real
+                if uri.query().is_some_and(|q| q.split('&').any(|kv| kv == "dry_run" || kv.starts_with("dry_run="))) {
+                    return fail(StatusCode::BAD_REQUEST, "install.dry_run_unsupported", "this kernel offers no dry run of an install".into());
                 }
                 let Some(src) = &op.registry else {
                     return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
