@@ -164,9 +164,10 @@ of a filter changed some status codes, and module code acting for an invited age
 
 - **Bundled colors 0.16.0.** The image also bundles colors 0.16.0 from its signed release
   (published from the repository `i3cm-farben`, so its entry in `deploy/modules.lock.json` names
-  the `url`). colors is not mandatory: bundling installs it on the server, and a tenant
-  administrator activates it per tenant as before. Some of its pages are still empty in this
-  version.
+  the `url`). colors declares itself mandatory (`mandatory: true` in its package), so it is
+  active in every tenant, also right after `init-tenant`, and the module sync activates it in
+  existing tenants at the first start. (This entry first said a tenant administrator activates
+  it; that was wrong.) Some of its pages are still empty in this version.
   Upgrade: nothing to do. A colors the operator installed in the same or a higher version is kept;
   an older one is replaced by 0.16.0 at the next start (the log names both versions).
 
