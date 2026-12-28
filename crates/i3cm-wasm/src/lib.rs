@@ -4894,3 +4894,59 @@ mod settings_hook_tests {
         assert_eq!(without_foreign_settings(&m, &old, "b"), old);
     }
 }
+
+#[cfg(test)]
+mod folder_hook_tests {
+    use super::{hooks_for, hooks_for_link};
+    use i3cm_core::catalog::{Catalog, Model};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn ty(name: &str, extends: Option<&str>, is_abstract: bool, attrs: serde_json::Value) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        json!({"name": name, "ns": ns, "local": local, "abstract": is_abstract, "extends": extends, "attributes": attrs,
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+    }
+
+    /// `base:Structure` with its name, `base:Folder` with `parent`, and a module folder type
+    /// `fx:Binder` with an update hook and a link hook on the inherited end `parent`.
+    fn model() -> Model {
+        let name = json!([{"name": "name", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": false}]);
+        let types = vec![
+            ty("base:Structure", None, true, name),
+            ty("base:Folder", Some("base:Structure"), false, json!([])),
+            ty("fx:Binder", Some("base:Folder"), false, json!([])),
+        ];
+        let refs = vec![json!({"name": "base:Folder.parent", "holder": {"type": "base:Folder", "end": "parent", "min": 0, "max": 1},
+            "target": {"type": "base:Folder", "end": "children", "min": 0, "max": null}, "partOf": true, "ordered": false})];
+        let modules = vec![
+            json!({"name": "base", "requires": [], "rooms": [], "profiles": [], "i18n": {}}),
+            json!({"name": "fx", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {},
+                "operations": [{"name": "onUpdate"}, {"name": "onLink"}],
+                "hooks": [{"type": "fx:Binder", "on": "update", "phase": "before", "op": "onUpdate"},
+                          {"type": "fx:Binder", "on": "link", "end": "parent", "phase": "before", "op": "onLink"}]}),
+        ];
+        let c: Catalog =
+            serde_json::from_value(json!({"format": 1, "modules": modules, "types": types, "references": refs, "textTypes": []})).unwrap();
+        Model::new(c).unwrap()
+    }
+
+    /// A module folder type is the object's type: its update hook fires for any update of the
+    /// object, a change of `base:Structure.name` included (the hook sees the object's types, not
+    /// the part written), and its link hook on the inherited end `parent` fires for a link of
+    /// `base:Folder.parent`.
+    #[test]
+    fn hooks_of_a_folder_type_fire_for_inherited_parts_and_ends() {
+        let m = model();
+        let none = BTreeSet::new();
+        let types: Vec<String> = ["fx:Binder", "base:Folder", "base:Structure"].iter().map(|t| t.to_string()).collect();
+        let upd = hooks_for(&m, &none, "update", "before", &types, None);
+        assert_eq!(upd.iter().map(|(_, h)| h.op.as_str()).collect::<Vec<_>>(), vec!["onUpdate"]);
+        let link = hooks_for_link(&m, &none, "link", "before", &types, "parent", "base:Folder.parent");
+        assert_eq!(link.iter().map(|(_, h)| h.op.as_str()).collect::<Vec<_>>(), vec!["onLink"]);
+        // a plain folder has no hook of the folder type
+        let plain: Vec<String> = ["base:Folder", "base:Structure"].iter().map(|t| t.to_string()).collect();
+        assert!(hooks_for(&m, &none, "update", "before", &plain, None).is_empty());
+        assert!(hooks_for_link(&m, &none, "link", "before", &plain, "parent", "base:Folder.parent").is_empty());
+    }
+}
