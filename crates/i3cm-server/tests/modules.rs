@@ -10382,9 +10382,20 @@ fn module_code_seats_and_hears_of_seating() {
         assert_eq!(code, 200, "{v}");
         assert_eq!(v["seats"][0]["room"].as_str(), Some(room.as_str()), "{v}");
         assert_eq!(v["seats"][0]["kind"], "example:desk", "{v}");
-        // the hook heard of it
+        // the hook heard of it; `may-caller` in a hook answers false (no person asked for it)
         let notes = e.notes().await;
         assert!(notes.contains(&format!("seat add keeper {admin}")), "{notes:?}");
+        assert!(notes.contains(&"seat hook caller false".to_string()), "{notes:?}");
+        assert!(!notes.contains(&"seat hook caller true".to_string()), "{notes:?}");
+        // a seat hook that fails undoes the seating
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/seats/helper/holders"), json!({"holder": admin})).await;
+        assert_eq!(v["error_id"].as_str(), Some("example.no_helpers"), "{code} {v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][1]["name"], "helper", "{v}");
+        assert_eq!(v["seats"][1]["holders"], json!([]), "{v}");
+        // an operation only the kernel starts: no request runs it
+        let (code, v) = e.op("deskFile", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.kernel_only")), "{v}");
         // may-caller: the person's own rights, only on what the handle reads
         let (code, v) = e.op("seats", json!({"action": "mayCaller", "id": room, "art": "read"})).await;
         assert_eq!((code, v["may"].as_bool(), v["asDesk"].as_bool()), (200, Some(true), Some(true)), "{v}");

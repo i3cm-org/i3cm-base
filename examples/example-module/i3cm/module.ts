@@ -21,12 +21,13 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["read"], types: ["example:Note", "base:Account", "base:Group"], room: "root" } ] },
 ];
 /** 0.13 (kernel feature `seats`): a desk room has a single keeper, seated only by the module's
- * operation `seats` (which asks the caller's rights with `may-caller` first); the hook `onSeat`
- * notes every change of seating. */
+ * operation `seats` (which asks the caller's rights with `may-caller` first), and helpers anyone
+ * who may grant seats; the hook `onSeat` notes every change of seating and refuses helpers. */
 export const roomKinds: RoomKindDef[] = [
   { name: "desk", title: { en: "Desk", de: "Schreibtisch" },
     seats: [ { name: "keeper", title: { en: "Keeper", de: "Verwahrer" }, profiles: ["deskReader"], single: true,
-      fill: "operation", operation: "seats", operationTitle: { en: "Choose the keeper" } } ] },
+      fill: "operation", operation: "seats", operationTitle: { en: "Choose the keeper" } },
+      { name: "helper", title: { en: "Helper", de: "Gehilfe" }, profiles: ["deskReader"], fill: "grant" } ] },
 ];
 /** Where the module starts in the color scheme. */
 export const color = { start: 7 };
@@ -129,8 +130,10 @@ export const operations: OperationDef[] = [
   { name: "releaseChildren", hookOnly: true },
   /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call. */
   { name: "seats", impersonates: ["desk"] },
-  /** The `seat` hook of desk rooms: a note for every change of seating. */
+  /** The `seat` hook of desk rooms: a note for every change of seating; refuses helpers. */
   { name: "onSeat", hookOnly: true, impersonates: ["system"] },
+  /** Only the kernel starts it (as it will for the folder routes): no request runs it. */
+  { name: "deskFile", kernelOnly: true },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {

@@ -167,11 +167,20 @@ impl Guest for Example {
             // 0.13, seats: desk rooms and their keeper (see `seats`)
             #[cfg(feature = "v13")]
             "seats" => seats(conn, &args),
-            // the `seat` hook of desk rooms: a note for each change, as the carrier `system`
+            // the `seat` hook of desk rooms: a note for each change, as the carrier `system`, with
+            // what `may-caller` answers in a hook (no person asked: false); a helper is refused,
+            // which undoes the seating
             #[cfg(feature = "v13")]
             "onSeat" => {
+                if args["seat"] == "helper" {
+                    return Err(json!({ "error_id": "example.no_helpers", "description": "desks take no helpers", "params": {} }).to_string());
+                }
+                let caller = conn.may_caller(args["room"].as_str().unwrap_or_default(), "read")?;
                 let title = format!("seat {} {} {}", args["change"].as_str().unwrap_or(""), args["seat"].as_str().unwrap_or(""), args["holder"].as_str().unwrap_or(""));
                 note(&conn.impersonate("system")?, &title)?;
+                let system = conn.impersonate("system")?;
+                let ops = json!([{ "op": "create", "ref": "caller", "types": { "example:Note": { "title": format!("seat hook caller {caller}"), "author": system.me() } } }]);
+                system.order(&ops.to_string())?;
                 Ok("{}".into())
             }
             // 0.13: an after-delete hook asks, as the carrier `blind` (a test catalog declares it),
