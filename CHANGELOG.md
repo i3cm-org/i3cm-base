@@ -45,6 +45,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `kind`, `GET /v1/types/{t}` names `derived` seats, `?seats=false` leaves seat groups out of
   lists. WIT 0.13.0 gains `seat-holders`, `seats-of` and `may-caller`; operations may be marked
   `kernelOnly`. A carrier ends its own module's assignments without the limit of its own rights.
+  Deleting a room ends its seats as the kernel: the right to delete the room is enough.
   Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
   `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
   `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,

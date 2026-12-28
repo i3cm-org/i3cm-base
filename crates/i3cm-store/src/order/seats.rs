@@ -586,6 +586,43 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The room of seat object `id` (of `types`): of a seat group, of the assignment of a seat
+    /// group, of a membership in a seat group; none for any other object.
+    pub(super) async fn seat_room_of(&self, id: Uuid, types: &BTreeMap<String, bool>) -> Result<Option<Uuid>> {
+        let group = if self.m.set_is_a(types.keys(), GROUP) {
+            Some(id)
+        } else if self.m.set_is_a(types.keys(), GROUP_MEMBERSHIP) {
+            self.group_of_membership(id).await?
+        } else if self.m.set_is_a(types.keys(), super::ASSIGNMENT) {
+            let Some(hr) = self.m.ref_def(super::ASSIGNMENT_HOLDER).map(ref_table) else { return Ok(None) };
+            self.tx
+                .query_opt(
+                    &format!("SELECT b_id FROM {hr} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL LIMIT 1"),
+                    &[&self.tenant(), &id],
+                )
+                .await
+                .map_err(db)?
+                .map(|r| r.get(0))
+        } else {
+            None
+        };
+        let Some(g) = group else { return Ok(None) };
+        if self.seat_of_group(g).await?.is_none() {
+            return Ok(None);
+        }
+        let gt = type_table(self.m.require_type(GROUP)?);
+        let name: Option<String> = self
+            .tx
+            .query_opt(
+                &format!("SELECT {} FROM {gt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1", col("name")),
+                &[&self.tenant(), &g],
+            )
+            .await
+            .map_err(db)?
+            .and_then(|r| r.get(0));
+        Ok(name.and_then(|n| n.strip_prefix(SEAT_PREFIX).and_then(|r| r.split(':').next()).and_then(|r| r.parse().ok())))
+    }
+
     /// A write on object `id` of `types` by the caller (update, attach, detach, delete): seat
     /// groups, their assignments and memberships are the kernel's (`seat.kernel_only`).
     pub(super) async fn check_seat_object(&self, id: Uuid, types: &BTreeMap<String, bool>) -> Result<()> {

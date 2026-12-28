@@ -760,9 +760,14 @@ impl Exec<'_> {
     /// Before a cascade ends `ids`: an assignment ends with the checks of ending it by hand; a
     /// membership needs `grant` on memberships in its room and the limits of granting for the
     /// assignments of its group (and the groups above it); a group `grant` on groups there.
-    pub(super) async fn check_cascade(&self, ids: &[Uuid]) -> Result<()> {
+    /// Seat groups, their memberships and assignments whose room is among `gone` (deleted with
+    /// it) end as the kernel's: the right to delete the room is enough.
+    pub(super) async fn check_cascade(&self, ids: &[Uuid], gone: &[Uuid]) -> Result<()> {
         for id in ids {
             let types = types_of(self.tx, self.tenant(), *id, None).await?;
+            if self.seat_room_of(*id, &types).await?.is_some_and(|r| gone.contains(&r)) {
+                continue;
+            }
             if self.m.set_is_a(types.keys(), ASSIGNMENT) {
                 self.check_ending(*id).await?;
             } else if !self.kernel() {

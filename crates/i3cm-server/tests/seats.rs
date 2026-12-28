@@ -116,11 +116,13 @@ fn module() -> Value {
                 {"sign": "+", "art": ["read", "write"], "types": ["sx:Mailbox", "base:Room", "base:Person", "base:Account", "base:Group"]}]},
             {"name": "sx:viewer", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room", "base:Account", "base:Person", "base:Group"]}]},
             {"name": "sx:people", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Account", "base:Person", "base:Group"], "room": "root"}]},
+            {"name": "sx:janitor", "assign": "account", "rights": [
+                {"sign": "+", "art": ["read", "delete"], "types": ["base:Room"], "room": "root"}]},
             {"name": "sx:desk", "assign": "account", "rights": [
                 {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership"], "room": "root"},
                 {"sign": "+", "art": ["read", "write", "create"], "types": ["sx:Mailbox", "base:Room", "base:Folder", "base:Person", "base:Account", "base:Group"], "room": "root"}]}
         ],
-        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}]})
+        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}, {"name": "sx:janitor", "profiles": ["sx:janitor"]}]})
 }
 
 struct Env {
@@ -175,8 +177,13 @@ impl Env {
 
     /// An order as code of module `sx` running as its carrier `sx:desk`.
     async fn as_module(&self, ops: Vec<Value>) -> Result<i3cm_store::order::OrderResult, String> {
+        self.as_carrier("sx:desk", ops).await
+    }
+
+    /// An order as code of module `sx` running as its carrier `carrier`.
+    async fn as_carrier(&self, carrier: &str, ops: Vec<Value>) -> Result<i3cm_store::order::OrderResult, String> {
         let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": ops})).unwrap();
-        self.store.execute_as_carrier(self.tenant, "sx", "sx:desk", &order).await.map_err(|e| {
+        self.store.execute_as_carrier(self.tenant, "sx", carrier, &order).await.map_err(|e| {
             eprintln!("as module: {e:?}");
             e.error_id
         })
@@ -604,4 +611,35 @@ async fn deleting_a_holder_ends_its_seats() {
     assert_eq!(env.ends(mailbox, "readers").await, Vec::<Uuid>::new());
     let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
     assert_eq!(seat_of(&v, "reader")["holders"], json!([]));
+}
+
+/// Deleting a room ends its seats with it, as the kernel: a module's carrier with the right to
+/// delete rooms and no `grant` deletes a room with an occupied single seat and a seat held by a
+/// group (as a mail module deletes the room of a deleted mailbox); the seat groups, their
+/// memberships and assignments are gone. Other groups in a room keep their checks.
+#[tokio::test]
+async fn deleting_a_room_ends_its_seats_as_the_kernel() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("gina").await;
+    let (anna, anna_c) = env.person("anna", &[]).await;
+    let g = env.group("team", &[]).await;
+    env.seat(&env.admin, room, "owner", anna).await.unwrap();
+    env.seat(&env.admin, room, "reader", g).await.unwrap();
+    let all = i3cm_client::ListQuery::default();
+    let before = env.admin.list("base:Group", &all).await.unwrap().len();
+    // the mailbox goes first, then its room
+    let mut o = Order::new();
+    o.delete(mailbox);
+    env.admin.order(&o).await.unwrap();
+    env.as_carrier("sx:janitor", vec![json!({"op": "delete", "id": room.to_string()})]).await.unwrap();
+    assert_eq!(env.admin.list("base:Group", &all).await.unwrap().len(), before - 2, "both seat groups went with the room");
+    assert_eq!(env.get(&anna_c, "/me/seats").await["seats"], json!([]));
+    assert_eq!(env.get(&env.admin, &format!("/carriers/{g}/seats")).await["seats"], json!([]));
+    // a plain group in a room still needs grant to end with it
+    let other = env.make(env.root, json!({"base:Room": {"name": "other"}})).await;
+    env.make(other, json!({"base:Group": {"name": "plain"}})).await;
+    assert_eq!(
+        env.as_carrier("sx:janitor", vec![json!({"op": "delete", "id": other.to_string()})]).await.err(),
+        Some("rights.denied".into())
+    );
 }

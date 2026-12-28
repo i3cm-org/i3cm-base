@@ -4072,7 +4072,7 @@ impl Exec<'_> {
                 let r = self.check_delegated_ending(&ending).await;
                 self.hidden(id, r).await?;
                 if !cascade.is_empty() {
-                    self.check_cascade(&cascade).await?;
+                    self.check_cascade(&cascade, &all).await?;
                 }
                 // holders taken off seats with their memberships (not where the seat goes too)
                 let seats_ended = self.cascaded_seats(&cascade, &all).await?;

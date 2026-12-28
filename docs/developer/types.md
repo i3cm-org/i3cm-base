@@ -395,6 +395,9 @@ nowhere else (`seat.holder_invalid`, reason `seat`).
 - A carrier of the kind's module takes its own module's assignments and seats back without the
   limit of its own rights (`grant.beyond_own` does not apply to ending them).
 - An agent a person invited seats and unseats nobody (`grant.reserved`, reason `delegated`).
+- Deleting a room ends its seat groups, their memberships and assignments as the kernel: the
+  right to delete the room is enough (other groups and assignments in the room still need
+  `grant`). Deleting a holder takes it off its seats.
 
 **Derived references.** A reference of the served type may derive from seats:
 
