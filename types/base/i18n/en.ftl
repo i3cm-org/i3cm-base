@@ -14,6 +14,8 @@ base-GroupMembership-name = Group membership
 base-GroupMembership-description = Membership in a group
 base-Room-name = Room { $name }
 base-Room-description = Room
+base-Folder-name = { $name }
+base-Folder-description = Folder
 base-PersonSettings-name = Settings
 base-PersonSettings-description = Settings of a person for a module
 base-ModuleConfig-name = Configuration
@@ -28,6 +30,7 @@ base-AgentAccount--view-description = Login of an agent
 base-DroneAccount--view-description = Login of a drone
 base-GroupMembership--view-description = Membership in a group
 base-Room--view-description = Room **{ $name }**
+base-Folder--view-description = Folder **{ $name }**
 
 ## Built-in views
 base--label-_id = By id

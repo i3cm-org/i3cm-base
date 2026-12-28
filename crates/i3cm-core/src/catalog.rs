@@ -43,6 +43,20 @@ pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 pub const MODULE_CONFIG: &str = "base:ModuleConfig";
 /// The profile the kernel assigns to each person at the person's own room.
 pub const SELF_PROFILE: &str = "base:self";
+/// The abstract supertype of rooms and folders (`name`). Its part follows the right on
+/// `base:Room`, else on `base:Folder` of the same object; rights never name it.
+pub const STRUCTURE: &str = "base:Structure";
+/// A room: carrier of rights.
+pub const ROOM: &str = "base:Room";
+/// A folder: orders objects without giving rights.
+pub const FOLDER: &str = "base:Folder";
+/// A sub-folder is a part of its parent folder: a chain without a depth limit (only cycles are
+/// refused, `folder.cycle`).
+pub const FOLDER_PARENT: &str = "base:Folder.parent";
+/// A top folder as a part of the object it belongs to.
+pub const FOLDER_OF: &str = "base:Folder.of";
+/// What a folder files: a weak reference to any object.
+pub const FOLDER_ITEMS: &str = "base:Folder.items";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -123,6 +137,52 @@ pub struct Module {
     /// and `POST /v1/agents/{a}/pane/keys` run its operations `show` and `keys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<PaneDef>,
+    /// The module's folder types (`folderTypes` in `module.ts`): subtypes of `base:Folder` of
+    /// its own, with their compartments and what may be filed in them.
+    #[serde(rename = "folderTypes", default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_types: Vec<FolderTypeDef>,
+}
+
+/// A folder type of a module: a subtype of `base:Folder` the module defines. The kernel creates
+/// its compartments as sub-folders with each new folder of the type (not for a coincident
+/// structure), and files only objects of the types `accepts` names (`folder.type_not_accepted`;
+/// none: any). `upload` names the operation of the module that uploads into such a folder;
+/// `itemsFrom` the attribute the folders kept their items in before (for the move of existing
+/// data). Both are carried for later use.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FolderTypeDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compartments: Vec<CompartmentDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts: Vec<String>,
+    #[serde(rename = "itemsFrom", default, skip_serializing_if = "Option::is_none")]
+    pub items_from: Option<String>,
+}
+
+/// A compartment of a folder type: a sub-folder that always exists, with its key (`compartment`
+/// of the sub-folder) and its title per language.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompartmentDef {
+    pub key: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+}
+
+impl CompartmentDef {
+    /// The title in language `lang`, else in English, else any, else the key.
+    pub fn title_in(&self, lang: &str) -> String {
+        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+        self.title
+            .get(primary)
+            .or_else(|| self.title.get("en"))
+            .or_else(|| self.title.values().next())
+            .cloned()
+            .unwrap_or_else(|| self.key.clone())
+    }
 }
 
 /// A module as provider of agent panes: the type of its objects that point to an agent account
@@ -1195,6 +1255,18 @@ impl Model {
     /// Type that defines attribute `attr`, searching `t` and its supertypes.
     pub fn defining_type(&self, t: &str, attr: &str) -> Option<&TypeDef> {
         self.ancestors(t).into_iter().find(|a| a.attributes.iter().any(|x| x.name == attr))
+    }
+
+    /// The folder type a module declares for `t` or its nearest supertype that has one.
+    pub fn folder_type(&self, t: &str) -> Option<&FolderTypeDef> {
+        self.ancestors(t)
+            .into_iter()
+            .find_map(|a| self.catalog.modules.iter().flat_map(|m| &m.folder_types).find(|f| f.type_name == a.name))
+    }
+
+    /// The folder types of the module declarations, with the module that declares each.
+    pub fn folder_types(&self) -> impl Iterator<Item = (&str, &FolderTypeDef)> {
+        self.catalog.modules.iter().flat_map(|m| m.folder_types.iter().map(move |f| (m.name.as_str(), f)))
     }
 
     /// Module (namespace) of a type or reference name.

@@ -75,6 +75,13 @@ pub fn check(m: &Model) -> Result<()> {
             .with("supertype", p.clone())
             .hint("attach an own type with @requires to the base type instead of deriving from it"));
         }
+        // rooms and folders are the structures; a module's folder type extends `base:Folder`
+        if Model::module_of(&t.name) != "base" && t.extends.as_deref() == Some(crate::catalog::STRUCTURE) {
+            return Err(err("type.structural_subtype", "a module cannot derive a type from base:Structure")
+                .with("type", t.name.clone())
+                .with("supertype", crate::catalog::STRUCTURE)
+                .hint("derive a folder type from base:Folder"));
+        }
         check_failure_type(m, t)?;
         for x in t.requires.types.iter().chain(&t.imprints_on).chain(&t.brings) {
             if !known(x) {
@@ -245,7 +252,8 @@ pub fn check(m: &Model) -> Result<()> {
                 .with("target", r.target.type_name.clone()));
         }
         for (t, e) in [(&r.holder.type_name, &r.holder.end), (&r.target.type_name, &r.target.end)] {
-            if e.starts_with('_') {
+            // the base's ends at every object (`base:Folder.items`, `base:Folder.of`) are its own
+            if e.starts_with('_') && Model::module_of(&r.name) != "base" {
                 return Err(err("reference.reserved_end", "end names starting with _ are reserved")
                     .with("reference", r.name.clone())
                     .with("end", e.clone()));
@@ -283,6 +291,39 @@ pub fn check(m: &Model) -> Result<()> {
             && max < r.target.min
         {
             return Err(err("reference.bad_cardinality", "max below min").with("reference", r.name.clone()));
+        }
+    }
+
+    // folder types: subtypes of base:Folder of the declaring module, with distinct compartment
+    // keys, known accepted types and an operation of the module for uploads
+    for module in &c.modules {
+        let mut seen_types = BTreeSet::new();
+        for f in &module.folder_types {
+            let bad = |d: &str| err("folderTypes.bad_definition", d).with("module", module.name.clone()).with("type", f.type_name.clone());
+            if Model::module_of(&f.type_name) != module.name
+                || f.type_name == crate::catalog::FOLDER
+                || m.type_def(&f.type_name).is_none()
+                || !m.is_a(&f.type_name, crate::catalog::FOLDER)
+            {
+                return Err(bad("a folder type is a subtype of base:Folder its module defines"));
+            }
+            if !seen_types.insert(f.type_name.clone()) {
+                return Err(bad("a folder type is declared once"));
+            }
+            let mut keys = BTreeSet::new();
+            for k in &f.compartments {
+                if k.key.is_empty() || !keys.insert(k.key.clone()) {
+                    return Err(bad("each compartment has a key of its own").with("key", k.key.clone()));
+                }
+            }
+            if let Some(t) = f.accepts.iter().find(|t| !known(t)) {
+                return Err(bad("accepts names known types").with("accepts", t.clone()));
+            }
+            if let Some(op) = &f.upload
+                && !module.operations.iter().any(|o| &o.name == op || format!("{}:{}", module.name, o.name) == *op)
+            {
+                return Err(bad("upload names an operation of the module").with("upload", op.clone()));
+            }
         }
     }
 
@@ -362,6 +403,12 @@ pub fn check(m: &Model) -> Result<()> {
             }
             for right in &r.rights {
                 for t in &right.types {
+                    if t == crate::catalog::STRUCTURE {
+                        return Err(err("rights.structure_type", "a right names base:Structure")
+                            .with("profile", r.name.clone())
+                            .with("type", t.clone())
+                            .hint("name base:Room or base:Folder: the part base:Structure follows the right on them"));
+                    }
                     if !known(t) {
                         return Err(err("profile.unknown_type", "profile right names an unknown type")
                             .with("profile", r.name.clone())

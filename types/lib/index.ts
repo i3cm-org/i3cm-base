@@ -173,6 +173,16 @@ export interface ParkDef { types: string[] }
  *  (default; assigned to people), `account` (drones, workers, carriers) or `data` (assigned by
  *  module code from data, never by hand). */
 export interface ProfileDef { name: string; guardian?: boolean; includes?: string[]; rights: RightDef[]; selfService?: string; assign?: "person" | "account" | "data" }
+/** `export const folderTypes: FolderTypeDef[]` in module.ts: the module's folder types, each a
+ *  subtype of `base:Folder` the module defines. `compartments`: sub-folders the kernel creates
+ *  with every new folder of the type (not for a coincident structure), with their key and a title
+ *  per language; they are neither renamed, moved nor deleted on their own
+ *  (`folder.compartment_fixed`). `accepts`: the types an object needs one of to be filed in such a
+ *  folder or below it (`folder.type_not_accepted`; none: any). `upload`: an operation of the
+ *  module that uploads into such a folder. `itemsFrom`: for existing data only, the attribute the
+ *  folders kept their items in before. */
+export interface CompartmentDef { key: string; title: Record<string, string> }
+export interface FolderTypeDef { type: string; compartments?: CompartmentDef[]; upload?: string; accepts?: string[]; itemsFrom?: string }
 /** `export const color: ColorDef` in module.ts: the number in the color scheme the module starts
  *  at (an integer from 0, default 0); after the scheme's last number it goes on at 0. */
 export interface ColorDef { start: number }

@@ -283,6 +283,7 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "pane") mod.pane = v;
             if (d.name.getText() === "placements") mod.placements = v;
             if (d.name.getText() === "assurances") mod.assurances = v;
+            if (d.name.getText() === "folderTypes") mod.folderTypes = v;
           }
         }
         continue;
@@ -657,7 +658,9 @@ export function buildCatalog(typesDir, opts = {}) {
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });
       }
       mod.pages = checkPages(mod, uiDirs.get(mod.name) ?? null, q);
+      if (mod.folderTypes !== undefined) mod.folderTypes = folderTypesOf(mod, opNames, q);
     }, path.join(dir, "module.ts"));
+    if (!mod.folderTypes?.length) delete mod.folderTypes;
     if (!mod.pages?.length) delete mod.pages;
     if (!mod.placements?.length) delete mod.placements;
     if (!mod.assurances?.length) delete mod.assurances;
@@ -803,6 +806,38 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("pane.agent_ref", "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype", { module: m.name, type: m.pane.type, references: refs.map((r) => r.name).join(", ") });
         });
   }
+  // a folder type is a subtype of base:Folder its module defines; accepted types exist
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const isA = (t, of) => { for (let c = byName.get(t), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === of) return true; return false; };
+    for (const m of modules)
+      for (const f of m.folderTypes ?? [])
+        guarded(issues, null, () => {
+          if (f.type.split(":")[0] !== m.name || f.type === "base:Folder" || !isA(f.type, "base:Folder"))
+            throw new CatError("folderTypes.bad_definition", "a folder type is a subtype of base:Folder its module defines", { module: m.name, type: f.type });
+          for (const a of f.accepts ?? [])
+            if (a !== "*" && !byName.has(a))
+              throw new CatError("folderTypes.bad_definition", "accepts names types of the build", { module: m.name, type: f.type, accepts: a });
+        }, moduleFiles.get(m.name));
+  }
+  // rights never name base:Structure: its part follows the rights on base:Room and base:Folder
+  for (const m of modules)
+    for (const p of m.profiles)
+      for (const r of p.rights ?? [])
+        if ((r.types ?? []).includes("base:Structure"))
+          guarded(issues, null, () => {
+            throw new CatError("rights.structure_type", "a right names base:Structure: name base:Room or base:Folder, the part base:Structure follows them", { module: m.name, profile: p.name });
+          }, moduleFiles.get(m.name));
+  // write on base:Folder in a profile for people reaches the folder part of every folder in the
+  // room, of every module's folder types
+  if (issues)
+    for (const m of modules)
+      for (const p of m.profiles)
+        if ((p.assign ?? "person") === "person"
+          && (p.rights ?? []).some((r) => r.sign === "+" && (r.types ?? []).includes("base:Folder") && (r.art ?? []).some((a) => a === "write" || a === "*")))
+          issues.push({ severity: "warning", source: "typecat", error_id: "rights.folder_broad",
+            description: "write on base:Folder in a profile for people: it writes every folder in the room, also those of other modules' folder types",
+            params: { module: m.name, profile: p.name }, ...(moduleFiles.get(m.name) ? { file: moduleFiles.get(m.name), line: 1, column: 1 } : {}) });
   for (const m of modules) checkPlacements(m, types, references, issues);
   for (const m of modules) for (const e of checkSteps({ modules: [m], types, references })) guarded(issues, null, () => { throw e; }, moduleFiles.get(m.name));
   guarded(issues, null, () => checkNames(types, references, moduleOf));
@@ -821,6 +856,52 @@ export function buildCatalog(typesDir, opts = {}) {
     .map((f) => /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(f, "utf8"))?.[1]).filter((n) => n && modules.some((m) => m.name === n));
   Object.defineProperty(catalog, "external", { value: external, enumerable: false });
   return catalog;
+}
+
+// `folderTypes` in module.ts: [{ type, compartments?: [{ key, title: { de, en } }], upload?, accepts?,
+// itemsFrom? }], the types qualified with the module
+function folderTypesOf(mod, opNames, q) {
+  const bad = (what, params = {}) => new CatError("folderTypes.bad_definition", `folderTypes: ${what}`, { module: mod.name, ...params });
+  if (!Array.isArray(mod.folderTypes)) throw bad("a list of { type, compartments?, upload?, accepts?, itemsFrom? }");
+  const seen = new Set();
+  return mod.folderTypes.map((f) => {
+    if (f === null || typeof f !== "object" || Array.isArray(f) || typeof f.type !== "string")
+      throw bad("each entry is { type, compartments?, upload?, accepts?, itemsFrom? }");
+    const extra = Object.keys(f).filter((k) => !["type", "compartments", "upload", "accepts", "itemsFrom"].includes(k));
+    if (extra.length) throw bad(`unknown field ${extra[0]}`, { type: f.type });
+    const type = q(f.type);
+    if (seen.has(type)) throw bad("a folder type is declared once", { type });
+    seen.add(type);
+    const out = { type };
+    if (f.compartments !== undefined) {
+      if (!Array.isArray(f.compartments)) throw bad("compartments is a list of { key, title }", { type });
+      const keys = new Set();
+      out.compartments = f.compartments.map((c) => {
+        if (c === null || typeof c !== "object" || typeof c.key !== "string" || !c.key || keys.has(c.key))
+          throw bad("each compartment has a key of its own", { type });
+        keys.add(c.key);
+        const title = c.title ?? {};
+        if (typeof title !== "object" || Array.isArray(title) || Object.values(title).some((v) => typeof v !== "string"))
+          throw bad("a compartment title is { de, en, … }, a text per language", { type, key: c.key });
+        return { key: c.key, title };
+      });
+      if (!out.compartments.length) delete out.compartments;
+    }
+    if (f.upload !== undefined) {
+      if (typeof f.upload !== "string" || !opNames.has(f.upload.replace(new RegExp(`^${mod.name}:`), "")))
+        throw bad("upload names an operation of the module", { type, upload: f.upload });
+      out.upload = f.upload.replace(new RegExp(`^${mod.name}:`), "");
+    }
+    if (f.accepts !== undefined) {
+      if (!Array.isArray(f.accepts) || f.accepts.some((a) => typeof a !== "string")) throw bad("accepts is a list of type names", { type });
+      if (f.accepts.length) out.accepts = f.accepts;
+    }
+    if (f.itemsFrom !== undefined) {
+      if (typeof f.itemsFrom !== "string" || !f.itemsFrom) throw bad("itemsFrom names an attribute", { type });
+      out.itemsFrom = f.itemsFrom;
+    }
+    return out;
+  });
 }
 
 const PROFILE_ASSIGN = ["person", "account", "data"];
@@ -1514,7 +1595,8 @@ function checkNames(types, references, moduleOf) {
     for (const a of t.attributes) add(t.name, { name: a.name, what: `attribute ${t.name}.${a.name}`, module: moduleOf.get(t.name) });
   for (const r of references) {
     const m = moduleOf.get(r.name);
-    if (r.target.end.startsWith("_"))
+    // the kernel's own ends at every object (`base:Folder.items`, `base:Folder.of`) start with _
+    if (r.target.end.startsWith("_") && m !== "base")
       throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { reference: r.name, end: r.target.end });
     // the ends of the kernel's link of a clone to its source, at every object
     for (const end of [r.holder.end, r.target.end])

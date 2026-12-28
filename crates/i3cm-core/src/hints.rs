@@ -699,6 +699,23 @@ pub const HINTS: &[(&str, &str)] = &[
     ("request.unsupported_media_type", "send the body as JSON with Content-Type: application/json"),
     ("rights.denied", "ask a tenant administrator for the right, or work in a room where you have it"),
     ("room.cycle", "move a room only below a room that is not inside it"),
+    ("folder.cycle", "place a folder only in a folder that is not inside it"),
+    ("folder.two_wholes", "hang a sub-folder only over parent, and a top folder only on its object; unlink the other whole first"),
+    (
+        "folder.coincident_parent",
+        "move the room instead: the kernel keeps the parent folder of a coincident structure equal to its room's parent",
+    ),
+    ("folder.coincident_items", "place the object in the room of the coincident structure instead of filing it"),
+    ("folder.coincident", "place the object in the room or take it out of it; a room kind may offer folder operations"),
+    ("folder.compartment_fixed", "a compartment goes with its folder; file into it or create a sub-folder in it"),
+    ("folder.type_not_accepted", "file an object of a type the folder type accepts (GET /v1/folders/{id} lists accepts)"),
+    ("folder.attach_room", "create the coincident structure with base:Room and base:Folder in one create"),
+    ("folder.item_unknown", "list what the folder files with GET /v1/folders/{id}/items"),
+    (
+        "folderTypes.bad_definition",
+        "declare folderTypes as [{ type, compartments?, upload?, accepts?, itemsFrom? }] with a subtype of base:Folder of the module",
+    ),
+    ("rights.structure_type", "name base:Room or base:Folder in the right: the part base:Structure follows them"),
     (
         "module.kernel_too_old",
         "upgrade the kernel to the version the module needs, or install a version of the module made for this kernel",
