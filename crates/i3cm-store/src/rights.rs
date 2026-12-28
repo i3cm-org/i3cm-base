@@ -45,6 +45,22 @@ pub struct Access {
     /// for `base:Folder` those on each folder type (see [`i3cm_core::Model::rights_types`]). A
     /// plus right of a variant allows its objects, a block of one stops them.
     pub variants: Vec<Variant>,
+    /// For `base:Folder`: rights on a folder type that reach the folder part of the sub-folders
+    /// (and compartments) of folders of that type, one level down, as rights on a whole do;
+    /// only where the parent folder carries the type.
+    pub parents: Vec<ParentGrant>,
+}
+
+/// A right on folder type `ft` at the rooms `grant` (minus `block`), reaching the folder part of
+/// an object whose parent folder carries `ft` and lies there. `link` is the table of
+/// `base:Folder.parent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParentGrant {
+    pub link: String,
+    pub ft: String,
+    pub all: bool,
+    pub grant: Vec<Uuid>,
+    pub block: Vec<Uuid>,
 }
 
 /// The rights of another type part, for the objects that carry type `has` (`negate`: that do
@@ -69,12 +85,20 @@ pub struct WholeAccess {
 
 impl Access {
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty() && self.own_rooms.is_empty() && self.wholes.is_empty() && self.variants.iter().all(|v| v.access.is_empty())
+        self.sets.is_empty()
+            && self.own_rooms.is_empty()
+            && self.wholes.is_empty()
+            && self.variants.iter().all(|v| v.access.is_empty())
+            && self.parents.is_empty()
     }
 
     /// Whether two accesses give the same rights (whatever type part each is for).
     pub fn same_rights(&self, o: &Access) -> bool {
-        self.sets == o.sets && self.own_rooms == o.own_rooms && self.wholes == o.wholes && self.variants == o.variants
+        self.sets == o.sets
+            && self.own_rooms == o.own_rooms
+            && self.wholes == o.wholes
+            && self.variants == o.variants
+            && self.parents == o.parents
     }
 }
 
@@ -176,8 +200,21 @@ impl Store {
         }
         // rights on a folder type cover the folder part of its objects
         if t == FOLDER {
+            let link = self.model.ref_def(i3cm_core::catalog::FOLDER_PARENT).map(crate::schema::ref_table);
             for ft in self.model.folder_subtypes() {
                 let v = self.access(ctx, art, &ft)?;
+                if art.on_object()
+                    && let Some(link) = &link
+                    && !v.sets.is_empty()
+                {
+                    a.parents.push(ParentGrant {
+                        link: link.clone(),
+                        ft: ft.clone(),
+                        all: v.sets.all,
+                        grant: v.sets.grant.clone(),
+                        block: v.sets.block.clone(),
+                    });
+                }
                 if !v.is_empty() || !v.sets.block.is_empty() {
                     a.variants.push(Variant { has: ft, negate: false, access: v });
                 }
@@ -249,6 +286,31 @@ impl Store {
         )
     }
 
+    /// Condition on `x`: its parent folder carries the folder type of `p` and lies below a room
+    /// where the right on that type acts (anywhere under the root for `all`), and below none of
+    /// its blocks.
+    fn parent_sql(a: &Access, p: &ParentGrant, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(p.ft.clone()));
+        let t = params.len();
+        let below = |n: usize| {
+            format!(
+                "EXISTS (SELECT 1 FROM object_room pr WHERE pr.tenant_id=pl.tenant_id AND pr.object_id=pl.b_id AND pr.valid_to IS NULL \
+                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))))"
+            )
+        };
+        params.push(Box::new(if p.all { vec![a.root] } else { p.grant.clone() }));
+        let mut cond = below(params.len());
+        if !p.block.is_empty() {
+            params.push(Box::new(p.block.clone()));
+            cond = format!("{cond} AND NOT {}", below(params.len()));
+        }
+        format!(
+            "EXISTS (SELECT 1 FROM {} pl JOIN object_type pt ON pt.tenant_id=pl.tenant_id AND pt.object_id=pl.b_id AND pt.type_name=${t} \
+             AND pt.valid_to IS NULL AND pt.deleted_at IS NULL WHERE pl.tenant_id=x.tenant_id AND pl.a_id=x.object_id AND pl.valid_to IS NULL AND {cond})",
+            p.link
+        )
+    }
+
     /// The plus branches of an access: direct, through wholes, and those of its variants (each
     /// limited to the variant's objects).
     fn grant_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
@@ -258,6 +320,9 @@ impl Store {
         }
         for w in &a.wholes {
             out.push(Self::whole_sql(a, w, params));
+        }
+        for p in &a.parents {
+            out.push(Self::parent_sql(a, p, params));
         }
         for v in &a.variants {
             if v.access.is_empty() {
@@ -455,6 +520,26 @@ impl Store {
         }
         if !art.on_object() {
             return Ok(false);
+        }
+        // a right on the folder type of the parent folder reaches the folder part one level down
+        if cands.first().is_some_and(|t| t == FOLDER)
+            && let Some(def) = self.model.ref_def(i3cm_core::catalog::FOLDER_PARENT)
+        {
+            let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", crate::schema::ref_table(def));
+            if let Some(row) = c.query_opt(&sql, &[&ctx.tenant, &id]).await.map_err(db)? {
+                let parent: Uuid = row.get(0);
+                let ptypes = crate::read::types_of(c, ctx.tenant, parent, None).await?;
+                let fts: Vec<&String> = ptypes.keys().filter(|t| *t != FOLDER && self.model.is_a(t, FOLDER)).collect();
+                if !fts.is_empty()
+                    && let Some(st) = crate::read::state_of(c, ctx.tenant, parent, None).await?
+                {
+                    for ft in fts {
+                        if !ctx.inactive.contains(i3cm_core::Model::module_of(ft)) && ctx.subject.may(art, ft, &st.places) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
         }
         let wholes: Vec<WholeAccess> = cands
             .iter()

@@ -1800,20 +1800,11 @@ impl Model {
         }
         for r in self.part_refs(t) {
             let w = &r.target.type_name;
-            // rights on a folder type cover the folder part of its folders, and so reach their
-            // sub-folders as rights on `base:Folder` do
-            let mut first = vec![w.clone()];
-            if w == FOLDER {
-                first.extend(self.folder_subtypes());
-            }
-            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: first });
+            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: vec![w.clone()] });
             for up in self.plan_down(w, depth - 1) {
                 let Some(level) = whole_level(&up.origin) else { continue };
                 let origin = whole_origin(&r.name, level + 1);
                 let mut types = vec![w.clone()];
-                if w == FOLDER {
-                    types.extend(self.folder_subtypes());
-                }
                 for x in up.types {
                     if !types.contains(&x) {
                         types.push(x);

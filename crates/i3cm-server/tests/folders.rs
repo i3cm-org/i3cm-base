@@ -71,6 +71,7 @@ fn catalog() -> Catalog {
         ty("fx:Project", None),
         ty("fx:Binder", Some("base:Folder")),
         ty("fx:ProjectFolder", Some("base:Folder")),
+        ty("fy:Case", Some("base:Folder")),
     ] {
         c.types.push(serde_json::from_value(t).unwrap());
     }
@@ -87,6 +88,11 @@ fn catalog() -> Catalog {
         .unwrap(),
     );
     let all = ["fx:Doc", "fx:Note", "fx:Project", "fx:Binder", "fx:ProjectFolder", "base:Folder"];
+    c.modules.push(
+        serde_json::from_value(json!({"name": "fy", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
+            "folderTypes": [{"type": "fy:Case", "compartments": [{"key": "files", "title": {"en": "Files"}}]}], "profiles": []}))
+        .unwrap(),
+    );
     c.modules.push(
         serde_json::from_value(json!({"name": "fx", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
             "folderTypes": [{"type": "fx:Binder", "compartments": [{"key": "contracts", "title": {"de": "Verträge", "en": "Contracts"}}], "accepts": ["fx:Doc"]}],
@@ -831,4 +837,30 @@ async fn a_new_sub_folder_takes_a_folder_type() {
     assert_eq!(s, 200, "{v}");
     let (_, v) = mkdir(&writer, plain, json!({"name": "no", "type": "fx:Binder"})).await;
     assert_eq!(v["error_id"], "rights.denied", "{v}");
+}
+
+/// A right on one module's folder type reaches the compartments and sub-folders of its own
+/// folders only, never those of another module's folder type in the same room.
+#[tokio::test]
+async fn a_folder_type_right_reaches_only_its_own_folders() {
+    let env = env().await;
+    let room = env.room("shared").await;
+    let b = env.make(room, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let case = env.make(room, json!({"fy:Case": {}, "base:Folder": {"name": "case"}})).await;
+    let first = |v: &Value| -> Uuid { v["compartments"][0]["id"].as_str().unwrap().parse().unwrap() };
+    let kb = first(&env.get(&env.admin, &format!("/folders/{b}")).await);
+    let kc = first(&env.get(&env.admin, &format!("/folders/{case}")).await);
+    let sub = env.sub(room, case, "sub").await;
+    let binders = env.user("fx:binders", Some(room)).await;
+    let v = env.get(&binders, &format!("/folders/{kb}")).await;
+    assert_eq!(v["_may"]["file"], true, "{v}");
+    for x in [case, kc, sub] {
+        let (s, v) = env.call(&binders, reqwest::Method::GET, &format!("/folders/{x}"), None).await;
+        assert_eq!(s, 404, "{x}: {v}");
+        let mut o = Order::new();
+        o.update(x, json!({"base:Folder": {"name": "taken"}}));
+        assert!(binders.order(&o).await.is_err(), "{x}");
+    }
+    let got = listed(&binders.list("base:Folder", &i3cm_client::ListQuery::default()).await.unwrap());
+    assert!(got.contains(&kb) && !got.contains(&kc) && !got.contains(&sub), "{got:?}");
 }

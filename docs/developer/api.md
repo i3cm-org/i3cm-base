@@ -1615,7 +1615,9 @@ are described in [type notation](types.md#structures-and-folders).
 
 * **Rights.** The folder part of an object (`base:Folder`, with its name) is covered by a right on
   `base:Folder` and by a right on the folder type the object carries (a module type deriving from
-  `base:Folder`); a block on either stops it. The folder routes need read on that part (for a
+  `base:Folder`), and one level down by a right on the folder type of the parent folder (the
+  compartments and sub-folders of a binder, not those of another module's folder); a block on
+  either stops it. The folder routes need read on that part (for a
   coincident structure: on its room); a right on another type of the object is not enough.
 * Folders form trees over `base:Folder.parent` (`@partOf`): a sub-folder lies where its top folder
   lies and goes with it when it is deleted or moved. There is no depth limit for folders in

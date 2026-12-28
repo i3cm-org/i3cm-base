@@ -93,8 +93,9 @@ Rights on rooms and folders: a right never names `base:Structure` (`rights.struc
 name of a room follows the right on `base:Room`, the name of a folder the right on its folder part.
 A right on one of the module's folder types (a type that derives from `base:Folder`, see
 [folder types](types.md#structures-and-folders)) covers the `base:Folder` part of its folders as
-well: reading and writing `items` and `parent`, renaming, and through the four levels rights reach
-parts, their compartments and sub-folders. A profile that opens the module's binders therefore
+well: reading and writing `items` and `parent`, renaming, and one level down the folder part of
+the compartments and sub-folders of folders that carry the type (never of another module's
+folders in the same room); deeper levels need a right on `base:Folder` or the folder type there. A profile that opens the module's binders therefore
 names the folder type alone; `base:Folder` reaches every folder in the room, whatever its type. A
 block on `base:Folder` or on the folder type stops either.
 
