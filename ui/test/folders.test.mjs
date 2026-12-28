@@ -1,0 +1,279 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  addressFolder, withFolder, readerOf, folderView, orderedChildren, chainOf, underRoot, itemOf, listPage, rootOf,
+  hiddenLine, listState, offers, folderActions, itemActions, undoable, takesUpload, takesFiling, movePlan, pickerPath,
+  pickerRows, rmdirTexts, unfileQuestion, fileQuestion, refusal, focusAfter, moveIndex, folderDetail, actionLabel,
+} from "../lib/folders.js";
+import { FOLDER_DE } from "../lib/texts-de.js";
+
+const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
+const C = "33333333-3333-4333-8333-333333333333";
+const D = "44444444-4444-4444-8444-444444444444";
+const de = (s) => FOLDER_DE[s] ?? s;
+
+test("the address: fo is read as an id, anything else is no folder", () => {
+  assert.equal(addressFolder(`#p=dms/main&fo=${A}`), A);
+  assert.equal(addressFolder(`#o=${B}&fo=${A.toUpperCase()}&t=x/y`), A);
+  assert.equal(addressFolder("#p=dms/main&fo=nope"), null);
+  assert.equal(addressFolder("#p=dms/main"), null);
+  assert.equal(addressFolder(""), null);
+  assert.equal(addressFolder(undefined), null);
+});
+
+test("writing fo changes only fo: other parameters keep their place and their raw form", () => {
+  assert.equal(withFolder("#p=dms/main&q=rechnung&v=2", A), `#p=dms/main&q=rechnung&v=2&fo=${A}`);
+  assert.equal(withFolder(`#p=dms/main&fo=${B}&q=x`, A), `#p=dms/main&fo=${A}&q=x`, "fo keeps its place");
+  assert.equal(withFolder(`#p=dms/main&fo=${B}&q=x`, null), "#p=dms/main&q=x", "null removes it");
+  assert.equal(withFolder(`#p=x/y&fo=${B}&fo=${C}`, A), `#p=x/y&fo=${A}`, "a second fo goes");
+  assert.equal(withFolder("#p=example/main&a=tasks:mine&n=o:abc", A), `#p=example/main&a=tasks:mine&n=o:abc&fo=${A}`, "/ and : stay unencoded");
+  assert.equal(withFolder("", A), `#fo=${A}`);
+  assert.equal(withFolder(`#o=${C}`, A.toUpperCase()), `#o=${C}&fo=${A}`, "written lower case");
+});
+
+test("several blocks: the one whose root lies on the way reads fo, else the first", () => {
+  assert.equal(readerOf([A, B], [B, C]), 1);
+  assert.equal(readerOf([A, B], [D, C]), 0);
+  assert.equal(readerOf([null, B], [B]), 1);
+  assert.equal(readerOf([], [A]), -1);
+  assert.equal(readerOf([A.toUpperCase()], [A]), 0);
+});
+
+test("the tree's order: compartments first in their order, then free subfolders by title", () => {
+  const ans = {
+    id: A,
+    compartments: [{ id: C, title: "Verträge", hasChildren: false }, { id: B, title: "Gehaltsnachweise" }],
+    children: [{ id: D, name: "zeta" }, { id: "55555555-5555-4555-8555-555555555555", name: "Alpha", hasChildren: true }, { id: C, title: "dup" }, { id: "bad" }],
+  };
+  const kids = orderedChildren(ans, "de");
+  assert.deepEqual(kids.map((k) => k.title), ["Verträge", "Gehaltsnachweise", "Alpha", "zeta"]);
+  assert.deepEqual(kids.map((k) => k.compartment), [true, true, false, false]);
+  assert.equal(kids[0].hasChildren, false);
+  assert.equal(kids[1].hasChildren, null, "unknown until read: shown expandable");
+  // compartments may also come among the children, naming their key
+  const mixed = orderedChildren({ children: [{ id: D, name: "b" }, { id: C, name: "Fach", compartment: "contracts" }] });
+  assert.deepEqual(mixed.map((k) => [k.title, k.compartment]), [["Fach", true], ["b", false]]);
+});
+
+test("a folder answer as the block uses it", () => {
+  const f = folderView({
+    id: C.toUpperCase(), name: "Akte", coincident: true, kind: "projects:area", room: C, frozen: false, accepts: ["dms:Document", 3],
+    parent: B, path: [{ id: A, title: "Top" }, { id: B, title: "Mid" }, { id: C, title: "Akte" }],
+    operations: { unfile: { title: "Herausnehmen" }, file: { title: "Ablegen" } }, _may: { file: true, upload: false },
+    children: [],
+  });
+  assert.equal(f.id, C);
+  assert.equal(f.title, "Akte");
+  assert.equal(f.coincident, true);
+  assert.equal(f.kind, "projects:area");
+  assert.deepEqual(f.accepts, ["dms:Document"]);
+  assert.deepEqual(f.path.map((s) => s.id), [A, B], "the folder itself is not its own ancestor");
+  assert.deepEqual(chainOf(f), [A, B, C]);
+  assert.equal(f.parent, B);
+  assert.deepEqual(f.titles, { unfile: "Herausnehmen", file: "Ablegen" });
+  assert.equal(folderView({ name: "x" }), null);
+  const plain = folderView({ id: A, name: "Mappe", kind: "x" });
+  assert.equal(plain.kind, null, "a kind only for a coincident folder");
+  assert.equal(plain.may, null, "no _may: every value unknown");
+  assert.equal(plain.accepts, null);
+});
+
+test("under the root: the root itself or a folder whose path holds it", () => {
+  const f = folderView({ id: C, path: [{ id: A }, { id: B }] });
+  assert.equal(underRoot(A, f), true);
+  assert.equal(underRoot(C, f), true);
+  assert.equal(underRoot(D, f), false);
+  assert.equal(underRoot(null, f), true, "without a root every folder");
+  assert.equal(underRoot(A, null), false);
+});
+
+test("entries of the list: title, type, folder references, deleted entries", () => {
+  const i = itemOf({ id: A, title: "Rechnung", types: [{ type: "dms:Document", displayName: "Dokument" }], _may: { unfile: false } });
+  assert.deepEqual([i.title, i.type, i.types, i.may, i.folder, i.deleted], ["Rechnung", "Dokument", ["dms:Document"], { unfile: false }, false, false]);
+  assert.equal(itemOf({ id: B, displayName: "Unter", types: ["base:Folder"] }).folder, true);
+  assert.equal(itemOf({ id: B, name: "x", folder: true }).folder, true);
+  assert.equal(itemOf({ id: C, title: "Alt", deleted: true }).deleted, true);
+  assert.equal(itemOf({ title: "no id" }), null);
+  assert.equal(itemOf({ id: D }).title, D, "without any name: the id");
+});
+
+test("a page of a list: rows, hidden, the next cursor from the header or the body", () => {
+  assert.deepEqual(listPage({ items: [1], hidden: 3, next: "c2" }), { rows: [1], hidden: 3, next: "c2" });
+  assert.deepEqual(listPage({ items: [], hidden: 2 }, "h1"), { rows: [], hidden: 2, next: "h1" });
+  assert.deepEqual(listPage([1, 2], null), { rows: [1, 2], hidden: 0, next: null });
+  assert.deepEqual(listPage({ folders: [1], cursor: "x" }), { rows: [1], hidden: 0, next: "x" });
+  assert.equal(listPage({ items: [], hidden: -1 }).hidden, 0);
+  assert.equal(listPage({ items: [], hidden: "2" }).hidden, 0);
+  assert.deepEqual(listPage(null), { rows: [], hidden: 0, next: null });
+});
+
+test("roots of GET /v1/folders carry the object they belong to as a second line", () => {
+  assert.deepEqual(rootOf({ id: A, name: "Akte", of: { id: B, title: "Projekt X" } }), { id: A, title: "Akte", of: "Projekt X", coincident: false, may: null });
+  assert.equal(rootOf({ id: A, name: "Frei" }).of, null);
+  assert.equal(rootOf({ id: A, name: "R", coincident: true }).coincident, true);
+  assert.equal(rootOf(null), null);
+});
+
+test("the line about entries one cannot read: three wordings, each with its singular, none at 0", () => {
+  assert.equal(hiddenLine(0, {}), null);
+  assert.equal(hiddenLine(undefined, {}), null);
+  assert.equal(hiddenLine(1, {}), "1 more entry you cannot read");
+  assert.equal(hiddenLine(4, {}), "4 more entries you cannot read");
+  assert.equal(hiddenLine(1, { empty: true }), "1 entry you cannot read");
+  assert.equal(hiddenLine(2, { empty: true }), "2 entries you cannot read");
+  assert.equal(hiddenLine(1, { searching: true, empty: true }), "In all, 1 entry in this folder you cannot read");
+  assert.equal(hiddenLine(7, { searching: true }), "In all, 7 entries in this folder you cannot read");
+  assert.equal(hiddenLine(1, {}, de), "1 weiterer Eintrag, für dich nicht lesbar");
+  assert.equal(hiddenLine(3, { empty: true }, de), "3 Einträge, für dich nicht lesbar");
+  assert.equal(hiddenLine(1, { searching: true }, de), "In dieser Mappe insgesamt 1 Eintrag, der für dich nicht lesbar ist");
+  assert.equal(hiddenLine(5, { searching: true }, de), "In dieser Mappe insgesamt 5 Einträge, die für dich nicht lesbar sind");
+});
+
+test("the states of the list: empty, empty but hidden entries, no hits", () => {
+  assert.deepEqual(listState({ rows: 0, hidden: 0 }), { empty: "This folder is empty.", noHits: null, hidden: null });
+  assert.deepEqual(listState({ rows: 0, hidden: 2 }), { empty: null, noHits: null, hidden: "2 entries you cannot read" });
+  assert.deepEqual(listState({ rows: 0, hidden: 1, q: " zz " }), { empty: null, noHits: "No hits for “zz”", hidden: "In all, 1 entry in this folder you cannot read" });
+  assert.deepEqual(listState({ rows: 3, hidden: 1 }), { empty: null, noHits: null, hidden: "1 more entry you cannot read" });
+  assert.equal(listState({ rows: 0, q: "x" }, de).noHits, "Keine Treffer für „x“");
+});
+
+test("_may: only an explicit false leaves an entry out; missing is unknown", () => {
+  assert.equal(offers(null, "file"), true);
+  assert.equal(offers({}, "file"), true);
+  assert.equal(offers({ file: true }, "file"), true);
+  assert.equal(offers({ file: false }, "file"), false);
+  assert.equal(offers({ file: 0 }, "file"), true, "only the value false");
+});
+
+const ids = (acts) => acts.map((a) => a.id);
+
+test("actions of a folder: all with an unknown _may, by _may, none when frozen or read only", () => {
+  const sub = folderView({ id: B, name: "Sub", parent: A });
+  assert.deepEqual(ids(folderActions(sub)), ["add", "upload", "mkdir", "rename", "rmdir"]);
+  assert.deepEqual(ids(folderActions(sub, { root: true })), ["add", "upload", "mkdir"], "the root is neither renamed nor deleted here");
+  const comp = folderView({ id: B, name: "Fach", compartment: "contracts" });
+  assert.deepEqual(ids(folderActions(comp)), ["add", "upload", "mkdir"], "compartments are neither renamed nor deleted");
+  assert.deepEqual(ids(folderActions(sub, { node: { compartment: true } })), ["add", "upload", "mkdir"]);
+  const limited = folderView({ id: B, name: "S", _may: { file: false, upload: false, mkdir: true, rename: false, delete: true } });
+  assert.deepEqual(ids(folderActions(limited)), ["mkdir", "rmdir"]);
+  assert.deepEqual(folderActions(folderView({ id: B, frozen: true })), []);
+  assert.deepEqual(folderActions(sub, { readOnly: true }), []);
+  // a subfolder not read yet: its _may from the parent's answer
+  const unread = { ...sub, may: null };
+  assert.deepEqual(ids(folderActions(unread, { node: { may: { rename: false } } })), ["add", "upload", "mkdir", "rmdir"]);
+  assert.deepEqual(folderActions(sub).map((a) => a.group), ["folder", "folder", "folder", "folder", "folder"]);
+});
+
+test("coincident folders: the module's titles replace the frame's words, never Delete object…", () => {
+  const room = folderView({ id: A, name: "Raum", coincident: true, operations: { file: { title: "Einsortieren" }, unfile: { title: "Aussortieren" }, mkdir: { title: "Unterraum" }, rmdir: { title: "Raum auflösen" } } });
+  const acts = folderActions(room, { root: false });
+  assert.deepEqual(acts.map((a) => a.label), ["Einsortieren", "Upload…", "Unterraum", "Rename", "Raum auflösen"]);
+  const item = itemOf({ id: B, title: "x" });
+  assert.deepEqual(itemActions(room, item).map((a) => a.label), ["Delete object…", "File in…", "Move to…", "Aussortieren"]);
+  assert.equal(actionLabel(folderView({ id: A, operations: { unfile: { title: "X" } } }), "unfile", "Remove from folder"), "Remove from folder", "an orthogonal folder keeps the frame's words");
+  assert.equal(actionLabel(room, "unfile", "Remove from folder", de), "Aussortieren");
+  assert.equal(actionLabel(folderView({ id: A, coincident: true }), "unfile", "Remove from folder", de), "Aus Mappe nehmen");
+});
+
+test("actions of an entry: delete object and the folder group; frozen keeps filing elsewhere", () => {
+  const f = folderView({ id: A, name: "M" });
+  const item = itemOf({ id: B, title: "x" });
+  const acts = itemActions(f, item);
+  assert.deepEqual(ids(acts), ["delete", "fileIn", "move", "unfile"]);
+  assert.deepEqual(acts.map((a) => a.group), ["object", "folder", "folder", "folder"]);
+  assert.deepEqual(ids(itemActions(f, itemOf({ id: B, _may: { delete: false, unfile: false } }))), ["fileIn"]);
+  assert.deepEqual(ids(itemActions(folderView({ id: A, frozen: true }), item)), ["delete", "fileIn"]);
+  assert.deepEqual(ids(itemActions(folderView({ id: A, _may: { unfile: false } }), item)), ["delete", "fileIn"]);
+  assert.deepEqual(ids(itemActions(f, item, { readOnly: true })), ["delete", "fileIn"]);
+  assert.deepEqual(itemActions(f, itemOf({ id: B, deleted: true })), [], "a deleted entry offers nothing");
+  assert.deepEqual(itemActions(f, null), []);
+  assert.deepEqual(itemActions(f, item, {}, de).map((a) => a.label), ["Objekt löschen…", "Ablegen in…", "Verschieben nach…", "Aus Mappe nehmen"]);
+});
+
+test("undo, upload and filing targets follow _may and frozen", () => {
+  assert.equal(undoable(folderView({ id: A })), true);
+  assert.equal(undoable(folderView({ id: A, _may: { file: false } })), false);
+  assert.equal(undoable(folderView({ id: A, coincident: true })), false, "no undo at a coincident folder");
+  assert.equal(takesUpload(folderView({ id: A })), true);
+  assert.equal(takesUpload(folderView({ id: A, _may: { upload: false } })), false);
+  assert.equal(takesUpload(folderView({ id: A, frozen: true })), false);
+  assert.equal(takesUpload(folderView({ id: A }), { readOnly: true }), false);
+  assert.equal(takesFiling({ id: A, may: null, frozen: false }), true, "not read yet: unknown, offered");
+  assert.equal(takesFiling(folderView({ id: A, _may: { file: false } })), false);
+});
+
+test("moving: one order between orthogonal folders, two steps when one is coincident", () => {
+  const a = folderView({ id: A }), b = folderView({ id: B }), r = folderView({ id: C, coincident: true });
+  assert.deepEqual(movePlan(a, b, D), { kind: "order", body: { ops: [
+    { op: "unlink", id: A, end: "items", target: D },
+    { op: "link", reference: "base:Folder.items", from: B, to: D },
+  ] } });
+  assert.deepEqual(movePlan(a, r, D), { kind: "steps" });
+  assert.deepEqual(movePlan(r, b, D), { kind: "steps" });
+});
+
+test("the picker of Add…: the accepted type's list, else the search after a first word", () => {
+  assert.equal(pickerPath(["dms:Document", "mail:Mail"], "mail:Mail", "rech"), "/v1/types/mail%3AMail/objects?q=rech&prefix=true");
+  assert.equal(pickerPath(["dms:Document"], null, ""), "/v1/types/dms%3ADocument/objects");
+  assert.equal(pickerPath(["dms:Document"], "other:T", "x"), "/v1/types/dms%3ADocument/objects?q=x&prefix=true", "only an accepted type");
+  assert.equal(pickerPath(null, null, "  "), null, "the search needs a word");
+  assert.equal(pickerPath([], null, "garten"), "/v1/search?q=garten&prefix=true");
+  assert.deepEqual(pickerRows({ hits: [{ id: A, displayName: "Garden", types: ["wiki:Page"] }] }).map((r) => [r.title, r.type]), [["Garden", "wiki:Page"]]);
+  assert.deepEqual(pickerRows([{ id: B, displayName: "Doc" }]).map((r) => r.title), ["Doc"]);
+  assert.deepEqual(pickerRows({}), []);
+});
+
+test("deleting a subfolder: orthogonal says what goes, coincident is neutral", () => {
+  const f = folderView({ id: A, name: "Alt" });
+  assert.deepEqual(rmdirTexts(f, "Alt", ["1 part is deleted with it."]), { question: "Delete Alt?", lines: ["Subfolders are deleted with it; filed objects stay.", "1 part is deleted with it."] });
+  assert.deepEqual(rmdirTexts(folderView({ id: A, coincident: true }), "R", ["x"]), { question: "Delete R?", lines: [] });
+  assert.deepEqual(rmdirTexts(folderView({ id: A, coincident: true, operations: { rmdir: { title: "Raum auflösen" } } }), "R"), { question: "Raum auflösen", lines: [] });
+  assert.equal(rmdirTexts(f, "Alt", [], de).question, "Alt löschen?");
+});
+
+test("confirmations at coincident folders", () => {
+  const room = folderView({ id: A, coincident: true, operations: { unfile: { title: "Entfernen" } } });
+  const u = unfileQuestion(room, "Projektraum", de);
+  assert.equal(u.question, "Aus Projektraum nehmen?");
+  assert.match(u.text, /^Die Freigabe über diesen Raum endet\./);
+  assert.equal(u.confirm, "Entfernen");
+  assert.equal(unfileQuestion(folderView({ id: A, coincident: true }), "R").confirm, "Remove from folder");
+  assert.deepEqual(fileQuestion("Projektraum", de), { question: "In Projektraum ablegen?", text: "Was hier abgelegt wird, wird für alle mit Rechten in diesem Raum sichtbar." });
+});
+
+test("refusals the block treats specially", () => {
+  assert.deepEqual(refusal({ error_id: "folder.coincident" }), { readOnly: true, reload: false, relist: false });
+  assert.deepEqual(refusal({ error_id: "folder.compartment_fixed" }), { readOnly: false, reload: true, relist: false });
+  assert.deepEqual(refusal({ error_id: "object.frozen" }), { readOnly: false, reload: true, relist: false });
+  assert.deepEqual(refusal({ error_id: "folder.item_unknown" }), { readOnly: false, reload: false, relist: true });
+  assert.deepEqual(refusal({ error_id: "object.last_room" }), { readOnly: false, reload: false, relist: false });
+  assert.deepEqual(refusal(null), { readOnly: false, reload: false, relist: false });
+});
+
+test("focus after an entry left: the next, else the one before, else the empty message", () => {
+  assert.equal(focusAfter([A, B, C], B), C);
+  assert.equal(focusAfter([A, B, C], C), B);
+  assert.equal(focusAfter([A], A), -1);
+  assert.equal(focusAfter([], A), -1);
+});
+
+test("keys of lists and trees", () => {
+  assert.equal(moveIndex("ArrowDown", 0, 3), 1);
+  assert.equal(moveIndex("ArrowDown", 2, 3), 2);
+  assert.equal(moveIndex("ArrowDown", -1, 3), 0);
+  assert.equal(moveIndex("ArrowUp", 0, 3), 0);
+  assert.equal(moveIndex("Home", 2, 3), 0);
+  assert.equal(moveIndex("End", 0, 3), 2);
+  assert.equal(moveIndex("Enter", 0, 3), null);
+  assert.equal(moveIndex("ArrowDown", 0, 0), null);
+  assert.equal(folderDetail("page"), "page");
+  assert.equal(folderDetail("x"), "pane");
+});
+
+test("every text of the block has a German form", () => {
+  for (const k of ["Folders", "This folder is empty.", "Add…", "File in…", "Move to…", "Folder", "Remove from folder", "Removed from folder.", "Undo",
+    "Filed again.", "Delete object…", "New subfolder", "Rename", "Delete subfolder…", "Now in both folders.", "Upload…", "This folder is not available to you.",
+    "To the root", "The entry is gone.", "Try again", "Not available on this server", "Frozen", "Room", "deleted"]) assert.ok(FOLDER_DE[k], k);
+  assert.equal(FOLDER_DE.Folder, "Mappe");
+});

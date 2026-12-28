@@ -55,3 +55,20 @@ test("offersDelete: odd values are unknown", () => {
   assert.equal(offersDelete(3), true);
   assert.equal(offersDelete({ _may: { delete: null } }), true);
 });
+
+test("folders: the count from a dry run or a refusal, the line with its singular, none at 0", async () => {
+  const { folderCount, folderLine } = await import("../lib/deleting.js");
+  const s = deleteSummary({ dry_run: true, folders: 3, _written: { deleted: [ID], unlinked: [], hidden: 0 } }, ID);
+  assert.equal(s.folders, 3);
+  assert.deepEqual(deleteLines(s), ["Lies in 3 folders. Frozen folders keep it as a deleted entry."]);
+  assert.deepEqual(deleteLines(deleteSummary({ dry_run: true, folders: 1 }, ID)), ["Lies in 1 folder. Frozen folders keep it as a deleted entry."]);
+  assert.deepEqual(deleteLines(deleteSummary({ dry_run: true, folders: 0 }, ID)), []);
+  assert.equal("folders" in deleteSummary({ dry_run: true }, ID), false, "a server without folders: no key, no line");
+  assert.equal(folderCount({ params: { folders: 2 } }), 2, "object.referenced carries it in params");
+  assert.equal(folderCount({ params: {} }), null);
+  assert.equal(folderCount({ folders: -1 }), null);
+  assert.equal(folderCount(null), null);
+  assert.equal(folderLine(0), null);
+  const de = { "Lies in {n} folders. Frozen folders keep it as a deleted entry.": "Liegt in {n} Mappen. Aus eingefrorenen Mappen verschwindet es nicht, dort bleibt es als gelöschter Eintrag." };
+  assert.equal(folderLine(4, (x) => de[x] ?? x), "Liegt in 4 Mappen. Aus eingefrorenen Mappen verschwindet es nicht, dort bleibt es als gelöschter Eintrag.");
+});

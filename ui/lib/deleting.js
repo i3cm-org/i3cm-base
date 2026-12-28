@@ -19,14 +19,36 @@ export function offersDelete(obj) {
  *   links      references that end
  *   hidden     written objects and links the caller cannot read
  *   truncated  the lists stopped (more than the counts say)
+ *   folders    in how many folders (`base:Folder`) the object lies, also folders the caller cannot
+ *              read: only when the answer names `folders` (a server with folders); folders never
+ *              stand in the way of a delete
  * Without `_written` in the answer the counts are null (nothing to say beyond the object itself).
  */
 export function deleteSummary(answer, id) {
   const dry = !!answer && typeof answer === "object" && answer.dry_run === true;
   const w = writtenOf(answer);
-  if (!w) return { dry, parts: null, links: null, hidden: null, truncated: false };
+  const f = folderCount(answer);
+  const withFolders = (s) => (f == null ? s : { ...s, folders: f });
+  if (!w) return withFolders({ dry, parts: null, links: null, hidden: null, truncated: false });
   const me = String(id ?? "").toLowerCase();
-  return { dry, parts: w.deleted.filter((x) => x !== me).length, links: w.unlinked.length, hidden: w.hidden, truncated: w.truncated };
+  return withFolders({ dry, parts: w.deleted.filter((x) => x !== me).length, links: w.unlinked.length, hidden: w.hidden, truncated: w.truncated });
+}
+
+/**
+ * The number of folders an object lies in, from the answer of a delete dry run (`folders` at its
+ * top level) or from the `params` of a refusal `object.referenced` (`params.folders`); null when
+ * the answer names none.
+ */
+export function folderCount(answer) {
+  if (!answer || typeof answer !== "object") return null;
+  const v = answer.folders ?? answer.params?.folders;
+  return Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+/** The line about the folders an object lies in ("Lies in {n} folders. …"), or null at 0 or unknown. */
+export function folderLine(n, t = (x) => x) {
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return t(n === 1 ? "Lies in 1 folder. Frozen folders keep it as a deleted entry." : "Lies in {n} folders. Frozen folders keep it as a deleted entry.").replace("{n}", String(n));
 }
 
 /** The lines that explain a summary in the confirmation (texts through `t`, `{n}` filled in). */
@@ -37,5 +59,7 @@ export function deleteLines(s, t = (x) => x) {
   if (s.links > 0) out.push(n(s.links === 1 ? "1 reference ends." : "{n} references end.", s.links));
   if (s.hidden > 0) out.push(n("{n} further changes concern objects you cannot read.", s.hidden));
   if (s.truncated) out.push(t("The server lists only the first of them."));
+  const f = folderLine(s.folders, t);
+  if (f) out.push(f);
   return out;
 }
