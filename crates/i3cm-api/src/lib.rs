@@ -2508,7 +2508,7 @@ async fn park_object(State(s): State<Store>, h: HeaderMap, Path((module, id)): P
 struct FolderQuery {
     q: Option<String>,
     of: Option<Uuid>,
-    cursor: Option<Uuid>,
+    cursor: Option<String>,
     limit: Option<i64>,
 }
 
@@ -2517,8 +2517,8 @@ struct FolderQuery {
 async fn folders(State(s): State<Store>, h: HeaderMap, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
-    let p = s.folders(&r.ctx, f.q.as_deref(), f.of, f.cursor, limit, &r.lang).await?;
-    Ok(Json(json!({"folders": p.entries, "next": p.next})))
+    let p = s.folders(&r.ctx, f.q.as_deref(), f.of, f.cursor.as_deref(), limit, &r.lang).await?;
+    Ok(Json(json!({"folders": p.entries, "next": p.next, "typeTitles": p.type_titles})))
 }
 
 async fn folder(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
@@ -2529,14 +2529,14 @@ async fn folder(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R
 async fn folder_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
-    let p = s.folder_children(&r.ctx, id, f.cursor, limit, &r.lang).await?;
-    Ok(Json(json!({"children": p.entries, "next": p.next})))
+    let p = s.folder_children(&r.ctx, id, f.cursor.as_deref(), limit, &r.lang).await?;
+    Ok(Json(json!({"children": p.entries, "next": p.next, "typeTitles": p.type_titles})))
 }
 
 async fn folder_items(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
-    Ok(Json(s.folder_items(&r.ctx, id, f.cursor, f.q.as_deref(), limit, &r.lang).await?))
+    Ok(Json(s.folder_items(&r.ctx, id, f.cursor.as_deref(), f.q.as_deref(), limit, &r.lang).await?))
 }
 
 #[derive(Deserialize)]
@@ -2563,8 +2563,8 @@ async fn folder_file(
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
 }
 
-/// Take an object out of a folder; an entry the caller cannot read answers as a missing one
-/// (`folder.item_unknown`).
+/// Take an object out of a folder (every link that files it there); an entry the caller cannot
+/// read answers as a missing one (`folder.item_unknown`).
 async fn folder_unfile(
     State(s): State<Store>,
     h: HeaderMap,
@@ -2572,9 +2572,12 @@ async fn folder_unfile(
     Query(d): Query<DryRun>,
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let link = s.folder_item_link(&r.ctx, id, object).await?;
-    let op = Op::Unlink { reference: Some(i3cm_core::catalog::FOLDER_ITEMS.into()), id: link.to_string(), end: None, target: None };
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+    let links = s.folder_item_links(&r.ctx, id, object).await?;
+    let ops = links
+        .into_iter()
+        .map(|l| Op::Unlink { reference: Some(i3cm_core::catalog::FOLDER_ITEMS.into()), id: l.to_string(), end: None, target: None })
+        .collect();
+    run(&s, &h, Order { dry_run: d.dry_run, ops, ..Default::default() }).await
 }
 
 /// A new sub-folder: in the rooms the folder lies in of its own, and a part of it.
