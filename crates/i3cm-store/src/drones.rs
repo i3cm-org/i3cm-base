@@ -2,6 +2,7 @@
 //! orders (content, texts and uploads by handle, the rooms of its module).
 
 use crate::context::{Ctx, db};
+use crate::parts::{By, Other, Valid};
 use crate::read::{anc_path, state_of, types_of};
 use crate::schema::type_table;
 use crate::{Auth, Store};
@@ -566,14 +567,11 @@ impl Store {
         let candidates = |need: &str, set: &BTreeSet<String>| -> Vec<String> {
             if need == ANY { self.model.table_types(set).into_iter().collect() } else { vec![need.to_string()] }
         };
-        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
-                crate::schema::ref_table(r)
-            );
-            for row in c.query(&sql, &[&ctx.tenant, &m]).await.map_err(db)? {
-                let w: Uuid = row.get(0);
+        let refs = crate::parts::part_refs(&self.model);
+        let links = crate::parts::links(c, &self.model, ctx.tenant, By::Part, &[m], Other::Live, Valid::Current).await?;
+        {
+            for l in links {
+                let (r, w) = (refs[l.r], l.whole);
                 let theirs: BTreeSet<String> = types_of(c, ctx.tenant, w, None).await?.into_keys().collect();
                 // the reference an order takes: the model's own, else the one part reference
                 // that fits both
@@ -1040,12 +1038,8 @@ impl Store {
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                        let sql =
-                            format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
-                        for row in c.query(&sql, &[&ctx.tenant, &x]).await.map_err(db)? {
-                            todo.push(row.get(0));
-                        }
+                    for l in crate::parts::links(c, &self.model, ctx.tenant, By::Whole, &[x], Other::Any, Valid::Current).await? {
+                        todo.push(l.part);
                     }
                 }
                 Ok(true)
@@ -1338,17 +1332,8 @@ impl Store {
             if x != id {
                 out.push(x);
             }
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                // deleted parts keep their link to the whole: they are no parts any more
-                let sql = format!(
-                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                    crate::schema::ref_table(r)
-                );
-                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
-                    todo.push(row.get(0));
-                }
-            }
+            // deleted parts keep their link to the whole: they are no parts any more
+            todo.extend(crate::parts::live_parts(c, &self.model, tenant, x).await?);
         }
         Ok(out)
     }

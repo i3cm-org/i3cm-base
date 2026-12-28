@@ -6,6 +6,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
+  object an order wrote or deleted read each `@partOf` table of the catalog on its own, several
+  times; with many module types a module order of a few dozen objects sent about 20,000
+  statements and took several seconds, and deleting a whole with 70 parts ran into the 10 s
+  timeout of module code. The parts and wholes of an object are now read in one statement over
+  all part tables, a delete reads its whole tree once (one statement per level), objects the order
+  created and gave no parts skip the lookup, the neighbours of what a delete locks are read
+  together, and the end-state checks read the states and types of all objects at once. Measured
+  with a catalog of 19 part references (debug build): a project order of 42 objects 3,725 → 1,397
+  statements (1.5 s → 0.54 s), a clone with 7 parts 1,158 → 459, the delete of a whole with 70
+  parts 18,169 → 1,540 statements (7.7 s → 1.2 s). The count no longer depends on the number of
+  part tables or the size of the tenant; a new test holds that. Behaviour is unchanged, except that
+  a delete refused because it would leave a frozen whole behind may name another of several frozen
+  wholes.
 - **A save the kernel refuses becomes a save conflict.** When an online office's regular save
   (not an autosave) of an edit session is refused (the document is gone or unreadable, the right
   to write is gone, it was frozen, the lock was lost, the office saw an outdated state, or a
