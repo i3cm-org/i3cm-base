@@ -1111,6 +1111,10 @@ decides; only `false` leaves it out.
 | `operation` | "Leave seat" for the caller as a direct holder (its own `_may.unseat`), as with `grant`: `fill` governs seating only | the `DELETE` above |
 | `operation` without an operation | "filled by {module}"; only "Leave seat" for the caller | — |
 
+On a seat the module fills, the kernel also lets whoever may grant memberships at the room take
+others off directly. The block deliberately does not offer that: others are removed only through
+the module's operation, so the module keeps its seats consistent with its own state.
+
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
 groups are not offered; with a search slot where the server's lists take one (Arrow Down moves
@@ -1122,7 +1126,9 @@ that does not carry it is looked up in `GET /v1/profiles` (under its name and un
 "{module}:{name}"), and a failed read of that is asked again next time. The picker is named after
 what choosing does ("Fill: {seat}", "{operation title}: {seat}", "Replace: {seat}"); while a
 choice is being written the list takes no other. A retired room kind (`retired`) says "This room
-kind is no longer used." and offers no actions; a seat that says `retired` offers none either. More holders than `single` allows (after an
+kind is no longer used."; there, and at a seat that says `retired`, nobody is seated or removed,
+but the caller still leaves a seat it holds directly ("Leave seat", its own `_may.unseat`), as the
+kernel allows. More holders than `single` allows (after an
 update) are all shown, with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
 
 **Refusals.** Every refusal shows the server's text and hint at the row; the focus goes to its

@@ -136,6 +136,14 @@ test("a retired room kind and the read-only block offer no actions", () => {
     assert.equal(v.fill, null); assert.equal(v.operation, null); assert.equal(v.replace, false);
     assert.equal(v.holders[0].remove, false);
   }
+  // retired: the caller still leaves (its own _may.unseat); the read-only block offers nothing
+  for (const o of [{ retired: true }, {}]) {
+    const opts = o.retired ? { retired: true } : {};
+    const v = seatView(seat({ retired: !o.retired, holders: [{ id: A, me: true, _may: { unseat: true } }, { id: B, _may: { unseat: true } }], operation: "m:op" }), opts);
+    assert.deepEqual(v.holders.map((h) => [h.leave, h.remove]), [[true, false], [false, false]]);
+  }
+  assert.equal(seatView(seat({ retired: true, holders: [{ id: A, me: true, _may: { unseat: false } }] })).holders[0].leave, false);
+  assert.equal(seatView(seat({ holders: [{ id: A, me: true }] }), { readonly: true }).holders[0].leave, false);
 });
 
 test("the holder picker lists carriers without seat groups; accounts only for single or an account profile", () => {
@@ -960,4 +968,18 @@ test("<base-search-slot>: a text being composed is searched once it is done", as
   s.input.dispatchEvent(new Event("compositionend"));
   await settle(); await settle();
   assert.deepEqual(asked, ["Bo"]);
+});
+
+test("<base-room-seats>: a retired room kind still lets the caller leave its seat", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ retired: true, seats: [{ ...answer().seats[1], retired: true, holders: [{ id: A, type: "account", displayName: "Me", me: true, _may: { unseat: true } }, { id: B, type: "account", displayName: "Bob", _may: { unseat: true } }], _may: { seat: false, unseat: true, operation: false } }] }) },
+    [`DELETE /v1/rooms/r1/seats/members/holders/${A}`]: { status: 204 } });
+  await settle(); await settle();
+  assert.match(text(b), /This room kind is no longer used\./);
+  assert.ok(button(b, "Leave seat"));
+  assert.equal(button(b, "Remove"), undefined, "others are not removed");
+  assert.equal(button(b, "Fill seat…"), undefined);
+  b.ask("members", A, "leave");
+  assert.match(text(b), /Leave seat Members\?/);
+  await b.confirm("members");
+  assert.ok(b.api.calls.some((c) => c.method === "DELETE" && c.path === `/v1/rooms/r1/seats/members/holders/${A}`));
 });

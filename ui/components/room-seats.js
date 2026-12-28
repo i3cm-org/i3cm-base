@@ -449,7 +449,7 @@ export class BaseRoomSeats extends HTMLElement {
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again() : null,
       el("table", { class: "rs-table", "aria-labelledby": headId },
-        el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly || a.retired ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
+        el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
         el("tbody", {}, a.seats.map((s) => this.#row(s, a)))),
       this.readonly ? null : el("p", { class: "gv-info rs-hint" }, T("Further people may have access through rooms above or direct assignments.")),
       this.readonly ? null : this.#renderAbove(),
@@ -484,7 +484,7 @@ export class BaseRoomSeats extends HTMLElement {
       v.hidden ? el("div", { class: "gv-info rs-hidden" }, v.hidden) : null,
       v.vacant ? el("span", { class: "gv-info rs-vacant" }, T("vacant")) : null,
       v.single ? el("div", { class: "gv-info rs-single" }, T("at most one holder")) : null);
-    if (this.readonly || a.retired) return el("tr", { "data-seat": seat.name }, headCell, profiles, holders);
+    if (this.readonly) return el("tr", { "data-seat": seat.name }, headCell, profiles, holders);
     const actions = el("td", {},
       v.fill ? el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|fill`, "aria-label": v.fill.aria, onclick: () => this.openPicker(seat.name, v.fill.via === "operation" ? "operation" : "fill", `${seat.name}|fill`) }, v.fill.label) : null,
       v.replace ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|replace`, "aria-label": fill(T("Replace: {seat}"), { seat: v.title }), onclick: () => this.openPicker(seat.name, "replace", `${seat.name}|replace`) }, T("Replace…"))] : null,

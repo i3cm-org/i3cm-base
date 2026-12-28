@@ -112,7 +112,8 @@ export function hiddenHoldersText(n, T) {
  * One row of the table: what it shows and which actions it offers.
  *   opts.me        the caller's account id, null when not known: a holder is the caller when it
  *                  carries `me: true` or has this id (for "Leave seat")
- *   opts.retired   the room kind is retired (or the seat says `retired`): no actions
+ *   opts.retired   the room kind is retired (or the seat says `retired`): no seating and no
+ *                  removing; only the caller's own "Leave seat" (its `_may.unseat`)
  *   opts.readonly  the block shows seats only (rooms above): no actions
  * Actions follow `fill`, `single` and `_may` (absent is unknown: offered):
  *   fill "grant":     "Fill seat…" (`_may.seat`), "Remove" per holder (`_may.unseat` of the holder,
@@ -148,7 +149,9 @@ export function seatView(seat, { me = null, retired = false, readonly = false, m
     violated,
     fill: null, operation: null, replace: false, filledBy: null,
   };
-  if (retired || readonly) return view;
+  if (readonly) return view;
+  // retired: nobody is seated or removed, but the caller still leaves a seat it holds directly
+  if (retired) { for (const h of view.holders) if (h.self && h.unseat) h.leave = true; return view; }
   const opTitle = seat.operationTitle || t("Fill seat…");
   if (seat.fill === "grant") {
     const canSeat = may(seat._may, "seat");
