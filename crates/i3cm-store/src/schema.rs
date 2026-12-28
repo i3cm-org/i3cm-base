@@ -818,6 +818,11 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
     }
     if let (Some(room), Some(structure)) = (m.type_def(i3cm_core::catalog::ROOM), m.type_def(i3cm_core::catalog::STRUCTURE)) {
         out.push(structure_name_migration(&type_table(room), &type_table(structure)));
+        // the folder lists page by name
+        let st = type_table(structure);
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {st}_name_order ON {st} (tenant_id, lower(coalesce(\"name\", '')), object_id) WHERE valid_to IS NULL"
+        ));
     }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
@@ -878,6 +883,12 @@ IF to_regclass('kern_migration') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kern_
   AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{room}' AND column_name = 'name') THEN
   INSERT INTO {structure} (tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\")
     SELECT tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\" FROM {room} ON CONFLICT DO NOTHING;
+  -- the search index finds the name under the part that holds it now (the rights on it are
+  -- those on the room); the next rebuild of an object writes its rows anew
+  IF to_regclass('search_doc') IS NOT NULL THEN
+    INSERT INTO search_doc (tenant_id, object_id, type, cfg, tsv, updated_txn, truncated)
+      SELECT tenant_id, object_id, 'base:Structure', cfg, tsv, updated_txn, truncated FROM search_doc WHERE type = 'base:Room' ON CONFLICT DO NOTHING;
+  END IF;
   INSERT INTO kern_migration (name) VALUES ('structure-name-0.13');
 END IF;
 END $$;"
