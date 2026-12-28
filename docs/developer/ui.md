@@ -806,7 +806,11 @@ In the frame (`ui/frame.js`):
   part, and an open transaction), a hint when references the caller cannot see stand in the way
   as well (`more_hidden`, without number) and one when people chose the object in their settings
   (`hidden_settings`: they have to choose something else). The objects are not read for the
-  list. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
+  list. A server with folders (feature `folders`) names in how many folders (`base:Folder`) the
+  object lies: `folders` at the top of the dry run's answer, `params.folders` in a refusal
+  `object.referenced`. The dialog then says "Lies in {n} folders. Frozen folders keep it as a
+  deleted entry." (one folder: "Lies in 1 folder. …"; no line at 0). The count includes folders
+  the caller cannot read; folders never stand in the way of a delete. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
   by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
   stay. Closing the refusal, or leaving the view, aborts that, and a failure is shown below the
   list. After the delete the frame reads the tree
@@ -1300,6 +1304,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
 | `#p=<module>/<name>&object=<id>` | planned, from 0.13: a page opened for an object as the action of a row (see [Display kinds](#display-kinds)) |
 | `#a=<aspect>&n=<node>` (no `#p=`) | the node in the tree of all aspects; planned, from 0.13: redirected to the object page (see [Start and the Inbox](#start-and-the-inbox)) |
+| `…&fo=<id>` | beside a page (`#p=<module>/<name>&fo=<id>`, later `#o=<id>&fo=<id>`): the folder selected in a [`<base-folder>`](#building-blocks) of the page; reserved by the frame, a page does not use the name `fo` itself |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
@@ -1461,7 +1466,8 @@ origin outside the API paths, without percent-escapes; any other image
 is replaced by its alternative text. After sanitizing, links keep only `href`, `target`, `rel`,
 `title` and `class`, images only `src`, `alt` and `title`.
 
-A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
+An aspect folder (a sub node of an object declared with `folder: true`, node id `f:<id>:<key>`;
+not to be confused with a folder `base:Folder` of the kernel, see [`<base-folder>`](#building-blocks)) has no
 details on the server, so the frame does not ask for them and shows only Contents and Index. When
 the details of any other node cannot be read, the error is shown above the tabs in place of the
 module template; the tabs are still offered, for an object without Details and Files.
@@ -1811,7 +1817,7 @@ From 0.13.
 
 ### Building blocks
 
-From 0.13, except `<base-aspect-tree>`, which is built. A module puts building blocks into the
+From 0.13, except `<base-aspect-tree>` and `<base-folder>`, which are built. A module puts building blocks into the
 template of a page as custom elements. Attributes are text; an object comes from `context`. All
 building blocks use the default views, the rights and the error display of the frame.
 
@@ -1935,6 +1941,168 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   never `a` or `n`.
 * **Not yet:** `room`; the tabs in the pane; signals in trees (`data-signal`, below); reading the
   tree again after a write.
+
+**`<base-folder>`** shows a folder of the kernel (`base:Folder`) in a page: on the left the tree of
+folders, on the right the list of what is filed in the folder selected, and with `detail="pane"`
+the entry selected beside it. It is built and registered for every page; it appears only where
+the server names the feature `folders` in `GET /v1/version`. Against a server without it the
+block shows "Not available on this server" and asks nothing more. Its decisions are in
+`ui/lib/folders.js` and `ui/lib/uploading.js`, without DOM and unit-tested
+(`ui/test/folders.test.mjs`, `ui/test/uploading.test.mjs`); the element is
+`ui/components/folder.js`.
+
+Words: a **folder** here is a `base:Folder` of the kernel, with compartments, subfolders and
+filed objects. An **aspect folder** is a sub node of an object in an aspect tree
+(`f:<id>:<key>`, see [Detail pane](#frame-and-modules)); the two have nothing to do with each
+other. The routes below are those of the kernel under `/v1`.
+
+| Attribute | Syntax | Meaning |
+|---|---|---|
+| `folder` | `<folder id>` | the root of the tree; without it the roots are the readable folders without a parent |
+| `detail` | `pane` (default), `page` or `none` | the overview of the entry selected beside the list, the object opened on Enter, or only the event `select` |
+
+```html
+<template data-page="dms" data-name="documents">
+  <base-folder detail="pane"></base-folder>
+</template>
+```
+
+* **Tree:** the root from `folder` (`GET folders/{id}`), expanded, below it first the
+  compartments in the order of the folder type (their `title` in the person's language), then
+  the free subfolders by name. A subfolder is shown expandable until it is read, unless the
+  answer says `hasChildren: false`; it is read when it is expanded. Subfolders the person cannot
+  read are not in the answer and not counted. Without `folder` the roots come from
+  `GET folders?q=&cursor=`, each with the object it belongs to (`of`) as a second line, with a
+  search field and "Load more".
+* **List:** `GET folders/{id}/items?cursor=&q=`, the entries with icon, title and type, "Load
+  more" while the server names a next page (`I3cm-Next`, else `next` in the body). A folder
+  filed in another one is an entry with a folder mark and an arrow; opening it changes the block
+  to that folder (a history entry), the tree does not descend into it. A deleted entry that a
+  frozen folder keeps (`deleted: true`) is struck through with "deleted", cannot be opened and
+  offers nothing.
+* **Entries the person cannot read** are a line below the list (`role="note"`), never a row:
+  "{n} more entries you cannot read" below entries, "{n} entries you cannot read" for an empty
+  list, and with a search "In all, {n} entries in this folder you cannot read" (`hidden` is
+  always the count of the whole folder). Each has its singular; at 0 there is no line. "This
+  folder is empty." only when the list is empty and nothing is hidden; a search without hits
+  says "No hits for “{q}”".
+* **Search:** a `<base-search-slot>` above the list. Where the server's lists take `q`
+  ([search slot](#the-search-slot)), the server searches; otherwise only the loaded entries are
+  filtered. The text is not in the address.
+* **Head:** the folder's title, the way to it from the root as links (`path`), "Frozen" for a
+  frozen folder, and for a folder that is a room as well (`coincident: true`) the mark "Room",
+  reachable by Tab and described as "Whatever is filed here is shared with everyone who has rights
+  in this room". A room with a kind gets the link "Seats" to the room's object, where the server
+  names the feature `seats`.
+* **Address:** the folder selected is `fo=<id>`; without `fo` the root is selected. The block
+  writes only `fo`: every other parameter keeps its place, also `q` and `v`. Choosing a folder
+  adds a history entry (`pushState`, marked in `history.state`); Back and Forward select the
+  folder of the address without building the page anew. Selecting the folder of the address
+  writes nothing. To show a folder of a deep link, the block expands its ancestors from `path`
+  of `GET folders/{id}` (without `path` it climbs `parent`, at most 16 steps). A folder that is
+  not under the root selects the root and the address loses `fo` (`replaceState`). A folder the
+  person cannot read, or one that is gone (404), shows "This folder is not available to you."
+  with the link "To the root". With several blocks on a page, the one whose root lies on the way
+  to the folder reads `fo`, else the first; `fo` is written by the block in which a folder was
+  chosen last.
+* **Detail:** `pane` reads the entry chosen (`GET objects/{id}`) into a region "Details" beside
+  the list, with "Open"; `page` opens the object on Enter or a double click; `none` only
+  dispatches `select`. The property `context` holds `{id, title, type, types, folder}` of the
+  entry selected (null while none is); `select` carries it as `detail`.
+* **Actions:** until the frame has a ribbon and context menus for all blocks, the block shows
+  its actions as buttons above the list in two groups, "Object" and "Folder" (in this order),
+  and the same entries in a menu of its own (the menu key, Shift+F10 or a right click).
+  * an entry selected: "Delete object…" (group Object), "File in…", "Move to…", "Remove from
+    folder" (group Folder);
+  * a folder selected: "Add…", "Upload…", "New subfolder", "Rename", "Delete subfolder…" (group
+    Folder). The root of the block and compartments are neither renamed nor deleted here.
+  * "Remove from folder" and "Delete object…" are always two entries: removing never deletes.
+    At a folder that is a room, the titles of the module's operations (`operations` of
+    `GET folders/{id}`) replace the frame's words for filing, removing, new subfolder, renaming
+    and deleting a subfolder, never "Delete object…".
+* **`_may`:** the block uses only what the server sends: `_may` of the folder (`file`, `unfile`,
+  `upload`, `mkdir`, `rename`, `delete`), of each entry (`unfile`, `delete`) and of each
+  subfolder. Only an explicit `false` leaves an entry out; a missing value is unknown, the entry
+  is offered and the server decides. A frozen folder offers no filing, removing, uploading, new
+  subfolder, renaming or deleting. A target not read yet (in the folder picker, under the pointer
+  while dragging) is read when it is chosen or after 300 ms over it.
+* **Routes:** Add… and File in… `POST folders/{id}/items {object}`; Remove from folder
+  `DELETE folders/{id}/items/{object}`; Move to… between two folders that are not rooms is one
+  order (`POST /v1/orders`: `unlink` at `items` of the source, `link` of `base:Folder.items` at the
+  target), else filing at the target, then removing at the source ("Now in both folders." when
+  the second step fails); New subfolder `POST folders/{id}/children {name}`; Rename
+  `PATCH folders/{id} {name}`; Delete subfolder… `DELETE folders/{id}`, after a dry run
+  (`?dry_run=true`) whose lines are shown as for an object; Delete object… the same dry run and
+  delete as the Details tab (see [Object forms](#object-forms), Delete), with the folder line.
+  Dragging an entry onto a folder of the tree files it there in addition.
+* **Pickers:** "Add…" lists the types the folder accepts (`accepts`; a selector "Type" when there
+  are several) from `GET /v1/types/{t}/objects?q=&prefix=true`, else the search
+  (`GET /v1/search?q=`, from the first word: "Type a word to search."). "File in…" and "Move
+  to…" show the roots with a search and their subfolders on request; a folder whose `_may.file`
+  is false cannot be chosen, a room carries the mark "Room".
+* **Rooms (coincident folders):** removing asks first ("Remove from {name}? The sharing through
+  this room ends. …"; Delete opens the same question) and offers no Undo; filing, adding and
+  dragging into a room ask once per action ("File in {name}? Whatever is filed here becomes
+  visible to everyone with rights in this room."). Uploading asks nothing: a module builds such a
+  question in its own page. Deleting a subroom is a neutral question without lines. When the
+  object is not readable any more after removing, the status says "Removed from folder. The
+  object is no longer available to you."
+* **Undo:** removing from a folder that is not a room says "Removed from folder." and shows the
+  button "Undo" beside the status (not inside the live region) while `_may.file` of the folder is
+  not false. It stays until the next own action of the block or another folder is chosen; Undo
+  (or Ctrl+Z) files the entry again ("Filed again.", the focus on it).
+* **Refusals:** every refusal shows the server's text and hint below the list. `folder.coincident`
+  (an older kernel that refuses a room's folder routes) leaves the folder read only in the block;
+  `folder.compartment_fixed` and `object.frozen` read the folder again; `folder.item_unknown`
+  reads the list again and says "The entry is gone.".
+* **Changes:** after an own write the block reads the folder and its list again and dispatches
+  `i3cm-changed`; an `i3cm-changed` of another component reads them again as well.
+* **Keyboard:** the tree is `role="tree"`, the list `role="listbox"`; each has one tab stop.
+
+| Key | Tree | List |
+|---|---|---|
+| Arrows, Home, End | move, expand and collapse | move |
+| Enter | select the folder | open (by `detail`) |
+| F2 | rename (subfolders, not compartments) | — |
+| Delete | nothing | remove from folder (a room: the question) |
+| Shift+Delete | delete subfolder… | delete object… |
+| Ctrl+Z | undo while "Undo" is shown | the same |
+| Menu key, Shift+F10 | the menu of the block | the same |
+
+* **Focus:** after removing or deleting an entry the next entry, else the one before, else the
+  message "empty"; after Undo the entry filed again; after deleting a subfolder its parent in the
+  tree; after a new subfolder the new subfolder; a question cancelled returns the focus to where
+  it was.
+
+**Uploading into a folder.** "Upload…" (several files) or files dropped on the list upload into
+the folder selected; files dropped on a folder of the tree upload there. No upload is offered
+where `_may.upload` is false. The batch asks for one upload token (`POST /v1/upload-tokens`,
+see [api](api.md#uploads)); a file larger than `maxSize` is refused at once ("Larger than the
+{max} allowed here."), without sending. Each file goes to the token's `url` with
+`Authorization: Upload <token>`: up to `maxPartSize` in one request (`?single=1&mediaType=`,
+`X-Filename`), larger ones in a session with parts. `mediaType` is the browser's type of the
+file, else `application/octet-stream`. The pickup ticket is then filed with
+`POST folders/{id}/upload {ticket, filename}`; the answer names `object` and `readable`.
+
+* One file after the other, each with a row: waiting, uploading {p} % (a `role="progressbar"`),
+  filed, refused; "Cancel" for files waiting or running (a running session is ended, a ticket not
+  filed is given back). At the end the status says "{n} uploaded, {m} refused".
+* `readable: false`: "Uploaded; filed in a place you cannot read", not an error; the list is read
+  again and the line about entries one cannot read grows.
+* A refused filing leaves the ticket valid: the block gives it back
+  (`POST /v1/tickets/release`) and shows the server's text at the file; the others go on.
+* `upload.token_expired`: a new token, the file once more; `upload.too_many`: wait, then go on;
+  `upload.staging_full`: the batch halts with the server's text and "Try again".
+* The bytes do not go through the frame's `api`: an expired upload token (401) does not end the
+  person's session. The frame gives the block its API prefix (`apiBase`).
+* While a batch runs, a link elsewhere in the frame asks "Uploads are still running. Leaving
+  cancels them.", and closing the window warns (`beforeunload`).
+
+**Not yet in `<base-folder>`:** the folder sections on the object page (they come with the
+object page: the folders of an object from `GET folders?of=<id>`, one section per folder,
+collapsed when there are several, and the section whose root holds `fo` expanded); the ribbon
+group "Folder" of the frame (the block shows its own buttons and menu until then); paging of
+subfolders in the tree beyond the answer of `GET folders/{id}`; several entries selected at once.
 
 **`<base-kind-list>`** shows the list of a [display kind](#display-kinds): filter chips, a search,
 grouping, and rows from the default view plus up to two fields, with the links "Object" and the
