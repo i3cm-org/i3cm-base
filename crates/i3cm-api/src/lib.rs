@@ -285,6 +285,10 @@ struct Mods {
 /// the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
 /// length, never the text), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
+/// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
+/// /v1/rooms/{id}/path`), `seats` (seats of room kinds: the order operations `seat` and
+/// `unseat`, `/v1/rooms/{id}/seats`, `/v1/me/seats`, `/v1/carriers/{id}/seats`, the `seat`
+/// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code), `weak-references` (`@weak` references protect no target; deleting it ends
 /// their links).
@@ -313,6 +317,8 @@ pub const FEATURES: &[&str] = &[
     "operator-tenant",
     "pane-typed",
     "redact",
+    "room-kinds",
+    "seats",
     "solo-http",
     "tenant-time",
     "ui-pages",
@@ -586,6 +592,11 @@ fn base_router(store: Store) -> Router {
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/rooms/{id}/seats", get(room_seats))
+        .route("/v1/rooms/{id}/seats/{seat}/holders", post(seat_holder))
+        .route("/v1/rooms/{id}/seats/{seat}/holders/{holder}", delete(unseat_holder))
+        .route("/v1/me/seats", get(my_seats))
+        .route("/v1/carriers/{id}/seats", get(carrier_seats))
         .route("/v1/folders", get(folders))
         .route("/v1/folders/{id}", get(folder).patch(folder_rename).delete(folder_delete))
         .route("/v1/folders/{id}/children", get(folder_children).post(folder_mkdir))
@@ -2671,15 +2682,13 @@ async fn folder_mkdir(
     };
     let mut values = Map::new();
     values.insert("name".into(), Value::String(b.name));
+    let fallback = s.folder_room(&r.ctx, id, &t).await?.map(|r| r.to_string());
     let create = Op::Create {
         local: Some("folder".into()),
         room: None,
         types: [(t, values)].into(),
         // where the folder lies of its own, else where it lies through its whole
-        same_rooms_as: Some(i3cm_store::order::SameRooms::WithFallback(i3cm_store::order::SameRoomsOf {
-            of: id.to_string(),
-            fallback: s.folder_room(&r.ctx, id).await?.map(|r| r.to_string()),
-        })),
+        same_rooms_as: Some(i3cm_store::order::SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of: id.to_string(), fallback })),
         same_whole_as: None,
     };
     let link = Op::Link { reference: i3cm_core::catalog::FOLDER_PARENT.into(), from: "folder".into(), to: id.to_string(), rank: None };
@@ -2710,7 +2719,64 @@ async fn folder_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid
 
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(serde_json::to_value(s.room_path(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
+    let path = s.room_path(&r.ctx, id, &r.lang).await?;
+    // each room with its kind (null without one)
+    let kinds = s.room_kinds_of(&r.ctx, &path.iter().map(|x| x.id).collect::<Vec<_>>()).await?;
+    let mut out = vec![];
+    for (x, k) in path.into_iter().zip(kinds) {
+        let mut v = serde_json::to_value(x).unwrap_or_default();
+        v["kind"] = json!(k);
+        out.push(v);
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+/// The seats of a room with their holders (`GET /v1/rooms/{id}/seats`).
+async fn room_seats(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.room_seats(&r.ctx, id, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderBody {
+    holder: Uuid,
+}
+
+/// Seat a holder (`POST /v1/rooms/{id}/seats/{seat}/holders {"holder"}`): the order op `seat`.
+async fn seat_holder(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, seat)): Path<(Uuid, String)>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<HolderBody>,
+) -> R<Json<Value>> {
+    let op = Op::Seat { room: id.to_string(), seat, holder: b.holder.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Take a holder off a seat (`DELETE /v1/rooms/{id}/seats/{seat}/holders/{holder}`): the order
+/// op `unseat`.
+async fn unseat_holder(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, seat, holder)): Path<(Uuid, String, Uuid)>,
+    Query(d): Query<DryRun>,
+) -> R<Json<Value>> {
+    let op = Op::Unseat { room: id.to_string(), seat, holder: holder.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// The seats the caller holds, itself or through its groups (`GET /v1/me/seats`).
+async fn my_seats(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.my_seats(&r.ctx, &r.lang).await?))
+}
+
+/// The seats a carrier holds in the rooms the caller reads (`GET /v1/carriers/{id}/seats`).
+async fn carrier_seats(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.carrier_seats(&r.ctx, id, &r.lang).await?))
 }
 
 /// The types of the modules active in the tenant, in short: what a newcomer needs to write a first
@@ -2758,6 +2824,19 @@ async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) 
     // whether objects of the type can be cloned, and whether a clone leaves the type out
     let clonable = !s.model.not_clonable(&t);
     let drops = s.model.drops_on_clone(&t);
+    // a reference the kernel derives from seats names them (`derived.seat`; a list for several)
+    let refs: Vec<Value> = refs
+        .into_iter()
+        .map(|x| {
+            let mut v = serde_json::to_value(x).unwrap_or_default();
+            if let Some(src) = &x.seat {
+                let names: Vec<String> = src.seats.iter().map(|n| format!("{}/{n}", src.kind)).collect();
+                let seat = if names.len() == 1 { json!(names[0]) } else { json!(names) };
+                v["derived"] = json!({"seat": seat});
+            }
+            v
+        })
+        .collect();
     Ok(Json(json!({"type": def, "references": refs, "clonable": clonable, "leftOutOnClone": drops})))
 }
 

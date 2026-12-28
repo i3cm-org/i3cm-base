@@ -194,6 +194,16 @@ impl Order {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
         self
     }
+    /// Seat `holder` (an account or a group) on seat `seat` of room `room`.
+    pub fn seat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "seat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
+    /// Take `holder` off seat `seat` of room `room`.
+    pub fn unseat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unseat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
     /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
     pub fn hide(&mut self, id: impl IdRef, reason: Option<&str>) -> &mut Self {
         let mut op = json!({"op": "hide", "id": id.id_ref()});
@@ -386,6 +396,9 @@ pub struct ListQuery {
     /// With `q`: the last word also matches as the start of a word.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefix: bool,
+    /// `Some(false)`: seat groups are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seats: Option<bool>,
 }
 
 /// A node of an aspect tree.

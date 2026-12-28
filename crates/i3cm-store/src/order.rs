@@ -24,13 +24,16 @@ mod folders;
 mod grants;
 mod referenced;
 mod rules;
+mod seats;
 pub use clone::{CloneStep, MAX_CLONE_LINKS, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
-pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, GROUP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 pub(crate) use grants::{profile_info, rebuild_room_grant_on};
 pub use referenced::NAMED_MAX as REFERENCED_NAMED_MAX;
 pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
 pub use rules::{movements_total, rules_hash};
+pub use seats::SeatChange;
+pub(crate) use seats::seats_of_room;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
@@ -228,6 +231,20 @@ pub enum Op {
         id: String,
         text_type: String,
         content: String,
+    },
+    /// Seat `holder` (an account or a group) on seat `seat` of room `room` (a room with a kind):
+    /// a membership in the room's seat group, which the kernel makes with the first holder.
+    /// Seating a holder already seated changes nothing.
+    Seat {
+        room: String,
+        seat: String,
+        holder: String,
+    },
+    /// Take `holder` off seat `seat` of room `room` (`seat.not_holder` when it is not seated).
+    Unseat {
+        room: String,
+        seat: String,
+        holder: String,
     },
     /// A new object like object `id`: its types, values, content, texts, the links it holds and
     /// its parts, in room `room` (or the rooms of `sameRoomsAs`); a clone of a part hangs at the
@@ -542,6 +559,13 @@ fn is_membership_end(reference: &str) -> bool {
     reference == MEMBERSHIP_GROUP || reference == MEMBERSHIP_MEMBER
 }
 
+/// `attribute.derived`: the kernel writes the links of a reference derived from seats.
+fn derived_error(reference: &str) -> BaseError {
+    BaseError::conflict("attribute.derived", "the kernel derives this reference from the holders of seats")
+        .with("reference", reference)
+        .hint("seat or unseat the holders instead; GET /v1/types/{type} names the seats under derived")
+}
+
 fn membership_fixed() -> BaseError {
     BaseError::conflict("membership.fixed", "group and member of a membership never change")
         .hint("delete the membership and create a new one")
@@ -615,6 +639,11 @@ pub(crate) struct Exec<'a> {
     /// Objects this order created that no part was linked to yet: they have no parts, and
     /// looking for them asks nothing.
     pub(crate) leaves: BTreeSet<Uuid>,
+    /// Changes of seating for the `seat` hooks, handed out by the session.
+    pub(crate) seat_changes: Vec<SeatChange>,
+    /// The order runs lifecycle hooks (`activate`, `upgrade`): only there does a carrier give an
+    /// existing room its kind.
+    pub(crate) lifecycle: bool,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -665,6 +694,7 @@ fn changes_visibility(m: &Model, op: &Op) -> bool {
         }
         Op::Create { types, .. } => types.keys().any(|t| grant(t)),
         Op::Attach { type_name, .. } | Op::Detach { type_name, .. } => grant(type_name),
+        Op::Seat { .. } | Op::Unseat { .. } => true,
         _ => false,
     }
 }
@@ -736,6 +766,12 @@ pub(crate) async fn check_visible(
         | Op::SetText { id, .. }
         | Op::Unlink { id, end: Some(_), .. }
         | Op::Clone { id, .. } => must.extend(resolve(id)),
+        // the room; a holder the caller cannot read is not seated by it (its own account and
+        // groups need no read right)
+        Op::Seat { room, holder, .. } | Op::Unseat { room, holder, .. } => {
+            must.extend(resolve(room));
+            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h)));
+        }
         Op::Link { reference, from, to, .. } => {
             must.extend(resolve(from));
             let name = store.model.ref_def(reference).map(|d| d.name.as_str());
@@ -827,6 +863,20 @@ pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
                 if v.get(attr).is_some_and(|g| !empty(g)) {
                     return Err(managed(t).with("attribute", attr));
                 }
+            }
+        }
+    }
+    // the names of seat groups and their mark are the kernel's
+    if !kernel && let Op::Create { types, .. } | Op::Update { types, .. } = op {
+        for (t, v) in types.iter().filter(|(t, _)| m.is_a(t, GROUP) || t.as_str() == GROUP) {
+            if v.get(i3cm_core::catalog::GROUP_SEAT_ATTR).is_some_and(|x| !x.is_null()) {
+                return Err(BaseError::conflict("seat.kernel_only", "only the kernel marks a group as a seat")
+                    .with("type", t.clone())
+                    .with("attribute", i3cm_core::catalog::GROUP_SEAT_ATTR));
+            }
+            if v.get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with(i3cm_core::catalog::SEAT_PREFIX)) {
+                return Err(BaseError::invalid("group.name_reserved", "group names starting with seat: are reserved for seats")
+                    .with("name", v.get("name").cloned().unwrap_or(Value::Null).to_string()));
             }
         }
     }
@@ -3156,6 +3206,13 @@ impl Exec<'_> {
         self.check_managed([&def.holder.type_name])?;
         let a = self.resolve(from)?;
         let b = self.resolve(to)?;
+        // a reference derived from seats is the kernel's; seat groups are the kernel's
+        if def.seat.is_some() && !self.ctx.subject.kernel() {
+            return Err(derived_error(&def.name));
+        }
+        if [MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ASSIGNMENT_HOLDER].contains(&def.name.as_str()) {
+            self.check_seat_link(&def.name, b).await?;
+        }
         if def.name == ROOM_PARENT {
             // a room a module registered is moved by the module sync only
             self.check_managed_object(a).await?;
@@ -3231,7 +3288,7 @@ impl Exec<'_> {
         self.check_room_end(&def.name).await?;
         // adding a member to a group: the limits of granting for what the group gives
         if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
-            self.check_membership_limits(b).await?;
+            self.check_membership_limits(b, false).await?;
             self.limits_checked.insert(b);
         }
         self.not_frozen(a, None).await?;
@@ -3316,8 +3373,10 @@ impl Exec<'_> {
             self.leaves.remove(&b);
             self.sync_whole(a).await?;
         }
-        // a new sub-folder lies where its parent folder lies, and moves with it
-        if def.name == FOLDER_PARENT && self.new_objects.contains(&a) && !ta.contains_key(ROOM) {
+        // a sub-folder lies where its parent folder lies, and moves with it: a new one, and an
+        // existing one hung under a parent (its own placements where it now lies through the
+        // parent end; those in other rooms stay)
+        if def.name == FOLDER_PARENT && !ta.contains_key(ROOM) {
             self.drop_own_placements_below(a).await?;
         }
         self.links.push(rid);
@@ -3500,6 +3559,8 @@ impl Exec<'_> {
                 }
             }
             Op::CloneOne { step } => self.clone_one(step).await?,
+            Op::Seat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, true)).await?,
+            Op::Unseat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, false)).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 let id = Uuid::new_v4();
                 if let Some(l) = local
@@ -3517,6 +3578,18 @@ impl Exec<'_> {
                     (None, None) => (vec![self.ctx.root], vec![]),
                 };
                 self.unnamed.extend(hidden.iter().copied());
+                if let Some(k) = types
+                    .get(ROOM)
+                    .and_then(|v| v.get(i3cm_core::catalog::ROOM_KIND_ATTR))
+                    .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                {
+                    let folder = self.m.set_is_a(
+                        &self.m.implied_closure_in(&types.keys().cloned().collect(), &self.ctx.inactive),
+                        i3cm_core::catalog::FOLDER,
+                    );
+                    self.check_room_kind(id, k, folder, true).await?;
+                }
                 let mut r = self.create_in(id, &rooms, types).await;
                 if room.is_some() {
                     r = self.at_room(rooms[0], r).await;
@@ -3540,10 +3613,42 @@ impl Exec<'_> {
                 let tables = self.m.table_types(&set.keys().cloned().collect());
                 let values = self.distribute(types, &tables)?;
                 self.check_folder_values(id, &values, self.new_objects.contains(&id)).await?;
+                if values.keys().any(|t| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g) || t == g)) {
+                    let r = self.check_seat_object(id, &set).await;
+                    self.hidden(id, r).await?;
+                }
+                // giving a room its kind needs what creating the room there needs (`create` on
+                // base:Room in its parent), not `write`
+                let kind_set = values.get(ROOM).and_then(|c| c.get(i3cm_core::catalog::ROOM_KIND_ATTR)).cloned();
+                let kind_only = kind_set.is_some() && values.get(ROOM).is_some_and(|c| c.len() == 1);
                 if !self.new_objects.contains(&id) {
                     for t in values.keys() {
+                        if kind_only && t == ROOM {
+                            continue;
+                        }
                         let r = self.check_on(write_art(t), t, &path, id).await;
                         self.hidden(id, r).await?;
+                    }
+                }
+                let mut new_kind = None;
+                if let Some(k) = &kind_set {
+                    let k = k.as_str().filter(|k| !k.is_empty());
+                    match (self.room_kind_of(id).await?, k) {
+                        (Some(cur), Some(k)) if cur == k => {}
+                        (None, None) => {}
+                        (Some(_), _) => return Err(seats::room_kind_fixed(id)),
+                        (None, Some(k)) => {
+                            if !self.new_objects.contains(&id)
+                                && !self.ctx.subject.kernel()
+                                && !self.ctx.subject.may(Art::Create, ROOM, &path)
+                            {
+                                let r = Err(denied(Art::Create, ROOM).with("reason", "kind"));
+                                self.hidden(id, r).await?;
+                            }
+                            let folder = set.contains_key(i3cm_core::catalog::FOLDER);
+                            self.check_room_kind(id, k, folder, self.new_objects.contains(&id)).await?;
+                            new_kind = Some(k.to_string());
+                        }
                     }
                 }
                 // after the rights: the person, who reads a case and writes nothing of it, is
@@ -3563,6 +3668,9 @@ impl Exec<'_> {
                     self.searched.insert(id);
                 }
                 self.touched.insert(id);
+                if let Some(k) = new_kind {
+                    self.kind_given(id, &k).await?;
+                }
             }
             Op::Attach { id, type_name, values } => {
                 self.active(type_name)?;
@@ -3577,7 +3685,10 @@ impl Exec<'_> {
                 }
                 // a room becomes a folder only when it is created as one (a coincident structure),
                 // also through a type that brings `base:Folder`
-                if self.m.set_is_a(&self.m.implied_closure_in(&[type_name.clone()].into(), &self.ctx.inactive), i3cm_core::catalog::FOLDER)
+                if !self.ctx.subject.kernel()
+                    && self
+                        .m
+                        .set_is_a(&self.m.implied_closure_in(&[type_name.clone()].into(), &self.ctx.inactive), i3cm_core::catalog::FOLDER)
                     && let Ok(rid) = self.resolve(id)
                     && types_of(self.tx, tenant, rid, None).await?.contains_key(ROOM)
                 {
@@ -3605,6 +3716,7 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", type_name.clone()));
                 }
                 let cur = types_of(self.tx, tenant, id, None).await?;
+                self.check_seat_object(id, &cur).await?;
                 if cur.get(type_name) == Some(&false) {
                     return Err(BaseError::conflict("type.already_attached", "type already attached").with("type", type_name.clone()));
                 }
@@ -3703,6 +3815,7 @@ impl Exec<'_> {
                 if self.m.set_is_a(cur.keys(), ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
+                self.check_seat_object(id, &cur).await?;
                 match cur.get(type_name) {
                     Some(false) => {}
                     Some(true) => {
@@ -3796,6 +3909,9 @@ impl Exec<'_> {
                     }
                     return Err(crate::save_conflicts::use_discard(id));
                 }
+                // seat groups, their assignments and memberships end with `unseat`, their room or
+                // their holder
+                self.check_seat_object(id, &first_types).await?;
                 // a compartment goes only with its folder
                 if !self.kernel_folders
                     && self.m.set_is_a(first_types.keys(), i3cm_core::catalog::FOLDER)
@@ -3867,7 +3983,7 @@ impl Exec<'_> {
                             && let Some(g) = self.group_of_membership(id).await?
                             && !self.limits_checked.contains(&g)
                         {
-                            let r = self.check_membership_limits(g).await;
+                            let r = self.check_membership_limits(g, true).await;
                             self.hidden(id, r).await?;
                             self.limits_checked.insert(g);
                         }
@@ -3958,6 +4074,8 @@ impl Exec<'_> {
                 if !cascade.is_empty() {
                     self.check_cascade(&cascade).await?;
                 }
+                // holders taken off seats with their memberships (not where the seat goes too)
+                let seats_ended = self.cascaded_seats(&cascade, &all).await?;
                 let mut todo = vec![id];
                 // everything this delete removes: weak links to it end once all of it is marked
                 let mut gone: Vec<Uuid> = vec![];
@@ -3992,6 +4110,9 @@ impl Exec<'_> {
                 // boxed: the future of a delete is part of every operation's (debug builds run
                 // tight on the stack of module code)
                 Box::pin(self.end_weak_links(&gone)).await?;
+                if !seats_ended.is_empty() {
+                    Box::pin(self.seats_ended(seats_ended)).await?;
+                }
             }
             Op::Freeze { id } => {
                 let id = self.resolve(id)?;
@@ -4383,6 +4504,9 @@ impl Exec<'_> {
                     .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?
                     .clone();
                 self.check_managed([&def.holder.type_name])?;
+                if def.seat.is_some() && !self.ctx.subject.kernel() {
+                    return Err(derived_error(&def.name));
+                }
                 let tb = ref_table(&def);
                 let row = self
                     .tx

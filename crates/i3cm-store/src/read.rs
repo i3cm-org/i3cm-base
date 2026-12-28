@@ -426,9 +426,32 @@ pub struct ListQuery {
     /// With `q`: the last word also matches as the start of a word.
     #[serde(default)]
     pub prefix: bool,
+    /// `false`: groups that are seats of rooms (seat groups) are left out.
+    #[serde(default)]
+    pub seats: Option<bool>,
 }
 
 impl Store {
+    /// Whether a list of type `t` may hold groups (seat groups among them).
+    fn lists_groups(&self, t: &str) -> bool {
+        t == crate::order::GROUP || self.model.is_a(t, crate::order::GROUP) || self.model.is_a(crate::order::GROUP, t)
+    }
+
+    /// Whether object `id` is a seat group (`base:Group.seat` set).
+    async fn is_seat_group<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+        let gt = type_table(self.model.require_type(crate::order::GROUP)?);
+        Ok(c.query_opt(
+            &format!(
+                "SELECT 1 FROM {gt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND {} IS NOT NULL",
+                col(i3cm_core::catalog::GROUP_SEAT_ATTR)
+            ),
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
+    }
+
     /// Unset attributes render as empty text in display templates.
     /// Whether an object shows as of type `t`: its own part or a supertype part is readable
     /// (`readable` by part type). The rule of the view, shared with set-based entry names.
@@ -2230,9 +2253,18 @@ impl Store {
             let w = if combined.is_empty() { w } else { combined.as_str() };
             let (views, _) =
                 self.query_origin(&c, ctx, t, w, query_origin_of(w), q.after, q.limit.unwrap_or(100), text.as_ref(), lang).await?;
+            // without seat groups: left out of the page (which may then hold fewer)
+            let mut seat_groups = BTreeSet::new();
+            if q.seats == Some(false) && self.lists_groups(t) {
+                for v in &views {
+                    if self.is_seat_group(&**c, ctx.tenant, v.id).await? {
+                        seat_groups.insert(v.id);
+                    }
+                }
+            }
             return Ok(views
                 .into_iter()
-                .filter(|v| !v.deleted)
+                .filter(|v| !v.deleted && !seat_groups.contains(&v.id))
                 .map(|v| Summary {
                     id: v.id,
                     display_name: self.main_type(&v.types).map(|x| x.display_name.clone()).unwrap_or_default(),
@@ -2255,6 +2287,13 @@ impl Store {
         let mut conds = vec![];
         if let Some(m) = &text {
             conds.push(self.text_match_cond(ctx, m, "x.object_id", &mut params)?);
+        }
+        if q.seats == Some(false) && self.lists_groups(t) {
+            let gt = type_table(self.model.require_type(crate::order::GROUP)?);
+            conds.push(format!(
+                "NOT EXISTS (SELECT 1 FROM {gt} g WHERE g.tenant_id=x.tenant_id AND g.object_id=x.object_id AND g.valid_to IS NULL AND g.{} IS NOT NULL)",
+                col(i3cm_core::catalog::GROUP_SEAT_ATTR)
+            ));
         }
         let order_col = match &q.attr {
             Some(a) => {

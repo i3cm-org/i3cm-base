@@ -271,12 +271,15 @@ impl Store {
         let coincident = types.contains_key(ROOM);
         let compartment = self.compartment_key(c, ctx.tenant, id).await?;
         let may = self.folder_may(c, ctx, id, coincident, compartment.is_some()).await?;
+        // the first type attached of its own that the caller reads
+        let first = s.types.iter().find(|t| types.get(*t) == Some(&false)).or(s.types.first()).cloned();
         Ok(Some(json!({
             "id": id,
             "name": self.structure_name(c, ctx.tenant, id).await?,
             "title": self.folder_title(c, ctx.tenant, id, lang).await?,
             "displayName": s.display_name,
             "types": s.types,
+            "type": first,
             "coincident": coincident,
             "compartment": compartment,
             "folder": true,
@@ -430,6 +433,14 @@ impl Store {
         }
         let accepts = self.folder_type_at(&**c, ctx.tenant, id).await?.map(|f| f.accepts.clone()).unwrap_or_default();
         let may = self.folder_may(&**c, ctx, id, coincident, compartment.is_some()).await?;
+        let kind = if coincident { self.room_kind_on(&**c, ctx.tenant, id).await? } else { None };
+        let mut operations = Map::new();
+        if let Some((_, k)) = kind.as_deref().and_then(|k| self.model.room_kind(k)) {
+            for (key, o) in &k.folder_operations {
+                operations
+                    .insert(key.clone(), json!({"title": i3cm_core::catalog::title_in(&o.title, lang).unwrap_or_else(|| key.clone())}));
+            }
+        }
         let mut titled: Vec<String> = accepts.clone();
         titled.extend(s.types.iter().cloned());
         Ok(json!({
@@ -440,8 +451,8 @@ impl Store {
             "types": s.types,
             "coincident": coincident,
             "room": if coincident { Some(id) } else { None },
-            // the room kind (later): none yet
-            "kind": Value::Null,
+            // the room kind of a coincident structure
+            "kind": kind,
             "compartment": compartment,
             "compartments": compartments,
             "parent": parent,
@@ -451,8 +462,9 @@ impl Store {
             "typeTitles": self.type_titles(lang, [], &titled),
             "frozen": frozen,
             "hasChildren": self.has_children(&**c, ctx, id).await?,
-            // the titles of the folder operations of a room kind (later): none yet
-            "operations": {},
+            // the folder operations of its room kind, by key, with their titles
+            // TODO(folder operations): the folder routes on a coincident structure run them
+            "operations": operations,
             "_may": may,
         }))
     }
@@ -620,35 +632,40 @@ impl Store {
         let c = self.client().await?;
         let types = types_of(&**c, ctx.tenant, id, None).await?;
         let own: Vec<&String> = types.iter().filter(|(t, implied)| !**implied && self.model.is_a(t, FOLDER)).map(|(t, _)| t).collect();
-        Ok(own
-            .iter()
-            .find(|t| !own.iter().any(|u| u != *t && self.model.is_a(u, t)))
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| FOLDER.to_string()))
+        let t = own.iter().find(|t| !own.iter().any(|u| u != *t && self.model.is_a(u, t))).map(|t| t.to_string());
+        // a folder type names the type of its sub-folders (`children`), else they are of its own
+        if let Some(c) = t.as_deref().and_then(|t| self.model.folder_type(t)).and_then(|f| f.children.clone()) {
+            return Ok(c);
+        }
+        Ok(t.unwrap_or_else(|| FOLDER.to_string()))
     }
 
     /// A room folder `id` lies in, for a new sub-folder when the folder lies in no room of its
     /// own (a sub-folder lies where its parent lies, through it): one where the caller may create
     /// folders if there is one.
-    pub async fn folder_room(&self, ctx: &Ctx, id: Uuid) -> Result<Option<Uuid>> {
+    pub async fn folder_room(&self, ctx: &Ctx, id: Uuid, t: &str) -> Result<Option<Uuid>> {
         let c = self.client().await?;
-        let rooms: Vec<Uuid> = c
-            .query(
-                "SELECT DISTINCT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id",
-                &[&ctx.tenant, &id],
-            )
-            .await
-            .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        for r in &rooms {
+        let Some(st) = state_of(&**c, ctx.tenant, id, None).await? else { return Ok(None) };
+        // where the folder lies of its own first, then where it lies through its whole (where the
+        // whole lies of its own), placements by rules last
+        let rank = |o: &[String]| {
+            if o.iter().any(|x| x.is_empty()) {
+                0
+            } else if o.iter().any(|x| x.starts_with("whole")) {
+                1
+            } else {
+                2
+            }
+        };
+        let mut rooms: Vec<(usize, Uuid)> = st.rooms.iter().zip(&st.origins).map(|(r, o)| (rank(o), *r)).collect();
+        rooms.sort();
+        for (_, r) in &rooms {
             let path = crate::read::anc_path(&**c, ctx.tenant, *r).await?;
-            if ctx.subject.may(Art::Create, FOLDER, &i3cm_core::rights::one(&path)) {
+            if ctx.subject.may(Art::Create, t, &i3cm_core::rights::one(&path)) {
                 return Ok(Some(*r));
             }
         }
-        Ok(rooms.first().copied())
+        Ok(rooms.first().map(|(_, r)| *r))
     }
 
     /// A type a caller names for a new sub-folder: a type of an active module that is

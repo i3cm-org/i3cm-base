@@ -74,6 +74,8 @@ struct State {
     originals: HashMap<Uuid, BTreeSet<String>>,
     /// Objects the order created that no part was linked to yet.
     leaves: BTreeSet<Uuid>,
+    /// Changes of seating not yet handed to the `seat` hooks (see [`Session::take_seat_changes`]).
+    seat_changes: Vec<crate::order::SeatChange>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -456,6 +458,12 @@ impl Session {
         self.lifecycle
     }
 
+    /// The changes of seating the operations so far made (directly with `seat`/`unseat`, or when
+    /// a holder was deleted), each handed out once: the `seat` hooks run on them.
+    pub fn take_seat_changes(&mut self) -> Vec<crate::order::SeatChange> {
+        std::mem::take(&mut self.state.seat_changes)
+    }
+
     /// The order runs `activate` or `upgrade` hooks: operations on frozen objects are left out
     /// and counted instead of refused (see [`Session::frozen_skipped`]).
     pub fn skip_frozen(&mut self) {
@@ -704,12 +712,14 @@ impl Session {
             seen: st.seen,
             kernel_ends: false,
             kernel_folders: false,
+            lifecycle: self.lifecycle,
             pre_checked,
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
+            seat_changes: st.seat_changes,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -717,7 +727,7 @@ impl Session {
         // later in it, a carrier set up by an activation)
         let assigning = match op {
             Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
-            Op::Delete { .. } | Op::Unlink { .. } => true,
+            Op::Delete { .. } | Op::Unlink { .. } | Op::Seat { .. } | Op::Unseat { .. } => true,
             _ => false,
         };
         if res.is_ok() && assigning {
@@ -762,6 +772,7 @@ impl Session {
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -1075,11 +1086,13 @@ impl Session {
             pre_checked: false,
             kernel_ends: false,
             kernel_folders: false,
+            lifecycle: self.lifecycle,
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
+            seat_changes: st.seat_changes,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1132,6 +1145,7 @@ impl Session {
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
         };
         res
     }
@@ -1207,11 +1221,13 @@ impl Session {
                 pre_checked: false,
                 kernel_ends: false,
                 kernel_folders: false,
+                lifecycle: self.lifecycle,
                 cloned: st.cloned,
                 clones: st.clones,
                 weak: st.weak,
                 originals: std::sync::Mutex::new(st.originals),
                 leaves: st.leaves,
+                seat_changes: st.seat_changes,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause

@@ -1,0 +1,665 @@
+//! Room kinds and seats.
+//!
+//! A room may carry a kind (`base:Room.kind`, `<module>:<kind>`) a module declares in
+//! `roomKinds`. The kind names seats; a seat at a room is a group of the kernel's (a seat group,
+//! `base:Group.seat` = `<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the
+//! room and holds an assignment of each profile of the seat at the room (origin
+//! `seat:<module>:<kind>/<seat>`). Seating is a membership in that group (`seat`, `unseat`); only
+//! the kernel writes seat groups, their assignments and their memberships (`seat.kernel_only`),
+//! and a seat group acts nowhere else (`seat.holder_invalid`, reason `seat`).
+//!
+//! Who seats: for every seat, `grant` on `base:GroupMembership` at the room and the limits of
+//! granting over the seat's profiles (as for creating each assignment). A seat with `fill:
+//! "operation"` is seated only by module code of the kind's module running as its carrier; one
+//! with `fill: "grant"` by anyone with those rights, and every holder may take themself off it.
+//! A carrier of the kind's module unseats without the limit of its own rights (a module ends its
+//! own assignments). An order of an agent a person invited seats and unseats nobody.
+//!
+//! Each change is noted for the `seat` hooks (run by the module runtime after the operation) and
+//! rewrites the references the kind's module derives from the seats (`@seat`) at the objects the
+//! room serves, in the same order, without hooks; frozen objects keep their value.
+
+use super::{Exec, GROUP, GROUP_MEMBERSHIP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ROOM, delegated_refusal, denied};
+use crate::context::db;
+use crate::read::{anc_path, state_of, types_of};
+use crate::schema::{col, ref_table, type_table};
+use i3cm_core::catalog::{Art, GROUP_SEAT_ATTR, Model, ROOM_KIND_ATTR, RoomKindDef, SEAT_PREFIX, SeatDef};
+use i3cm_core::{BaseError, Result};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio_postgres::GenericClient;
+use uuid::Uuid;
+
+/// A change of seating: holder `holder` seated on (`add`) or taken off seat `seat` of room `room`
+/// of kind `kind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeatChange {
+    pub room: Uuid,
+    pub kind: String,
+    pub seat: String,
+    pub holder: Uuid,
+    pub add: bool,
+}
+
+/// The name of the seat group of seat `seat` at room `room`.
+pub(crate) fn seat_group_name(room: Uuid, seat: &str) -> String {
+    format!("{SEAT_PREFIX}{room}:{seat}")
+}
+
+/// The seat groups at room `room` with their seat (`<module>:<kind>/<seat>`), and their direct
+/// members (accounts and groups), each as (seat name, group, members).
+pub(crate) async fn seats_of_room<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, room: Uuid) -> Result<Vec<(String, Uuid, Vec<Uuid>)>> {
+    let gt = type_table(m.require_type(GROUP)?);
+    let (Some(gr), Some(mr)) = (m.ref_def(MEMBERSHIP_GROUP), m.ref_def(MEMBERSHIP_MEMBER)) else { return Ok(vec![]) };
+    let (gr, mr) = (ref_table(gr), ref_table(mr));
+    let prefix = format!("{SEAT_PREFIX}{room}:");
+    let rows = c
+        .query(
+            &format!(
+                "SELECT g.object_id, g.{seat}, substr(g.{name}, $3), x.b_id FROM {gt} g \
+                 JOIN object_state s ON s.tenant_id=g.tenant_id AND s.object_id=g.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 LEFT JOIN ({gr} k JOIN object_state ks ON ks.tenant_id=k.tenant_id AND ks.object_id=k.a_id AND ks.valid_to IS NULL AND ks.deleted_at IS NULL \
+                   JOIN {mr} x ON x.tenant_id=k.tenant_id AND x.a_id=k.a_id AND x.valid_to IS NULL \
+                   JOIN object_state xs ON xs.tenant_id=x.tenant_id AND xs.object_id=x.b_id AND xs.valid_to IS NULL AND xs.deleted_at IS NULL) \
+                   ON k.tenant_id=g.tenant_id AND k.b_id=g.object_id AND k.valid_to IS NULL \
+                 WHERE g.tenant_id=$1 AND g.valid_to IS NULL AND g.{seat} IS NOT NULL AND starts_with(g.{name}, $2) ORDER BY 3, 4",
+                seat = col(GROUP_SEAT_ATTR),
+                name = col("name"),
+            ),
+            &[&tenant, &prefix, &((prefix.chars().count() + 1) as i32)],
+        )
+        .await
+        .map_err(db)?;
+    let mut out: Vec<(String, Uuid, Vec<Uuid>)> = vec![];
+    for r in rows {
+        let (g, seat, member): (Uuid, String, Option<Uuid>) = (r.get(0), r.get(2), r.get(3));
+        match out.last_mut() {
+            Some((s, x, ms)) if *x == g && *s == seat => ms.extend(member),
+            _ => out.push((seat, g, member.into_iter().collect())),
+        }
+    }
+    Ok(out)
+}
+
+/// `seat.unknown`: room `room` has no kind, or its kind no seat `seat`.
+fn seat_unknown(room: Uuid, seat: &str) -> BaseError {
+    BaseError::not_found("seat.unknown", "the room has no kind with this seat").with("room", room.to_string()).with("seat", seat)
+}
+
+/// `seat.holder_invalid` for `holder`, with the reason.
+fn holder_invalid(holder: Uuid, reason: &str) -> BaseError {
+    BaseError::invalid("seat.holder_invalid", "this carrier cannot hold the seat").with("holder", holder.to_string()).with("reason", reason)
+}
+
+/// `seat.kernel_only`: a seat group, its assignments and memberships are the kernel's.
+pub(crate) fn kernel_only(id: Uuid) -> BaseError {
+    BaseError::conflict("seat.kernel_only", "only the kernel writes seat groups, their assignments and their memberships")
+        .with("id", id.to_string())
+}
+
+impl Exec<'_> {
+    /// The kind of room `room` (`base:Room.kind`), if it has one.
+    pub(super) async fn room_kind_of(&self, room: Uuid) -> Result<Option<String>> {
+        let rt = type_table(self.m.require_type(ROOM)?);
+        let row = self
+            .tx
+            .query_opt(
+                &format!("SELECT {} FROM {rt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1", col(ROOM_KIND_ATTR)),
+                &[&self.tenant(), &room],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.and_then(|r| r.get::<_, Option<String>>(0)).filter(|k| !k.is_empty()))
+    }
+
+    /// The seat group `group` is (`<module>:<kind>/<seat>`), if it is one.
+    pub(super) async fn seat_of_group(&self, group: Uuid) -> Result<Option<String>> {
+        let gt = type_table(self.m.require_type(GROUP)?);
+        let row = self
+            .tx
+            .query_opt(
+                &format!("SELECT {} FROM {gt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1", col(GROUP_SEAT_ATTR)),
+                &[&self.tenant(), &group],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.and_then(|r| r.get::<_, Option<String>>(0)).filter(|s| !s.is_empty()))
+    }
+
+    /// The live seat group of seat `seat` at room `room`.
+    async fn seat_group(&self, room: Uuid, seat: &str) -> Result<Option<Uuid>> {
+        let gt = type_table(self.m.require_type(GROUP)?);
+        let row = self
+            .tx
+            .query_opt(
+                &format!(
+                    "SELECT g.object_id FROM {gt} g JOIN object_state s ON s.tenant_id=g.tenant_id AND s.object_id=g.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE g.tenant_id=$1 AND g.{} = $2 AND g.valid_to IS NULL LIMIT 1",
+                    col("name")
+                ),
+                &[&self.tenant(), &seat_group_name(room, seat)],
+            )
+            .await
+            .map_err(db)?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    /// The live memberships of group `group` with their member.
+    async fn memberships_of(&self, group: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+        let (Some(gr), Some(mr)) = (self.m.ref_def(MEMBERSHIP_GROUP), self.m.ref_def(MEMBERSHIP_MEMBER)) else { return Ok(vec![]) };
+        let (gr, mr) = (ref_table(gr), ref_table(mr));
+        let rows = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT k.a_id, x.b_id FROM {gr} k JOIN object_state ks ON ks.tenant_id=k.tenant_id AND ks.object_id=k.a_id AND ks.valid_to IS NULL AND ks.deleted_at IS NULL \
+                     JOIN {mr} x ON x.tenant_id=k.tenant_id AND x.a_id=k.a_id AND x.valid_to IS NULL \
+                     WHERE k.tenant_id=$1 AND k.b_id=$2 AND k.valid_to IS NULL ORDER BY 1"
+                ),
+                &[&self.tenant(), &group],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// Whether the caller is a carrier of `module` running that module's code.
+    pub(super) async fn carrier_of(&self, module: &str) -> Result<bool> {
+        if self.ctx.module_code.as_deref() != Some(module) && self.ctx.order.module.as_deref() != Some(module) {
+            return Ok(false);
+        }
+        Ok(self
+            .tx
+            .query_opt(
+                "SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND module=$2 AND account=$3",
+                &[&self.tenant(), &module, &self.ctx.me()],
+            )
+            .await
+            .map_err(db)?
+            .is_some())
+    }
+
+    /// Run the kernel's own writes of a seat: as the kernel (no rights of the caller asked, no
+    /// guard for invited agents), the caller's identity back afterwards.
+    fn enter_kernel(&mut self) -> (i3cm_core::rights::Subject, Option<crate::context::Delegated>) {
+        let k = crate::operator::kernel_ctx(self.ctx.tenant, self.ctx.root, self.ctx.operator).subject;
+        (std::mem::replace(&mut self.ctx.subject, k), self.ctx.delegated.take())
+    }
+
+    fn leave_kernel(&mut self, saved: (i3cm_core::rights::Subject, Option<crate::context::Delegated>)) {
+        self.ctx.subject = saved.0;
+        self.ctx.delegated = saved.1;
+    }
+
+    /// `seat` (`add`) or `unseat` of `holder` on seat `seat` of room `room`.
+    pub(super) async fn seat_op(&mut self, room: &str, seat: &str, holder: &str, add: bool) -> Result<()> {
+        let tenant = self.tenant();
+        let room = self.resolve(room)?;
+        let holder = self.resolve(holder)?;
+        let kernel = self.ctx.subject.kernel();
+        // an order of an agent a person invited seats and unseats nobody
+        if self.ctx.delegated.is_some() && !kernel {
+            return Err(delegated_refusal(self.ctx, GROUP_MEMBERSHIP));
+        }
+        // the room stays while the order runs; the seat group is locked before its holders are read
+        self.hold(&[room], false).await?;
+        self.live(room).await?;
+        // rights on memberships of the seat group: at the room itself, as for its assignments
+        let path = anc_path(self.tx, tenant, room).await?;
+        let places = vec![path.clone()];
+        if !types_of(self.tx, tenant, room, None).await?.contains_key(ROOM) {
+            return Err(seat_unknown(room, seat));
+        }
+        let kind = self.room_kind_of(room).await?.ok_or_else(|| seat_unknown(room, seat))?;
+        let (module, def) = match self.m.room_kind(&kind) {
+            Some((m, k)) if !self.ctx.inactive.contains(&m.name) => (m.name.clone(), k.clone()),
+            _ => return Err(seat_unknown(room, seat)),
+        };
+        let sd = def.seat(seat).cloned().ok_or_else(|| seat_unknown(room, seat))?;
+        if add && def.retired {
+            return Err(BaseError::conflict("seat.retired", "the room kind is retired: its seats take no new holders")
+                .with("room", room.to_string())
+                .with("kind", kind.clone()));
+        }
+        // the holder: a live account or group
+        let ht = match state_of(self.tx, tenant, holder, None).await? {
+            Some(s) if s.deleted.is_none() => types_of(self.tx, tenant, holder, None).await?,
+            _ => return Err(super::not_found(holder)),
+        };
+        let carrier = self.carrier_of(&module).await?;
+        let self_unseat = !add && sd.by_grant() && holder == self.ctx.me();
+        if !kernel && !self_unseat {
+            if !sd.by_grant() && !carrier {
+                let mut e = BaseError::conflict("seat.operation_only", "only the room kind's module seats this seat")
+                    .with("room", room.to_string())
+                    .with("seat", seat);
+                if let Some(op) = &sd.operation {
+                    e = e.with("operation", format!("{module}:{op}"));
+                }
+                return Err(e);
+            }
+            if !self.ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &places) {
+                return Err(denied(Art::Grant, GROUP_MEMBERSHIP).with("room", room.to_string()));
+            }
+            // the limits of granting over the seat's profiles, as for making each assignment;
+            // the module's carrier takes its own profiles back without them
+            if add || !carrier {
+                for p in &sd.profiles {
+                    let Some(info) = super::profile_info(self.tx, tenant, p).await? else { continue };
+                    let g = super::grants::Grant { profile: p.clone(), room, profile_rooms: false };
+                    self.check_limits(&g, &info, &path).await?;
+                }
+            }
+        }
+        let group = self.seat_group(room, seat).await?;
+        if add {
+            self.check_holder(holder, &ht, &sd).await?;
+            let saved = self.enter_kernel();
+            let r = match group {
+                Some(g) => self.lock(&[g]).await.map(|_| g),
+                None => self.create_seat_group(room, &kind, &module, &sd).await,
+            };
+            self.leave_kernel(saved);
+            let group = r?;
+            let members = self.memberships_of(group).await?;
+            if members.iter().any(|(_, x)| *x == holder) {
+                return Ok(());
+            }
+            if sd.single
+                && let Some((_, other)) = members.first()
+            {
+                let mut e = BaseError::conflict("seat.single_taken", "the seat has a holder already")
+                    .with("room", room.to_string())
+                    .with("seat", seat);
+                if kernel || self.store.readable_on(self.tx, self.ctx, *other).await? {
+                    e = e.with("holder", other.to_string());
+                }
+                return Err(e.hint("take the holder off the seat in the same order first (unseat, then seat)"));
+            }
+            let saved = self.enter_kernel();
+            let r = async {
+                let id = Uuid::new_v4();
+                let types: BTreeMap<String, Map<String, Value>> = [(GROUP_MEMBERSHIP.to_string(), Map::new())].into();
+                self.create_in(id, &[room], &types).await?;
+                self.link(MEMBERSHIP_GROUP, &id.to_string(), &group.to_string(), &None).await?;
+                self.link(MEMBERSHIP_MEMBER, &id.to_string(), &holder.to_string(), &None).await
+            }
+            .await;
+            self.leave_kernel(saved);
+            r?;
+        } else {
+            let not_holder = || {
+                BaseError::not_found("seat.not_holder", "the carrier does not hold this seat")
+                    .with("room", room.to_string())
+                    .with("seat", seat)
+                    .with("holder", holder.to_string())
+            };
+            let group = group.ok_or_else(not_holder)?;
+            let saved = self.enter_kernel();
+            let r = self.lock(&[group]).await;
+            self.leave_kernel(saved);
+            r?;
+            let ids: Vec<Uuid> = self.memberships_of(group).await?.into_iter().filter(|(_, x)| *x == holder).map(|(i, _)| i).collect();
+            if ids.is_empty() {
+                return Err(not_holder());
+            }
+            let saved = self.enter_kernel();
+            let r = async {
+                for id in ids {
+                    Box::pin(self.apply(&super::Op::Delete { id: id.to_string() })).await?;
+                }
+                Ok::<(), BaseError>(())
+            }
+            .await;
+            self.leave_kernel(saved);
+            r?;
+        }
+        self.seat_changes.push(SeatChange { room, kind: kind.clone(), seat: seat.to_string(), holder, add });
+        self.sync_derived(room, &kind).await
+    }
+
+    /// Who may hold seat `sd`: a live account or group (`reason: "carrier"`); with `single` an
+    /// account (`group`); no seat group (`seat`); no agent a person invited (`delegated`); for
+    /// profiles meant for accounts an account (`assign`).
+    async fn check_holder(&self, holder: Uuid, types: &BTreeMap<String, bool>, sd: &SeatDef) -> Result<()> {
+        let group = self.m.set_is_a(types.keys(), GROUP);
+        let account = self.m.set_is_a(types.keys(), "base:Account");
+        if !group && !account {
+            return Err(holder_invalid(holder, "carrier"));
+        }
+        if group {
+            if sd.single {
+                return Err(holder_invalid(holder, "group"));
+            }
+            if self.seat_of_group(holder).await?.is_some() {
+                return Err(holder_invalid(holder, "seat"));
+            }
+            let for_accounts = sd
+                .profiles
+                .iter()
+                .any(|p| self.m.catalog.modules.iter().flat_map(|m| &m.profiles).any(|d| &d.name == p && d.assign() == "account"));
+            if for_accounts {
+                return Err(holder_invalid(holder, "assign"));
+            }
+        }
+        if account && self.store.delegation_of(self.tx, self.tenant(), holder).await?.is_some() {
+            return Err(holder_invalid(holder, "delegated"));
+        }
+        // the host's controller account holds no profile and belongs to no group
+        if self.ctx.operator && crate::hosts::is_host_account(self.tx, self.m, self.tenant(), holder).await? {
+            return Err(crate::hosts::host_reserved(holder));
+        }
+        Ok(())
+    }
+
+    /// The seat group of seat `sd` at room `room` with an assignment of each of its profiles at
+    /// the room (as the kernel).
+    async fn create_seat_group(&mut self, room: Uuid, kind: &str, module: &str, sd: &SeatDef) -> Result<Uuid> {
+        let group = Uuid::new_v4();
+        let mut values = Map::new();
+        values.insert("name".into(), Value::String(seat_group_name(room, &sd.name)));
+        values.insert(GROUP_SEAT_ATTR.into(), Value::String(format!("{kind}/{}", sd.name)));
+        let types: BTreeMap<String, Map<String, Value>> = [(GROUP.to_string(), values)].into();
+        self.create_in(group, &[room], &types).await?;
+        let _ = module;
+        for p in &sd.profiles {
+            self.seat_assignment(room, group, kind, &sd.name, p).await?;
+        }
+        Ok(group)
+    }
+
+    /// An assignment of profile `profile` to seat group `group` at room `room` (as the kernel).
+    async fn seat_assignment(&mut self, room: Uuid, group: Uuid, kind: &str, seat: &str, profile: &str) -> Result<()> {
+        let id = Uuid::new_v4();
+        let mut values = Map::new();
+        values.insert("profile".into(), Value::String(profile.to_string()));
+        values.insert("profileRooms".into(), Value::Bool(false));
+        values.insert("origin".into(), Value::String(format!("{SEAT_PREFIX}{kind}/{seat}")));
+        let types: BTreeMap<String, Map<String, Value>> = [(super::ASSIGNMENT.to_string(), values)].into();
+        self.create_in(id, &[room], &types).await?;
+        self.link(super::ASSIGNMENT_HOLDER, &id.to_string(), &group.to_string(), &None).await
+    }
+
+    /// Room `room` got kind `kind` after it was created: a kind with `folder` makes it a
+    /// coincident structure (`base:Folder` attached, its parent folder following its room, its
+    /// coincident child rooms hanging in it), and the references derived from the kind's seats
+    /// are written for the first time.
+    pub(super) async fn kind_given(&mut self, room: Uuid, kind: &str) -> Result<()> {
+        let folder = self.m.room_kind(kind).is_some_and(|(_, k)| k.is_folder());
+        if folder && !types_of(self.tx, self.tenant(), room, None).await?.contains_key(i3cm_core::catalog::FOLDER) {
+            let saved = self.enter_kernel();
+            let r = async {
+                let op = super::Op::Attach { id: room.to_string(), type_name: i3cm_core::catalog::FOLDER.to_string(), values: Map::new() };
+                Box::pin(self.apply(&op)).await?;
+                self.sync_coincident_parent(room).await?;
+                let kids: Vec<Uuid> = self
+                    .tx
+                    .query("SELECT room_id FROM room_anc WHERE tenant_id=$1 AND anc_id=$2 AND depth=1", &[&self.tenant(), &room])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|r| r.get(0))
+                    .collect();
+                for k in kids {
+                    self.sync_coincident_parent(k).await?;
+                }
+                Ok::<(), BaseError>(())
+            }
+            .await;
+            self.leave_kernel(saved);
+            r?;
+        }
+        self.sync_derived(room, kind).await
+    }
+
+    /// Bring the references derived from the seats of kind `kind` (`@seat`) at the live, not
+    /// frozen objects room `room` serves to the holders of those seats now.
+    pub(super) async fn sync_derived(&mut self, room: Uuid, kind: &str) -> Result<()> {
+        let refs: Vec<i3cm_core::catalog::RefDef> = self.m.seat_refs(kind).cloned().collect();
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let Some((_, def)) = self.m.room_kind(kind) else { return Ok(()) };
+        let Some(serves) = def.serves.clone() else { return Ok(()) };
+        let Some(via) = self.m.ref_at(&serves.type_name, &serves.via).cloned() else { return Ok(()) };
+        if self.room_kind_of(room).await?.as_deref() != Some(kind) {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let served: Vec<Uuid> = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT v.a_id FROM {} v JOIN object_state s ON s.tenant_id=v.tenant_id AND s.object_id=v.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE v.tenant_id=$1 AND v.b_id=$2 AND v.valid_to IS NULL ORDER BY 1",
+                    ref_table(&via)
+                ),
+                &[&tenant, &room],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if served.is_empty() {
+            return Ok(());
+        }
+        let seats = seats_of_room(self.tx, self.m, tenant, room).await?;
+        for obj in served {
+            if self.is_frozen(obj).await? {
+                continue;
+            }
+            let ot = types_of(self.tx, tenant, obj, None).await?;
+            for r in &refs {
+                if !self.m.set_is_a(ot.keys(), &r.holder.type_name) {
+                    continue;
+                }
+                let Some(src) = &r.seat else { continue };
+                let want: BTreeSet<Uuid> =
+                    seats.iter().filter(|(s, _, _)| src.seats.contains(s)).flat_map(|(_, _, ms)| ms.iter().copied()).collect();
+                let tb = ref_table(r);
+                let have: Vec<(Uuid, Uuid)> = self
+                    .tx
+                    .query(&format!("SELECT id, b_id FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &obj])
+                    .await
+                    .map_err(db)?
+                    .iter()
+                    .map(|x| (x.get(0), x.get(1)))
+                    .collect();
+                let had: BTreeSet<Uuid> = have.iter().map(|(_, b)| *b).collect();
+                if had == want {
+                    continue;
+                }
+                let saved = self.enter_kernel();
+                let res = async {
+                    self.lock(&[obj]).await?;
+                    for (lid, b) in &have {
+                        if !want.contains(b) {
+                            self.tx
+                                .execute(
+                                    &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
+                                    &[&tenant, lid, &self.txn],
+                                )
+                                .await
+                                .map_err(db)?;
+                            self.unlinked.push(*lid);
+                            self.ends.insert(*b);
+                        }
+                    }
+                    for b in want.iter().filter(|b| !had.contains(b)) {
+                        let lid = Uuid::new_v4();
+                        self.tx
+                            .execute(
+                                &format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,NULL,$5)"),
+                                &[&tenant, &lid, &obj, b, &self.txn],
+                            )
+                            .await
+                            .map_err(db)?;
+                        self.links.push(lid);
+                        self.ends.insert(*b);
+                    }
+                    self.touched.insert(obj);
+                    Ok::<(), BaseError>(())
+                }
+                .await;
+                self.leave_kernel(saved);
+                res?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Before a delete ends the memberships among `cascade` (its holder is deleted): the changes
+    /// of seating it makes, for seat groups that stay (a room deleted takes its seats along
+    /// without a change of seating).
+    pub(super) async fn cascaded_seats(&self, cascade: &[Uuid], gone: &[Uuid]) -> Result<Vec<SeatChange>> {
+        let mut out = vec![];
+        for x in cascade {
+            if !self.m.set_is_a(types_of(self.tx, self.tenant(), *x, None).await?.keys(), GROUP_MEMBERSHIP) {
+                continue;
+            }
+            let Some(g) = self.group_of_membership(*x).await? else { continue };
+            if cascade.contains(&g) || gone.contains(&g) {
+                continue;
+            }
+            let Some(seat) = self.seat_of_group(g).await? else { continue };
+            let Some((kind, name)) = seat.rsplit_once('/') else { continue };
+            let Some(member) = self.member_of(*x).await? else { continue };
+            let gt = type_table(self.m.require_type(GROUP)?);
+            let room: Option<String> = self
+                .tx
+                .query_opt(
+                    &format!("SELECT {} FROM {gt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL LIMIT 1", col("name")),
+                    &[&self.tenant(), &g],
+                )
+                .await
+                .map_err(db)?
+                .map(|r| r.get(0));
+            let Some(room) =
+                room.and_then(|n| n.strip_prefix(SEAT_PREFIX).and_then(|r| r.split(':').next()).and_then(|r| r.parse::<Uuid>().ok()))
+            else {
+                continue;
+            };
+            out.push(SeatChange { room, kind: kind.to_string(), seat: name.to_string(), holder: member, add: false });
+        }
+        Ok(out)
+    }
+
+    /// The member of membership `id`.
+    async fn member_of(&self, id: Uuid) -> Result<Option<Uuid>> {
+        let Some(mr) = self.m.ref_def(MEMBERSHIP_MEMBER).map(ref_table) else { return Ok(None) };
+        Ok(self
+            .tx
+            .query_opt(
+                &format!("SELECT b_id FROM {mr} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL LIMIT 1"),
+                &[&self.tenant(), &id],
+            )
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0)))
+    }
+
+    /// Changes of seating a delete made indirectly: noted for the hooks, and the derived
+    /// references of their rooms rewritten.
+    pub(super) async fn seats_ended(&mut self, changes: Vec<SeatChange>) -> Result<()> {
+        let mut rooms: BTreeSet<(Uuid, String)> = BTreeSet::new();
+        for c in changes {
+            rooms.insert((c.room, c.kind.clone()));
+            self.seat_changes.push(c);
+        }
+        for (room, kind) in rooms {
+            if state_of(self.tx, self.tenant(), room, None).await?.is_some_and(|s| s.deleted.is_none()) {
+                self.sync_derived(room, &kind).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A write on object `id` of `types` by the caller (update, attach, detach, delete): seat
+    /// groups, their assignments and memberships are the kernel's (`seat.kernel_only`).
+    pub(super) async fn check_seat_object(&self, id: Uuid, types: &BTreeMap<String, bool>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let mine = if self.m.set_is_a(types.keys(), GROUP) {
+            self.seat_of_group(id).await?.is_some()
+        } else if self.m.set_is_a(types.keys(), super::ASSIGNMENT) {
+            let at = type_table(self.m.require_type(super::ASSIGNMENT)?);
+            self.tx
+                .query_opt(
+                    &format!("SELECT 1 FROM {at} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND starts_with(coalesce(\"origin\", ''), $3)"),
+                    &[&self.tenant(), &id, &SEAT_PREFIX],
+                )
+                .await
+                .map_err(db)?
+                .is_some()
+        } else if self.m.set_is_a(types.keys(), GROUP_MEMBERSHIP) {
+            match self.group_of_membership(id).await? {
+                Some(g) => self.seat_of_group(g).await?.is_some(),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if mine {
+            if !self.store.readable_on(self.tx, self.ctx, id).await? && !super::seen_by(self.store, self.tx, self.ctx, id).await? {
+                return Err(super::not_found(id));
+            }
+            return Err(kernel_only(id).hint("seat and unseat holders with the order operations seat and unseat"));
+        }
+        Ok(())
+    }
+
+    /// A link the caller makes: no membership in a seat group (`seat.kernel_only`), and a seat
+    /// group is no member of another group and holds no other assignment (`seat.holder_invalid`,
+    /// reason `seat`).
+    pub(super) async fn check_seat_link(&self, reference: &str, b: Uuid) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        if reference == MEMBERSHIP_GROUP && self.seat_of_group(b).await?.is_some() {
+            return Err(kernel_only(b).hint("seat and unseat holders with the order operations seat and unseat"));
+        }
+        if (reference == MEMBERSHIP_MEMBER || reference == super::ASSIGNMENT_HOLDER) && self.seat_of_group(b).await?.is_some() {
+            return Err(holder_invalid(b, "seat"));
+        }
+        Ok(())
+    }
+
+    /// The kind given to a room: by the carrier of the kind's module (`room.kind_foreign`), a kind
+    /// that exists and is active (`room.kind_unknown`), not retired (`room.kind_retired`), for a
+    /// coincident structure where the kind has `folder` (`room.kind_needs_folder`). `created`: the
+    /// room is created now; else the kind is set later, once, only in a lifecycle hook
+    /// (`room.kind_fixed`), and for a kind with `folder` the room becomes a coincident structure.
+    pub(super) async fn check_room_kind(&self, room: Uuid, kind: &str, folder: bool, created: bool) -> Result<()> {
+        let unknown = || BaseError::invalid("room.kind_unknown", "no active module declares this room kind").with("kind", kind);
+        let (module, def): (String, RoomKindDef) = match self.m.room_kind(kind) {
+            Some((m, k)) if !self.ctx.inactive.contains(&m.name) => (m.name.clone(), k.clone()),
+            _ => return Err(unknown()),
+        };
+        if !created && !self.lifecycle && !self.ctx.subject.kernel() {
+            return Err(
+                room_kind_fixed(room).hint("an existing room without a kind takes one only in the upgrade hook of the kind's module")
+            );
+        }
+        if !self.ctx.subject.kernel() && !self.carrier_of(&module).await? {
+            return Err(BaseError::conflict("room.kind_foreign", "only a carrier of the kind's module gives a room its kind")
+                .with("kind", kind)
+                .with("room", room.to_string()));
+        }
+        if def.retired {
+            return Err(BaseError::conflict("room.kind_retired", "the room kind is retired: no room takes it any more").with("kind", kind));
+        }
+        if created && def.is_folder() && !folder {
+            return Err(BaseError::invalid("room.kind_needs_folder", "a room of this kind is created with base:Folder as well")
+                .with("kind", kind)
+                .hint("create the room with the types base:Room and base:Folder"));
+        }
+        Ok(())
+    }
+}
+
+/// `room.kind_fixed`: the kind of a room never changes once set.
+pub(super) fn room_kind_fixed(room: Uuid) -> BaseError {
+    BaseError::conflict("room.kind_fixed", "the kind of a room is set once and never changes").with("room", room.to_string())
+}

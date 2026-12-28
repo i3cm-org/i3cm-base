@@ -6,7 +6,7 @@ package i3cm:module@0.13.0;
 /// `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions`, and `order` takes
 /// `"transaction": "<id>"`; it also adds `fail`, a failed attempt of processing work, and
 /// `may-with`, `may` with options (`exceptOwn`), and `blockers`, what would stand in the way of a
-/// delete. The kernel
+/// delete; with the kernel feature `seats` also `seat-holders`, `seats-of` and `may-caller`. The kernel
 /// still runs components built against 0.12 (`wit/compat/module-0.12.0.wit`), 0.11, 0.10, 0.9,
 /// 0.8, 0.7 and 0.6.
 ///
@@ -283,6 +283,22 @@ interface host {
     /// plain `may`. With another art or `art@ns:Type` it is
     /// refused (`module.bad_art`); malformed options are `module.bad_may_options`.
     may-with: func(id: string, art: string, options: string) -> result<bool, string>;
+    /// `may` for the person whose request started the operation (0.13.0, kernel feature
+    /// `seats`), asked only of objects the handle's identity reads: `false` for any other object,
+    /// and in a frame no person's request started (a hook, a schedule, a call from another
+    /// module). `art` as in `may`; for `create@ns:Type` without a fallback room.
+    may-caller: func(id: string, art: string) -> result<bool, string>;
+    /// The seats of room `room` with their direct holders (0.13.0, kernel feature `seats`):
+    /// `{"seats": [{"name", "holders": [{"id", "type"}]}]}`, `type` `account` or `group`; with
+    /// `seat` only that seat (`seat.unknown` for a seat the room's kind does not declare). A room
+    /// without a kind answers no seats. Only for a room the handle's identity reads
+    /// (`object.not_found` otherwise); the holders are named whether or not it reads them.
+    seat-holders: func(room: string, seat: option<string>) -> result<string, string>;
+    /// The seats carrier `carrier` (an account or a group) holds (0.13.0, kernel feature
+    /// `seats`), itself or through groups it belongs to (`via`, the group of its own it holds the
+    /// seat through): `{"seats": [{"room", "seat", "kind", "via"?}]}`, rooms the handle's identity
+    /// reads only.
+    seats-of: func(carrier: string) -> result<string, string>;
     /// What would stand in the way of deleting `ids` (0.13.0; ids or local names of this frame)
     /// if this order deleted them now: the references from live objects outside what would be
     /// deleted that point into it, as the refusal `object.referenced` at the end of the order

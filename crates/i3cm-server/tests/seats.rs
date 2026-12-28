@@ -1,0 +1,607 @@
+//! Room kinds and seats: `roomKinds` of a module, `base:Room.kind`, the seats of a kind (seat
+//! groups of the kernel), `seat` and `unseat` (order operations and routes), `fill` and `single`,
+//! the references a module derives from seats (`@seat`), and the routes that list seats.
+
+use i3cm_client::{Client, Order};
+use i3cm_core::Model;
+use i3cm_core::catalog::Catalog;
+use i3cm_server::{EmbeddedDb, serve};
+use i3cm_store::Store;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+static DB_URL: OnceLock<String> = OnceLock::new();
+static PG_STOP: std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+/// Stop the embedded PostgreSQL when the test binary exits.
+extern "C" fn stop_pg() {
+    if let Some((pg_ctl, data)) = PG_STOP.lock().ok().and_then(|g| g.clone()) {
+        let _ = std::process::Command::new(&pg_ctl).args(["stop", "-m", "immediate", "-D"]).arg(&data).output();
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
+fn db_url() -> String {
+    DB_URL
+        .get_or_init(|| {
+            std::thread::spawn(|| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async {
+                    let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                    let url = db.database("seats_test").await.unwrap();
+                    let st = db.pg.settings();
+                    *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
+                    unsafe { atexit(stop_pg) };
+                    Box::leak(Box::new(db));
+                    url
+                })
+            })
+            .join()
+            .unwrap()
+        })
+        .clone()
+}
+
+fn kernel_catalog() -> Catalog {
+    let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
+    serde_json::from_str(&json).unwrap()
+}
+
+fn ty(name: &str, extends: Option<&str>) -> Value {
+    let (ns, local) = name.split_once(':').unwrap();
+    json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends,
+        "attributes": if extends.is_some() { json!([]) } else { json!([{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}]) },
+        "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+}
+
+fn reference(name: &str, holder: (&str, &str, Option<u32>), target: (&str, &str), seat: Option<Value>) -> Value {
+    let mut r = json!({"name": name, "holder": {"type": holder.0, "end": holder.1, "min": 0, "max": holder.2},
+        "target": {"type": target.0, "end": target.1, "min": 0, "max": null}, "partOf": false, "ordered": false});
+    if let Some(s) = seat {
+        r["seat"] = s;
+    }
+    r
+}
+
+/// The kernel catalog plus a module `sx` with mailboxes: a room kind `sx:mailbox` serving
+/// `sx:Mailbox` over `room`, with a single `owner` seat and a `reader` seat filled by grant and a
+/// `clerk` seat filled by operation; `owner` and `readers` of a mailbox derive from the seats.
+/// `sx:old` is a retired kind, `sx:binder` a folder kind.
+fn catalog() -> Catalog {
+    let mut c = kernel_catalog();
+    c.types.push(serde_json::from_value(ty("sx:Mailbox", None)).unwrap());
+    for r in [
+        reference("sx:Mailbox.room", ("sx:Mailbox", "room", Some(1)), ("base:Room", "mailboxes"), None),
+        reference(
+            "sx:Mailbox.owner",
+            ("sx:Mailbox", "owner", Some(1)),
+            ("base:Account", "ownedMailboxes"),
+            Some(json!({"kind": "sx:mailbox", "seats": ["owner"]})),
+        ),
+        reference(
+            "sx:Mailbox.readers",
+            ("sx:Mailbox", "readers", None),
+            ("base:Carrier", "readMailboxes"),
+            Some(json!({"kind": "sx:mailbox", "seats": ["reader", "owner"]})),
+        ),
+    ] {
+        c.references.push(serde_json::from_value(r).unwrap());
+    }
+    c.modules.push(serde_json::from_value(module()).unwrap());
+    c
+}
+
+fn module() -> Value {
+    json!({"name": "sx", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
+        "roomKinds": [
+            {"name": "mailbox", "title": {"en": "Mailbox", "de": "Postfach"}, "serves": {"type": "sx:Mailbox", "via": "room"},
+             "seats": [
+                {"name": "owner", "title": {"en": "Owner"}, "profiles": ["sx:owner"], "single": true, "fill": "grant"},
+                {"name": "reader", "title": {"en": "Reader"}, "profiles": ["sx:reader"], "fill": "grant"},
+                {"name": "clerk", "title": {"en": "Clerk"}, "profiles": ["sx:reader"], "fill": "operation"}
+             ]},
+            {"name": "old", "title": {"en": "Old"}, "retired": true, "seats": []},
+            {"name": "binder", "title": {"en": "Binder"}, "folder": true, "seats": []}
+        ],
+        "profiles": [
+            {"name": "sx:owner", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["sx:Mailbox", "base:Room"]}]},
+            {"name": "sx:reader", "rights": [{"sign": "+", "art": ["read"], "types": ["sx:Mailbox", "base:Room"]}]},
+            {"name": "sx:granter", "rights": [
+                {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership"]},
+                {"sign": "+", "art": ["read", "write"], "types": ["sx:Mailbox", "base:Room", "base:Person", "base:Account", "base:Group"]}]},
+            {"name": "sx:viewer", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room", "base:Account", "base:Person", "base:Group"]}]},
+            {"name": "sx:people", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Account", "base:Person", "base:Group"], "room": "root"}]},
+            {"name": "sx:desk", "assign": "account", "rights": [
+                {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership"], "room": "root"},
+                {"sign": "+", "art": ["read", "write", "create"], "types": ["sx:Mailbox", "base:Room", "base:Folder", "base:Person", "base:Account", "base:Group"], "room": "root"}]}
+        ],
+        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}]})
+}
+
+struct Env {
+    admin: Client,
+    base: String,
+    root: Uuid,
+    http: reqwest::Client,
+    store: Store,
+    tenant: Uuid,
+}
+
+async fn env() -> Env {
+    let store = Store::connect(&db_url(), Model::new(catalog()).unwrap(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-seats-{}", Uuid::new_v4())))
+        .unwrap();
+    let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let base = format!("http://{addr}");
+    let admin = Client::new(&base, &init.token);
+    let root = admin.rooms().await.unwrap()["root"];
+    Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant }
+}
+
+fn err_id(e: i3cm_client::ClientError) -> String {
+    e.error_id().unwrap_or_default().to_string()
+}
+
+impl Env {
+    /// A person with a login, its account and a client; `profiles` assigned at their rooms.
+    async fn person(&self, name: &str, profiles: &[(&str, Uuid)]) -> (Uuid, Client) {
+        let mut o = Order::new();
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": name}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
+        let id = self.admin.order(&o).await.unwrap().created["p"];
+        for (p, r) in profiles {
+            self.admin.assign_in(p, id, *r).await.unwrap();
+        }
+        let tok = self.admin.create_token(id).await.unwrap();
+        (id, Client::new(&self.base, &tok))
+    }
+
+    async fn make(&self, room: Uuid, types: Value) -> Uuid {
+        let mut o = Order::new();
+        o.create("x", Some(room), types);
+        self.admin.order(&o).await.unwrap().created["x"]
+    }
+
+    /// An order as code of module `sx` running as its carrier `sx:desk`.
+    async fn as_module(&self, ops: Vec<Value>) -> Result<i3cm_store::order::OrderResult, String> {
+        let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": ops})).unwrap();
+        self.store.execute_as_carrier(self.tenant, "sx", "sx:desk", &order).await.map_err(|e| {
+            eprintln!("as module: {e:?}");
+            e.error_id
+        })
+    }
+
+    /// A mailbox room (kind `sx:mailbox`, made by the module) with its mailbox.
+    async fn mailbox(&self, name: &str) -> (Uuid, Uuid) {
+        let w = self
+            .as_module(vec![
+                json!({"op": "create", "ref": "r", "room": self.root.to_string(), "types": {"base:Room": {"name": name, "kind": "sx:mailbox"}}}),
+                json!({"op": "create", "ref": "m", "room": "r", "types": {"sx:Mailbox": {"title": format!("box {name}")}}}),
+                json!({"op": "link", "reference": "sx:Mailbox.room", "from": "m", "to": "r"}),
+            ])
+            .await
+            .unwrap();
+        (w.created["r"], w.created["m"])
+    }
+
+    /// A room of kind `kind` made by the module (with `base:Folder` when `folder`).
+    async fn kind_room(&self, kind: &str, folder: bool) -> Result<Uuid, String> {
+        let mut types = json!({"base:Room": {"name": "x", "kind": kind}});
+        if folder {
+            types["base:Folder"] = json!({});
+        }
+        let w = self.as_module(vec![json!({"op": "create", "ref": "r", "room": self.root.to_string(), "types": types})]).await?;
+        Ok(w.created["r"])
+    }
+
+    async fn group(&self, name: &str, members: &[Uuid]) -> Uuid {
+        let g = self.make(self.root, json!({"base:Group": {"name": name}})).await;
+        for (i, m) in members.iter().enumerate() {
+            let mut o = Order::new();
+            let l = format!("k{i}");
+            o.create(&l, Some(self.root), json!({"base:GroupMembership": {}}));
+            o.link("base:GroupMembership.group", l.as_str(), g);
+            o.link("base:GroupMembership.member", l.as_str(), *m);
+            self.admin.order(&o).await.unwrap();
+        }
+        g
+    }
+
+    async fn call(&self, c: &Client, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut r = self.http.request(method, format!("{}/v1{path}", self.base)).bearer_auth(c.token());
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, c: &Client, path: &str) -> Value {
+        let (s, v) = self.call(c, reqwest::Method::GET, path, None).await;
+        assert_eq!(s, 200, "{path}: {v}");
+        v
+    }
+
+    async fn seat(&self, c: &Client, room: Uuid, seat: &str, holder: Uuid) -> Result<(), String> {
+        let mut o = Order::new();
+        o.seat(room, seat, holder);
+        c.order(&o).await.map(|_| ()).map_err(|e| {
+            eprintln!("seat {seat}: {e:?}");
+            err_id(e)
+        })
+    }
+
+    async fn unseat(&self, c: &Client, room: Uuid, seat: &str, holder: Uuid) -> Result<(), String> {
+        let mut o = Order::new();
+        o.unseat(room, seat, holder);
+        c.order(&o).await.map(|_| ()).map_err(err_id)
+    }
+
+    /// The ids at end `end` of object `id`, as the admin reads them.
+    async fn ends(&self, id: Uuid, end: &str) -> Vec<Uuid> {
+        let v = self.get(&self.admin, &format!("/objects/{id}/ends/{end}")).await;
+        let mut out: Vec<Uuid> = v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().parse().unwrap()).collect();
+        out.sort();
+        out
+    }
+}
+
+fn seat_of<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["seats"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("no seat {name}: {v}"))
+}
+
+fn holder_ids(seat: &Value) -> Vec<Uuid> {
+    let mut v: Vec<Uuid> = seat["holders"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap().parse().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// A module declares room kinds; the catalog check refuses bad ones.
+#[test]
+fn room_kinds_are_checked_at_load() {
+    Model::new(catalog()).unwrap();
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut c = kernel_catalog();
+        c.types.push(serde_json::from_value(ty("sx:Mailbox", None)).unwrap());
+        c.references.push(
+            serde_json::from_value(reference("sx:Mailbox.room", ("sx:Mailbox", "room", Some(1)), ("base:Room", "mailboxes"), None))
+                .unwrap(),
+        );
+        let mut m = module();
+        f(&mut m);
+        c.modules.push(serde_json::from_value(m).unwrap());
+        Model::new(c).map(|_| ()).map_err(|e| e.error_id)
+    };
+    assert_eq!(with(&|_| {}), Ok(()));
+    assert_eq!(with(&|m| m["roomKinds"][0]["seats"][0]["fill"] = json!("anyone")), Err("roomKinds.bad_definition".into()));
+    assert_eq!(with(&|m| m["roomKinds"][0]["seats"][0]["profiles"] = json!([])), Err("roomKinds.bad_definition".into()));
+    assert_eq!(with(&|m| m["roomKinds"][0]["seats"][1]["name"] = json!("owner")), Err("roomKinds.bad_definition".into()));
+    assert_eq!(with(&|m| m["roomKinds"][0]["serves"]["via"] = json!("nothing")), Err("roomKinds.bad_definition".into()));
+    assert_eq!(with(&|m| m["roomKinds"][0]["seats"][0]["operation"] = json!("missing")), Err("roomKinds.bad_definition".into()));
+    assert_eq!(with(&|m| m["roomKinds"][2]["folderOperations"] = json!({"copy": {"op": "x"}})), Err("roomKinds.bad_definition".into()));
+    // the profiles of a seat: the module's own, without a fixed room, no data profile
+    assert_eq!(with(&|m| m["roomKinds"][0]["seats"][0]["profiles"] = json!(["base:admin"])), Err("seat.foreign_profile".into()));
+    assert_eq!(
+        with(&|m| m["profiles"][0]["rights"][0]["room"] = json!("home")),
+        Err("seat.profile_fixed_room".into()),
+        "a right with a room of its own"
+    );
+    assert_eq!(with(&|m| m["profiles"][0]["assign"] = json!("data")), Err("seat.profile_fixed_room".into()));
+    // a hook on seats names a kind that exists and runs after
+    assert_eq!(
+        with(&|m| {
+            m["operations"] = json!([{"name": "x"}]);
+            m["hooks"] = json!([{"kind": "sx:nothing", "on": "seat", "phase": "after", "op": "x"}]);
+        }),
+        Err("seat.unknown".into())
+    );
+    // @seat: a kind of the module, on the served type, a single reference for one single seat
+    let derived = |seat: Value, holder_max: Option<u32>, target: &str| {
+        let mut c = catalog();
+        c.references.retain(|r| r.name != "sx:Mailbox.owner");
+        c.references.push(
+            serde_json::from_value(reference("sx:Mailbox.owner", ("sx:Mailbox", "owner", holder_max), (target, "owned"), Some(seat)))
+                .unwrap(),
+        );
+        Model::new(c).map(|_| ()).map_err(|e| e.error_id)
+    };
+    assert_eq!(derived(json!({"kind": "sx:mailbox", "seats": ["owner"]}), Some(1), "base:Account"), Ok(()));
+    assert_eq!(derived(json!({"kind": "sx:nothing", "seats": ["owner"]}), Some(1), "base:Account"), Err("seat.bad_derived".into()));
+    assert_eq!(derived(json!({"kind": "sx:mailbox", "seats": ["nobody"]}), Some(1), "base:Account"), Err("seat.bad_derived".into()));
+    assert_eq!(derived(json!({"kind": "sx:mailbox", "seats": ["reader"]}), Some(1), "base:Carrier"), Err("seat.bad_derived".into()));
+    assert_eq!(derived(json!({"kind": "sx:mailbox", "seats": ["reader"]}), None, "base:Account"), Err("seat.bad_derived".into()));
+}
+
+/// A room is given a kind when it is created; the kind is fixed afterwards. The path names the
+/// kind of each room; the seats route lists every seat of the kind, empty ones included.
+#[tokio::test]
+async fn a_room_kind_is_set_at_creation_and_lists_its_seats() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("anna").await;
+    let path = env.get(&env.admin, &format!("/rooms/{room}/path")).await;
+    let last = path.as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "sx:mailbox");
+    assert_eq!(path[0]["kind"], Value::Null, "the root has no kind");
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(v["kind"], "sx:mailbox");
+    assert_eq!(v["kindTitle"], "Mailbox");
+    assert_eq!(v["module"], "sx");
+    assert_eq!(v["serves"][0]["id"], json!(mailbox));
+    let names: Vec<&str> = v["seats"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["owner", "reader", "clerk"]);
+    let owner = seat_of(&v, "owner");
+    assert_eq!(owner["single"], true);
+    assert_eq!(owner["fill"], "grant");
+    assert_eq!(owner["holders"], json!([]));
+    assert_eq!(owner["profiles"][0]["name"], "sx:owner");
+    assert_eq!(owner["profiles"][0]["assign"], "person");
+    assert_eq!(owner["_may"]["seat"], true, "the guardian grants memberships");
+    assert_eq!(seat_of(&v, "clerk")["_may"]["seat"], false, "filled by operation");
+    // a room without a kind has no seats
+    let plain = env.make(env.root, json!({"base:Room": {"name": "plain"}})).await;
+    let v = env.get(&env.admin, &format!("/rooms/{plain}/seats")).await;
+    assert_eq!(v["kind"], Value::Null);
+    assert_eq!(v["seats"], json!([]));
+
+    // the kind is fixed: neither changed nor taken away
+    let mut o = Order::new();
+    o.update(room, json!({"base:Room": {"kind": "sx:binder"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_fixed");
+    let mut o = Order::new();
+    o.update(room, json!({"base:Room": {"kind": ""}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_fixed");
+    // a room without a kind gets one only in the module's upgrade hook
+    let mut o = Order::new();
+    o.update(plain, json!({"base:Room": {"kind": "sx:mailbox"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_fixed");
+    // only the module gives a room a kind; unknown and retired kinds, a folder kind without
+    // base:Folder
+    let mut o = Order::new();
+    o.create("r", Some(env.root), json!({"base:Room": {"name": "x", "kind": "sx:mailbox"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_foreign", "not even the guardian");
+    let mut o = Order::new();
+    o.create("r", Some(env.root), json!({"base:Room": {"name": "x", "kind": "sx:nothing"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_unknown");
+    assert_eq!(env.kind_room("sx:nothing", false).await, Err("room.kind_unknown".into()));
+    assert_eq!(env.kind_room("sx:old", false).await, Err("room.kind_retired".into()));
+    assert_eq!(env.kind_room("sx:binder", false).await, Err("room.kind_needs_folder".into()));
+    let binder = env.kind_room("sx:binder", true).await.unwrap();
+    let f = env.get(&env.admin, &format!("/folders/{binder}")).await;
+    assert_eq!(f["kind"], "sx:binder");
+    assert_eq!(f["operations"], json!({}));
+    // outside the upgrade hook not even the module gives an existing room a kind
+    assert_eq!(
+        env.as_module(vec![json!({"op": "update", "id": plain.to_string(), "types": {"base:Room": {"kind": "sx:mailbox"}}})]).await.err(),
+        Some("room.kind_fixed".into())
+    );
+    // a seat of a room without a kind, or a seat the kind does not declare
+    assert_eq!(env.seat(&env.admin, plain, "owner", env.admin_id().await).await, Err("seat.unknown".into()));
+    assert_eq!(env.seat(&env.admin, room, "boss", env.admin_id().await).await, Err("seat.unknown".into()));
+}
+
+impl Env {
+    async fn admin_id(&self) -> Uuid {
+        self.admin.me().await.unwrap().id
+    }
+}
+
+/// Seating gives the holder the seat's profiles at the room; a single seat takes one holder;
+/// the references derived from the seats follow; `unseat` takes all of it back.
+#[tokio::test]
+async fn seating_grants_the_profiles_and_derives_the_references() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("bert").await;
+    let (anna, anna_c) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    assert_eq!(err_id(anna_c.get_object(mailbox, None).await.unwrap_err()), "object.not_found");
+    // the route
+    let (s, v) =
+        env.call(&env.admin, reqwest::Method::POST, &format!("/rooms/{room}/seats/owner/holders"), Some(json!({"holder": anna}))).await;
+    assert_eq!(s, 200, "{v}");
+    // the holder reads the mailbox through the seat's profile at the room
+    anna_c.get_object(mailbox, None).await.unwrap();
+    assert_eq!(env.ends(mailbox, "owner").await, [anna]);
+    assert_eq!(env.ends(mailbox, "readers").await, [anna], "readers derive from reader and owner");
+    // seating again changes nothing
+    env.seat(&env.admin, room, "owner", anna).await.unwrap();
+    // single: a second holder is refused, naming the first
+    assert_eq!(env.seat(&env.admin, room, "owner", bert).await, Err("seat.single_taken".into()));
+    // unseat and seat in one order hands the seat on
+    let mut o = Order::new();
+    o.unseat(room, "owner", anna);
+    o.seat(room, "owner", bert);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.ends(mailbox, "owner").await, [bert]);
+    assert_eq!(err_id(anna_c.get_object(mailbox, None).await.unwrap_err()), "object.not_found", "the rights went with the seat");
+    // a group on a single seat is refused; on a seat for several it is fine
+    let g = env.group("team", &[anna]).await;
+    assert_eq!(env.seat(&env.admin, room, "owner", g).await, Err("seat.holder_invalid".into()));
+    env.seat(&env.admin, room, "reader", g).await.unwrap();
+    anna_c.get_object(mailbox, None).await.unwrap();
+    let mut want = vec![bert, g];
+    want.sort();
+    assert_eq!(env.ends(mailbox, "readers").await, want);
+    // the seats route names the holders
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "owner")), [bert]);
+    let h = &seat_of(&v, "owner")["holders"][0];
+    assert_eq!(h["type"], "account");
+    assert_eq!(h["displayName"].as_str().map(|s| s.contains("bert")), Some(true), "{h}");
+    let h = &seat_of(&v, "reader")["holders"][0];
+    assert_eq!(h["type"], "group");
+    assert!(h.get("title").is_some(), "{h}");
+    // unseat by route; a holder not seated
+    let (s, v) = env.call(&env.admin, reqwest::Method::DELETE, &format!("/rooms/{room}/seats/reader/holders/{g}"), None).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(env.unseat(&env.admin, room, "reader", g).await, Err("seat.not_holder".into()));
+    assert_eq!(env.ends(mailbox, "readers").await, [bert]);
+    // a frozen mailbox keeps its derived values
+    let mut o = Order::new();
+    o.freeze(mailbox);
+    env.admin.order(&o).await.unwrap();
+    env.seat(&env.admin, room, "reader", anna).await.unwrap();
+    assert_eq!(env.ends(mailbox, "readers").await, [bert]);
+}
+
+/// Who seats: `grant` on memberships at the room and the profiles' rights; a seat filled by
+/// operation only by the module's code; every holder leaves a seat filled by grant on its own.
+#[tokio::test]
+async fn who_may_seat_and_unseat() {
+    let env = env().await;
+    let (room, _) = env.mailbox("carl").await;
+    let (anna, anna_c) = env.person("anna", &[("sx:viewer", room)]).await;
+    let (bert, bert_c) = env.person("bert", &[("sx:granter", room), ("sx:viewer", room)]).await;
+    env.admin.assign("sx:people", bert).await.unwrap();
+    // without grant
+    anna_c.get_object(room, None).await.unwrap();
+    anna_c.get_object(anna, None).await.unwrap();
+    assert_eq!(env.seat(&anna_c, room, "reader", anna).await, Err("rights.denied".into()));
+    let v = env.get(&anna_c, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(seat_of(&v, "reader")["_may"]["seat"], false);
+    // with grant and the rights of the profiles
+    env.seat(&bert_c, room, "reader", anna).await.unwrap();
+    env.seat(&bert_c, room, "owner", anna).await.unwrap();
+    // filled by operation: not by a person, not even the guardian
+    assert_eq!(env.seat(&bert_c, room, "clerk", anna).await, Err("seat.operation_only".into()));
+    assert_eq!(env.seat(&env.admin, room, "clerk", anna).await, Err("seat.operation_only".into()));
+    // the module's code as its carrier fills it, and takes its own assignments back
+    env.as_module(vec![json!({"op": "seat", "room": room.to_string(), "seat": "clerk", "holder": anna.to_string()})]).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "clerk")), [anna]);
+    env.as_module(vec![json!({"op": "unseat", "room": room.to_string(), "seat": "owner", "holder": anna.to_string()})]).await.unwrap();
+    // the holder leaves on its own; the seats route offers it
+    let v = env.get(&anna_c, &format!("/rooms/{room}/seats")).await;
+    let me = &seat_of(&v, "reader")["holders"][0];
+    assert_eq!(me["me"], true);
+    assert_eq!(me["_may"]["unseat"], true);
+    env.unseat(&anna_c, room, "reader", anna).await.unwrap();
+    // but takes nobody else off
+    env.seat(&bert_c, room, "reader", bert).await.unwrap();
+    assert_eq!(env.unseat(&anna_c, room, "reader", bert).await, Err("object.not_found".into()), "a holder anna does not read");
+    env.admin.assign("sx:people", anna).await.unwrap();
+    assert_eq!(env.unseat(&anna_c, room, "reader", bert).await, Err("rights.denied".into()));
+}
+
+/// Seat groups, their assignments and memberships are the kernel's: no one writes them directly,
+/// no one names a group like one, and a seat group holds no other seat.
+#[tokio::test]
+async fn seat_groups_are_the_kernels() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("dora").await;
+    let (anna, _) = env.person("anna", &[]).await;
+    env.seat(&env.admin, room, "reader", anna).await.unwrap();
+    let groups = env.admin.list("base:Group", &i3cm_client::ListQuery::default()).await.unwrap();
+    let seat_group = groups.iter().find(|g| g.display_name.contains("seat:") || g.display_name.contains("Reader")).map(|g| g.id);
+    let all: Vec<Uuid> = groups.iter().map(|g| g.id).collect();
+    let without = env.admin.list("base:Group", &i3cm_client::ListQuery { seats: Some(false), ..Default::default() }).await.unwrap();
+    let without: Vec<Uuid> = without.iter().map(|g| g.id).collect();
+    assert_eq!(all.len(), without.len() + 1, "seats=false leaves the seat group out");
+    let sg = *all.iter().find(|g| !without.contains(g)).unwrap();
+    if let Some(s) = seat_group {
+        assert_eq!(s, sg);
+    }
+    // no direct write
+    let mut o = Order::new();
+    o.delete(sg);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    let mut o = Order::new();
+    o.update(sg, json!({"base:Group": {"name": "mine"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    let (bert, _) = env.person("bert", &[]).await;
+    let mut o = Order::new();
+    o.create("k", Some(env.root), json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "k", sg);
+    o.link("base:GroupMembership.member", "k", bert);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    // a seat group is no member and no holder elsewhere
+    let other = env.group("other", &[]).await;
+    let mut o = Order::new();
+    o.create("k", Some(env.root), json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "k", other);
+    o.link("base:GroupMembership.member", "k", sg);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.holder_invalid");
+    assert_eq!(env.seat(&env.admin, room, "owner", sg).await, Err("seat.holder_invalid".into()));
+    // the names and the mark of seat groups
+    let mut o = Order::new();
+    o.create("g", Some(env.root), json!({"base:Group": {"name": "seat:fake"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "group.name_reserved");
+    let mut o = Order::new();
+    o.create("g", Some(env.root), json!({"base:Group": {"name": "fake", "seat": "sx:mailbox/owner"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    // a reference derived from seats is the kernel's
+    let mut o = Order::new();
+    o.link("sx:Mailbox.readers", mailbox, bert);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "attribute.derived");
+    // GET /v1/types names what a reference derives from
+    let t = env.get(&env.admin, "/types/sx:Mailbox").await;
+    let r = t["references"].as_array().unwrap().iter().find(|r| r["name"] == "sx:Mailbox.owner").unwrap();
+    assert_eq!(r["derived"]["seat"], "sx:mailbox/owner");
+    let r = t["references"].as_array().unwrap().iter().find(|r| r["name"] == "sx:Mailbox.readers").unwrap();
+    assert_eq!(r["derived"]["seat"], json!(["sx:mailbox/reader", "sx:mailbox/owner"]));
+}
+
+/// The seats a carrier holds: itself or through its groups.
+#[tokio::test]
+async fn the_seats_a_carrier_holds() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("emil").await;
+    let (anna, anna_c) = env.person("anna", &[]).await;
+    let (bert, bert_c) = env.person("bert", &[]).await;
+    let g = env.group("team", &[bert]).await;
+    env.seat(&env.admin, room, "owner", anna).await.unwrap();
+    env.seat(&env.admin, room, "reader", g).await.unwrap();
+    let v = env.get(&anna_c, "/me/seats").await;
+    let s = &v["seats"][0];
+    assert_eq!(s["room"], json!(room));
+    assert_eq!(s["seat"], "owner");
+    assert_eq!(s["seatTitle"], "Owner");
+    assert_eq!(s["kind"], "sx:mailbox");
+    assert_eq!(s["module"], "sx");
+    assert_eq!(s["holder"], json!(anna));
+    assert_eq!(s["_may"]["unseat"], true);
+    assert_eq!(s["serves"][0]["id"], json!(mailbox));
+    assert!(s.get("via").is_none());
+    let v = env.get(&bert_c, "/me/seats").await;
+    let s = &v["seats"][0];
+    assert_eq!(s["seat"], "reader");
+    assert_eq!(s["via"]["id"], json!(g));
+    assert_eq!(s["_may"]["unseat"], false, "a seat held through a group is left with the group");
+    let v = env.get(&env.admin, &format!("/carriers/{bert}/seats")).await;
+    assert_eq!(v["seats"].as_array().unwrap().len(), 1);
+    let v = env.get(&env.admin, &format!("/carriers/{g}/seats")).await;
+    assert_eq!(v["seats"][0]["seat"], "reader");
+    // a caller who reads neither the carrier nor the room learns nothing
+    let (_, stranger) = env.person("stranger", &[]).await;
+    let (s, _) = env.call(&stranger, reqwest::Method::GET, &format!("/carriers/{anna}/seats"), None).await;
+    assert_eq!(s, 404);
+    let (s, _) = env.call(&stranger, reqwest::Method::GET, &format!("/rooms/{room}/seats"), None).await;
+    assert_eq!(s, 404);
+}
+
+/// Deleting a holder takes it off its seats; the derived references follow.
+#[tokio::test]
+async fn deleting_a_holder_ends_its_seats() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("fred").await;
+    let g = env.group("team", &[]).await;
+    env.seat(&env.admin, room, "reader", g).await.unwrap();
+    assert_eq!(env.ends(mailbox, "readers").await, [g]);
+    let mut o = Order::new();
+    o.delete(g);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.ends(mailbox, "readers").await, Vec::<Uuid>::new());
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(seat_of(&v, "reader")["holders"], json!([]));
+}

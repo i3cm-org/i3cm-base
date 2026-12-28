@@ -811,6 +811,14 @@ impl Runtime {
             session.abort().await;
             return Err(hook_only_error(module, op));
         }
+        // an operation only the kernel starts (folder operations, uploads) runs from no request,
+        // schedule or user function either
+        // TODO(folder operations, uploads): the kernel's own start of these operations comes with
+        // the folder routes on coincident structures and uploads into folders
+        if op_def(&self.inner.model, module, op).is_some_and(|d| d.kernel_only) {
+            session.abort().await;
+            return Err(kernel_only_error(module, op));
+        }
         // an agent a person invited read only runs data sources only
         if ctx.delegated.as_ref().is_some_and(|d| d.read_only) && !op_def(&self.inner.model, module, op).is_some_and(|d| d.data_source) {
             session.abort().await;
@@ -2184,12 +2192,13 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
         _ => vec![],
     };
-    let created = {
+    let (created, seated) = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
         // also after a failed operation: what it did stays in the open transaction (or, at a
         // frozen object in a lifecycle hook, is undone with the guard in `apply_with_hooks`)
-        s.apply(&shared.store, ctx, op).await?
+        let created = s.apply(&shared.store, ctx, op).await?;
+        (created, s.take_seat_changes())
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
@@ -2254,6 +2263,15 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
             }
             noted.push((module, &h.op, p.clone()));
             shared.note_commit(module, &h.op, Some(*id), p);
+        }
+    }
+    // each change of seating, for the `seat` hooks of the room kind (phase after)
+    for c in &seated {
+        for m in rt.model.catalog.modules.iter().filter(|m| !ctx.inactive.contains(&m.name)) {
+            for h in m.hooks.iter().filter(|h| h.on == "seat" && h.kind.as_deref() == Some(c.kind.as_str())) {
+                let params = json!({ "phase": "after", "on": "seat", "room": c.room, "kind": c.kind, "seat": c.seat, "holder": c.holder, "change": if c.add { "add" } else { "remove" } });
+                hook_frame(rt, shared, ctx, &m.name, &h.op, depth, true, params).await?;
+            }
         }
     }
     for le in &links {
@@ -2354,6 +2372,11 @@ fn hook_only_error(module: &str, op: &str) -> BaseError {
     BaseError::invalid("module.hook_only", "the operation runs only as a hook of its module")
         .with("op", format!("{module}:{op}"))
         .hint("the operation runs only as a hook of its module; call the operation the module offers for this instead")
+}
+
+fn kernel_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.kernel_only", "the operation runs only when the kernel starts it for a caller")
+        .with("op", format!("{module}:{op}"))
 }
 
 /// The error of a module whose code changed after the start check.
@@ -2503,6 +2526,23 @@ impl HostState {
         fallback: Option<String>,
         except_own: bool,
     ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_for(s, id, art, on, fallback, except_own, false).await
+    }
+
+    /// `may` for the handle's identity, or (`caller`) for the person whose request started the
+    /// operation, asked only of objects the handle's identity reads (`false` for others, and
+    /// without such a person).
+    #[allow(clippy::too_many_arguments)]
+    async fn may_for(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+        on: i3cm_store::CreateOn,
+        fallback: Option<String>,
+        except_own: bool,
+        caller: bool,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
         let c = self.conn(&s)?;
         // "write" or "write@ns:Type": the right on the whole object or on one of its types
         let (art, only): (String, Option<String>) = match art.split_once('@') {
@@ -2562,6 +2602,19 @@ impl HostState {
             places => places,
         };
         let own = except_own.then_some(c.module.as_str());
+        if caller {
+            let Some(req) = c.asked.requester else { return Ok(Ok(false)) };
+            match self.order.store.readable_on(sess.client(), &c.ctx, uid).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(false)),
+                Err(e) => return Ok(Err(err(e))),
+            }
+            let ctx = match self.order.store.ctx_on(sess.client(), c.ctx.tenant, req.account).await {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(err(e))),
+            };
+            return Ok(self.order.store.may_on_except(sess.client(), &ctx, uid, art, only.as_deref(), on, own).await.map_err(err));
+        }
         Ok(self.order.store.may_on_except(sess.client(), &c.ctx, uid, art, only.as_deref(), on, own).await.map_err(err))
     }
 
@@ -2882,6 +2935,9 @@ impl HostState {
         }
         if hook_only(&self.rt.model, module, name) {
             return Ok(Err(err(hook_only_error(module, name))));
+        }
+        if op_def(&self.rt.model, module, name).is_some_and(|d| d.kernel_only) {
+            return Ok(Err(err(kernel_only_error(module, name))));
         }
         // an operation only a request starts: no module code calls it, not even its own module's
         if direct_only(&self.rt.model, module, name) {
@@ -3679,6 +3735,35 @@ impl HostConnection for HostState {
         let c = self.conn(&s)?;
         let store = &self.order.store;
         Ok(tenant_time(&store.zone_of(&c.ctx), store.now(), &request).map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn may_caller(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_for(s, id, art, i3cm_store::CreateOn::Like(None), None, false, true).await
+    }
+
+    async fn seat_holders(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        seat: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(rid) = Uuid::parse_str(&room) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room))));
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.seat_holders_on(sess.client(), &ctx, rid, seat.as_deref()).await.map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn seats_of(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(x) = Uuid::parse_str(&carrier) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", carrier))));
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.seats_of_on(sess.client(), &ctx, x).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn may_with(

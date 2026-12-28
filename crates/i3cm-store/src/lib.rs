@@ -42,6 +42,7 @@ pub mod save_conflicts;
 pub mod schema;
 pub mod schema_ensure;
 pub mod search;
+pub mod seats;
 pub mod session;
 pub mod settings;
 pub mod sql;
