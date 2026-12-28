@@ -3355,7 +3355,9 @@ impl Exec<'_> {
             self.lock_room_tree().await?;
             self.anc_insert(id, room).await?;
             self.set_parent_link(id, room).await?;
-            self.sync_coincident_parent(id).await?;
+            if self.m.set_is_a(&closure, i3cm_core::catalog::FOLDER) {
+                self.sync_coincident_parent(id).await?;
+            }
         }
         Ok(())
     }
@@ -3410,7 +3412,9 @@ impl Exec<'_> {
                     r = self.at_room(rooms[0], r).await;
                 }
                 hide_ids(r, &hidden)?;
-                self.create_compartments(id).await?;
+                if types.keys().any(|t| self.m.folder_type(t).is_some()) {
+                    self.create_compartments(id).await?;
+                }
                 self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
                     self.same_whole(id, m).await?;
