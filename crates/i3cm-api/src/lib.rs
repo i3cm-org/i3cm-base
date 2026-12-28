@@ -2549,6 +2549,14 @@ struct NameBody {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct MkdirBody {
+    name: String,
+    /// The folder type of the new sub-folder (default: the parent's).
+    #[serde(rename = "type")]
+    type_name: Option<String>,
+}
+
 /// File an object in a folder: a link in `items` (write on the folder, read on the object).
 async fn folder_file(
     State(s): State<Store>,
@@ -2586,17 +2594,25 @@ async fn folder_mkdir(
     h: HeaderMap,
     Path(id): Path<Uuid>,
     Query(d): Query<DryRun>,
-    Json(b): Json<NameBody>,
+    Json(b): Json<MkdirBody>,
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     s.orthogonal_folder(&r.ctx, id).await?;
+    let t = match b.type_name {
+        Some(t) => s.check_folder_type(&r.ctx, &t)?,
+        None => s.folder_type_of(&r.ctx, id).await?,
+    };
     let mut values = Map::new();
     values.insert("name".into(), Value::String(b.name));
     let create = Op::Create {
         local: Some("folder".into()),
         room: None,
-        types: [(i3cm_core::catalog::FOLDER.to_string(), values)].into(),
-        same_rooms_as: Some(i3cm_store::order::SameRooms::Of(id.to_string())),
+        types: [(t, values)].into(),
+        // where the folder lies of its own, else where it lies through its whole
+        same_rooms_as: Some(i3cm_store::order::SameRooms::WithFallback(i3cm_store::order::SameRoomsOf {
+            of: id.to_string(),
+            fallback: s.folder_room(&r.ctx, id).await?.map(|r| r.to_string()),
+        })),
         same_whole_as: None,
     };
     let link = Op::Link { reference: i3cm_core::catalog::FOLDER_PARENT.into(), from: "folder".into(), to: id.to_string(), rank: None };

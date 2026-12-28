@@ -797,3 +797,38 @@ async fn folder_answers_name_what_the_frame_shows() {
     assert_eq!((s, v["error_id"].as_str().unwrap()), (409, "object.referenced"), "{v}");
     assert_eq!(v["params"]["folders"], 2, "{v}");
 }
+
+/// A sub-folder made through the route is of the parent's folder type unless the caller names
+/// one; a type that is no folder is refused, and naming a folder type needs the right to create
+/// it.
+#[tokio::test]
+async fn a_new_sub_folder_takes_a_folder_type() {
+    let env = env().await;
+    let room = env.room("r").await;
+    let b = env.make(room, json!({"fx:Binder": {}, "base:Folder": {"name": "binder"}})).await;
+    let mkdir = |c: &Client, parent: Uuid, body: Value| {
+        let (env, c) = (&env, c.clone());
+        async move { env.call(&c, reqwest::Method::POST, &format!("/folders/{parent}/children"), Some(body)).await }
+    };
+    let (s, v) = mkdir(&env.admin, b, json!({"name": "inner"})).await;
+    assert_eq!(s, 200, "{v}");
+    let inner: Uuid = v["created"]["folder"].as_str().unwrap().parse().unwrap();
+    let v = env.get(&env.admin, &format!("/folders/{inner}")).await;
+    assert!(v["types"].as_array().unwrap().iter().any(|t| t == "fx:Binder"), "the parent's folder type: {v}");
+    assert_eq!(v["compartments"].as_array().unwrap().len(), 1, "with its compartments: {v}");
+    let (s, v) = mkdir(&env.admin, b, json!({"name": "plain", "type": "base:Folder"})).await;
+    assert_eq!(s, 200, "{v}");
+    let plain: Uuid = v["created"]["folder"].as_str().unwrap().parse().unwrap();
+    let v = env.get(&env.admin, &format!("/folders/{plain}")).await;
+    assert!(!v["types"].as_array().unwrap().iter().any(|t| t == "fx:Binder"), "{v}");
+    for t in ["fx:Doc", "base:Room", "base:Structure", "x:Nope"] {
+        let (_, v) = mkdir(&env.admin, b, json!({"name": "x", "type": t})).await;
+        assert_eq!(v["error_id"], "folder.not_a_folder_type", "{t}: {v}");
+    }
+    // a writer of plain folders makes plain sub-folders, no binders
+    let writer = env.user("fx:folderwriter", Some(room)).await;
+    let (s, v) = mkdir(&writer, plain, json!({"name": "ok"})).await;
+    assert_eq!(s, 200, "{v}");
+    let (_, v) = mkdir(&writer, plain, json!({"name": "no", "type": "fx:Binder"})).await;
+    assert_eq!(v["error_id"], "rights.denied", "{v}");
+}

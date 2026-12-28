@@ -711,6 +711,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("folder.type_not_accepted", "file an object of a type the folder type accepts (GET /v1/folders/{id} lists accepts)"),
     ("folder.attach_room", "create the coincident structure with base:Room and base:Folder in one create"),
     ("folder.item_unknown", "list what the folder files with GET /v1/folders/{id}/items"),
+    ("folder.not_a_folder_type", "name base:Folder or a module type that derives from it, or leave out type for the parent's folder type"),
     ("folder.bad_cursor", "start the list again without cursor, or pass the next of the previous page"),
     ("folder.coincident_fixed", "delete the coincident structure instead; it stays a room and a folder while it exists"),
     (

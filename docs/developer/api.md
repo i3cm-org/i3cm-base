@@ -1655,7 +1655,7 @@ are described in [type notation](types.md#structures-and-folders).
 | `GET /v1/folders/{id}/items?cursor=&q=&limit=` | `{items, hidden, next, typeTitles}`: readable entries by id, each `{id, title, types, folder, _may: {unfile, delete}}`; `types` are the readable type parts, supertypes included (a binder shows `base:Folder` too); `folder` is `true` for every folder, of any folder type; entries of objects deleted since (a frozen folder keeps them) carry `deleted: true`; `hidden` counts every entry the caller cannot read, whatever `q` says |
 | `POST /v1/folders/{id}/items` `{"object": "<id>"}` | files the object (an order answer) |
 | `DELETE /v1/folders/{id}/items/{object}` | takes it out; an object not filed there or unreadable is `folder.item_unknown` (404) |
-| `POST /v1/folders/{id}/children` `{"name": "…"}` | a new sub-folder where the folder lies (write on the folder), `created.folder` |
+| `POST /v1/folders/{id}/children` `{"name": "…", "type"?: "…"}` | a new sub-folder where the folder lies (write on the folder), `created.folder`; `type` is `base:Folder` or a folder type the caller may create (another type is `folder.not_a_folder_type`), by default the folder's own most specific folder type (a binder's sub-folder is a binder, with its compartments), else `base:Folder`; the create hooks of its types run as for any `create` |
 | `PATCH /v1/folders/{id}` `{"name": "…"}` | renames the folder |
 | `DELETE /v1/folders/{id}` | deletes the folder with its sub-folders; what it files stays |
 

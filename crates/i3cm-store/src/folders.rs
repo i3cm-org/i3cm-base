@@ -614,6 +614,56 @@ impl Store {
         Ok(n)
     }
 
+    /// The folder type a new sub-folder of folder `id` gets by default: the most specific of the
+    /// folder's own types that bring `base:Folder`, else `base:Folder`.
+    pub async fn folder_type_of(&self, ctx: &Ctx, id: Uuid) -> Result<String> {
+        let c = self.client().await?;
+        let types = types_of(&**c, ctx.tenant, id, None).await?;
+        let own: Vec<&String> = types.iter().filter(|(t, implied)| !**implied && self.model.is_a(t, FOLDER)).map(|(t, _)| t).collect();
+        Ok(own
+            .iter()
+            .find(|t| !own.iter().any(|u| u != *t && self.model.is_a(u, t)))
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| FOLDER.to_string()))
+    }
+
+    /// A room folder `id` lies in, for a new sub-folder when the folder lies in no room of its
+    /// own (a sub-folder lies where its parent lies, through it): one where the caller may create
+    /// folders if there is one.
+    pub async fn folder_room(&self, ctx: &Ctx, id: Uuid) -> Result<Option<Uuid>> {
+        let c = self.client().await?;
+        let rooms: Vec<Uuid> = c
+            .query(
+                "SELECT DISTINCT room_id FROM object_room WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL ORDER BY room_id",
+                &[&ctx.tenant, &id],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        for r in &rooms {
+            let path = crate::read::anc_path(&**c, ctx.tenant, *r).await?;
+            if ctx.subject.may(Art::Create, FOLDER, &i3cm_core::rights::one(&path)) {
+                return Ok(Some(*r));
+            }
+        }
+        Ok(rooms.first().copied())
+    }
+
+    /// A type a caller names for a new sub-folder: a type of an active module that is
+    /// `base:Folder` or derives from it, not abstract, no room (`folder.not_a_folder_type`).
+    pub fn check_folder_type(&self, ctx: &Ctx, t: &str) -> Result<String> {
+        let ok = self.model.type_def(t).is_some_and(|d| !d.is_abstract)
+            && self.model.is_a(t, FOLDER)
+            && !self.model.is_a(t, ROOM)
+            && !ctx.inactive.contains(Model::module_of(t));
+        if !ok {
+            return Err(BaseError::invalid("folder.not_a_folder_type", "a sub-folder is of base:Folder or a folder type").with("type", t));
+        }
+        Ok(t.to_string())
+    }
+
     /// Folder `id` for a change through the folder routes: a live folder the caller reads, and
     /// not coincident (whose changes are its room kind's).
     pub async fn orthogonal_folder(&self, ctx: &Ctx, id: Uuid) -> Result<()> {

@@ -29,8 +29,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   Folders with compartments can be cloned; attaching a folder type creates its compartments,
   detaching it frees them. Folder answers carry `typeTitles`, `of` as `{id, title}` and `folder`
   on entries; the dry run of a delete and `object.referenced` carry `params.folders`. Folder list
-  cursors are opaque (name and id: a rename between pages skips nothing); new error ids
-  `folder.bad_cursor`, `folder.coincident_fixed`.
+  cursors are opaque (name and id: a rename between pages skips nothing). `POST
+  /v1/folders/{id}/children` takes an optional `type` (default: the parent's folder type). New
+  error ids `folder.bad_cursor`, `folder.coincident_fixed`, `folder.not_a_folder_type`.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
 
