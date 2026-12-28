@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  may, seatsAnswer, seatView, holderKind, hiddenHoldersText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
+  may, seatsAnswer, seatView, holderKind, pickerLabel, pickerCandidates, rightText, hiddenHoldersText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
   confirmTexts, seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, derivedSeats, derivedNote,
   seatGroupIcon, alsoFor, roomsAbove,
 } from "../lib/seats.js";
@@ -1107,4 +1107,53 @@ test("<base-room-seats>: a person's account and an agent's account are said as s
   assert.match(text(byFocus(b, `members|h|${A}`)), /Person: .*Ada/);
   assert.match(text(byFocus(b, `members|h|${C}`)), /Account: .*Bot/);
   assert.match(text(byFocus(b, `members|h|${B}`)), /Group: .*Sales/);
+});
+
+test("rightText reads the kernel's {sign, art, types}; older keys still count", () => {
+  assert.equal(rightText({ sign: "+", art: ["read", "write"], types: ["rstest:Desk", "base:Room"] }), "read, write — rstest:Desk, base:Room");
+  assert.equal(rightText({ sign: "+", art: "read", types: ["x:T"] }), "read — x:T", "one art as a string");
+  assert.equal(rightText({ sign: "block", art: ["delete"], types: ["x:T"] }), "blocked: delete — x:T");
+  assert.equal(rightText({ sign: "+", art: ["*"], types: ["*"] }, de), "alle Rechte — alle Typen");
+  assert.equal(rightText({ sign: "+", art: ["place"], types: [] }), "place — all types");
+  assert.equal(rightText({ kinds: ["read"], types: ["x:T"] }), "read — x:T", "the older key");
+  assert.equal(rightText({ types: ["x:T"] }), "? — x:T");
+});
+
+test("the holder picker: a type name as displayName is no name; registered accounts (module carriers) are left out", () => {
+  assert.equal(pickerLabel({ id: A, displayName: "Ada" }, "base:Carrier"), "Ada");
+  assert.equal(pickerLabel({ id: A, displayName: "base:Carrier", types: ["base:Carrier", "base:PersonAccount"] }, "base:Carrier"), A, "only the id is left");
+  assert.equal(pickerLabel({ id: A, displayName: "base:PersonAccount", types: ["base:PersonAccount"], login: "ada" }, "base:Carrier"), "ada");
+  assert.equal(pickerLabel({ id: A, displayName: "", title: "Sales" }), "Sales");
+  assert.equal(pickerLabel({ id: A, displayName: "Note: urgent" }, "base:Carrier"), "Note: urgent", "a colon alone is no type name");
+  const list = pickerCandidates([{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], name: "ada" },
+    { id: B, displayName: "Lead at X", seat: "projects:project/lead" },
+    { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Registered", "base:Carrier"] }, null, { displayName: "no id" }], "base:Carrier");
+  assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"]]);
+});
+
+test("<base-room-seats>: picker options named by pickerLabel, registered accounts left out, the live text uses the same name", async () => {
+  let seated = false;
+  const b = block({
+    "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, type: "account", displayName: "Ada" }] }] } : {}) }),
+    "GET /v1/profiles": { body: [{ name: "member", assign: "person" }] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], login: "ada" },
+      { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Carrier", "base:Registered"] }] },
+    "POST /v1/rooms/r1/seats/members/holders": () => { seated = true; return { status: 201, body: {} }; },
+  });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  assert.match(text(byFocus(b, `members|opt|${A}`)), /ada/);
+  assert.equal(byFocus(b, `members|opt|${C}`), undefined, "a module's carrier is no holder");
+  assert.doesNotMatch(text(b), /base:Carrier/);
+  byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
+  await settle(); await settle(); await settle();
+  assert.match(text(b), /ada now holds Members\./);
+});
+
+test("<base-room-seats>: the rights of a profile as the kernel names them", async () => {
+  const b = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: [{ ...answer().seats[1], profiles: [{ name: "rstest:helper", title: "rstest:helper", rights: [{ sign: "+", art: ["read"], types: ["rstest:Desk", "base:Room"] }], assign: "person" }] }] }) } });
+  await settle(); await settle();
+  byFocus(b, "members|rights").dispatchEvent(new Event("click"));
+  assert.match(text(b), /rstest:helper: read — rstest:Desk, base:Room/);
+  assert.doesNotMatch(text(b), /\? —/);
 });

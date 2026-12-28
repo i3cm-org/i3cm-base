@@ -4,7 +4,7 @@ import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
 import { hasFeature } from "../lib/features.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import {
-  seatsAnswer, seatView, holderKind, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
+  seatsAnswer, seatView, holderKind, pickerCandidates, rightText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
   seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, alsoFor, roomsAbove,
 } from "../lib/seats.js";
 import "./search-slot.js";
@@ -221,7 +221,7 @@ export class BaseRoomSeats extends HTMLElement {
     try {
       const page = await (await this.#api(holderPickerPath(p.type ?? "base:Carrier", { limit: PICK_PAGE, after: fresh ? null : p.after, slot: slotParams(p.text) }), signal ? { signal } : {})).json();
       if (this.#rows.get(name) !== p || mine !== p.seq) return null;
-      const list = (Array.isArray(page) ? page : []).filter((x) => !x?.seat);
+      const list = pickerCandidates(page, p.type ?? "base:Carrier");
       p.items.push(...list);
       p.after = (Array.isArray(page) ? page.at(-1)?.id : null) ?? p.after;
       p.done = !Array.isArray(page) || page.length < PICK_PAGE;
@@ -262,7 +262,7 @@ export class BaseRoomSeats extends HTMLElement {
   choose(name, holder) {
     const p = this.#rows.get(name), seat = this.#seat(name);
     if (p?.panel !== "pick" || p.busy || !seat || !holder?.id) return;
-    const label = holder.displayName || holder.title || holder.id;
+    const label = holder.label || holder.displayName || holder.title || holder.id;
     const said = fill(this.#T("{holder} now holds {seat}."), { holder: label, seat: seat.title });
     const focus = `${name}|h|${holder.id}`;
     if (p.mode === "replace") {
@@ -472,9 +472,11 @@ export class BaseRoomSeats extends HTMLElement {
       this.#notice ? this.#error$(this.#notice) : null,
       this.#error ? this.#error$(this.#error) : null,
       this.#error ? again() : null,
+      // a narrow screen scrolls the table in its own region (focusable, named by the heading)
+      el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-labelledby": headId },
       el("table", { class: "rs-table", "aria-labelledby": headId },
         el("thead", {}, el("tr", {}, [T("Seat"), T("Profiles"), T("Holders"), ...(this.readonly ? [] : [T("Actions")])].map((h) => el("th", { scope: "col" }, h)))),
-        el("tbody", {}, a.seats.map((s) => this.#row(s, a)))),
+        el("tbody", {}, a.seats.map((s) => this.#row(s, a))))),
       this.readonly ? null : el("p", { class: "gv-info rs-hint" }, T("Further people may have access through rooms above or direct assignments.")),
       this.readonly ? null : this.#renderAbove(),
     ].filter(Boolean));
@@ -549,7 +551,7 @@ export class BaseRoomSeats extends HTMLElement {
           el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));
     }
     // the holder picker: a list with a search slot (or a filter over what is loaded)
-    const items = r.slot ? r.items : r.items.filter((x) => !r.filter || (x.displayName ?? "").toLowerCase().includes(r.filter.toLowerCase()));
+    const items = r.slot ? r.items : r.items.filter((x) => !r.filter || (x.label ?? "").toLowerCase().includes(r.filter.toLowerCase()));
     const keys = (ev, x) => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault?.(); this.choose(name, x); }
       else if (ev.key === "ArrowDown") { ev.preventDefault?.(); ev.target?.nextElementSibling?.focus?.(); }
@@ -570,7 +572,7 @@ export class BaseRoomSeats extends HTMLElement {
       r.slot ?? filterIn,
       r.error ? this.#error$(r.error) : null,
       el("ul", { class: "of-options", role: "listbox", "aria-label": T("Holders"), "aria-disabled": r.busy ? "true" : null }, items.map((x) => el("li", { role: "option", tabindex: "0", "aria-selected": "false", "aria-disabled": r.busy ? "true" : null, "data-focus": `${name}|opt|${x.id}`,
-        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKind(x), T), x.displayName || x.title || x.id))),
+        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKind(x), T), x.label))),
       el("div", { class: "of-bar" },
         !r.done ? el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|more`, onclick: () => this.morePicker(name) }, T("Load more")) : null,
         el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));
@@ -595,12 +597,6 @@ function kindMark(kind, T) {
 }
 
 /** One right of a profile as text: its kinds and its types ("read, write — tasks:Task"). */
-function rightText(x, T) {
-  if (typeof x === "string") return x;
-  const kinds = [].concat(x?.kinds ?? x?.rights ?? x?.right ?? x?.kind ?? []).join(", ");
-  const types = [].concat(x?.types ?? x?.type ?? []).join(", ");
-  return `${kinds || "?"} — ${types || T("all types")}`;
-}
 
 /** A read that says "not there" (404): no section, no error. */
 const notThere = (e) => e?.status === 404;

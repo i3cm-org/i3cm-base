@@ -110,6 +110,23 @@ test("the server's reasons win for red rows; a row only the server lists without
   assert.deepEqual(plain.find((x) => x.art.join() === "grant").reasons, ["reserved-art"]);
 });
 
+test("a seat profile's right the server names with room \"\" is the catalog's row at the room of the seat", () => {
+  const preview = rightsPreview(catalog, "projects", { rooms: true });
+  const seatRows = preview.filter((r) => r.seat);
+  assert.ok(seatRows.length, "the catalog has seat rows");
+  const answered = preview.map(({ profile, art, types, room, color }) => ({ profile, art, types, room: room === null ? "" : room, color: "red" }));
+  const m = mergeRights(preview, answered);
+  assert.equal(m.length, preview.length, "no row added: each matches its catalog row");
+  for (const r of m.filter((x) => x.seat)) {
+    assert.equal(r.room, null);
+    assert.equal(r.source, "server");
+    assert.ok(!r.reasons.includes("server") || !preview.find((p) => p.profile === r.profile && p.seat)?.reasons.length, "the catalog's reasons, not only 'server'");
+  }
+  // a row only the server lists with room "" is a seat row too
+  const only = mergeRights([], [{ profile: "projects:y", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
+  assert.deepEqual([only[0].room, only[0].seat], [null, true]);
+});
+
 const kernelReport = { changes: ["profile projects:manager updated", { id: "types.supertype_added", params: { type: "projects:Project" } }],
   withdraws: [{ id: "block_removed", params: { profile: "projects:archived" } }, { id: "seats.removed", params: { seat: "old", holders: 3 } }, { id: "x.taken", params: {} }],
   warnings: [{ id: "seats.single_violated", params: { seat: "manager", holders: 2 } }, "agent y keeps an old profile"] };
@@ -386,6 +403,21 @@ test("operator: a dry run the server does not offer, refuses for this route or a
     assert.equal(installs(c).length, 1, "installing stays possible");
     assert.equal(installs(c)[0].init.headers.Authorization, `Bearer ${secret}`);
   }
+});
+
+test("operator: a dry run refused as not offered yet (install.dry_run_unsupported) says so, without an error; installing stays possible", async () => {
+  const c = operatorConsole({ [DRY]: { status: 400, body: { error_id: "install.dry_run_unsupported", description: "this kernel offers no dry run of an install", hint: "install without dry_run" } },
+    "POST /v1/operator/modules/install": installed }, ["room-kinds", "seats"]);
+  document.connect(c);
+  await c.loadRegistry(secret);
+  const r = await c.reviewInstall("projects", "2.0.0");
+  assert.equal(r.state, "unavailable");
+  assert.equal(r.error ?? null, null);
+  const all = text(c);
+  assert.ok(all.includes("This server cannot preview the withdrawals of an installation yet"));
+  assert.ok(!all.includes("this kernel offers no dry run"), "no error line");
+  await c.confirmReview();
+  assert.equal(installs(c).length, 1, "installing stays possible");
 });
 
 test("operator: a dry run answered as an installation is reported as installed; a tenant's unreadable report is said", async () => {

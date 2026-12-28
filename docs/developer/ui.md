@@ -497,7 +497,8 @@ administration tree. It keeps activating modules; there is no deactivation.
   a required module is not installed or the modules form a cycle. "Activate" is disabled while a
   check runs.
 * **Rights after a dry run** (`mergeRights`): rows are matched by profile, rights, types and
-  room. A row the server lists takes the server's colour; sign and the reasons of a
+  room; a room the server names as `""` counts as none (a seat profile's right at the room of
+  the seat), so it matches the catalog's row and keeps its reasons. A row the server lists takes the server's colour; sign and the reasons of a
   red row stay from the catalog, because the answer does not carry them. A row the server marks
   red for which the catalog gives no reason gets the reason "the server marks it as beyond the
   module". A row only the server lists is added (its sign shown as "—", and the reason above if
@@ -627,8 +628,11 @@ secret is valid for the whole instance and also opens the other operator endpoin
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than
-  `operator.denied`, 403), or answers in another form; any other error is shown in the panel with
-  its hint. In all these cases installing stays possible and the secret is kept. Only
+  `operator.denied`, 403), or answers in another form; a server that refuses it as not offered
+  yet (`install.dry_run_unsupported`) gets the note "This server cannot preview the withdrawals
+  of an installation yet: they are in the report after the start." instead, without an error;
+  the panel then asks as a plain confirmation. Any other error is shown in the panel with its
+  hint. In all these cases installing stays possible and the secret is kept. Only
   `operator.denied` forgets the secret, and then nothing else happens. An ok answer without
   `"dry_run": true` that names `installed` comes from a server that installed instead of checking:
   the panel closes (the installation is reported also when the panel was cancelled meanwhile), and the page reports the installation as after "Install" (with the note that
@@ -1088,10 +1092,14 @@ for a person or `title` for a group or agent, `_may.unseat`, and `me: true` for 
 heading: one row per seat with the title as row header (`th scope="row"`; the description in a
 toggletip "ⓘ" that opens with Enter and closes with Escape and is said by the live region, and as
 the header's `aria-describedby` from a hidden element, so it is not part of the header's name),
-the profiles (their rights behind a button with `aria-expanded`), the holders (person, account or
+the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
+it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
+right" or "all types"), the holders (person, account or
 group, with a symbol and the kind as text for a screen reader), "at most one holder" for `single`,
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
-is named and none is hidden, and the actions.
+is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
+a region of its own (`.rs-scroll`, focusable, named by the heading), so the Actions column stays
+reachable; My seats does the same.
 
 **The caller** is the holder that carries `me: true` (or the one the property `me` names). The
 block does not read the caller's account: a caller that holds a seat it cannot read itself is
@@ -1122,7 +1130,10 @@ it off, the form the kernel documents for a seat's operation (not the `seat` hoo
 
 The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
-groups are not offered; with a search slot where the server's lists take one (Arrow Down moves
+groups are not offered; accounts that carry `base:Registered` (a module's carrier account, which
+the kernel refuses as a holder) are left out too. An option is named by its `displayName`;
+where that is missing or only a type name (the listed type or one of its `types`), by its title,
+name or login, else its id, and the announcement after choosing uses the same name; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in
 it; a text still being composed by an input method is filtered once it is done). Escape anywhere
 in the picker closes it. When "Load more" brings the end of the list, the button goes and its
@@ -2531,6 +2542,9 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   object, a refusal with the references in the way and "Show all". Move to… sends its order with
   an `Idempotency-Key`. Dragging an entry onto a folder of the tree files it there in addition;
   dropping it on the folder it came from does nothing.
+* **After filing:** Add… and File in… say "Filed in {name}." in the result line (an own write
+  ends the result line of the one before, so an old "Filed again." does not stay); after File
+  in… the focus goes back to the entry, which stays in the folder shown.
 * **Pickers:** "Add…" lists the types the folder accepts (`accepts`; a selector "Type" when there
   are several) from `GET /v1/types/{t}/objects?q=&prefix=true`, else the search
   (`GET /v1/search?q=`, from the first word: "Type a word to search."). "File in…" and "Move

@@ -189,10 +189,13 @@ export function registryView(registry, installed) {
  * take its colour (sign, condition and reasons stay from the catalog, which the answer does not
  * carry), rows only the server lists are added, rows the server does not list are left out.
  * Rows marked `extra` (not listed by the server) are kept as they are. Each row says where its
- * colour comes from (`source`: "server" or "catalog").
+ * colour comes from (`source`: "server" or "catalog"). A right the server names with `room: ""`
+ * counts as one without a room (`null`, the room of the seat for a seat profile).
  */
 export function mergeRights(preview, answered) {
-  const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), r.room]);
+  // a right without a room of its own (a seat profile's: the room of the seat) comes as null or ""
+  const roomOf = (v) => (v === "" || v === undefined ? null : v);
+  const key = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), roomOf(r.room)]);
   const left = new Map();
   for (const r of answered ?? []) (left.get(key(r)) ?? left.set(key(r), []).get(key(r))).push(r);
   const out = [];
@@ -203,8 +206,8 @@ export function mergeRights(preview, answered) {
     if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"])) : [], source: "server" });
   }
   for (const list of left.values()) for (const y of list) {
-    const row = { profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: y.room, when: null, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? ["server"]) : [], source: "server" };
-    if (y.seat === true || y.room === null) row.seat = true;
+    const row = { profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: roomOf(y.room), when: null, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? ["server"]) : [], source: "server" };
+    if (y.seat === true || roomOf(y.room) === null) row.seat = true;
     out.push(row);
   }
   return out;

@@ -302,7 +302,9 @@ export class BaseModuleConsole extends HTMLElement {
    * (an installation runs, or another review replaced this one), else the review. A dry run the
    * server does not offer (404, 405), refuses for this route only (401 other than
    * `operator.denied`, 403) or answers in another form leaves the note that withdrawals are only
-   * in the report after the start; other errors are shown. Installing stays possible.
+   * in the report after the start; a server that refuses it as not offered yet
+   * (`install.dry_run_unsupported`) says it cannot preview them yet, without an error; other
+   * errors are shown. Installing stays possible.
    */
   async reviewInstall(name, version) {
     if (this.#busy) return false;
@@ -331,7 +333,9 @@ export class BaseModuleConsole extends HTMLElement {
       if (this.#review !== r) return false;
       if (e?.status === 401 && e?.error_id === "operator.denied") { this.#regError = e; this.#denied(e); this.#review = null; this.render(); return false; }
       r.state = "unavailable";
-      if (!(e instanceof ApiError) || ![401, 403, 404, 405].includes(e.status)) r.error = e;
+      // a server that refuses the dry run of an installation offers none yet: no error, a note
+      if (e?.error_id === "install.dry_run_unsupported") r.noPreview = true;
+      else if (!(e instanceof ApiError) || ![401, 403, 404, 405].includes(e.status)) r.error = e;
     }
     this.render();
     this.querySelector?.('[data-focus="review"]')?.focus?.();
@@ -669,7 +673,9 @@ export class BaseModuleConsole extends HTMLElement {
     return el("section", { class: "panel mc-review", "data-module": r.name },
       el("h3", { tabindex: "-1", "data-focus": "review" }, fill(t("Install {name} {version}?"), { name: r.name, version: r.version ?? "" })),
       r.state === "checking" ? el("p", {}, el("fluent-spinner", { size: "tiny" }), " ", t("The server is checking the installation…"))
-        : r.state === "unavailable" ? el("div", {}, el("p", { class: "error-hint mc-no-dry-run", role: once(r) }, t("Withdrawals only in the report after the start")), r.error ? this.#errorLine(r.error) : null)
+        : r.state === "unavailable" ? el("div", {}, el("p", { class: "error-hint mc-no-dry-run", role: once(r) },
+          r.noPreview ? t("This server cannot preview the withdrawals of an installation yet: they are in the report after the start.") : t("Withdrawals only in the report after the start")),
+          r.error ? this.#errorLine(r.error) : null)
         : el("div", {},
           el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
           // withdrawals of all tenants first, each named with its tenant

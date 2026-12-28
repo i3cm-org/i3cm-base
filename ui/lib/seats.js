@@ -199,6 +199,45 @@ export function holderPickerType(seat, assignOf = {}, module = "") {
   return account ? "base:Account" : "base:Carrier";
 }
 
+/**
+ * The name an entry of the holder picker is shown by: its `displayName`, unless that is missing or
+ * only a type name (the listed `type` or one of the entry's `types`, as a server may answer for a
+ * carrier without a name of its own); then its title, name or login, else its id.
+ */
+export function pickerLabel(x, type = "") {
+  const dn = str(x?.displayName);
+  const types = [type, ...(Array.isArray(x?.types) ? x.types : [])].filter(Boolean);
+  if (dn && !(dn.includes(":") && types.includes(dn))) return dn;
+  return str(x?.title || x?.name || x?.login || x?.id);
+}
+
+/** The module's own registered accounts (`base:Registered`: a module's carrier, a drone's account). */
+export const REGISTERED = "base:Registered";
+
+/**
+ * The candidates of one page of the holder picker: without seat groups (`seat`) and without
+ * registered accounts (`types` with `base:Registered`, a module's carrier), each with its `label`
+ * (pickerLabel).
+ */
+export function pickerCandidates(page, type = "") {
+  return (Array.isArray(page) ? page : [])
+    .filter((x) => x && typeof x === "object" && x.id && !x.seat && !(Array.isArray(x.types) && x.types.includes(REGISTERED)))
+    .map((x) => ({ ...x, label: pickerLabel(x, type) }));
+}
+
+/**
+ * One right of a profile as text: its arts and its types ("read, write — tasks:Task"), "blocked:"
+ * before a right with `sign: "block"`. The kernel names a right `{sign, art, types, room?}` (`art`
+ * a list or one name, `*` for every art); `kinds`, `rights` and `kind` are read where `art` is missing.
+ */
+export function rightText(x, T) {
+  const t = id(T);
+  if (typeof x === "string") return x;
+  const arts = [].concat(x?.art ?? x?.kinds ?? x?.rights ?? x?.right ?? x?.kind ?? []).map((a) => (a === "*" ? t("every right") : a)).join(", ");
+  const types = [].concat(x?.types ?? x?.type ?? []).map((y) => (y === "*" ? t("all types") : y)).join(", ");
+  return `${x?.sign === "block" ? `${t("blocked:")} ` : ""}${arts || "?"} — ${types || t("all types")}`;
+}
+
 /** The path of one page of the holder picker: seat groups are left out (`seats=false`). */
 export function holderPickerPath(type, { limit = 50, after = null, slot = {} } = {}) {
   const qs = new URLSearchParams({ limit: String(limit), seats: "false", ...(after ? { after } : {}), ...slot });

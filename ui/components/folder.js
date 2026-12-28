@@ -617,9 +617,9 @@ export class BaseFolder extends HTMLElement {
     this.render();
   }
 
-  /** An own write: the undo of the one before ends, the page hears of it. */
+  /** An own write: the undo and the result line of the one before end, the page hears of it. */
   #wrote(folder = this.#sel) {
-    this.#undo = null; this.#actionError = null;
+    this.#undo = null; this.#actionError = null; this.#status = "";
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { folder }, bubbles: true, composed: true }));
   }
   #say(text) { this.#status = text; this.render(); }
@@ -636,7 +636,7 @@ export class BaseFolder extends HTMLElement {
     if (!f) return;
     const object = await this.#objectPicker(f);
     if (!object || this.#sel !== f.id) return;
-    await this.#file(f, object.id);
+    if (await this.#file(f, object.id) && this.#sel === f.id) this.#say(fill(this.#t("Filed in {name}."), { name: f.title }));
   }
 
   /** File `object` in folder `f` (asked first at a coincident folder). Resolves to whether it worked. */
@@ -669,7 +669,11 @@ export class BaseFolder extends HTMLElement {
     const to = await this.#folderPicker(move ? "Move to…" : "File in…", from.id, item.id);
     if (!to || !still()) return;
     if (!move) {
-      if (await this.#file(to, item.id)) this.#say(fill(T("Filed in {name}."), { name: to.title }));
+      if (await this.#file(to, item.id)) {
+        this.#say(fill(T("Filed in {name}."), { name: to.title }));
+        // the picker is gone: the focus goes back to the entry (it stays here: filing adds)
+        if (still()) this.#focus(`i:${item.id}`); else this.#focusList();
+      }
       return;
     }
     // the room the entry leaves (its sharing there ends), then the room it goes to

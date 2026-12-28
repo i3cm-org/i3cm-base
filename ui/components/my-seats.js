@@ -238,9 +238,11 @@ export class BaseMySeats extends HTMLElement {
     this.#body.replaceChildren(...[
       head, ...status,
       views.length
-        ? el("table", { class: "rs-table ms-table", "aria-labelledby": headId, tabindex: "-1", "data-focus": "list" },
-          el("thead", {}, el("tr", {}, [T("Room"), T("Seat"), T("Kind"), T("Module"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
-          el("tbody", {}, views.map((v) => this.#tr(v))))
+        // a narrow screen scrolls the table in its own region
+        ? el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-labelledby": headId },
+          el("table", { class: "rs-table ms-table", "aria-labelledby": headId, tabindex: "-1", "data-focus": "list" },
+            el("thead", {}, el("tr", {}, [T("Room"), T("Seat"), T("Kind"), T("Module"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
+            el("tbody", {}, views.map((v) => this.#tr(v)))))
         : this.#loading ? null : el("p", { class: "empty", tabindex: "-1", "data-focus": "list" }, T("You hold no seats.")),
     ].filter(Boolean));
   }

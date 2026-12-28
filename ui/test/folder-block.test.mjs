@@ -454,6 +454,28 @@ test("type titles in Add…: the selector and the candidates show the titles of 
   assert.ok(dialog(f).textContent.includes("Vertrag Dokument"), "a candidate's type by its title");
 });
 
+test("Add… after Undo: the result line says the new filing, not the old \"Filed again.\"", async () => {
+  const filed = new Set([D, E]);
+  const api = tree({
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Projektmappe", { accepts: ["dms:Document"], typeTitles: { "dms:Document": "Dokument" } }) },
+    [`GET /v1/folders/${A}/items`]: () => items([item(D, "Angebot"), item(E, "Brief"), item(X, "Vertrag")].filter((x) => filed.has(x.id))),
+    [`DELETE /v1/folders/${A}/items/${D}`]: () => { filed.delete(D); return { body: {} }; },
+    [`POST /v1/folders/${A}/items`]: ({ body }) => { filed.add(body.object); return { body: {} }; },
+    "GET /v1/types/dms%3ADocument/objects": { body: { items: [{ id: X, title: "Vertrag", types: ["dms:Document"] }] } },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete" });
+  await until(() => !!button(f, "Undo"));
+  fire(button(f, "Undo"), "click");
+  await until(() => f.textContent.includes("Filed again."));
+  fire(button(f, "Add…"), "click");
+  await until(() => dialog(f)?.textContent.includes("Vertrag"));
+  fire(dialog(f).querySelectorAll("li").find((li) => li.textContent.includes("Vertrag")), "click");
+  await until(() => f.textContent.includes("Filed in Projektmappe."));
+  assert.ok(!f.textContent.includes("Filed again."), "the old result line is gone");
+});
+
 test("a new subfolder: the id from created.folder of the order's answer gets the focus", async () => {
   const api = tree({
     [`POST /v1/folders/${A}/children`]: { body: { txn: 7, created: { folder: X.toUpperCase() } } },
