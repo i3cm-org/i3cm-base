@@ -851,11 +851,11 @@ async fn an_operation_seat_is_left_as_any_other() {
 }
 
 /// A holder leaves its seat on its own (the seat `porter` reads nothing of the room; holding a
-/// seat at a room makes the room itself readable), also when a block keeps it from reading the
-/// room. At a room it cannot read the operation does not tell a seat it does not hold from an
-/// unknown room.
+/// seat at a room makes the room itself readable, a block included, so a holder always reads
+/// the room it leaves). At a room it cannot read the operation does not tell a seat it does not
+/// hold from an unknown room.
 #[tokio::test]
-async fn a_holder_leaves_a_seat_at_a_room_it_does_not_read() {
+async fn a_holder_leaves_its_seat_and_learns_nothing_of_other_rooms() {
     let env = env().await;
     let (room, _) = env.mailbox("mia").await;
     let (other, _) = env.mailbox("nils").await;
@@ -870,12 +870,10 @@ async fn a_holder_leaves_a_seat_at_a_room_it_does_not_read() {
     assert_eq!(env.unseat(&anna_c, other, "owner", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, other, "boss", anna).await, Err("object.not_found".into()));
     assert_eq!(env.unseat(&anna_c, Uuid::new_v4(), "owner", anna).await, Err("object.not_found".into()));
-    // a block keeps her from reading the room she holds the seat at (at the root, where the room
-    // lies): she still leaves it, and then the room is unknown to her
+    // a block on rooms does not hide the room she holds the seat at; she leaves it, and then the
+    // room is unknown to her
     env.admin.assign_in("sx:blind", anna, env.root).await.unwrap();
-    let (s, _) = env.call(&anna_c, reqwest::Method::GET, &format!("/rooms/{room}/seats"), None).await;
-    assert_eq!(s, 404);
-    assert_eq!(err_id(anna_c.get_object(room, None).await.unwrap_err()), "object.not_found");
+    env.get(&anna_c, &format!("/rooms/{room}/seats")).await;
     env.unseat(&anna_c, room, "porter", anna).await.unwrap();
     assert_eq!(env.get(&anna_c, "/me/seats").await["seats"], json!([]));
     assert_eq!(env.unseat(&anna_c, room, "porter", anna).await, Err("object.not_found".into()));
