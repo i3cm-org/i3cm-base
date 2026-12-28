@@ -13,29 +13,37 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+import { seatSections, sectionFor } from "./components/room-seats.js";
+import "./components/my-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
+// the building block <base-folder> (folders of the kernel) for the templates of pages
+import "./components/folder.js";
 import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
-import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
+import { placePages, ADMIN_LEVELS, settingsTabs } from "./lib/pages.js";
+import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE, SETTINGS_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
-import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
-import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
+import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
+import { referencedRefusal } from "./lib/blockers.js";
+import { leaveRefused as leaveQuestion } from "./lib/folders.js";
+import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter, forgetListSearch } from "./lib/search-slot.js";
+import { serverFeatures, forgetFeatures } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
+import { seatGroupIcon } from "./lib/seats.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -48,6 +56,8 @@ const UI_DE = {
   ...CONSOLE_DE,
   ...SEARCH_DE,
   ...BLOCKS_DE,
+  ...FOLDER_DE,
+  ...SEATS_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -122,10 +132,10 @@ const UI_DE = {
   "This page is not available.": "Diese Seite ist nicht verfügbar.", "This page is not available in this version of the frame.": "Diese Seite gibt es in dieser Version des Rahmens nicht.",
   "This page of the module is missing:": "Diese Seite des Moduls fehlt:", "Person menu": "Personenmenü",
   "More": "Mehr", "User administration": "Benutzerverwaltung", "Module administration": "Modulverwaltung", "Tenant administration": "Mandantenverwaltung",
-  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht Ihnen nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
-  "This object is not available to you.": "Dieses Objekt steht Ihnen nicht zur Verfügung.",
+  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht dir nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
+  "This object is not available to you.": "Dieses Objekt steht dir nicht zur Verfügung.",
   "The list of pages could not be checked:": "Die Liste der Seiten konnte nicht geprüft werden:",
-  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Laden Sie die Seite neu, um die neue Version zu verwenden.",
+  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Lade die Seite neu, um die neue Version zu verwenden.",
   "The new modules could not be loaded:": "Die neuen Module konnten nicht geladen werden:",
   "The file of module {module} could not be loaded:": "Die Datei des Moduls {module} konnte nicht geladen werden:",
   "Profiles of {module}": "Profile von {module}", "{module} in this tenant": "{module} in diesem Mandanten",
@@ -258,10 +268,10 @@ async function signOut() {
  */
 function clearSession() {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear();
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api);
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
@@ -294,6 +304,8 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
+// a person menu opened after a failed read of the tabs of My settings asks again
+$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings().catch(() => {}); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -481,7 +493,7 @@ const activation = treeActivation($("#tree"), {
   pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }),
   entry: (item) => {
     const i = info.get(item);
-    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { treeShown = item; select(i.aspect, i.entry, i.parentName); }
+    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { if (leaveRefused()) { treeBack(); return; } treeShown = item; select(i.aspect, i.entry, i.parentName); }
   },
   acting: (item) => frameSet.delete(item),
 });
@@ -493,6 +505,8 @@ $("#tree").addEventListener("change", (ev) => {
   const i = info.get(item);
   if (i?.page) { if (!activation.activated(item)) selectInTree(treeShown?.isConnected ? treeShown : null); return; }
   if (!i || i.more || !i.entry) return;
+  // uploads still running on the page shown: declined, the tree goes back to what is shown
+  if (leaveRefused()) { treeBack(); return; }
   treeShown = item;
   select(i.aspect, i.entry, i.parentName);
 });
@@ -523,6 +537,8 @@ const ICONS = {
   node: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h4l1.5 1.5h7.5A1.5 1.5 0 0 1 18 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14.5z"/></svg>',
   object: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M4 3.5A1.5 1.5 0 0 1 5.5 2h9A1.5 1.5 0 0 1 16 3.5v13a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 16.5zM7 6h6v1H7zm0 3h6v1H7zm0 3h4v1H7z"/></svg>',
   file: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M5 2h6l4 4v10.5A1.5 1.5 0 0 1 13.5 18h-8A1.5 1.5 0 0 1 4 16.5v-13A1.5 1.5 0 0 1 5.5 2zm6 1v3h3z"/></svg>',
+  // a seat of a room (a seat group in a list): a chair
+  seat: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M6 2.5A1.5 1.5 0 0 1 7.5 1h5A1.5 1.5 0 0 1 14 2.5V10h1a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-.5V18h-1.5v-4.5h-7V18H5.5v-4.5H5a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1h1z"/></svg>',
 };
 
 /**
@@ -596,7 +612,7 @@ class BaseListView extends HTMLElement {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
         it.badge != null ? el("span", { class: "badge" }, it.badge) : null, el("span", { class: "secondary" }, it.secondary || ""));
-      li.querySelector(".icon").innerHTML = ICONS[it.icon] || ICONS.object;
+      li.querySelector(".icon").innerHTML = ICONS[seatGroupIcon(it)] || ICONS.object;
       li.addEventListener("click", () => this.choose(li, it, true));
       li._item = it;
       this.items.push(it); this.ul.append(li);
@@ -862,19 +878,40 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
+  // a seat left in My seats can take pages away: the list is checked again
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (!current) return;
   const { aspect, entry, parentName } = current;
-  // the tree too: names and counts of the entries that show the node, and what lies below it;
-  // writes in quick succession (a component that saves as one types) read the tree once
+  treeAfterWrite(aspect, entry);
+  // a block of seats a module put into its template reads its seats again itself: showing the
+  // node anew would take its focus and its announcement
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-room-seats") return;
+  select(aspect, entry, parentName);
+});
+/** After a write on the node shown: the tree too, names and counts of the entries that show the
+ *  node, and what lies below it; writes in quick succession (a component that saves as one types)
+ *  read the tree once. */
+function treeAfterWrite(aspect, entry) {
   const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
-  select(aspect, entry, parentName);
+}
+// a block of seats a module put into its template or page: the room is gone for the caller after
+// a write (the sections of the Details tab handle this themselves); the focus goes to the heading
+// of the node, or to the first heading of the page
+document.addEventListener("seats-gone", () => {
+  // on a page: its first heading that is shown (not inside something hidden), else the page itself
+  const shown = (e) => { for (let x = e; x; x = x.parentElement) if (x.hidden) return false; return true; };
+  const page = $("#page-content");
+  const h = !$("#page").hidden ? [...page.querySelectorAll("h1, h2, h3")].find(shown) ?? page.firstElementChild ?? page : current ? $("#title") : null;
+  if (!h) return;
+  if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
+  h.focus();
 });
 /** Tree items to read again after components wrote, collected over a short pause. */
 const treeAfterChange = new Set();
@@ -936,6 +973,9 @@ const nav = pageNav({
   changed: () => { if (!$("#app").hidden) pagesChanged(); },
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
   warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
+  settings: () => mySettings.length > 0,
+  // while it waits, the page area says so
+  readSettings: () => { pageArea().replaceChildren(el("p", { class: "gv-info", "aria-busy": "true" }, T("Loading…"))); return readSettings(); },
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -974,11 +1014,47 @@ function pageLink(p, attrs = {}) {
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
+/** The tabs of "My settings" (lib/pages.js settingsTabs), read at the start; none: no "My settings". */
+let mySettings = [];
+let settingsRead = null;
+/**
+ * Read the tabs of "My settings" from the features of GET /v1/version (lib/features.js, shared with
+ * every caller; nothing waits for it but an address of My settings). Resolves to whether there is a
+ * tab; rejects when the version could not be read (or drawing the tabs failed). Only a failed read
+ * is asked again (when the person menu opens and before the address of My settings is refused); an
+ * answer is kept for the session.
+ */
+function readSettings() {
+  const session = nav.session;
+  if (settingsRead) return settingsRead;
+  const read = settingsRead = serverFeatures(api).then((f) => {
+    if (session !== nav.session) return false;
+    const tabs = settingsTabs([...f]), had = mySettings.length;
+    mySettings = tabs;
+    if (tabs.length !== had && !$("#app").hidden) {
+      // a header button or menu entry that has the focus keeps it (a button may move into "More")
+      const boxes = ["#self-pages", "#pages", "#more-pages"], a = document.activeElement;
+      const box = boxes.find((b) => $(b).contains(a)), key = box ? a.closest?.("[data-key]")?.dataset.key : null;
+      renderPages();
+      if (key) {
+        const at = (b) => $(b).querySelector(`[data-key="${CSS.escape(key)}"]`);
+        (at(box) ?? boxes.map(at).find(Boolean))?.focus();
+      }
+    }
+    return tabs.length > 0;
+  }).catch((e) => {
+    if (settingsRead === read) settingsRead = null;
+    throw e;
+  });
+  return read;
+}
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
-  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
+  // "My settings" first in the person menu, when the frame has a tab for it
+  const own = mySettings.length && !self.some((p) => p.key === SETTINGS_PAGE.key) ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
+  $("#self-pages").replaceChildren(...[...own, ...self].map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
   markCurrent();
 }
@@ -1079,6 +1155,8 @@ function markShownPage() {
  * the page is opened for (its components get it as `context`).
  */
 async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
+  // uploads still running on the page shown: asked first (an address change asked already)
+  if (push && leaveRefused()) { treeBack(); markCurrent(); return; }
   current = null;
   barMessage("open", null);
   const view = await nav.resolve({ p: key, a, n }, { push });
@@ -1087,6 +1165,7 @@ async function openPage(key, { push = false, a = null, n = null, navigated = fal
   pageBar = view.bar ? adminBar(view.bar) : null;
   if (view.show === "not-available") pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available.")));
   else if (view.show === "admin") showAdmin();
+  else if (view.show === "settings") showSettings();
   else if (view.show === "frame") FRAME_PAGES[p.name]();
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
@@ -1135,7 +1214,7 @@ function showPage(ns, t, context = null, { navigated = false } = {}) {
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
-  for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
+  for (const e of page.querySelectorAll("*")) { if (e.localName === "base-folder") e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1343,6 +1422,8 @@ class BaseAspectTree extends HTMLElement {
     setScope(this.pane, scopeOf({ aspect: target.aspect }));
     this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
     if (summary) wireModules(this.pane, summary.i3cmContext);
+    // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1403,6 +1484,8 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
+  // uploads still running on the page shown: asked first; declined, nothing changes
+  if (leaveRefused()) return;
   // the note after a delete belongs to this entry only, and is taken at once (any later return drops it)
   const note = deletedNote?.entry === entry ? deletedNote.text : null;
   deletedNote = null;
@@ -1434,6 +1517,8 @@ async function select(aspect, entry, parentName) {
   // the entry shown after deleting an object below it says so once
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
+  // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1487,17 +1572,24 @@ function detailsView(detail, id) {
   const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del, editBtn) }, T("Delete…"));
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
-  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
+  const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
+  object.then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
+  // the seats of the room the object is served by, or of the room itself (only on a server with
+  // seats); after a write there the attributes are read again (derived fields), unless a form is
+  // open or another node is shown by the time the answer comes
+  const stale = () => !!formOpen() || current !== here;
+  const seats = objectSeats(id, here, object, () => (stale() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { if (stale()) return; detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
     ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
-    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    Object.assign(f, { api, t: T, lang: navigator.language || "en", seatTitles: seats.titles });
+    f.addEventListener("seats-show", (ev) => seats.focus(ev.detail?.kind));
     // cancelled: the object as it is now (someone may have changed it meanwhile)
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
@@ -1505,7 +1597,31 @@ function detailsView(detail, id) {
     f.edit(id).then(() => f.focusFirst());
   };
   show();
-  return box;
+  return el("div", {}, box, seats.box);
+}
+/**
+ * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
+ * `box`, the seat titles of its rooms for derived fields (`titles`, "kind/seat" → title, filled as
+ * the sections load) and `focus(kind)`, which moves to the section of that room kind (else the
+ * first). `object` is the object's answer as the Details tab read it (one read for both). Writes in
+ * a section read the attributes again (`reread`) instead of showing the whole node anew, so the
+ * focus and the announcement of the section stay.
+ */
+function objectSeats(id, here, object, reread) {
+  const box = el("div", { class: "seat-sections" }), titles = new Map();
+  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) { treeAfterWrite(here.aspect, here.entry); reread(); } });
+  // handled here (onGone), not by the frame's listener for blocks of modules
+  box.addEventListener("seats-gone", (ev) => ev.stopPropagation());
+  seatSections(box, { api, catalog: catalogOnce, id, object, t: T,
+    onLoaded: (m) => { for (const [k, v] of m) titles.set(k, v); formOpen()?.render?.(); },
+    // the room is gone for the caller after a write: the attributes are read again and the focus
+    // goes to the heading of the object, if it is still the one shown
+    onGone: () => {
+      if (current !== here) return;
+      reread();
+      const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
+    } }).catch(() => {});
+  return { box, titles, focus: (kind) => sectionFor(box, kind)?.focusHeading() };
 }
 /**
  * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;
@@ -1530,7 +1646,10 @@ async function askDelete(id, here, slot, button, editButton = null) {
     const view = referencedRefusal(e);
     if (view) paging = new AbortController();
     // only the refusal is read out at once; the list of references is read when the person goes to it
+    // the folders the object lies in (a server with folders names them; they never stand in the way)
+    const inFolders = folderLine(folderCount(e), T);
     const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
+      inFolders ? el("div", {}, inFolders) : "",
       view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
     // Escape closes the refusal as it closes the confirmation
     box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
@@ -1574,86 +1693,10 @@ async function askDelete(id, here, slot, button, editButton = null) {
   cancel.focus();
 }
 let deleteSeq = 0;
-/**
- * The references in the way of deleting `id` (`view` from lib/blockers.js): the count, a list of
- * links to the referencing objects (type and id, the field beside), the hints on hidden ones and
- * on settings, and "Show all" while the server counts more than shown: it reads the pages of
- * `GET /v1/objects/{id}/blockers` into the list (`signal` aborts it).
- */
-function blockersList(id, view, outer, cancel = null) {
-  // its own controller: the caller's, or the box being gone from the page, stops the reading
-  const reading = new AbortController(), signal = reading.signal;
-  if (outer.aborted) reading.abort(); else outer.addEventListener("abort", () => reading.abort(), { once: true });
-  const n = ++deleteSeq;
-  let items = view.items, last = view;
-  const count = el("div", { id: `blockers-h-${n}` });
-  const list = el("ul", { "aria-labelledby": count.id });
-  const hints = el("div");
-  const msg = el("div");
-  const more = el("fluent-button", { size: "small", onclick: () => showAll() }, T("Show all"));
-  const render = () => {
-    const tx = blockerTexts(last, T);
-    count.textContent = tx.count ?? T("References in the way");
-    count.hidden = !tx.count && items.length === 0;
-    list.hidden = items.length === 0;
-    list.replaceChildren(...items.map((b) => {
-      const detail = blockerDetail(b, id, T);
-      return el("li", {}, el("a", { class: "link", href: objectHref(b.object), title: b.object }, `${b.type ?? T("object")} ${b.object.slice(0, 8)}…`), detail ? ` — ${detail}` : "");
-    }));
-    hints.replaceChildren(...[tx.hidden, tx.settings].filter(Boolean).map((h) => el("div", { class: "error-hint" }, h)));
-    more.hidden = !hasMore(last, items.length);
-  };
-  const page = async (path) => {
-    const r = await api(path, { signal });
-    return { body: await r.json(), next: r.headers.get("I3cm-Next") };
-  };
-  const showAll = async () => {
-    // whether the person started it from the button (disabling it takes the focus away)
-    const had = document.activeElement === more || more.matches(":focus-within");
-    // the focus left nothing behind meanwhile (the person did not move it elsewhere)
-    const lost = () => had && (document.activeElement === document.body || document.activeElement === more || !document.activeElement);
-    // the button is enabled again (Fluent updates `disabled` after a frame): it takes the focus back
-    const back = () => { if (lost()) requestAnimationFrame(() => more.focus()); };
-    more.disabled = true; msg.replaceChildren(el("div", { role: "status" }, T("Loading…")));
-    try {
-      const done = await readBlockers(id, page, { onPage: (v) => {
-        // the box was replaced from outside (the view changed): stop reading
-        if (!list.isConnected) reading.abort();
-        if (signal.aborted) return;
-        items = mergeBlockers(items, v.items);
-        // a hint once shown stays: the flags of all pages and the refusal together
-        last = { ...v, total: Math.max(v.total, items.length), moreHidden: last.moreHidden || v.moreHidden,
-          hiddenSettings: last.hiddenSettings || v.hiddenSettings, capped: last.capped || v.capped };
-        render();
-      } });
-      if (signal.aborted) return;
-      msg.replaceChildren();
-      // the end of the list: nothing more to show; a list the frame stopped reading keeps the button
-      if (done.complete) {
-        // the button goes away: the focus moves to the list's count, else to Cancel
-        more.hidden = true;
-        if (lost()) { if (!count.hidden) { count.tabIndex = -1; count.focus(); } else cancel?.focus(); }
-      }
-      else { more.disabled = false; msg.replaceChildren(el("div", { class: "error-hint" }, T("The server lists only the first of them."))); back(); }
-    } catch (e) {
-      if (signal.aborted || aborted(e) || !msg.isConnected) return;
-      msg.replaceChildren(el("div", { class: "error" }, describeFailure(e, T)));
-      more.disabled = false; back();
-    }
-  };
-  render();
-  return el("div", {}, count, list, hints, el("div", { class: "of-bar" }, more), msg);
-}
-/** The JSON body of an answer, or undefined when there is none or it is not JSON. */
-async function readAnswer(r) {
-  const v = await r.json().catch(() => undefined);
-  return v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
-}
-/** Whether an object is gone: not found, or read as deleted. Any other failure counts as not gone. */
-async function objectGone(path) {
-  try { return (await (await api(path)).json())?.deleted === true; }
-  catch (e) { return e?.status === 404; }
-}
+/** The references in the way of deleting `id` (lib/delete-dialog.js), read with the frame's api. */
+const blockersList = (id, view, signal, cancel = null) => sharedBlockersList({ api, T, id, view, signal, cancel });
+/** Whether an object is gone (lib/delete-dialog.js). */
+const objectGone = (path) => objectGoneAt(api, path);
 /** The object is gone: read the tree again and show the entry above it, with a note. */
 function deleted(id, here, answer) {
   if (!here) return;
@@ -1941,6 +1984,8 @@ async function start() {
   $("#new").hidden = false;
   show("#app");
   fitHeader();
+  // the tabs of "My settings" follow the server's features: read beside the start, not before it
+  readSettings().catch(() => {});
   const h = readAddress(location.hash);
   if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
@@ -1948,7 +1993,19 @@ async function start() {
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
 const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
-window.addEventListener("hashchange", () => {
+/**
+ * Leaving the page shown while a <base-folder> on it uploads files (lib/folders.js leaveRefused):
+ * asked first; confirmed, the uploads are cancelled; declined, the page stays, and after Back or
+ * Forward (`oldURL`) its address is written again as the block's entry. Whether it was declined.
+ * Every way to another page asks: the address (hashchange), openPage with push, select.
+ */
+function leaveRefused(oldURL = null) {
+  if ($("#page").hidden) return false;
+  return leaveQuestion($("#page-content").querySelectorAll("base-folder"), { ask: () => confirm(T("Uploads are still running. Leaving cancels them.")), url: oldURL });
+}
+/** The tree back to the entry of what is shown (after a declined leaving). */
+const treeBack = () => selectInTree(treeShown?.isConnected ? treeShown : null);
+window.addEventListener("hashchange", (ev) => {
   // an invitation link opened in a tab that is already open
   const inv = inviteFromHash(location.hash);
   if (inv) return redeemInvite(inv);
@@ -1956,6 +2013,10 @@ window.addEventListener("hashchange", () => {
   if ($("#app").hidden) return;
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
   if (pageTree()?.owns()) return;
+  // Back or Forward between the folders of a <base-folder>: it selects the folder itself (popstate)
+  if (!$("#page").hidden && [...$("#page-content").querySelectorAll("base-folder")].some((f) => f.owns?.())) return;
+  // uploads still running on the page: leaving asks first (links, the tree, Back and Forward alike)
+  if (leaveRefused(ev.oldURL)) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
@@ -2024,6 +2085,38 @@ function redeemInvite(secret) {
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
   }).catch(refused);
+}
+/**
+ * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
+ * filled when it is first chosen. Today: "My seats" (<base-my-seats>), with the feature `seats`.
+ */
+function showSettings() {
+  current = null;
+  const page = pageArea();
+  // the tab names the block: its heading is there for a screen reader and as a focus target only
+  const make = { seats: () => el("base-my-seats", { level: "3", "hide-heading": true }) };
+  const tl = el("fluent-tablist", { class: "settings-tabs", "aria-label": T("My settings") });
+  const panels = el("div", { class: "settings-panels" });
+  for (const tab of mySettings) {
+    const id = `settings-tab-${tab.name}`;
+    tl.append(el("fluent-tab", { id }, T(tab.title)));
+    panels.append(el("div", { class: "panel", id: `${id}-panel`, role: "tabpanel", "aria-labelledby": id, "data-tab": tab.name, hidden: true }));
+  }
+  const activate = (id) => {
+    for (const p of panels.children) {
+      p.hidden = p.id !== `${id}-panel`;
+      if (p.hidden || p.firstElementChild) continue;
+      const block = make[p.dataset.tab]?.();
+      if (!block) continue;
+      block.t = T;
+      p.append(block);
+      block.api = api;
+    }
+  };
+  tl.addEventListener("change", () => activate(tl.activeid));
+  page.replaceChildren(el("h2", {}, T("My settings")), tl, panels);
+  activate(tl.firstElementChild?.id);
+  requestAnimationFrame(() => (tl.activeid = tl.firstElementChild?.id));
 }
 const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
 /** Devices of this account, an invitation for another device, open invitations. */
@@ -2260,7 +2353,8 @@ function showSearch(query, { keep = false, all = false } = {}) {
 $("#search").t = T;
 // suggestions while typing come from the same endpoint; one opens its object like a hit
 $("#search").api = api;
-$("#search").addEventListener("query", (ev) => showSearch(ev.detail));
+// uploads still running on the page shown: asked first, as for every way off the page
+$("#search").addEventListener("query", (ev) => { if (leaveRefused()) return; showSearch(ev.detail); });
 $("#search").addEventListener("open", (ev) => { location.hash = ev.detail.href; });
 // "/" moves to the search field when no field has the focus
 document.addEventListener("keydown", (ev) => {

@@ -312,7 +312,8 @@ customElements.define("test-hello", Hello);
 ```
 
 **Tests** run with `node --test` without a browser: `ui/lib/testing.js` has `installDom()` (just enough
-DOM for `I3cmElement`), `fakeApi(routes)` (answers like the frame's `api`, `ApiError` for errors, records
+DOM for `I3cmElement`, with `document.activeElement` that `focus()` sets and that falls back to
+`document.body` when the focused element is rendered away), `fakeApi(routes)` (answers like the frame's `api`, `ApiError` for errors, records
 `calls`) and `settle()`; `ui/test/component.test.mjs` is the pattern. The module `tasks` (repository
 `i3cm-org/i3cm-tasks`, its sources in `src/` of the package) shows sources, template and texts.
 
@@ -327,7 +328,8 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 * `<base-list-view>`: items with icon, display name and a secondary line, paged with
   "Load more", selectable by mouse and keyboard (arrows, Home, End, Enter), fires `open` (detail:
   the item). Set `source = async (offset, limit) => items` (an item is
-  `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`); setting it
+  `{displayName, secondary?, badge?, icon?}`, `icon` one of `node`, `object`, `file`; an item that
+  carries `seat`, a seat group, shows the icon of a seat); setting it
   loads the first page; "Load more" is offered while a page is full. A list paged by key answers
   `{ items, next }` instead: `next` comes back as the third argument
   (`source(offset, limit, next)`, null for the first page) and "Load more" is offered while it is
@@ -350,6 +352,42 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
   shows only the rows it keeps, without asking the server; paging and the download still cover
   every row. `loaded` is the rows of the page shown; a page shown under a filter fires `filtered`
   (detail: `{n, loaded}`).
+
+### Features of the server
+
+What the server offers it names in `features` of `GET /v1/version` (no token needed). The frame
+has one reader for them, `ui/lib/features.js` (`serverFeatures` and `hasFeature` are also
+exported from `@i3cm/ui`; `forgetFeatures` is the frame's own); every part that
+depends on a feature asks there: the [search slot](#the-search-slot) (`list-search`),
+[`<base-folder>`](#building-blocks) (`folders`, `seats`), the [seats of a room](#seats-of-a-room)
+and [My settings](#my-settings-and-my-seats) (`seats`), and the [module console](#module-console)
+in both modes (`room-kinds`, `seats`; for the dry run of an installation `install-dry-run`).
+
+* `serverFeatures(api)` resolves to a Set of names. `api` is the frame's `api(path, init)` or a
+  fetch-like function such as the operator page's (an answer that is not ok counts as an error
+  answer, an `ApiError`). The version is read once, without retry, and cut off after 10 seconds
+  (`FEATURES_TIMEOUT`, through `AbortSignal.timeout` where the browser has it); callers that ask
+  at the same time share the read, so one that joins a read already running waits only for the
+  time it has left. Callers that wait for the answer before acting (the address of My settings,
+  "Install" in the module console) therefore ask exactly once more after a failed read: at most
+  20 seconds in all.
+* A **successful answer is kept per `api` for the session**: nothing asks again, also not when a
+  feature is missing. The frame ends the session at sign-out and after a 401 with
+  `forgetFeatures(api)` (and forgets the answer of `listSearch` with `forgetListSearch(api)`), so
+  the next sign-in (perhaps after an update of the server) reads the features anew; the operator page keeps its answer while it is open. A **failed read** (no answer, the timeout, an error answer, a body that is
+  not JSON) **rejects with its error and is not kept**: the next caller reads again. A caller can
+  thus tell "the server lacks the feature" from "the server could not be asked" and decides what
+  that means for it, failing closed where it must.
+* `hasFeature(api, name)` resolves to a boolean; a failed read is `false` (and asked again next
+  time). `featuresOf(version)` gives the names of a version answer (strings only, `[]` without a
+  list); `ui/lib/modules.js` re-exports it. Without an `api` function nothing is asked and the
+  answer is empty.
+
+What each caller does with a failure: the search slot then probes the lists (see there); the
+seats of a room and My seats show nothing, as without the feature; My settings asks again when
+the person menu opens or its address is used (the address once more right away); `<base-folder>` shows the failure with "Try
+again"; the module console shows what it shows on a server without the features and reads them
+again at the next load or before an installation. Tested in `ui/test/features.test.mjs`.
 
 ### Module console
 
@@ -380,13 +418,53 @@ administration tree. It keeps activating modules; there is no deactivation.
     hint, or the `loadError` itself when it is plain text, and has no "Activate…" button.
   * **Stale:** when a module carries `stale`, a note above the list shows its description and
     hint (this server runs an older module state than another one started later).
+  * **Last sync:** when a module carries `lastSync: {at, report}` (the report of its last module
+    sync in this tenant), a line below its name gives the time in the page's language and counts
+    the withdrawals and the notices (changes and warnings); "Last sync: nothing to report" when
+    there are none. It opens to the report, shown as described under
+    [Reports of a sync](#reports-of-a-sync), and stays open when the list is drawn again. Without
+    `lastSync`, or with a `lastSync` of another form, there is no line.
 * **Preview of an activation:** per module that will be activated, the rooms, the profiles with
   their includes, the carriers with their profiles, the types that imprint themselves on existing
   objects, and every right of the module's profiles. Rights are coloured as the server colours
   them: **red** for a plus right outside the module's own rooms (the root room or a room of another
-  module) or on types of other modules or `*`, **green** otherwise; block rights are
-  always green. A red right names its reason as text. Development-only modules are named in the
+  module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
+  always green (only kernels and module states that still carry them have such rights). A red
+  right names its reason as text. Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
+* **Columns sign and condition:** shown only when at least one row of the table carries `-` or
+  `block` as its sign or a condition (`when`). A plus sign, and no sign (rows only the server
+  lists, shown as "—"), do not count. With a kernel and module states without minus rights, block
+  rights and conditions the columns do not appear; there is no switch for them.
+* **Room kinds and seats** (only on a server that names the feature `room-kinds` or `seats` in
+  `GET /v1/version`; the console reads the features when it loads, through the
+  [features reader](#features-of-the-server), which keeps a good answer and asks again after a
+  failed one; until they are read the console shows what it shows on a server without them, and a
+  preview made before they arrived is made again): per room kind of the module
+  (`roomKinds` of the module in `GET /v1/catalog`) its title in the page's language, "This room
+  kind is no longer used." for a retired kind, and a table of its seats with their profiles, how
+  they are filled (`fill`: "directly or by an operation of the module" for `grant`, "only by an
+  operation of the module" for `operation`, with the operation's name) and "at most one holder"
+  for `single` ("several holders" otherwise). A fixed room of the module that carries a kind
+  (`{path, kind}`) is listed as "path (kind)". On such a server the rights of the preview also
+  change:
+  * the rights of a profile at a seat that name no room act at the room of the seat; the Room
+    column says "room of the seat". Rights of such profiles are red on `*`, on types of other
+    modules and for the reserved kinds `grant`, `place` and `remove`. A right of a seat profile
+    that does name a room (the kernel refuses such profiles) is judged by that room;
+  * a right of the kinds `place`, `remove`, `delete` or `freeze` without types is a right in the
+    whole room: the Types column says "in the whole room, every object" (for `place`, which needs
+    reading the object: "in the whole room, every readable object"), and the right is red with the
+    reason `rights.room_art_broad`;
+  * `write` on `base:Folder` in a profile of people is red with the reason `rights.folder_broad`
+    (it reaches every folder in the room, also folders of other folder types). A profile only
+    the module's carriers hold, and that stands at no seat, counts as no profile of people;
+  * a right without a sign counts as a plus right.
+
+  The colour comes from the server's dry run; the computation in the browser only follows it. A
+  red row of the dry run that names its own reasons (`reasons`, or `reason`) shows those; reasons
+  the console does not know are shown as the server names them. Without the features the console
+  asks nothing more and shows the preview as before.
 * **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
   being a right in the server's answer: a profile with `guardian: true` (may do everything), an
   included profile of another module, and a profile of another module given to one of the
@@ -419,7 +497,8 @@ administration tree. It keeps activating modules; there is no deactivation.
   a required module is not installed or the modules form a cycle. "Activate" is disabled while a
   check runs.
 * **Rights after a dry run** (`mergeRights`): rows are matched by profile, rights, types and
-  room. A row the server lists takes the server's colour; sign and the reasons of a
+  room; a room the server names as `""` counts as none (a seat profile's right at the room of
+  the seat), so it matches the catalog's row and keeps its reasons. A row the server lists takes the server's colour; sign and the reasons of a
   red row stay from the catalog, because the answer does not carry them. A row the server marks
   red for which the catalog gives no reason gets the reason "the server marks it as beyond the
   module". A row only the server lists is added (its sign shown as "—", and the reason above if
@@ -447,6 +526,18 @@ administration tree. It keeps activating modules; there is no deactivation.
   already"); a refused check stops the chain like a refused activation. A check answered as an
   activation (see above) stops the chain with the message to reload the page; the result lists
   the step as "{name} may be active", not as "not activated".
+* **Refusals at the action:** an error of the activation (or of its dry run) is shown in the
+  panel of the prepared activation or of its result, with the server's text and hint, not only
+  at the top of the page. An error whose id is in a namespace the server uses for its own errors
+  (`lock`, `seat`, `module`, `folder`, `events`, `backup` and the like) is shown as it comes, like
+  `lock.held`, also when it names a module in `params.module` (the server does so when it refuses
+  an activation). Any other error that names its module in `params.module` is introduced as
+  "Refused by module {module}:"; failing that, an error whose id is in the namespace of an
+  installed module other than `base` (`projects.…`, for example from a hook of that module:
+  `place`, `remove`, `seat`) is introduced the same way. Both are approximations: the list of the
+  server's namespaces (`KERNEL_ERROR_NAMESPACES` in `ui/lib/modules.js`) is taken from the server's
+  table of hints and can lag behind it, and a module named like one of them is not recognised by
+  its namespace. The preview of an activation still names no hooks (see Known limits).
 * **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
   `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
   ignored as well.
@@ -512,6 +603,58 @@ secret is valid for the whole instance and also opens the other operator endpoin
 * **Installing:** a confirmation is asked first, and warnings of the install answer are shown. An
   installation takes effect after the next start of the server; the module is then activated per
   tenant.
+* **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` through the
+  [features reader](#features-of-the-server) (no secret, at most 10 seconds) and passes the
+  features on (`features`). While they are unknown, the console asks the same reader before an
+  installation. A read still running is shared, with only the time it has left: "Install" clicked
+  9 seconds into a hanging read would give up after one more second. So after a failed read the
+  console asks exactly once more, now a read of its own of at most 10 seconds; the wait before the
+  question is at most 20 seconds in all. Without an `operatorApi` (or `api` in tenant mode) the
+  console asks nothing and the features stay unknown (`null`). On a server that names neither `room-kinds`
+  nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
+  as above and there is no sync view; nothing below is asked. Setting the features does not draw
+  the page again (that would empty a secret being typed); the next drawing shows what they
+  enable. A second click on "Install" while the first one is still being asked about does
+  nothing.
+* **Withdrawals before installing:** on a server with room kinds or seats, "Install" opens a
+  panel before installing. Only when the server also names the feature `install-dry-run` in
+  `GET /v1/version` (the constant `INSTALL_DRY_RUN`) does it first ask the server for a dry run of
+  the installation for every tenant (`POST /v1/operator/modules/install?dry_run=true` with the
+  operator secret and the same body, `{"name", "version"}`). Without that feature no dry run is
+  sent at all: the panel is the plain confirmation (Install, Cancel) with the note "This server
+  cannot preview the withdrawals of an installation yet: they are in the report after the
+  start.". An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
+  "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
+  its tenant, then per tenant its changes and warnings (see
+  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
+  anything is withdrawn, or a tenant's report cannot be read, a checkbox ("I accept the
+  withdrawals: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
+  installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
+  button. The panel says "Withdrawals only in the report after the start" when the server does
+  not offer the dry run (404, 405), refuses it for this route only (401 other than
+  `operator.denied`, 403), or answers in another form; a server that refuses it as not offered
+  yet (`install.dry_run_unsupported`) gets the note "This server cannot preview the withdrawals
+  of an installation yet: they are in the report after the start." instead, without an error;
+  the panel then asks as a plain confirmation. Any other error is shown in the panel with its
+  hint. In all these cases installing stays possible and the secret is kept. Only
+  `operator.denied` forgets the secret, and then nothing else happens. An ok answer without
+  `"dry_run": true` that names `installed` comes from a server that installed instead of checking:
+  the panel closes (the installation is reported also when the panel was cancelled meanwhile), and the page reports the installation as after "Install" (with the note that
+  the server did not answer with a dry run, the module listed as "after the next start", and the
+  event `installed`). A dry run still running when the panel is cancelled, replaced by another
+  one or the secret is forgotten is dropped; while an installation runs, "Install" does nothing.
+* **Module sync of tenants** (only on a server with room kinds or seats): "Show sync state" reads
+  `GET /v1/operator/modules/sync` (background pass done, running and queued syncs, a stale state,
+  the tenants whose sync fails). "Sync this tenant" repeats the sync of the tenant named in the
+  field (kept when the page is drawn again); "Sync all tenants…" asks first and then repeats it
+  for all tenants (`POST /v1/operator/modules/sync`, without a body). "Show result" reads the job
+  (`GET /v1/operator/modules/sync/{job}`): its status, the error of a failed job, and per tenant
+  its changes, warnings, `frozenSkipped` and `requiresUnmet`, and the modules that failed, each
+  as its error with text and hint, introduced by `params.module`. A tenant with a `report` (see
+  below) shows that instead; the withdrawals of all tenants come first as a group of their own.
+  One of these actions runs at a time (the buttons are disabled meanwhile), and an answer for a
+  job that is no longer the last one is dropped. A refused secret is said where the secret is
+  asked for. These calls answer for the container that receives them.
 
 The logic without DOM is in `ui/lib/modules.js`: `rightsPreview(catalog, name)` (rights with
 colour and reasons, the entries beyond the rights marked `extra`), `activationPlan(catalog, name)`
@@ -520,8 +663,17 @@ colour and reasons, the entries beyond the rights marked `extra`), `activationPl
 `mergeRights(preview, answered)` (the preview's rows as a dry run answered them, each with
 `source`: "server" or "catalog"), `versionOf(module)` (`{version, sha256, bundled, pending}`),
 `registryView(registry, installed)` and `compareVersions(a, b)` (SemVer: a release sorts above
-its prerelease, build metadata does not count). `ui/test/modules.test.mjs` tests these and the
-component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
+its prerelease, build metadata does not count). For room kinds and reports:
+`rightsPreview(catalog, name, {rooms})` (with `rooms`, the rules for seats and room rights above),
+`showsConditions(rows)` (whether the columns sign and condition are needed),
+`seatProfiles(module)`, `titleOf(title, lang)`, `normalizeReport(report)` (the fixed form, or
+null), `reportEmpty(report)`, `groupById(items)` (`{id, known, items}` in the order above),
+`dryRunView(answer)` (the operator's dry run, or null for another form), `withdrawalsOf(tenants)`,
+`syncResultView(result)`, `paramLines(params)`, `lastSyncOf(module)` (`{at, report}` or null),
+`moduleOfError(error, modules)`, `featuresOf(version)` (from `ui/lib/features.js`) and
+`roomFeatures(features)`; `serverFeatures(api)` is in `ui/lib/features.js` (see
+[Features of the server](#features-of-the-server)). `ui/test/modules.test.mjs` and
+`ui/test/modules-rooms.test.mjs` test these and the component itself with `fakeApi`; `ui/test/operator-page.test.mjs` checks that `operator.html` has
 no inline script, that `operator.js` imports no module code and refuses frames and openers, and
 that `deploy/ui/nginx.conf` has the policy for `/operator.html` with `frame-ancestors 'none'`.
 
@@ -532,6 +684,23 @@ already), so the preview is not a promise; what counts is the answer of the acti
 is why the two are compared. The operator page has no tenant session and cannot ask
 `GET /v1/modules`, so its registry table cannot say which version is installed or whether an
 update is available.
+
+#### Reports of a sync
+
+The dry run of an installation (per tenant), the result of a sync (per tenant, `tenants[].report`)
+and `lastSync` carry a report of a fixed form: `{"changes": [...], "withdraws": [{"id",
+"params"}], "warnings": [...]}`. The **withdrawals** are the list `withdraws` (their ids:
+`seats.removed`, `seats.profile_removed`, `profiles.retired`, `rooms.retired`,
+`rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`); they are shown
+first, under a heading of their own, then the changes and the warnings. An item is a text, or an
+entry with `id` and `params` (and `description` and `hint` where the server gives them), shown
+with its id, its tenant where several tenants are shown together, the text and hint, and its
+`params` as a list (`key: value`). In each list, entries are grouped by id: known ids in the order
+`seats.removed`, `seats.profile_removed`, `seats.single_violated`, `profiles.retired`,
+`rooms.retired`, `rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`,
+`folders.compartment_added`, `folders.compartment_released`, `types.supertype_added`; other ids
+after them as the server names them, in the order they came; texts last. A report of another form
+is not read.
 
 ### Version history
 
@@ -549,7 +718,9 @@ object; without it the server answers `rights.denied` and the tab shows that err
 * **Changed:** the column shows the `kinds` of the version as words, separated by commas:
   `created` "created", `state` "deleted or restored", `frozen` "frozen" (the version that froze the
   object), `attributes` "attributes", `type` "types",
-  `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you".
+  `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you",
+  `seat` "seat changed" (a field derived from seats followed a change of the holders) and
+  `migration` "changed by the system".
   A kind the component does not know is shown as text, as the server names it. A version whose
   changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
   account and shows "—" there.
@@ -698,6 +869,19 @@ checks everything again.
   `I3cm-Next`, or one that is not a plain number greater than the current offset.
 * **Implied parts:** types the object carries as implied, and types that only implied types
   extend, are shown in a disabled group. Their attributes and their references are never sent.
+* **Fields derived from seats:** an attribute or reference that carries `derived: {seat}` in the
+  type definition (`"<module>:<kind>/<seat>"`, a list for several seats) is written by the
+  kernel when the holders of the seat change (see [Seats of a room](#seats-of-a-room)). The form
+  shows it on its own as read-only: an input with `readonly` and `aria-readonly="true"`, not
+  disabled, so it can be reached with Tab and copied (several values, of a list or a reference,
+  one after another, separated by commas), and below it "read-only field". When the
+  frame gave the titles of the seats of the object's rooms (`seatTitles`, a `Map` of
+  `"<kind>/<seat>"` to the title), it adds "through seat {title}" ("through the seats {list}" for
+  several) as a button that fires `seats-show` (`detail: {kind}`); the frame then moves the focus
+  to the section "Seats" of that room kind. A room of another kind or none behind the object has none of these
+  seats: the field is read-only without that addition. A derived field is never sent, is not part
+  of a new object's form, and a refusal `attribute.derived` (someone wrote it through the API)
+  shows the server's text at the field like any error. Filters, lists and the search treat it like any field.
 * **Check and Save:** both build the same order. "Check" sends it with `"dry_run": true` and
   reports that saving would succeed now, with the warnings of the answer; "Save" (or "Create")
   sends it for real and shows the saved object in the form again.
@@ -757,7 +941,7 @@ checks everything again.
   is not refreshed while the form is open.
 
 Properties set by the frame: `api` (the frame's authenticated fetch), `t` (the frame's texts; the
-English text is the key) and `lang` (for times). Methods: `edit(id)` (loads the object, its type
+English text is the key), `lang` (for times) and `seatTitles` (see derived fields above). Methods: `edit(id)` (loads the object, its type
 definitions, the targets of its references and the locks of others), `create({types, room})` (an
 empty form for a new object of these types in that room), `check()`, `save()` (both resolve to
 the answer of the order, or `null` when nothing was sent or it was refused), `lock(ttl = 600)`,
@@ -772,7 +956,8 @@ order is under way.
 
 Events: `saved` (`detail: {id, answer, mode}`, after a save; for a create `id` is the new object,
 which the form then edits), `i3cm-changed` (`detail: {id}`, bubbles out of shadow trees, so the
-frame shows the selected node again) and `cancel` (after "Cancel", once the lock is released).
+frame shows the selected node again), `cancel` (after "Cancel", once the lock is released) and
+`seats-show` (a derived field's link to its seats).
 
 The logic without DOM is in `ui/lib/forms.js`: `widgetOf(vt, list)` (the input for a value type),
 `fieldsOf(def)` (the fields of one type definition), `toInput(field, value)` and
@@ -806,7 +991,12 @@ In the frame (`ui/frame.js`):
   part, and an open transaction), a hint when references the caller cannot see stand in the way
   as well (`more_hidden`, without number) and one when people chose the object in their settings
   (`hidden_settings`: they have to choose something else). The objects are not read for the
-  list. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
+  list. Where a server names in how many folders (`base:Folder`) the object lies
+  (`params.folders`, in the dry run's answer and in a refusal `object.referenced`; a server
+  without the feature `folders` names none, and the dialog then shows no such line), the
+  dialog says "Lies in {n} folders. Frozen folders keep it as a
+  deleted entry." (one folder: "Lies in 1 folder. …"; no line at 0). The count is that of the
+  folders the caller can read; folders never stand in the way of a delete. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
   by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
   stay. Closing the refusal, or leaving the view, aborts that, and a failure is shown below the
   list. After the delete the frame reads the tree
@@ -847,11 +1037,281 @@ Known limits:
   cut. No extra request is made to find out. A server that does not send `I3cm-Next` shows only the first page (200 links), without that hint.
 * There is no warning before unsaved edits are discarded: selecting another node in the tree
   or following a link drops the form.
+* The attribute table of the Details tab shows derived fields like any other; only the form
+  marks them.
 * One type per new object: the page does not offer to combine types, and types are not attached
   or detached in the form (`create` itself takes several types).
 * Content, texts, the room and deleting are not part of the form.
 * A lock lasts 10 minutes and is not refreshed; a form closed with the browser tab leaves its
   lock to expire.
+
+### Seats of a room
+
+`<base-room-seats>` (`ui/components/room-seats.js`) shows who sits on which seat of a room that
+has a room kind. A room kind of a module declares seats (`roomKinds[].seats` in `module.ts`); each
+seat gives the rights of its profiles in that room and below, to whoever sits on it. Who sits on a
+seat is not who may act: people can have access through rooms above or a profile assigned
+directly, and neither appears here. The decisions without DOM are in `ui/lib/seats.js`, tested
+in `ui/test/seats.test.mjs` together with the component (`fakeApi`).
+
+**Only with the feature.** The frame asks the [features reader](#features-of-the-server)
+(`hasFeature(api, "seats")`). Without `seats`, or when the version cannot be read, it asks nothing
+more and shows no sections. (The seat icon in lists and the
+read-only derived fields follow the answers themselves: `seat` on an item, `derived` in a type.)
+
+**Where it stands.** Below the attributes of the **Details** tab (which reads the object once for
+both):
+
+* at an object whose type a room kind serves (`roomKinds[].serves: {type, via}` in
+  `GET /v1/catalog`): the room the object names in `via` (from the object's answer, else from
+  `GET /v1/objects/{id}/ends/{via}`), one section per room. With more than one section shown each
+  is titled with its room kind (`kindTitle`), otherwise "Seats". `via` empty, a room without a kind
+  (the answer says `kind: null` with no seats, or names a kind of a module that is not active
+  with `unknownKind`; an older answer `seat.unknown`) or one the caller cannot read (404): no
+  section, no error. Any other failure to
+  read the object, the catalog or the reference end shows the error with "Try again" (the focus
+  stays with the sections). When the
+  room serves other objects too, "Also for:" links them;
+* at a room (`base:Room`) with a kind: the section, and "Room of:" with links to the objects it
+  serves (one link, or a list; none when it serves none the caller can read).
+
+A module can put the block into a template of its own or into a page (`room="<id>"`, optionally
+`object="<id>"`); the frame gives it `api` and its texts there (a node's template, also in the
+detail pane of an aspect tree) or `api` (a page). Its writes do not show the node anew (that would take the block's focus and its
+announcement): the block reads its seats again, and the frame reads the tree again. A template
+that shows a derived field next to the block therefore shows its new value only when the node is
+shown again. When the room is gone for the caller after a write in such a block, the frame moves
+the focus to the heading of the node, on a page to the page's first heading.
+
+**Rows.** The source is the room's seats route (`GET` on `rooms/{id}/seats` under `/v1`):
+`{room, kind, kindTitle, module, retired, serves, seats}`, the room kind with its title and
+module, `retired`, the objects it serves that the caller reads (`[{id, title}]`), and every
+declared seat, vacant ones too, with `title`, `description`, `profiles` (each `{name, title,
+rights, assign}`), `single`, `fill` (`grant` or `operation`), `operation` (`{name, title}`, the
+name `"<module>:<op>"`, or `null`; a bare name with `operationTitle` is read too), `retired`,
+`holders` (those the caller may read, each with `id`, `type` (`account` or `group`), `displayName`
+for a person or `title` for a group or agent, `_may.unseat`, and `me: true` for the caller),
+`hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). A holder of `type` `account` with a
+`displayName` shows as a person, one with a `title` as an account (an agent). The block is a table named by its
+heading: one row per seat with the title as row header (`th scope="row"`; the description in a
+toggletip "ⓘ" that opens with Enter and closes with Escape and is said by the live region, and as
+the header's `aria-describedby` from a hidden element, so it is not part of the header's name),
+the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
+it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
+right" or "all types"), the holders (person, account or
+group, with a symbol and the kind as text for a screen reader), "at most one holder" for `single`,
+"and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
+is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
+a region of its own (`.rs-scroll`, focusable, named "{heading}: table, scrolls sideways"), so the Actions column stays
+reachable; My seats does the same.
+
+**The caller** is the holder that carries `me: true` (or the one the property `me` names). The
+block does not read the caller's account: a caller that holds a seat it cannot read itself is
+among `hiddenHolders`, where nothing could be offered anyway.
+
+**Actions.** A value of `_may` that is missing is unknown: the action is offered and the server
+decides; only `false` leaves it out.
+
+| `fill` | Offered | Request |
+|---|---|---|
+| `grant` | "Fill seat…" (`_may.seat`; not on a `single` seat that is taken) | `POST` on `rooms/{id}/seats/{seat}/holders` `{holder}` |
+| `grant` | "Remove" per holder (`_may.unseat` of the holder, else of the seat), with the question "Remove {holder} from {seat}?" | `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` |
+| `grant` | "Leave seat" for the caller as a direct holder (`_may.unseat` of that holder), instead of "Remove", with the question "Leave seat {seat}?" and "You lose the rights of this seat." | the same `DELETE` |
+| `grant` | "Replace…" only with `single` and exactly one holder the caller can read | one `POST /v1/orders` with `unseat` and `seat` |
+| `grant` with `operation` | the operation as well, under its title (`_may.operation`) | as below |
+| `operation` | the operation under its title (else "Fill seat…") and "Remove" through it (`_may.operation`); no "Replace…": on a single seat the module decides whether seating replaces | `POST /v1/modules/{m}/ops/{op}` `{room, seat, holder, change: "seat" \| "unseat"}` |
+| `operation` | "Leave seat" for the caller as a direct holder (its own `_may.unseat`), as with `grant`: `fill` governs seating only | the `DELETE` above |
+| `operation` without an operation | "filled by {module}"; "Leave seat" for the caller and "Remove" for others (`_may.unseat`) | the `DELETE` above |
+
+On a seat the module fills through an operation, the kernel also lets whoever may grant
+memberships at the room take others off directly. The block deliberately does not offer that:
+others are removed only through the module's operation, so the module keeps its seats consistent
+with its own state. Where there is no operation to go through (a seat filled by the module
+without one, or a retired kind or seat), others are taken off directly. The operation is called
+with `{room, seat, holder, change}`, `change` `"seat"` to seat the holder and `"unseat"` to take
+it off, the form the kernel documents for a seat's operation (not the `seat` hook, which says
+`add` and `remove`).
+
+The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
+the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
+groups are not offered. A module's carrier account may be listed: the kernel has announced that
+it will refuse such accounts as holders and leave them out of this list; until then the frame
+offers them like any account, and any refusal shows its text at the row. An option is named by its `displayName`;
+where that is missing or only a type name (the listed type or one of its `types`), by its title,
+name or login, else its id, and the announcement after choosing uses the same name; with a search slot where the server's lists take one (Arrow Down moves
+from the field into the list; a text typed into the filter field before the slot came goes on in
+it; a text still being composed by an input method is filtered once it is done). Escape anywhere
+in the picker closes it. When "Load more" brings the end of the list, the button goes and its
+focus moves to the first option that came. `assign` comes from the profiles of the answer; only a profile
+that does not carry it is looked up in `GET /v1/profiles` (under its name and under
+"{module}:{name}"), and a failed read of that is asked again next time. The picker is named after
+what choosing does ("Fill: {seat}", "{operation title}: {seat}", "Replace: {seat}"); while a
+choice is being written the list takes no other. A retired room kind (`retired`) says "This room
+kind is no longer used."; there, and at a seat that says `retired`, nobody is seated (no "Fill
+seat…", no operation, no "Replace…"), but the caller still leaves a seat it holds directly ("Leave
+seat", its own `_may.unseat`) and others are taken off directly ("Remove", the `DELETE`, by
+`_may.unseat`), as the kernel allows. More holders than `single` allows (after an
+update) are all shown, with "Remove" only: no "Fill seat…", no operation to add, no "Replace…".
+
+**Refusals.** Every refusal shows the server's text and hint at the row; the focus goes to its
+first button, Escape closes it. A new error is said once by an alert region of the block (the
+lines themselves carry no role, since the block renders its rows anew). `seat.not_holder`,
+`seat.single_taken`, `seat.retired` and `seat.unknown` read the seats again first. Nothing was
+written then, so nobody left: when the room turns out to have no seats any more (no kind, or a
+kind of a module that is not active), the section goes and the live region says the refusal's
+text; when it is no longer readable, "The room is no longer readable for you."; when the row is
+gone, the refusal is shown above the table (and said once by the alert region) and the focus
+goes to the heading, until the next action or the next reading of the seats ("Try again",
+`i3cm-changed` from elsewhere);
+`seat.holder_invalid` (with `reason`) shows the text only; `seat.operation_only` adds a button for `params.operation` (under its title when it
+is the seat's own operation) that runs it with the same holder; `grant.reserved` with `reason:
+"delegated"` (an invited agent) and `module.upgrade_pending` show the text only. A repeat of the
+same request (after an error) carries the same `Idempotency-Key`.
+
+**States.** Loading: `aria-busy` and "Loading…"; an error: text, hint and "Try again". After an
+own write the block reads the seats again and dispatches `i3cm-changed`; in the Details tab the
+frame then reads the tree and only the attributes again (the attributes not while a form is open
+or once another node is shown), so the focus and the announcement stay. Rendering anew keeps the
+focus where it was, the caret of a text field included; a focus that a button disabled while
+loading drops comes back to it. A failed read waits for "Try again" (a block that is shown again
+does not read again by itself). The live region (`role="status"`) says "{holder} now holds
+{seat}." or "{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
+the button of the next holder, else to "Fill seat…", else to the row header. A question takes the
+focus itself (a group named by the question), not the button that takes rights away; cancelled,
+the focus returns to the button that asked. If the room is no longer readable after an own write
+(the caller left or replaced themselves, or removed a group through which they read the room;
+also when a stale row is read again), the section goes, the live region says "You left the seat.
+The room is no longer readable for you." (the caller's own seat) or "The room is no longer
+readable for you.", and the frame reads the attributes again and moves the focus to the object's
+heading. A room that has no seats any more after an own write (its kind gone) goes the same way
+with the announcement of what was done. `i3cm-changed` from elsewhere reads the seats again.
+
+**Below the table** the fixed hint "Further people may have access through rooms above or direct
+assignments." and the button "Seats of rooms above" (`aria-expanded`): it reads
+`GET /v1/rooms/{id}/path` and shows the seats of each readable room above with a kind, nearest
+first, read-only, each under a heading one level below the block's own; a room that says it has
+no kind (`kind` of the path) is not asked, one that answers `seat.unknown` drops out and is not
+asked again. A failed read of the path shows the error with "Try again".
+
+**Seat groups elsewhere.** A seat is a `base:Group` the kernel names "{seat} at {room}". Lists,
+pickers, the search and the Links tab show it as a group under that name; a list
+(`<base-list-view>`) gives an item that carries `seat` the icon of a seat and puts nothing in
+front of the name. Seat groups are written only by the kernel (`seat.kernel_only`,
+`group.name_reserved`); the frame shows the text of such a refusal.
+
+**Time-bound seats** (a deputy for an absence) are seated and vacated by the module's own
+operations; the frame shows them like any other.
+
+| Attribute | Meaning |
+|---|---|
+| `room` (required) | the room's id |
+| `object` | the object the room serves where the block stands: "Also for:" names the others; without it "Room of:" names all |
+| `heading` | the heading (default "Seats") |
+| `level` | the level of the heading, 2 to 6 (default 3) |
+| `readonly` | seats only: no actions, no hint, no rooms above |
+
+Properties: `api`, `t` (default: the frame's texts), `me` (the caller's account id; normally not
+needed, see above), `answer` and `absent` (read only). Methods: `load()` (resolves to `"ok"`,
+`"error"` or `"absent"`; a read overtaken by a newer one resolves to the newer one's result),
+`focusHeading()`. Events: `seats-loaded` (`detail`: the normalized answer), `seats-absent` (no
+kind or not readable; the block is `hidden`), `seats-gone` (`detail: {message}`),
+`i3cm-changed` after own writes.
+
+Known limits:
+
+* The block follows the kernel's description of the seats routes; its tests run against a fake
+  api with answers of that shape.
+* The seats a given person or group holds (the kernel answers them per carrier, in the rooms the
+  caller reads) have no place in the frame yet; only the caller's own appear, in My seats.
+* "My seats" (the seats of the caller across rooms) is not part of this block, but a tab of "My
+  settings" (see [My settings and My seats](#my-settings-and-my-seats)).
+* Rooms are not treated specially in search hits or in the version comparison; their kind and
+  seats appear only in the Details tab.
+* The link "Seats" in the header of the folder block, for a folder that is a room with a kind,
+  comes with the folder block; it is not part of this block.
+
+### My settings and My seats
+
+**My settings** (`#p=_/settings`) is a page of the frame with tabs (`fluent-tablist`), each
+filled when it is first chosen; the tab names its block, whose heading is then only for a screen
+reader and as a focus target. It is not in the list of pages: the frame has it while it has a
+tab for it (`settingsTabs` in `ui/lib/pages.js`, from the
+[features of the server](#features-of-the-server)). The features are read beside the start, which does not wait for them;
+only an address of My settings waits (`readSettings` of `pageNav`; after a failed read it asks
+exactly once more, since a read it joined had only its remaining time), with "Loading…" in the page
+area; a page or node chosen meanwhile, or the end of the session, wins. Tabs that arrive while
+the person menu is open leave the focus on its entry (and on a header button or an entry of
+"More"). Only a failed read of the version is asked again, when the person menu opens and before
+the address of My settings is refused; an answer is kept for the session, so a server without
+the feature is not asked again. Leaving a seat in My seats checks the list of pages again. With a tab, "My settings" is the first entry of the person menu and its
+address is accepted; without one there is neither, and the address shows "This page is not
+available.". Should the server list the frame page `settings` itself, that entry is used (once in
+the person menu) while the frame has a tab; without one it is a frame page this frame does not
+have. The only tab today is **My seats**, with the feature `seats`.
+The pages of the level `self` stay in the person menu until 0.13 (see
+[Administration and My settings](#administration-and-my-settings)).
+
+**My seats** is the building block `<base-my-seats>` (`ui/components/my-seats.js`; the decisions
+without DOM in `ui/lib/seats.js`, tested in `ui/test/my-seats.test.mjs` with `fakeApi`). Without
+the feature `seats` it asks nothing but the version and stays hidden (`unavailable`). Its source
+is `GET` on `me/seats` under `/v1`: `{seats}`, the seats the caller holds directly and through a
+group, each entry `{room, roomTitle?, serves?: [{id, title}], seat, seatTitle, kind, kindTitle,
+module, via?: {id, title?}, holder, _may: {unseat}}`. `holder` is the caller in every entry;
+`via` is the caller's own group the seat is held through, its `title` only where the caller reads
+the group; `_may.unseat` says whether the caller leaves the seat here (`false` through a group).
+`roomTitle` and `serves` come only for a room the caller reads: a seat at a room the caller does
+not read is listed too, without them. Any `via` that is there counts as a group (an unexpected
+shape too), so such a row never offers "Leave seat", whatever `_may` says. An entry without room
+or seat is left out. A seat held directly and through a group is two rows. A room id that is not
+an object id shows as text, not as a link.
+
+It is a table named by its heading ("My seats"), one row per seat:
+
+| Column | Shows |
+|---|---|
+| Room | a link to the object the room serves (`serves`; several: a list of links), else to the room; "a room you cannot read" (no link) without `roomTitle` |
+| Seat (row header) | the seat's title; "via group {g}" (the title of `via`), or "via a group you cannot read" without its title, when it is held through a group |
+| Kind | the room kind's title (`kindTitle`) |
+| Module | the module of the room kind |
+| Actions | "Leave seat" for a direct seat that names its `holder` and whose `_may.unseat` is not `false` |
+
+**Leave seat** has the accessible name "Leave seat: {seat} at {room}" and asks as in the seats
+block: "Leave seat {seat} at {room}?" and "You lose the rights of this seat."; the question takes
+the focus (a group named by it), cancelled (or Escape) the focus goes back to the button.
+Confirmed, the block sends `DELETE` on `rooms/{id}/seats/{seat}/holders/{holder}` with the
+entry's `holder`; this works also at a room the caller does not read (its question then names
+"a room you cannot read"). The row
+goes at once, the block dispatches `i3cm-changed`, reads its list again (a failed read keeps the
+other rows and shows the error with "Try again"), and the live region (`role="status"`) says "You
+left {seat} at {room}.". The focus goes to "Leave seat" of the next row that offers it, else to
+the heading. Who sits through a group does not leave here.
+
+**Refusals** show the server's text and hint at the row with "Close" (which takes the focus);
+`seat.not_holder`, `seat.single_taken`, `seat.unknown`, `seat.retired` and a 404 read the list
+again first. A row that is gone then shows the refusal above the table (and the alert region says
+it) until the next read that succeeds, and the focus goes to the heading. **States:** loading `aria-busy` and "Loading…", an error with
+"Try again", no seats "You hold no seats."; `i3cm-changed` from elsewhere reads the list again.
+A focus that the disabled buttons of a read drop comes back to its element (or the heading) after
+it.
+
+| Attribute | Meaning |
+|---|---|
+| `heading` | the heading (default "My seats") |
+| `level` | the level of the heading, 2 to 6 (default 3) |
+| `hide-heading` | the heading only for a screen reader (where a tab names the block); the focus that would go to the heading, also as the fallback of a target that is gone, goes to the table, or to the note "You hold no seats." |
+
+Properties: `api`, `t` (default: the frame's texts), `rows` and `unavailable` (read only). Methods: `load()`
+(resolves to `"ok"`, `"error"` or `"unavailable"`), `focusHeading()`. Events: `my-seats-loaded`
+(`detail`: the normalized rows), `i3cm-changed` after leaving a seat.
+
+Known limits:
+
+* The kernel's route for "My seats" is described, not yet built; the block follows that
+  description and its tests run against a fake api.
+* The tab has no address of its own.
+* A seat filled by an operation of its module: "Leave seat" is offered by `_may.unseat` like any
+  other; when the kernel refuses (`seat.operation_only`) the tab shows the server's text and does
+  not offer the operation.
 
 ## Actions
 
@@ -1224,9 +1684,10 @@ settings" (see [The frame from registrations](#the-frame-from-registrations)). S
 * **Header:** one button per `work` page (`#pages`), in the order of the answer. Buttons that do
   not fit the width go, in the same order, into a menu "More" (`#more`) after them.
 * **Person menu:** the name of the person in the header ("Account" when the server gives none)
-  opens a menu (`<details id="person">`): the `self` pages as links (`#self-pages`), the frame's
-  own first (Devices, then Invite an agent when it is listed), then the modules' in the order of
-  the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
+  opens a menu (`<details id="person">`): "My settings" when the frame has a tab for it (see
+  [My settings and My seats](#my-settings-and-my-seats)), then the `self` pages as links
+  (`#self-pages`), the frame's own first (Devices, then Invite an agent when it is listed), then
+  the modules' in the order of the answer, then Light/Dark (`#theme-toggle`) and last **Sign out** (`#logout`).
 * **Equal titles:** when two entries of the header or of the person menu have the same title,
   each shows "<title> · <moduleTitle>".
 * **Icons:** where the answer gives a page an `icon` (from 0.13), the frame shows it before the title, as a
@@ -1292,7 +1753,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | Address | Page |
 |---|---|
 | `#p=<module>/<name>` | the page `<name>` of a module |
-| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin`; planned: `_/my-modules` (from 0.12.x) and `_/agents` (from 0.13) |
+| `#p=_/<name>` | a page of the frame: `_/devices`, `_/modules`, `_/drones`, `_/admin`, `_/settings`; planned: `_/my-modules` (from 0.12.x) and `_/agents` (from 0.13) |
 | `#p=_/<name>/<module>` | a page of the frame about one module (the planned generic pages) |
 | `#p=<ns>` | the address of 0.11; it means `#p=<ns>/main` and stays valid |
 | `#p=<module>/<name>&a=<aspect>&n=<node>` | a module's page opened for a node |
@@ -1300,6 +1761,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
 | `#p=<module>/<name>&object=<id>` | planned, from 0.13: a page opened for an object as the action of a row (see [Display kinds](#display-kinds)) |
 | `#a=<aspect>&n=<node>` (no `#p=`) | the node in the tree of all aspects; planned, from 0.13: redirected to the object page (see [Start and the Inbox](#start-and-the-inbox)) |
+| `…&fo=<id>` | beside a page (`#p=<module>/<name>&fo=<id>`, later `#o=<id>&fo=<id>`): the folder selected in a [`<base-folder>`](#building-blocks) of the page; reserved by the frame, a page does not use the name `fo` itself |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and
 `readAddress` in `ui/lib/pagenav.js` the fragment. The frame writes `/` and `:` unencoded, as in
@@ -1315,6 +1777,8 @@ as `&v=` stay readable for the page); a button or a tree entry writes the page's
   an address without a page and without a node closes the page and shows the detail pane again.
 * **`#p=_/admin`** is not in the list. It is accepted only when the list has a page of an
   administration level, so a caller without one gets "This page is not available."
+* **`#p=_/settings`** (My settings) is not in the list either. It is accepted only while the frame
+  has a tab for it (today: My seats, with the feature `seats`).
 * **Not listed:** an address of a page that is not in the list (unknown, not for this caller, not
   any more, or not an address at all) shows "This page is not available.", after a re-check of the
   list unless it is fresh (a malformed address without one). The frame does not tell these cases
@@ -1461,7 +1925,8 @@ origin outside the API paths, without percent-escapes; any other image
 is replaced by its alternative text. After sanitizing, links keep only `href`, `target`, `rel`,
 `title` and `class`, images only `src`, `alt` and `title`.
 
-A folder of an object (a sub node declared with `folder: true`, node id `f:<id>:<key>`) has no
+An aspect folder (a sub node of an object declared with `folder: true`, node id `f:<id>:<key>`;
+not to be confused with a folder `base:Folder` of the kernel, see [`<base-folder>`](#building-blocks)) has no
 details on the server, so the frame does not ask for them and shows only Contents and Index. When
 the details of any other node cannot be read, the error is shown above the tabs in place of the
 module template; the tabs are still offered, for an object without Details and Files.
@@ -1811,7 +2276,8 @@ From 0.13.
 
 ### Building blocks
 
-From 0.13, except `<base-aspect-tree>`, which is built. A module puts building blocks into the
+From 0.13, except `<base-aspect-tree>`, `<base-folder>`, [`<base-room-seats>`](#seats-of-a-room) and
+[`<base-my-seats>`](#my-settings-and-my-seats), which are built. A module puts building blocks into the
 template of a page as custom elements. Attributes are text; an object comes from `context`. All
 building blocks use the default views, the rights and the error display of the frame.
 
@@ -1935,6 +2401,260 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   never `a` or `n`.
 * **Not yet:** `room`; the tabs in the pane; signals in trees (`data-signal`, below); reading the
   tree again after a write.
+
+**`<base-folder>`** shows a folder of the kernel (`base:Folder`) in a page: on the left the tree of
+folders, on the right the list of what is filed in the folder selected, and with `detail="pane"`
+the entry selected beside it. It is built and registered for every page; it appears only where
+the server names the feature `folders` in `GET /v1/version`. Against a server without it the
+block shows "Not available on this server" and asks nothing more; a version that cannot be read
+(no answer, an error) is a failure with "Try again", not "not available" (it reads through
+`serverFeatures(api)`, see [Features of the server](#features-of-the-server)). Its
+decisions are in
+`ui/lib/folders.js` and `ui/lib/uploading.js`, without DOM and unit-tested
+(`ui/test/folders.test.mjs`, `ui/test/uploading.test.mjs`); the element is
+`ui/components/folder.js`.
+
+Words: a **folder** here is a `base:Folder` of the kernel, with compartments, subfolders and
+filed objects. The kernel shows a folder to whoever reads its folder part (a right on
+`base:Folder` or on its folder type, see [api](api.md)); subfolders and compartments move with
+their folder, and an object is filed in a folder once (filing it again changes nothing). An **aspect folder** is a sub node of an object in an aspect tree
+(`f:<id>:<key>`, see [Detail pane](#frame-and-modules)); the two have nothing to do with each
+other. The routes below are the kernel's, written without their prefix `/v1`.
+
+| Attribute | Syntax | Meaning |
+|---|---|---|
+| `folder` | `<folder id>` | the root of the tree; without it the roots are the readable folders without a parent |
+| `detail` | `pane` (default), `page` or `none` | the overview of the entry selected beside the list, the object opened on Enter, or only the event `select` |
+
+```html
+<template data-page="dms" data-name="documents">
+  <base-folder detail="pane"></base-folder>
+</template>
+```
+
+* **Tree:** the root from `folder` (`GET folders/{id}`), expanded, below it first the
+  compartments in the order of the folder type (`compartments`, their `title` in the person's
+  language), then the free subfolders by title. A folder is read with `GET folders/{id}` and,
+  where it says `hasChildren: true`, the first page of its subfolders
+  (`GET folders/{id}/children`, `{children, next}`; the compartments are among them, each naming
+  its `compartment` key). A subfolder is shown expandable unless its entry says
+  `hasChildren: false`; it is read when it is expanded. Subfolders the person cannot read are not
+  in the answer and not counted. Without `folder` the roots come from `GET folders?q=&cursor=`
+  (`{folders, next, typeTitles}`), with a search field and "Load more". A root that belongs to an
+  object (`of`, `{id, title}`) shows the object's title after its own ("Files · Smith Ltd"),
+  also in the folder picker; where `of` has no title (the person cannot read the object) nothing
+  is added, never the id.
+  When a page of subfolders names a `next`, the tree ends them with "More subfolders…", which
+  reads the next page (`GET folders/{id}/children?cursor=<next>`).
+* **Cursors** of the folder lists (roots, subfolders, entries, also in the folder picker) are
+  opaque: the block passes on `next` as it came and counts the pages it has read of each list. A
+  cursor the server does not know any more (`folder.bad_cursor`) discards what is shown of that
+  list and reads it again from its first page, as many pages as were wanted (those shown and the
+  one asked for; reading anew after a change elsewhere the same count as before), in the server's
+  order: entries gone since are gone, and the next "Load more" reads on from the new cursor. The
+  compartments of a folder stay first. This happens once per reading; a second refusal, or any
+  other failure of that reading, is shown as any other (`readPages` in `ui/lib/folders.js`). An
+  answer for a list no longer shown (another folder chosen meanwhile) is dropped. The focus goes
+  to the first entry not shown before, else to "Load more" or "More subfolders…" again, else to
+  the last entry.
+* **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next, typeTitles}`), the
+  entries with icon, title and type, "Load more" right after the list while `next` names a next
+  page (the `cursor` of the next request); after it the focus goes to the first entry added. The
+  type shown is the entry's `type` where the answer names it (the kernel names it on every entry
+  of the folder lists and of `items`: the first type of its own the caller reads). With an older
+  server, or where it is `null`, the type is a guess from `types`, which the kernel lists by name with the
+  supertypes: the first type of a module (not `base:`), else the first kernel type other than
+  `base:Folder`, `base:Structure` and `base:Room`, else the first. An object with several module
+  types may so show one that is not its own; the entry's `type` avoids that. The type is
+  labelled with its title from `typeTitles` (the type name where the answer gives none); the
+  filter over loaded entries matches that title. A folder filed in another one (`folder: true`, which the kernel sends
+  for a folder of any folder type) has a folder mark and an arrow. Opening it changes the block to that folder (a
+  history entry) when it lies under the root; the tree does not descend into it. A folder outside
+  the root opens as an object, as with `detail="page"`. A deleted entry that a
+  frozen folder keeps (`deleted: true`) is struck through with "deleted", cannot be opened and
+  offers nothing.
+* **Entries the person cannot read** are a line below the list (`role="note"`), never a row:
+  "{n} more entries you cannot read" below entries, "{n} entries you cannot read" for an empty
+  list, and with a search "In all, {n} entries in this folder you cannot read" (`hidden` is
+  always the count of the whole folder). Each has its singular; at 0 there is no line. "This
+  folder is empty." only when the list is empty and nothing is hidden; a search without hits is
+  said by the search slot ("No hits for “{q}”"), the line about hidden entries below it.
+* **Search:** a `<base-search-slot>` above the list. Where the server's lists take `q`
+  ([search slot](#the-search-slot)), the server searches; otherwise only the loaded entries are
+  filtered. The text is not in the address; choosing another folder clears it, choosing the same
+  folder again keeps it.
+* **Head:** the folder's title, the way to it from the root as links (`path`), "Frozen" for a
+  frozen folder, and for a folder that is a room as well (`coincident: true`) the mark "Room",
+  reachable by Tab, named "Room" and described as "Whatever is filed here is shared with everyone
+  who has rights in this room" (also its tooltip). A room with a kind gets the link "Seats" to
+  the room's object, where the server names the feature `seats`.
+* **Address:** the folder selected is `fo=<id>`; without `fo` the root is selected. The block
+  writes only `fo`: every other parameter keeps its place, also `q` and `v`. Choosing a folder
+  adds a history entry (`pushState`, marked in `history.state`); Back and Forward select the
+  folder of the address without building the page anew, but only between entries of the page
+  the block stands on (the block keeps the page of its start, `p` or `o` of the address, and
+  `owns()` compares it with the address shown; the frame asks `owns()` before it opens a page).
+  Selecting the folder of the address writes nothing; a newer choice ends an older one still
+  reading. To show a folder of a deep link, the block takes its way from the top from `path` of
+  `GET folders/{id}` (the readable ancestors, without the folder itself) and the folder; the root
+  and the reading block are decided on that way. A folder that is not under the root selects the root
+  and the address loses `fo` (`replaceState`). Without `folder`, the top of the way is shown in
+  the tree also when it is not among the roots loaded. Deleting a subfolder replaces the entry of
+  the history with that of its parent. A folder the
+  person cannot read, or one that is gone (404), shows "This folder is not available to you."
+  with the link "To the root". With several blocks on a page, the one whose root lies on the way
+  to the folder reads `fo`, else the first; `fo` is written by the block in which a folder was
+  chosen last.
+* **Detail:** `pane` reads the entry chosen (`GET objects/{id}`) into a region "Details" beside
+  the list, with "Open"; `page` opens the object on Enter or a double click; `none` only
+  dispatches `select`. The property `context` holds `{id, title, type, typeTitle, types,
+  folder}` of the entry selected (`type` the name, `typeTitle` its title as in the list) (null while none is); `select` carries it as `detail`. The selection, `context`,
+  `select` and the detail area change together; another folder selects no entry (`select` with
+  null). Further properties: `selected` (the folder selected), `rootId` (the root),
+  `uploading`; methods `owns()`, `cancelUploads()` and `stay(url)`.
+* **Actions:** until the frame has a ribbon and context menus for all blocks, the block shows
+  its actions as buttons above the list in two groups, "Object" and "Folder" (in this order),
+  and the same entries in a menu of its own (the menu key, Shift+F10 or a right click).
+  * an entry selected: "Delete object…" (group Object), "File in…", "Move to…", "Remove from
+    folder" (group Folder);
+  * a folder selected: "Add…", "Upload…", "New subfolder", "Rename", "Delete subfolder…" (group
+    Folder). The root of the block and compartments are neither renamed nor deleted here.
+  * "Remove from folder" and "Delete object…" are always two entries: removing never deletes.
+    At a folder that is a room, the titles of the module's operations (`operations` of
+    `GET folders/{id}`) replace the frame's words for filing, removing, new subfolder, renaming
+    and deleting a subfolder, never "Upload…" or "Delete object…".
+  * One action at a time: while one runs (also while its question is open) the buttons wait and a
+    second click, a key held down or a second drop does nothing. A key or the menu on a folder of
+    the tree that is not selected selects it first. Another folder closes the menu and an open
+    question; another entry closes a question about the entry before.
+* **`_may`:** the block uses only what the server sends: `_may` of the folder (`file`, `unfile`,
+  `upload`, `mkdir`, `rename`, `delete`), of each entry (`unfile`, `delete`) and of each
+  subfolder and root (`rename`, `delete`, `mkdir`; while the folder itself is not read). Only an explicit `false` leaves an entry out; a missing value is unknown, the entry
+  is offered and the server decides. A frozen folder offers no filing, removing, uploading, new
+  subfolder, renaming or deleting. A target not read yet (in the folder picker, under the pointer
+  while dragging) is read when it is chosen or after 300 ms over it.
+* **Routes:** Add… and File in… `POST folders/{id}/items {object}`; Remove from folder
+  `DELETE folders/{id}/items/{object}`; Move to… between two folders that are not rooms is one
+  order (`POST /v1/orders`: `unlink` at `items` of the source, `link` of `base:Folder.items` at the
+  target), else filing at the target, then removing at the source ("Now in both folders." when
+  the second step fails); New subfolder `POST folders/{id}/children {name}` (the order's answer
+  names the new folder as `created.folder`, which gets the focus); Rename
+  `PATCH folders/{id} {name}`; Delete subfolder… `DELETE folders/{id}`, after a dry run
+  (`?dry_run=true`) whose lines are shown as for an object; Delete object… the same way as the
+  Details tab (see [Object forms](#object-forms), Delete; the parts are shared in
+  `ui/lib/delete-dialog.js`): the dry run, the question naming the object ("Delete {name}?")
+  with its lines and the folder line, an answer that cannot be read checked by reading the
+  object, a refusal with the references in the way and "Show all". Move to… sends its order with
+  an `Idempotency-Key`. Dragging an entry onto a folder of the tree files it there in addition;
+  dropping it on the folder it came from does nothing.
+* **After filing:** Add… and File in… say "Filed in {name}." in the result line (an own write
+  ends the result line of the one before, so an old "Filed again." does not stay); after File
+  in… the focus goes back to the entry, which stays in the folder shown.
+* **Pickers:** "Add…" lists the types the folder accepts (`accepts`; a selector "Type" when there
+  are several) from `GET /v1/types/{t}/objects?q=&prefix=true`, else the search
+  (`GET /v1/search?q=`, from the first word: "Type a word to search."). "File in…" and "Move
+  to…" show the roots with a search and "Load more", and their subfolders on request (with "More
+  subfolders…" as in the tree); a folder whose `_may.file` is false cannot be chosen, a room
+  carries the mark "Room". Each picker's list has one tab stop and is moved with the arrows,
+  Home and End; in the folder picker Right and Left expand and collapse. The selector "Type" of
+  "Add…" and the candidates show the titles of the types from the folder's `typeTitles` (the
+  type name where it has none).
+* **Rooms (coincident folders):** removing asks first ("Remove from {name}? The sharing through
+  this room ends. …"; Delete opens the same question) and offers no Undo; moving out of a room
+  asks the same question first; filing, adding and
+  dragging into a room ask once per action ("File in {name}? Whatever is filed here becomes
+  visible to everyone with rights in this room."). Uploading asks nothing: a module builds such a
+  question in its own page. Deleting a subroom is a neutral question without lines. After
+  removing or moving out of a room the block reads the room and the object again: a room the
+  person cannot read any more shows "This folder is not available to you.", an object the person
+  cannot read any more adds "The object is no longer available to you." to the status.
+* **Undo:** removing from a folder that is not a room says "Removed from folder." and shows the
+  button "Undo" beside the status (not inside the live region) while `_may.file` of the folder is
+  not false. It stays until the next own write of the block (an action cancelled keeps it) or
+  another folder is chosen; Undo (or Ctrl+Z, not Ctrl+Shift+Z) files the entry again ("Filed
+  again.", the focus on it). A refused Undo shows the server's text in place of the status; the
+  button goes, the focus goes to the list.
+* **Refusals:** every refusal shows the server's text and hint below the list (a refused delete of
+  an object in its question). `folder.coincident`
+  (the kernel changes a folder that is a room only through the room, and its `_may` offers
+  nothing there) leaves the folder read only in the block;
+  `folder.compartment_fixed` and `object.frozen` read the folder again; `folder.item_unknown`
+  reads the list again and says "The entry is gone.".
+* **Changes:** after an own write the block reads the folder and its list again and dispatches
+  `i3cm-changed`; an `i3cm-changed` of another component reads them again as well, after a pause
+  of 250 ms (a burst is read once) and with as many pages as were loaded.
+* **Keyboard:** the tree is `role="tree"`, the list `role="listbox"`; each has one tab stop.
+
+| Key | Tree | List |
+|---|---|---|
+| Arrows, Home, End | move, expand and collapse | move |
+| Enter | select the folder | open (by `detail`) |
+| F2 | rename (subfolders, not compartments) | — |
+| Delete | nothing | remove from folder (a room: the question) |
+| Shift+Delete | delete subfolder… | delete object… |
+| Ctrl+Z | undo while "Undo" is shown | the same |
+| Menu key, Shift+F10 | the menu of the block | the same |
+
+* **Focus:** after removing or deleting an entry the next entry, else the one before, else the
+  message "empty" (for an empty list with hidden entries the line about them); after Undo the
+  entry filed again; after deleting a subfolder its parent in the tree; after a new subfolder the
+  new subfolder; a question or picker cancelled returns the focus to what started it (the button,
+  or the entry the menu was opened on). The buttons, the result line, the error line and the
+  rows of an upload are kept from one drawing to the next, so the focus and the live regions
+  stay.
+
+**Uploading into a folder.** "Upload…" (several files) or files dropped on the list upload into
+the folder selected; files dropped on a folder of the tree upload there. No upload is offered
+where `_may.upload` is false. The batch asks for one upload token (`POST /v1/upload-tokens`,
+see [api](api.md#uploads)); a file larger than `maxSize` is refused at once ("Larger than the
+{max} allowed here."), without sending. Each file goes to the token's `url` with
+`Authorization: Upload <token>`: up to `maxPartSize` in one request (`?single=1&mediaType=`,
+`X-Filename`), larger ones in a session with parts. `mediaType` is the browser's type of the
+file, else `application/octet-stream`. The pickup ticket is then filed with
+`POST folders/{id}/upload {ticket, filename}`; the answer names `object` and `readable`. The
+kernel has no such route yet and answers `_may.upload: false` for every folder, so the block
+offers no upload until it has one; the route and its answer are the frame's expectation.
+
+* One file after the other, each with a row: waiting, uploading {p} % (a `role="progressbar"`
+  with `aria-valuenow`; a file sent in one request has no progress to tell: "uploading…", an
+  indeterminate bar), filed, refused; "Cancel" (named with the file) for files waiting or running:
+  a running session is ended, a ticket not filed is given back; a file whose ticket is being
+  filed cannot be cancelled any more. At the end the status says "{n} uploaded, {m} refused".
+  The rows of a batch that ended go when another folder is chosen.
+* `readable: false`: "Uploaded; filed in a place you cannot read", not an error; the list is read
+  again and the line about entries one cannot read grows.
+* A refused filing leaves the ticket valid: the block gives it back
+  (`POST /v1/tickets/release`) and shows the server's text at the file; the others go on.
+* `upload.token_expired`: a new token, and the file goes on where it stopped (a session at the
+  part that failed; again only after progress, at most 5 times a file); `upload.too_many`: wait
+  (2 s), then go on, at most 30 times; `upload.staging_full`: the batch halts with the server's
+  text and "Try again"; files filed so far are read into the list. A halted batch is not running:
+  cancelling its files left ends it, and a new upload cancels them. A session that ends otherwise
+  than complete (a refusal, waiting, a halt) is ended at the server (`DELETE …/sessions/{id}`).
+* The bytes do not go through the frame's `api`: an expired upload token (401) does not end the
+  person's session. The frame gives the block its API prefix (`apiBase`, only to `<base-folder>`).
+  A `url` of the token that is a path is checked as every path of the API and put after it; an
+  absolute one is used only at the origin of the API; any other (another origin, `//host`) refuses
+  the file with "The upload address is not one of the API.". `Accept-Language` goes along.
+* While a batch runs, every way the frame leaves the page asks "Uploads are still running. Leaving
+  cancels them." first: a changed address (a link, Back, Forward), a page opened from the tree or
+  the work bar, a node of an aspect selected in the tree, and a search from the header. A file
+  already being filed (its bytes are sent) does not count: it cannot be cancelled and ends by
+  itself. Confirmed, the uploads are
+  cancelled and the frame goes on; declined, the page stays and the tree goes back to what is
+  shown. After a declined Back or Forward the block writes the page's address again as a new
+  entry of the history, marked as its own (`stay(url)`), so the next Back is again within the
+  page. The question itself is `leaveRefused(blocks, {ask, url})` in `ui/lib/folders.js`. A block
+  taken out of the page cancels its uploads (also when signing out), and closing the window
+  warns (`beforeunload`).
+
+**Not yet in `<base-folder>`:** the folder sections on the object page (they come with the
+object page: the folders of an object from `GET folders?of=<id>`, one section per folder,
+collapsed when there are several, and the section whose root holds `fo` expanded); the ribbon
+group "Folder" of the frame (the block shows its own buttons and menu until then); several
+entries selected at once; titles of attributes in the detail area (it shows their names); after
+another component's change, the subfolders read with "More subfolders…" are read anew from the
+first page.
 
 **`<base-kind-list>`** shows the list of a [display kind](#display-kinds): filter chips, a search,
 grouping, and rows from the default view plus up to two fields, with the links "Object" and the
@@ -2288,7 +3008,8 @@ of the frame (a test checks that each has a German entry).
 
 `<base-search-slot>` (`ui/components/search-slot.js`) is the search field above a list, a tree or
 a picker. It searches while the person types: from 2 characters on, about 150 ms after the last
-key press; Enter (which submits no form) and setting `value` search at once. A new text cancels
+key press (a text an input method is still composing once it is done); Enter (which submits no
+form) and setting `value` search at once. A new text cancels
 the request still running (`AbortController`), and an answer that arrives late is dropped. The
 slot shows no hits itself; the list that holds it does. Below the field one polite live region,
 which stays for the element's life, says how many hits there are ("3 hits", "More than 20 hits"
@@ -2344,7 +3065,8 @@ The lists of devices, drones and modules and the version history have no slot: t
 
 **An older server** ignores `q` on these routes and answers the whole list, which must not look
 searched. The frame therefore asks once per page (`listSearch(api)`). A kernel that names the
-feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked. Otherwise
+feature `list-search` in `GET /v1/version` takes the slot, and nothing more is asked (the version
+is read once per `api` through the [features reader](#features-of-the-server)). Otherwise
 (an older kernel, or no answer to that route) the frame sends `prefix=probe` to
 `GET /v1/types/{type}/objects`, which a server that knows the slot refuses as a bad query string
 (400 `request.invalid`, before it reads anything), while an older one ignores it. The frame

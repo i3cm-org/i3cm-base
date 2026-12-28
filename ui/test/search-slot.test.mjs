@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { installDom, settle } from "../lib/testing.js";
 import { queryable, searchAsYouType, hitCount, escapeAction, SLOT_MIN, HEADER_MIN, SLOT_DELAY,
-  slotParams, withSlot, probeVerdict, listSearch, aborted, PROBE_PATH, fold, matchesLoaded, loadedFilter, loadedCount } from "../lib/search-slot.js";
+  slotParams, withSlot, probeVerdict, listSearch, forgetListSearch, aborted, PROBE_PATH, fold, matchesLoaded, loadedFilter, loadedCount } from "../lib/search-slot.js";
 import { ApiError } from "../lib/api-error.js";
 import { NetworkError } from "../lib/failure.js";
 
@@ -569,4 +569,23 @@ test("the lists' lines under a filter of loaded rows have German entries", () =>
   assert.ok(frame.includes('"{n} of {m} shown": "{n} von {m} angezeigt"'));
   assert.ok(frame.includes('"No match among the loaded rows.": "'));
   for (const k of ["{n} of {m} shown", "No match among the loaded rows."]) assert.ok(frame.includes(`T("${k}")`), k);
+});
+
+test("forgetListSearch: after the end of a session the server is asked anew", async () => {
+  const { forgetFeatures } = await import("../lib/features.js");
+  let features = [];
+  const asked = [];
+  const api = async (path) => {
+    asked.push(path);
+    if (path === "/v1/version") return { ok: true, json: async () => ({ features }) };
+    return { ok: true, json: async () => [] };
+  };
+  assert.equal(await listSearch(api), false, "an older server ignores the probe");
+  assert.equal(await listSearch(api), false);
+  assert.equal(asked.length, 2, "version and probe, once");
+  features = ["list-search"];
+  forgetFeatures(api); forgetListSearch(api);
+  assert.equal(await listSearch(api), true, "the updated server names the feature");
+  assert.deepEqual(asked.slice(2), ["/v1/version"]);
+  forgetListSearch(null);
 });

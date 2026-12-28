@@ -8,10 +8,12 @@
 //   withSlot(path, text, opts)        a list's path with them
 //   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
 //   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
+//   forgetListSearch(api)             forget that answer (the end of a session)
 //   aborted(error)                    whether an error is only the abort of a stale request
 //   matchesLoaded(item, text)         whether an entry already loaded shows every word of a text
 //   loadedFilter(text)                that as a predicate for a list's `filter` (null: show all)
 //   loadedCount({ n, loaded }, T)     the line of a slot that filters loaded entries only
+import { hasFeature } from "./features.js";
 
 /** Characters a slot needs before it asks (a list, a tree, a picker). */
 export const SLOT_MIN = 2;
@@ -157,9 +159,14 @@ export function probeVerdict(outcome) {
 }
 
 const support = new WeakMap();
+/** Forget what `listSearch` keeps for `api` (the frame at the end of a session, with the features). */
+export function forgetListSearch(api) {
+  support.delete(api);
+}
 /**
  * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
- * when `GET /v1/version` names the feature `list-search`; otherwise it sends the probe, once per
+ * when `GET /v1/version` names the feature `list-search` (read through lib/features.js, one read
+ * per `api` shared with every block that asks); otherwise it sends the probe, once per
  * `api` (the frame's `api(path, init)`) and keeps the answer; an unknown
  * one (no answer, a server error) is false this time and asked again next time. An older server
  * ignores `q`, so a list "searched" there would show everything: without support the slot filters
@@ -179,10 +186,7 @@ export function listSearch(api) {
       });
     // a kernel that names the feature is asked nothing more; one that does not (older, or no
     // answer) is probed, since kernels took the slot before they named it
-    p = Promise.resolve()
-      .then(() => api("/v1/version", { retry: false }))
-      .then((r) => r.json())
-      .then((v) => Array.isArray(v?.features) && v.features.includes("list-search"), () => false)
+    p = hasFeature(api, "list-search")
       .then((named) => named || probe());
     support.set(api, p);
   }
