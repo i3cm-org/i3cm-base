@@ -5,6 +5,7 @@
 
 use crate::Store;
 use crate::context::{Ctx, db};
+use crate::parts::{By, Other, Valid};
 use crate::read::{anc_path, state_of, types_of};
 use crate::schema::{col, ref_table, type_table};
 use crate::sql::{Param, param, refs};
@@ -51,6 +52,10 @@ pub struct Order {
     /// is a transaction of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction: Option<String>,
+    /// What the caller confirms in advance: `save-conflicts` lets the delete of an account end
+    /// its open save conflicts (otherwise `account.open_save_conflicts`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm: Vec<String>,
 }
 
 /// The model object of `sameRoomsAs`: its id, or `{"of": id, "fallback": room}` with the room
@@ -338,6 +343,10 @@ pub(crate) async fn written_report(
     weak: &BTreeMap<Uuid, Uuid>,
 ) -> Result<Written> {
     let mut w = Written { txn, ..Default::default() };
+    // whether the caller may read an object now, and as it was before the order: each asked once
+    // (the ends of the links are mostly the objects written)
+    let mut now: HashMap<Uuid, bool> = HashMap::new();
+    let mut before: HashMap<Uuid, bool> = HashMap::new();
     // a link shows by id only to a caller who can read one of its ends (now, or before the order
     // for an end it deleted); otherwise it counts in `hidden`, like an object. A `@weak` link the
     // kernel ended with its target shows only to a caller who can read its holder: the deleter
@@ -379,8 +388,13 @@ pub(crate) async fn written_report(
                             let ok = match seen.get(o) {
                                 Some(x) => *x,
                                 None => {
-                                    let x = store.view(c, ctx, *o, None, "en").await.is_ok()
-                                        || store.view(c, ctx, *o, Some(txn - 1), "en").await.is_ok();
+                                    let n = store.view(c, ctx, *o, None, "en").await.is_ok();
+                                    now.insert(*o, n);
+                                    let x = n || {
+                                        let b = store.view(c, ctx, *o, Some(txn - 1), "en").await.is_ok();
+                                        before.insert(*o, b);
+                                        b
+                                    };
                                     seen.insert(*o, x);
                                     x
                                 }
@@ -420,19 +434,29 @@ pub(crate) async fn written_report(
             }
         }
     }
+    // the states of the objects judged, in one statement
+    let judged: Vec<Uuid> = written.iter().take(WRITTEN_MAX).copied().collect();
+    let states = crate::read::states_of(c, ctx.tenant, &judged).await?;
     for (i, id) in written.iter().enumerate() {
         if i >= WRITTEN_MAX {
             w.truncated = true;
             break;
         }
-        let deleted = crate::read::state_of(c, ctx.tenant, *id, None).await?.is_none_or(|s| s.deleted.is_some());
+        let deleted = states.get(id).is_none_or(|s| s.deleted.is_some());
         if deleted {
             if new_objects.contains(id) {
                 // created and deleted in the same order: nothing to reload
                 continue;
             }
-            if store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok() { w.deleted.push(*id) } else { w.hidden += 1 }
-        } else if store.view(c, ctx, *id, None, "en").await.is_ok() {
+            let b = match before.get(id) {
+                Some(b) => *b,
+                None => store.view(c, ctx, *id, Some(txn - 1), "en").await.is_ok(),
+            };
+            if b { w.deleted.push(*id) } else { w.hidden += 1 }
+        } else if match now.get(id) {
+            Some(n) => *n,
+            None => store.view(c, ctx, *id, None, "en").await.is_ok(),
+        } {
             if new_objects.contains(id) { w.created.push(*id) } else { w.updated.push(*id) }
         } else {
             w.hidden += 1;
@@ -588,6 +612,9 @@ pub(crate) struct Exec<'a> {
     /// The original types of objects this order asked placing rights for
     /// ([`Exec::placing_right`]); an entry goes when the order changes the object's types.
     pub(crate) originals: std::sync::Mutex<HashMap<Uuid, BTreeSet<String>>>,
+    /// Objects this order created that no part was linked to yet: they have no parts, and
+    /// looking for them asks nothing.
+    pub(crate) leaves: BTreeSet<Uuid>,
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -958,6 +985,7 @@ impl Store {
                 .map_err(|_| BaseError::invalid("order.bad_expect", "expectVersions names objects by their id").with("id", k.clone()))?;
             ctx.order.expect.insert(id, *v);
         }
+        ctx.order.confirm.extend(order.confirm.iter().cloned());
         // a request of an explicit transaction: an error that is not a temporary conflict aborts it
         if let Some(t) = &order.transaction {
             ctx.order.transaction = Some(crate::transactions::parse_id(t)?);
@@ -1015,7 +1043,14 @@ impl Store {
     /// a promise.
     pub async fn blockers(&self, ctx: &mut Ctx, id: Uuid, after: Option<&str>, limit: usize) -> Result<Value> {
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
-        let res = match sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await {
+        // the trial delete is rolled back: open save conflicts of an account do not hide what
+        // blocks it (they end with it once the real delete confirms them)
+        let added = ctx.order.confirm.insert(crate::save_conflicts::CONFIRM.to_string());
+        let applied = sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await;
+        if added {
+            ctx.order.confirm.remove(crate::save_conflicts::CONFIRM);
+        }
+        let res = match applied {
             Ok(_) => sess.blockers_page(self, ctx, after, limit).await,
             Err(e) => Err(e),
         };
@@ -1215,33 +1250,23 @@ impl Exec<'_> {
             }
             // per room and part reference: the lowest level over the live wholes of x
             let mut level: BTreeMap<(Uuid, &str), usize> = BTreeMap::new();
+            // the live wholes of x over every part reference in one statement
+            let refs = crate::parts::part_refs(self.m);
+            let wholes = crate::parts::links(self.tx, self.m, tenant, By::Part, &[x], Other::Live, Valid::Current).await?;
             // a room lies in its parent only: the parent folder of a coincident structure (which
             // the kernel keeps equal to the room's parent) places it nowhere else
-            let is_room = types_of(self.tx, tenant, x, None).await?.contains_key(ROOM);
-            // (key lookups one after another: a join of the three tables gets a bad generic plan
-            // while a tenant grows faster than its statistics)
-            for r in self.m.catalog.references.iter().filter(|r| r.part_of && !(is_room && r.name == FOLDER_PARENT)) {
-                let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
-                let wholes: Vec<Uuid> = self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)?.iter().map(|row| row.get(0)).collect();
-                for w in wholes {
-                    let live = self
-                        .tx
-                        .query_opt(
-                            "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NULL",
-                            &[&tenant, &w],
-                        )
-                        .await
-                        .map_err(db)?
-                        .is_some();
-                    if !live {
-                        continue;
-                    }
-                    for (room, origin) in self.placements(w).await? {
-                        // capped: a cycle of parts must not count up for ever
-                        let l = (origin_level(&origin) + 1).min(MAX_WHOLE_LEVEL);
-                        let e = level.entry((room, r.name.as_str())).or_insert(l);
-                        *e = (*e).min(l);
-                    }
+            let is_room =
+                wholes.iter().any(|l| refs[l.r].name == FOLDER_PARENT) && types_of(self.tx, tenant, x, None).await?.contains_key(ROOM);
+            for l in wholes {
+                let r = refs[l.r];
+                if is_room && r.name == FOLDER_PARENT {
+                    continue;
+                }
+                for (room, origin) in self.placements(l.whole).await? {
+                    // capped: a cycle of parts must not count up for ever
+                    let lv = (origin_level(&origin) + 1).min(MAX_WHOLE_LEVEL);
+                    let e = level.entry((room, r.name.as_str())).or_insert(lv);
+                    *e = (*e).min(lv);
                 }
             }
             let want: BTreeSet<(Uuid, String)> =
@@ -1411,12 +1436,16 @@ impl Exec<'_> {
     /// reads what is committed.
     async fn check_identifying(&self) -> Result<()> {
         let tenant = self.tenant();
+        // states and types of all of them in two statements
+        let ids: Vec<Uuid> = self.touched.iter().copied().collect();
+        let states = crate::read::states_of(self.tx, tenant, &ids).await?;
+        let mut types = crate::read::types_of_many(self.tx, tenant, &ids).await?;
         for id in &self.touched {
-            let Some(st) = state_of(self.tx, tenant, *id, None).await? else { continue };
+            let Some(st) = states.get(id) else { continue };
             if st.deleted.is_some() {
                 continue;
             }
-            let set: BTreeSet<String> = types_of(self.tx, tenant, *id, None).await?.into_keys().collect();
+            let set: BTreeSet<String> = types.remove(id).unwrap_or_default().into_keys().collect();
             for t in self.m.table_types(&set) {
                 let def = self.m.require_type(&t)?;
                 let tb = type_table(def);
@@ -1753,11 +1782,12 @@ impl Exec<'_> {
             }
             let mut lookups = vec![];
             if neighbours {
-                for x in all.clone() {
-                    let (wholes, others) = self.delete_neighbours(x).await?;
-                    all.extend(wholes);
-                    lookups.extend(others);
+                // the other ends of every link of all of them in one statement
+                let mut wholes = vec![];
+                for (_, r, other, holds) in self.neighbour_links_of(&all).await? {
+                    if r.part_of && holds { wholes.push(other) } else { lookups.push(other) }
                 }
+                all.extend(wholes);
             }
             if all.iter().all(|i| self.locked.contains(i) || self.new_objects.contains(i)) {
                 // the other ends of a deleted object's links get no version; their
@@ -1775,16 +1805,7 @@ impl Exec<'_> {
 
     /// An object and its parts, transitively.
     async fn with_parts(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        let mut out = vec![];
-        let mut todo = vec![id];
-        let mut seen = BTreeSet::new();
-        while let Some(x) = todo.pop() {
-            if seen.insert(x) {
-                out.push(x);
-                todo.extend(self.parts_of(x).await?);
-            }
-        }
-        Ok(out)
+        Ok(self.parts_tree(id).await?.order)
     }
 
     async fn check_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<()> {
@@ -2138,6 +2159,19 @@ impl Exec<'_> {
             Some(t) => Err(BaseError::conflict("failure.kernel_only", "only the kernel attaches, changes and detaches a failure type")
                 .with("type", t.clone())
                 .hint("resolve the failure through POST /v1/failures/{id}/{type}/retry or /discard")),
+            None => Ok(()),
+        }
+    }
+
+    /// The types of a save conflict (`base:SavedDocument`, `base:SaveConflict`) are created,
+    /// attached, changed and detached by the kernel alone, whatever a profile grants: anyone else
+    /// gets `saveconflict.kernel_only`.
+    fn check_case_types<'t>(&self, types: impl IntoIterator<Item = &'t String>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        match types.into_iter().find(|t| crate::save_conflicts::is_case_type(t)) {
+            Some(t) => Err(crate::save_conflicts::kernel_only(t)),
             None => Ok(()),
         }
     }
@@ -2673,27 +2707,44 @@ impl Exec<'_> {
 
     /// Objects that are parts ("part of") of the given whole.
     async fn parts_of(&self, whole: Uuid) -> Result<Vec<Uuid>> {
-        let mut out = vec![];
-        for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                ref_table(r)
-            );
-            for row in self.tx.query(&sql, &[&self.tenant(), &whole]).await.map_err(db)? {
-                out.push(row.get(0));
-            }
+        if self.leaves.contains(&whole) {
+            return Ok(vec![]);
         }
-        Ok(out)
+        crate::parts::live_parts(self.tx, self.m, self.tenant(), whole).await
+    }
+
+    /// The live parts of `id` over all levels with `id` first ([`crate::parts::Tree`]), level by
+    /// level in one statement each.
+    async fn parts_tree(&self, id: Uuid) -> Result<crate::parts::Tree> {
+        if self.leaves.contains(&id) {
+            return Ok(crate::parts::Tree::single(id));
+        }
+        crate::parts::tree(self.tx, self.m, self.tenant(), id, &self.leaves).await
     }
 
     /// End the kernel's records of rights and modules at deleted `id` (both ends,
     /// [`referenced::ENDED_WITH_OBJECT`]); every other link of a deleted object stays.
     async fn end_kernel_references(&self, id: Uuid) -> Result<()> {
-        for r in self.m.catalog.references.iter().filter(|r| referenced::ENDED_WITH_OBJECT.contains(&r.name.as_str())) {
-            let sql = format!("UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL", ref_table(r));
-            self.tx.execute(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?;
+        // one statement for all of them
+        let ends: Vec<String> = self
+            .m
+            .catalog
+            .references
+            .iter()
+            .filter(|r| referenced::ENDED_WITH_OBJECT.contains(&r.name.as_str()))
+            .enumerate()
+            .map(|(i, r)| {
+                format!(
+                    "e{i} AS (UPDATE {} SET valid_to=$3 WHERE tenant_id=$1 AND (a_id=$2 OR b_id=$2) AND valid_to IS NULL)",
+                    ref_table(r)
+                )
+            })
+            .collect();
+        if ends.is_empty() {
+            return Ok(());
         }
+        let sql = format!("WITH {} SELECT 1", ends.join(", "));
+        self.tx.execute(&sql, &[&self.tenant(), &id, &self.txn]).await.map_err(db)?;
         Ok(())
     }
 
@@ -2760,21 +2811,55 @@ impl Exec<'_> {
     /// none).
     async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let (mut datum, mut lookup) = (vec![], vec![]);
-        for r in &self.m.catalog.references {
-            // the person who invited an agent, and the person of a delegation, are no neighbours
-            let kept = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON].contains(&r.name.as_str());
-            let ends = if kept { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
-            // `a_id = $2`: the neighbour is the target; otherwise the holder (always a datum)
-            let sql = format!(
-                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
-                ref_table(r)
-            );
-            for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
-                let side = if row.get::<_, bool>(1) { Side::Target } else { Side::Holder };
-                if r.is_datum(side) { datum.push(row.get(0)) } else { lookup.push(row.get(0)) }
-            }
+        for (r, other, holds) in self.neighbour_links(id).await? {
+            // `holds`: the neighbour is the target; otherwise the holder (always a datum)
+            let side = if holds { Side::Target } else { Side::Holder };
+            if r.is_datum(side) { datum.push(other) } else { lookup.push(other) }
         }
         Ok((datum, lookup))
+    }
+
+    /// Every current link of `id` over every reference, in one statement: (reference, the object
+    /// at the other end, whether `id` holds the link), by reference in catalog order. The person
+    /// who invited an agent, and the person of a delegation, are no neighbours of theirs (only
+    /// links `id` holds count there).
+    async fn neighbour_links(&self, id: Uuid) -> Result<Vec<(&RefDef, Uuid, bool)>> {
+        Ok(self.neighbour_links_of(&[id]).await?.into_iter().map(|(_, r, o, h)| (r, o, h)).collect())
+    }
+
+    /// [`Self::neighbour_links`] of several objects in one statement: (the object, reference,
+    /// the object at the other end, whether the object holds the link), by object in the order
+    /// given and then by reference in catalog order. A link between two of them comes once for
+    /// each; a link of an object to itself once.
+    async fn neighbour_links_of(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, &RefDef, Uuid, bool)>> {
+        let refs = &self.m.catalog.references;
+        if refs.is_empty() || ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let parts: Vec<String> = refs
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let kept = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON].contains(&r.name.as_str());
+                let tb = ref_table(r);
+                let held = format!("SELECT {k} AS k, a_id AS x, b_id AS o, true AS holds FROM {tb} WHERE tenant_id=$1 AND a_id = ANY($2) AND valid_to IS NULL");
+                if kept {
+                    held
+                } else {
+                    format!(
+                        "{held} UNION ALL SELECT {k}, b_id, a_id, false FROM {tb} WHERE tenant_id=$1 AND b_id = ANY($2) AND a_id <> b_id AND valid_to IS NULL"
+                    )
+                }
+            })
+            .collect();
+        let sql = format!("SELECT k, x, o, holds FROM ({}) u ORDER BY x, k", parts.join(" UNION ALL "));
+        let rows = self.tx.query(&sql, &[&self.tenant(), &ids]).await.map_err(db)?;
+        let pos: HashMap<Uuid, usize> = ids.iter().enumerate().map(|(i, x)| (*x, i)).rev().collect();
+        let mut out: Vec<(Uuid, &RefDef, Uuid, bool)> =
+            rows.iter().map(|row| (row.get::<_, Uuid>(1), &refs[row.get::<_, i32>(0) as usize], row.get(2), row.get(3))).collect();
+        // stable: within one object the order of the statement (by reference) stays
+        out.sort_by_key(|(x, ..)| pos.get(x).copied().unwrap_or(usize::MAX));
+        Ok(out)
     }
 
     /// The objects at the other end of every current link of deleted `id`: (the wholes it is a
@@ -2782,17 +2867,9 @@ impl Exec<'_> {
     /// none and whose cardinalities the end of the order checks without the deleted object).
     async fn delete_neighbours(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
         let (mut wholes, mut others) = (vec![], vec![]);
-        for r in &self.m.catalog.references {
-            // the agents a person invited are settled with the person, not counted here
-            let kept = [crate::agents::SPONSOR, crate::agents::DELEGATION_PERSON].contains(&r.name.as_str());
-            let ends = if kept { "a_id=$2" } else { "(a_id=$2 OR b_id=$2)" };
-            let sql = format!(
-                "SELECT CASE WHEN a_id=$2 THEN b_id ELSE a_id END, a_id=$2 FROM {} WHERE tenant_id=$1 AND {ends} AND valid_to IS NULL",
-                ref_table(r)
-            );
-            for row in self.tx.query(&sql, &[&self.tenant(), &id]).await.map_err(db)? {
-                if r.part_of && row.get::<_, bool>(1) { wholes.push(row.get(0)) } else { others.push(row.get(0)) }
-            }
+        // the agents a person invited are settled with the person, not counted here
+        for (r, other, holds) in self.neighbour_links(id).await? {
+            if r.part_of && holds { wholes.push(other) } else { others.push(other) }
         }
         Ok((wholes, others))
     }
@@ -3021,17 +3098,12 @@ impl Exec<'_> {
     async fn same_whole(&mut self, id: Uuid, m: &str) -> Result<()> {
         let m = self.model_object(m).await?;
         let tenant = self.tenant();
-        let mut wholes: Vec<(String, Uuid)> = vec![];
-        for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
-                ref_table(r)
-            );
-            for row in self.tx.query(&sql, &[&tenant, &m]).await.map_err(db)? {
-                wholes.push((r.name.clone(), row.get(0)));
-            }
-        }
+        let refs = crate::parts::part_refs(self.m);
+        let wholes: Vec<(String, Uuid)> = crate::parts::links(self.tx, self.m, tenant, By::Part, &[m], Other::Live, Valid::Current)
+            .await?
+            .into_iter()
+            .map(|l| (refs[l.r].name.clone(), l.whole))
+            .collect();
         if wholes.is_empty() {
             return Ok(());
         }
@@ -3240,6 +3312,8 @@ impl Exec<'_> {
             .await
             .map_err(db)?;
         if def.part_of {
+            // `b` has a part now
+            self.leaves.remove(&b);
             self.sync_whole(a).await?;
         }
         // a new sub-folder lies where its parent folder lies, and moves with it
@@ -3284,6 +3358,7 @@ impl Exec<'_> {
         let brought = self.m.implied_closure_in(&bringing, &self.ctx.inactive);
         self.check_managed(&brought)?;
         self.check_failure_types(&brought)?;
+        self.check_case_types(&brought)?;
         // a room lies in one parent, an assignment in one room
         if rooms.len() > 1 && (self.m.set_is_a(&brought, ASSIGNMENT) || brought.contains(ROOM)) {
             return Err(BaseError::invalid("create.one_room", "a room or an assignment lies in exactly one room"));
@@ -3354,6 +3429,7 @@ impl Exec<'_> {
             )
             .await
             .map_err(db)?;
+        self.leaves.insert(id);
         self.tx
             .execute("INSERT INTO object_state (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)", &[&tenant, &id, &self.txn])
             .await
@@ -3470,6 +3546,9 @@ impl Exec<'_> {
                         self.hidden(id, r).await?;
                     }
                 }
+                // after the rights: the person, who reads a case and writes nothing of it, is
+                // refused for the right
+                self.check_case_types(values.keys())?;
                 // not even in the order that created it: its values were checked as created
                 if !values.is_empty() && self.m.set_is_a(set.keys(), ASSIGNMENT) {
                     return Err(assignment_fixed());
@@ -3509,6 +3588,7 @@ impl Exec<'_> {
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
+                self.check_case_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 if !self.ctx.subject.kernel() {
@@ -3538,6 +3618,7 @@ impl Exec<'_> {
                 }
                 self.check_managed(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 self.check_failure_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
+                self.check_case_types(closure.iter().filter(|t| !cur.contains_key(*t)))?;
                 let old_tables = self.m.table_types(&cur.keys().cloned().collect());
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
@@ -3614,6 +3695,7 @@ impl Exec<'_> {
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
+                self.check_case_types([type_name])?;
                 let id = self.resolve(id)?;
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
@@ -3650,6 +3732,7 @@ impl Exec<'_> {
                 self.check_folder_detach(id, &cur, &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
+                self.check_case_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 // a drone account stays one: it is deactivated or deleted, never turned into an
                 // account that may grant rights
                 if cur.contains_key(DRONE_ACCOUNT) && !closure.contains(DRONE_ACCOUNT) {
@@ -3705,6 +3788,13 @@ impl Exec<'_> {
                         return Err(not_found(id));
                     }
                     return Err(e);
+                }
+                // an open save conflict ends through `discard` (or the kernel), never by an order
+                if !self.ctx.subject.kernel() && first_types.contains_key(i3cm_core::catalog::SAVE_CONFLICT) {
+                    if !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(not_found(id));
+                    }
+                    return Err(crate::save_conflicts::use_discard(id));
                 }
                 // a compartment goes only with its folder
                 if !self.kernel_folders
@@ -3831,9 +3921,16 @@ impl Exec<'_> {
                         return Err(denied(Art::Delete, &t));
                     }
                 }
+                // open save conflicts end with the account only when the order confirms it; asked
+                // after every right and block, so that the refusal names cases only to a caller
+                // who may delete the account
+                if !self.ctx.subject.kernel() && !self.ctx.order.confirm.contains(crate::save_conflicts::CONFIRM) {
+                    self.store.refuse_open_cases(self.tx, self.ctx, &own).await?;
+                }
                 // a part of a frozen whole goes only with its whole; a frozen object as a whole
                 // and the targets of frozen references may be deleted
-                let all = self.with_parts(id).await?;
+                let tree = self.parts_tree(id).await?;
+                let all = tree.order.clone();
                 self.delete_hits_frozen(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
                 // of the object and of each part (an account that is a part takes its assignments)
@@ -3871,7 +3968,9 @@ impl Exec<'_> {
                     let (wholes, others) = self.delete_neighbours(x).await?;
                     self.touched.extend(wholes);
                     self.ends.extend(others);
-                    todo.extend(self.parts_of(x).await?);
+                    // its live parts: read with the tree above (under the locks), less what this
+                    // delete marked since
+                    todo.extend(tree.parts(x).filter(|p| *p != x && !gone.contains(p)));
                     self.end_kernel_references(x).await?;
                     gone.push(x);
                 }
@@ -4877,12 +4976,16 @@ impl Exec<'_> {
         let tenant = self.tenant();
         let mut violations: Vec<Value> = vec![];
         let checked: BTreeSet<Uuid> = self.touched.union(&self.ends).copied().collect();
+        // states and types of all of them in two statements
+        let list: Vec<Uuid> = checked.iter().copied().collect();
+        let states = crate::read::states_of(self.tx, tenant, &list).await?;
+        let mut types = crate::read::types_of_many(self.tx, tenant, &list).await?;
         for id in checked {
-            match state_of(self.tx, tenant, id, None).await? {
+            match states.get(&id) {
                 Some(st) if st.deleted.is_none() => {}
                 _ => continue, // deleted objects only matter for their neighbours
             }
-            let set: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
+            let set: BTreeSet<String> = types.remove(&id).unwrap_or_default().into_keys().collect();
             // `@requires` is checked where the order changed the object's types (created,
             // attached, detached): an object never gains or loses a type into a set that misses
             // what one of its types requires. An object whose types the order left alone is not
@@ -4997,30 +5100,34 @@ pub(crate) struct UniqueCheck {
 /// answers `delete: false` for it ([`Store::may_now`]).
 pub(crate) async fn frozen_whole_left<C: GenericClient>(m: &Model, c: &C, tenant: Uuid, all: &[Uuid]) -> Result<Option<Uuid>> {
     let taken: BTreeSet<Uuid> = all.iter().copied().collect();
-    let mut todo: Vec<Uuid> = all.to_vec();
-    let mut seen = BTreeSet::new();
-    while let Some(p) = todo.pop() {
-        if !seen.insert(p) || seen.len() > 10_000 {
-            continue;
-        }
-        for r in m.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(r));
-            for row in c.query(&sql, &[&tenant, &p]).await.map_err(db)? {
-                let w: Uuid = row.get(0);
-                if taken.contains(&w) {
-                    continue;
-                }
-                let frozen = c
-                    .query_opt("SELECT frozen FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&tenant, &w])
-                    .await
-                    .map_err(db)?
-                    .is_some_and(|r| r.get::<_, bool>(0));
-                if frozen {
-                    return Ok(Some(w));
-                }
-                todo.push(w);
+    let mut seen: BTreeSet<Uuid> = taken.clone();
+    // level by level: the wholes of a level in one statement, which of them are frozen in another.
+    // No cap: `seen` ends cycles, and a cap would let a large delete skip the check
+    let mut level: Vec<Uuid> = all.to_vec();
+    while !level.is_empty() {
+        let mut next: Vec<Uuid> = vec![];
+        for l in crate::parts::links(c, m, tenant, By::Part, &level, Other::Any, Valid::Current).await? {
+            if seen.insert(l.whole) {
+                next.push(l.whole);
             }
         }
+        if next.is_empty() {
+            break;
+        }
+        let frozen: BTreeSet<Uuid> = c
+            .query(
+                "SELECT object_id FROM object_state WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL AND frozen",
+                &[&tenant, &next],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        if let Some(w) = next.iter().find(|w| frozen.contains(w)) {
+            return Ok(Some(*w));
+        }
+        level = next;
     }
     Ok(None)
 }
@@ -5033,12 +5140,16 @@ pub(crate) async fn unique_checks<C: GenericClient>(
     ids: &BTreeSet<Uuid>,
 ) -> Result<Vec<UniqueCheck>> {
     let mut checks = vec![];
+    // states and types of all of them in two statements
+    let list: Vec<Uuid> = ids.iter().copied().collect();
+    let states = crate::read::states_of(tx, tenant, &list).await?;
+    let mut types = crate::read::types_of_many(tx, tenant, &list).await?;
     for id in ids {
-        let Some(st) = state_of(tx, tenant, *id, None).await? else { continue };
+        let Some(st) = states.get(id) else { continue };
         if st.deleted.is_some() {
             continue;
         }
-        let set: BTreeSet<String> = types_of(tx, tenant, *id, None).await?.into_keys().collect();
+        let set: BTreeSet<String> = types.remove(id).unwrap_or_default().into_keys().collect();
         for room in st.rooms.iter().copied() {
             for t in m.table_types(&set) {
                 let def = m.require_type(&t)?;

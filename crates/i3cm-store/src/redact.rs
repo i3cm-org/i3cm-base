@@ -8,7 +8,7 @@
 use crate::Store;
 use crate::context::db;
 use crate::read::types_of;
-use crate::schema::{col, ref_table, type_table};
+use crate::schema::{col, type_table};
 use crate::sql::{Param, param, refs};
 use i3cm_core::values::{Col, to_val};
 use i3cm_core::{BaseError, Result};
@@ -201,17 +201,9 @@ impl Store {
         loop {
             let mut todo: Vec<Uuid> = all.iter().copied().collect();
             while let Some(x) = todo.pop() {
-                for rd in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                    let sql = format!(
-                        "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                         WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                        ref_table(rd)
-                    );
-                    for row in tx.query(&sql, &[&tenant, &x]).await.map_err(db)? {
-                        let p: Uuid = row.get(0);
-                        if all.insert(p) {
-                            todo.push(p);
-                        }
+                for p in crate::parts::live_parts(&*tx, &self.model, tenant, x).await? {
+                    if all.insert(p) {
+                        todo.push(p);
                     }
                 }
             }

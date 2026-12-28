@@ -57,6 +57,10 @@ pub const FOLDER_PARENT: &str = "base:Folder.parent";
 pub const FOLDER_OF: &str = "base:Folder.of";
 /// What a folder files: a weak reference to any object.
 pub const FOLDER_ITEMS: &str = "base:Folder.items";
+/// Content the kernel kept for a person from a refused save (a case in the person's own room).
+pub const SAVED_DOCUMENT: &str = "base:SavedDocument";
+/// Why a save did not reach its object: the part that makes a kept document an open case.
+pub const SAVE_CONFLICT: &str = "base:SaveConflict";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {

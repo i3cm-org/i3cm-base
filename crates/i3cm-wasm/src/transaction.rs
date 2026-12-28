@@ -55,7 +55,12 @@ pub(crate) fn hooks<'a>(model: &'a Model, inactive: &BTreeSet<String>) -> Vec<(&
     let depth = |name: &str| depth.get(name).copied().unwrap_or(0);
     let mut out: Vec<(usize, &str, usize, &HookDef)> = vec![];
     for m in mods {
-        for (i, h) in m.hooks.iter().enumerate().filter(|(_, h)| h.phase == TRANSACTION_PHASE) {
+        for (i, h) in m
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.phase == TRANSACTION_PHASE && !i3cm_core::checker::is_save_conflict_type(&h.type_name))
+        {
             out.push((depth(&m.name), m.name.as_str(), i, h));
         }
     }

@@ -97,6 +97,8 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | file an online office saves, and its autosave buffer (`MAX_FILE_BYTES`) | 256 MiB; one buffer per object, kept while its lock runs and 7 days after its last write | storage | 413 `wopi.file_too_large` |
 | WOPI lock id (`MAX_LOCK_ID`) | 1024 visible ASCII characters | WOPI `SupportsExtendedLockLength` | `wopi.bad_lock` |
 | WOPI lock (`LOCK_TTL_SECS`) | 30 minutes, refreshed by the office | WOPI | — |
+| open save conflicts of a person (`MAX_SAVE_CONFLICTS`) | 100 | a person's own room stays small | — (the refused save is answered as before, nothing kept) |
+| bytes of a person's open save conflicts, every version counted (`MAX_SAVE_CONFLICT_BYTES`) | 2 GiB | storage | — (as above) |
 | event streams per tenant, Server-Sent Events and waiting long polls (`MAX_EVENT_STREAMS`) | 50 | connections of the server | 409 `events.too_many` |
 | wait of a long poll for events (`MAX_EVENT_WAIT`) | 60 s | proxies cut idle connections | `events.wait_too_long` |
 | events kept (`EVENT_RETENTION`) | 24 hours | a subscriber that was away longer reads the filter again | `events.gone` |
@@ -171,6 +173,10 @@ writing transaction gets the next number of its tenant's sequence, taken right b
 `unhide` take one though they write no version, see [Hiding](#hiding)). A dry run reports
 the number it would have taken; it is not committed and never becomes a version. Keep orders
 short: an operation holds what it locked until its order ends.
+
+`"confirm": ["save-conflicts"]` confirms in advance that deleting an account in this order ends
+its open save conflicts; without it such a delete answers 409 `account.open_save_conflicts` (see
+[Save conflicts](#save-conflicts)). The hooks the order runs do not confirm with it.
 
 `{"op": "hold", "id": "<id>"}` locks an object until the order ends without writing it: no
 version, no `_changedAt`, the object does not count as written, and no hook runs. Orders that
@@ -911,7 +917,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 
 | Method and path | Purpose |
 |---|---|
-| `POST /v1/objects`, `PATCH`/`DELETE /v1/objects/{id}` | single-operation shortcuts (`?dry_run=true`) |
+| `POST /v1/objects`, `PATCH`/`DELETE /v1/objects/{id}` | single-operation shortcuts (`?dry_run=true`); `DELETE` takes `I3cm-Confirm: save-conflicts` as an order takes `confirm` |
 | `POST`/`DELETE /v1/objects/{id}/types/{type}` | attach / detach a type |
 | `POST /v1/objects/{id}/move` | `{"room", "from"?}`: move to a room (see [Rooms and placements](#rooms-and-placements)) |
 | `POST /v1/objects/{id}/freeze` | freeze the object with its parts (see [Freezing](#freezing)) |
@@ -944,6 +950,8 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/objects/{id}/fail` | report a failed attempt of processing work (see [Failures of processing work](#failures-of-processing-work)) |
 | `GET /v1/failures` | the open failures the caller may see |
 | `POST /v1/failures/{id}/{type}/retry`, `POST /v1/failures/{id}/{type}/discard` | resolve a failure |
+| `GET /v1/save-conflicts` | the caller's open save conflicts (`original`, `since`, `limit`, `after`), see [Save conflicts](#save-conflicts) |
+| `POST /v1/save-conflicts/{id}/accept`, `…/keep`, `…/discard` | end a save conflict: `{"expectVersion"}` (and `I3cm-Lock`), `{"room", "types", "name"?}`, no body; see [Save conflicts](#save-conflicts) |
 | `GET /v1/types/{type}/objects` | list by one attribute: `attr`, `eq` or `from`/`to`, `desc`, `limit` (without `attr` ordered by object id); paging by key with `after=<last id>` (or `offset` for short lists); or `where=<filter>` in the filter language (`active = true`, `@ns:name`), only readable objects, ordered by id, paged with `after` and `limit` (at most 500), combinable with `attr` together with `eq` or `from`/`to` (the intersection of both, one query; the values follow the attribute's type: an integer or decimal only as digits, a boolean as `true` or `false`, else `value.invalid`), not with `attr` alone, `desc` or `offset` (`list.where_combined`); an invalid `where` gives the error of the filter language. `q` and `prefix`: the [search slot](#search-slot-of-lists), with every form of the list; this is also the list a reference picker takes its candidates from |
 | `GET /v1/types/{type}/groups` | counts per `unit` (year, month, day) of a date attribute `attr` |
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
@@ -2750,6 +2758,62 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 - **Proof keys.** Every call must carry the office's proof (`X-WOPI-Proof`, `X-WOPI-ProofOld`,
   `X-WOPI-TimeStamp`, at most 20 minutes old), checked against `I3CM_PUBLIC_URL`, with the current and
   the previous key of the discovery. A call without a valid proof answers 500 and is logged.
+
+## Save conflicts
+
+A regular save (not an autosave) of an office edit pass that the kernel refuses is kept as a
+save conflict ([office.md](../operator/office.md#refused-saves-are-kept)): a read-only object
+of the kernel types `base:SavedDocument` (the bytes as its content) and `base:SaveConflict`
+(why) in the person's own room, one per account, document and pass; a later refused save of
+the pass becomes a new version of it. The reason is the first that holds of `unreadable`,
+`denied`, `frozen`, `lock_lost`, `outdated` and `hook`. The office gets its usual answer with
+`X-I3cm-Save-Conflict: <id>`. Autosaves, view passes and agents' saves keep nothing and get the
+answers they had before. Only the kernel creates, changes or ends a case; the person reads it
+and its earlier versions and ends it with one of the routes below. No hook of module code runs
+on the two types: the module check refuses a hook or filter hook on them
+(`hook.save_conflict`) and a type that imprints on them (`type.imprints_on_save_conflict`).
+
+- `GET /v1/save-conflicts`: the caller's open cases, newest first: `{"cases": [{"id",
+  "version", "original", "originalName", "reason", "text", "source", "savedAt",
+  "versionAtOpen", "versionAtSave", "size", "mediaType", "filename"}], "next"}`. Parameters:
+  `original` (only the cases of that document), `since` (saved at or after this point in time,
+  RFC 3339), `limit` (1 to 500, default 100) and `after` (the `next` of the previous page; null
+  at the end). `original` is an id, no reference: the case neither protects the document nor
+  tells whether the person may still read it.
+- `POST /v1/save-conflicts/{id}/accept` with `{"expectVersion": <the original's version the
+  person saw>}`: one order of the person writes the case's bytes as the original's new version
+  (rights, locks, freezing and content hooks as for any save; `I3cm-Lock` presents the person's
+  own lock), and the case ends in the same transaction. A case kept from a pass issued before
+  0.13 has no media type and file name; the original keeps its own. Answers `{"id",
+  "original", "txn"}`; a refusal (`version.changed`, `lock.held`, `rights.denied`,
+  `object.not_found`, …) leaves the case open.
+- `POST /v1/save-conflicts/{id}/keep` with `{"room": "<id>", "types": ["ns:Type"] | {"ns:Type":
+  {values}}, "name"?: "..."}`: one order of the person creates a new object in `room` with these
+  types and the case's bytes, file name and media type; `name` (else the name of the original
+  the person saw) fills the text attribute `name` of the first type that has one, where the
+  body leaves it out. The person's `create` right, the hooks of the types' modules and the
+  room's rules apply; the person's own room refuses it (`personal.type_not_allowed`). Answers
+  `{"id", "created", "txn"}`; a refusal leaves the case open.
+- `POST /v1/save-conflicts/{id}/discard`: the case ends. Answers `{"id", "txn"}`.
+
+Deleting an account with open cases is refused with 409 `account.open_save_conflicts` (to a
+caller who may delete the account; anyone else gets the error of the right) unless the order
+confirms it: `"confirm": ["save-conflicts"]`, or on `DELETE /v1/objects/{id}` the header
+`I3cm-Confirm: save-conflicts`. Its params name up to 100 cases (`id`, `account`, `reason`,
+`savedAt`, `size`, and `original` when the caller may read it) and their `total`. The limits of
+open cases per person are in [Limits](#limits).
+
+| Error | Status | When |
+|---|---|---|
+| `saveconflict.not_found` | 404 | no open case of the caller with this id (also another person's case) |
+| `saveconflict.expect_version_required` | 400 | `accept` without `expectVersion` |
+| `saveconflict.no_content_type` | 400 | `keep` without types, or none of them (with what they imply) holds content |
+| `saveconflict.kernel_only` | 409 | an order or `keep` creates, attaches, changes or detaches a type of a case |
+| `saveconflict.use_discard` | 409 | an order deletes an open case |
+| `saveconflict.bad_limit` | 400 | `limit` outside 1 to 500 |
+| `saveconflict.bad_since` | 400 | `since` is no point in time (RFC 3339) |
+| `saveconflict.bad_after` | 400 | `after` names no case of the caller |
+| `account.open_save_conflicts` | 409 | deleting an account with open cases without the confirmation |
 
 ## Modules
 

@@ -20,6 +20,10 @@ base-PersonSettings-name = Einstellungen
 base-PersonSettings-description = Einstellungen einer Person für ein Modul
 base-ModuleConfig-name = Konfiguration
 base-ModuleConfig-description = Konfiguration eines Moduls im Mandanten
+base-SavedDocument-name = Aufbewahrtes Dokument
+base-SavedDocument-description = Inhalt eines abgelehnten Speicherns, für die Person aufbewahrt
+base-SaveConflict-name = Nicht gespeichert: { $originalName }
+base-SaveConflict-description = Warum ein Speichern sein Dokument nicht erreicht hat
 
 ## Default views (descriptions in Markdown; values are inserted as text)
 base-Person--view-description = Person { $firstName } **{ $lastName }**
@@ -42,3 +46,4 @@ base-page-devices = Geräte
 base-page-invite-agent = Agent einladen
 base-page-modules = Module
 base-page-drones = Drohnen
+base-page-save-conflicts = Speicherkonflikte

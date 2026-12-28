@@ -159,16 +159,10 @@ impl Store {
             all.extend(rooms);
             let mut todo: Vec<Uuid> = all.iter().copied().collect();
             while let Some(x) = todo.pop() {
-                for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                    for row in tx
-                        .query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x])
-                        .await
-                        .map_err(db)?
-                    {
-                        let p: Uuid = row.get(0);
-                        if all.insert(p) {
-                            todo.push(p);
-                        }
+                use crate::parts::{By, Other, Valid};
+                for l in crate::parts::links(&*tx, &self.model, tenant, By::Whole, &[x], Other::Any, Valid::Ever).await? {
+                    if all.insert(l.part) {
+                        todo.push(l.part);
                     }
                 }
             }

@@ -1780,8 +1780,11 @@ fn foreign_settings(model: &Model, t: &str, module: &str) -> bool {
 /// extends `hook_type`, not counting the settings of other modules (a person's settings reach
 /// module code only of their own module). Only that facet is left out: the object's other types
 /// keep the hooks of their modules, whatever else the object carries.
+///
+/// A hook on a type of a save conflict never runs (the module check refuses one as well).
 fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, module: &str, hook_type: &str) -> bool {
-    types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
+    !i3cm_core::checker::is_save_conflict_type(hook_type)
+        && types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
 }
 
 /// Whether a hook of `module` on a filter over `filter_type` sees an object of `types` (as it is
@@ -1790,7 +1793,7 @@ fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, mod
 /// settings; an object without a type of the filter's (its state before is unknown: a delete in
 /// a long transaction) is left out only when all that is known of it are such settings.
 fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: &str) -> bool {
-    if foreign_settings(model, filter_type, module) {
+    if foreign_settings(model, filter_type, module) || i3cm_core::checker::is_save_conflict_type(filter_type) {
         return false;
     }
     let matching: Vec<&String> = types.iter().filter(|t| *t == filter_type || model.is_a(t, filter_type)).collect();
@@ -2388,9 +2391,10 @@ async fn hook_frame(
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
     // a hook never writes for the person of the order that fired it (its own `order` sets the
-    // requester anew as well)
+    // requester anew as well), nor with what that order confirmed
     let mut hctx = ctx.clone();
     hctx.order.requester = None;
+    hctx.order.confirm.clear();
     if shared.per_hook.load(Ordering::SeqCst) {
         shared.fresh_deadline(rt);
     }
@@ -3724,6 +3728,12 @@ impl HostConnection for HostState {
         // asked by this module's code: a refusal reads as that of an order it would make
         let mut ctx = c.ctx.clone();
         ctx.order.module = Some(c.module.clone());
+        // in a request or at the end of an explicit transaction: asked against its state (its own
+        // links and locks are not someone else's)
+        if let Some((t, end)) = sess.tx_call() {
+            ctx.order.transaction = Some(t);
+            ctx.order.tx_end = end;
+        }
         Ok(sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err))
     }
 

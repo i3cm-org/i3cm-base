@@ -249,6 +249,31 @@ pub(crate) async fn types_of<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid, at
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
+/// The attached types of several objects at once, as [`types_of`] reads them now; an object
+/// without types is missing from the map.
+pub(crate) async fn types_of_many<C: GenericClient>(
+    c: &C,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, BTreeMap<String, bool>>> {
+    let mut out: std::collections::HashMap<Uuid, BTreeMap<String, bool>> = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    trip();
+    for r in c
+        .query(
+            "SELECT object_id, type_name, implied FROM object_type WHERE tenant_id=$1 AND object_id = ANY($2) AND deleted_at IS NULL AND valid_to IS NULL",
+            &[&tenant, &ids],
+        )
+        .await
+        .map_err(db)?
+    {
+        out.entry(r.get(0)).or_default().insert(r.get(1), r.get(2));
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Part {
     #[serde(rename = "type")]

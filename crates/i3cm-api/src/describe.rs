@@ -108,6 +108,10 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/failures", "Open failures of processing work with attempts, message and log"),
     ("post", "/v1/failures/{id}/{t}/retry", "Resolve a failure: the work is done again"),
     ("post", "/v1/failures/{id}/{t}/discard", "Resolve a failure: the work is given up"),
+    ("get", "/v1/save-conflicts", "The caller's open save conflicts: refused saves kept apart (original, since, limit, after)"),
+    ("post", "/v1/save-conflicts/{id}/accept", "A save conflict's content becomes the original's new version (expectVersion)"),
+    ("post", "/v1/save-conflicts/{id}/keep", "A save conflict's content becomes a new object in a room (room, types, name)"),
+    ("post", "/v1/save-conflicts/{id}/discard", "A save conflict is discarded"),
     ("get", "/v1/backup/tenants", "Backup readers: the tenants of the scope with their highest transaction number"),
     (
         "get",

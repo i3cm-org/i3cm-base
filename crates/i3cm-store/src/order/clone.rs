@@ -171,18 +171,13 @@ impl Omitted {
 impl Exec<'_> {
     /// The live wholes of object `x`: (part reference, whole, rank).
     async fn wholes_of(&self, x: Uuid) -> Result<Vec<HeldEnd>> {
-        let mut out = vec![];
-        for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id, x.rank FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
-                ref_table(r)
-            );
-            for row in self.tx.query(&sql, &[&self.tenant(), &x]).await.map_err(db)? {
-                out.push((r.name.clone(), row.get(0), row.get(1)));
-            }
-        }
-        Ok(out)
+        use crate::parts::{By, Other, Valid};
+        let refs = crate::parts::part_refs(self.m);
+        Ok(crate::parts::links(self.tx, self.m, self.tenant(), By::Part, &[x], Other::Live, Valid::Current)
+            .await?
+            .into_iter()
+            .map(|l| (refs[l.r].name.clone(), l.whole, l.rank))
+            .collect())
     }
 
     /// May the caller have read object `b`, deleted since, before it was deleted?
@@ -561,19 +556,26 @@ impl Exec<'_> {
             }
             let id = Uuid::new_v4();
             // the parts, cloned along to hang at this clone
-            for r in self.m.catalog.references.iter().filter(|r| r.part_of) {
+            // the live parts over every part reference in one statement, by reference in catalog order
+            let refs = crate::parts::part_refs(self.m);
+            let found = crate::parts::links(
+                self.tx,
+                self.m,
+                tenant,
+                crate::parts::By::Whole,
+                &[x],
+                crate::parts::Other::Live,
+                crate::parts::Valid::Current,
+            )
+            .await?;
+            for (k, r) in refs.iter().enumerate() {
                 if r.target.type_name != ANY && !self.m.set_is_a(set.keys(), &r.target.type_name) {
                     continue;
                 }
                 // the clone left out the type the parts hang at: they are left out with it
                 let away =
                     if self.m.set_is_a(closure.iter(), &r.target.type_name) { None } else { why_lost(self.m, &lost, &r.target.type_name) };
-                let sql = format!(
-                    "SELECT x.a_id, x.rank FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
-                    ref_table(r)
-                );
-                for row in self.tx.query(&sql, &[&tenant, &x]).await.map_err(db)? {
+                for row in found.iter().filter(|l| l.r == k).map(|l| (l.part, l.rank)) {
                     if let Some((t, why)) = &away {
                         omitted.report(t, *why, 1);
                         continue;
@@ -584,7 +586,7 @@ impl Exec<'_> {
                             .with("id", src.to_string())
                             .with("max", max_parts));
                     }
-                    queue.push_back((row.get(0), vec![(r.name.clone(), id, row.get(1))]));
+                    queue.push_back((row.0, vec![(r.name.clone(), id, row.1)]));
                 }
             }
             placed.insert(x, Some(steps.len()));

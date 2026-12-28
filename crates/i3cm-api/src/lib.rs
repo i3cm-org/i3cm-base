@@ -528,6 +528,10 @@ fn base_router(store: Store) -> Router {
         .route("/v1/failures", get(failures))
         .route("/v1/failures/{id}/{t}/retry", post(failure_retry))
         .route("/v1/failures/{id}/{t}/discard", post(failure_discard))
+        .route("/v1/save-conflicts", get(save_conflicts))
+        .route("/v1/save-conflicts/{id}/accept", post(save_conflict_accept))
+        .route("/v1/save-conflicts/{id}/keep", post(save_conflict_keep))
+        .route("/v1/save-conflicts/{id}/discard", post(save_conflict_discard))
         .route("/v1/objects/{id}/wopi-buffer", get(wopi::get_buffer).delete(wopi::drop_buffer))
         .route("/v1/objects/{id}/wopi-buffer/adopt", post(wopi::adopt_buffer))
         .route("/wopi/files/{id}", get(wopi::check_file_info).post(wopi::file_post))
@@ -1423,7 +1427,16 @@ async fn update(
 }
 
 async fn remove(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await
+    // what the caller confirms in advance (`I3cm-Confirm: save-conflicts`), as `confirm` of an order
+    let confirm: Vec<String> = h
+        .get_all("i3cm-confirm")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], confirm, ..Default::default() }).await
 }
 
 async fn attach(
@@ -2209,6 +2222,60 @@ async fn failure_retry(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path
 async fn failure_discard(State(s): State<Store>, h: HeaderMap, Path((id, t)): Path<(Uuid, String)>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     Ok(Json(s.resolve_failure(&r.ctx, id, &t, true).await?))
+}
+
+#[derive(Deserialize)]
+struct SaveConflictsQuery {
+    original: Option<Uuid>,
+    since: Option<String>,
+    limit: Option<i64>,
+    after: Option<Uuid>,
+}
+
+/// `GET /v1/save-conflicts`: the caller's open save conflicts.
+async fn save_conflicts(State(s): State<Store>, h: HeaderMap, Query(q): Query<SaveConflictsQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.save_conflicts(&r.ctx, q.original, q.since.as_deref(), q.limit, q.after).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct AcceptBody {
+    #[serde(rename = "expectVersion")]
+    expect_version: Option<i64>,
+}
+
+async fn save_conflict_accept(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Option<Json<AcceptBody>>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let b = body.map(|b| b.0).unwrap_or_default();
+    // the person's own lock on the original (`I3cm-Lock`), as on every writing request
+    let mut ctx = r.ctx.clone();
+    presented_locks(&h, &mut ctx);
+    Ok(Json(s.save_conflict_accept(&ctx, id, b.expect_version).await?))
+}
+
+#[derive(Deserialize)]
+struct KeepBody {
+    room: String,
+    #[serde(default)]
+    types: Value,
+    name: Option<String>,
+}
+
+async fn save_conflict_keep(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Json(b): Json<KeepBody>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let mut ctx = r.ctx.clone();
+    presented_locks(&h, &mut ctx);
+    Ok(Json(s.save_conflict_keep(&ctx, id, &b.room, &b.types, b.name.as_deref()).await?))
+}
+
+async fn save_conflict_discard(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.save_conflict_discard(&r.ctx, id).await?))
 }
 
 async fn held_locks(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
