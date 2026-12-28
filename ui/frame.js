@@ -2122,7 +2122,8 @@ function showSearch(query, { keep = false, all = false } = {}) {
 $("#search").t = T;
 // suggestions while typing come from the same endpoint; one opens its object like a hit
 $("#search").api = api;
-$("#search").addEventListener("query", (ev) => showSearch(ev.detail));
+// uploads still running on the page shown: asked first, as for every way off the page
+$("#search").addEventListener("query", (ev) => { if (leaveRefused()) return; showSearch(ev.detail); });
 $("#search").addEventListener("open", (ev) => { location.hash = ev.detail.href; });
 // "/" moves to the search field when no field has the focus
 document.addEventListener("keydown", (ev) => {

@@ -259,6 +259,7 @@ test("the frame asks before every way to another page", () => {
   const body = (start) => src.slice(src.indexOf(start), src.indexOf("\n}\n", src.indexOf(start)));
   assert.match(body("async function openPage("), /if \(push && leaveRefused\(\)\)/);
   assert.match(body("async function select("), /if \(leaveRefused\(\)\) return;/);
+  assert.match(src, /addEventListener\("query", \(ev\) => \{ if \(leaveRefused\(\)\) return; showSearch/, "the header search");
   assert.match(body('window.addEventListener("hashchange"'), /leaveRefused\(ev\.oldURL\)/);
   for (const m of ["owns", "cancelUploads", "stay"]) assert.equal(typeof BaseFolder.prototype[m], "function", m);
   assert.ok(Object.getOwnPropertyDescriptor(BaseFolder.prototype, "uploading")?.get, "uploading");

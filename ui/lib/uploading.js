@@ -118,7 +118,7 @@ export const MAX_RENEWALS = 5;
  * server's staging is full; `resume()` goes on). `cancel(i)` cancels a waiting or running file (a
  * running session is ended, a ticket not filed yet is released) and resolves to whether it did: a
  * file whose ticket is being filed cannot be cancelled any more. `cancelAll()` cancels every
- * such file. `busy` while files are waiting or running (not while halted: nothing is sent then).
+ * such file; `filing(i)` tells a file being filed. `busy` while files are waiting or running (not while halted: nothing is sent then).
  * A session that ends otherwise than complete (a refusal, waiting, a halt) is ended at the server.
  */
 export function uploadBatch({ api, send: put = uploadSender(), folder, files, onchange = () => {}, describe = (e) => e?.message ?? String(e), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), tooLarge = (max) => `Larger than the ${max} allowed here.`, waitMs = 2000, maxWaits = 30 }) {
@@ -268,6 +268,8 @@ export function uploadBatch({ api, send: put = uploadSender(), folder, files, on
     run: loop,
     resume: () => (running ? Promise.resolve() : loop()),
     cancel,
+    /** Whether file `i` is being filed (its bytes are sent; it can no longer be cancelled). */
+    filing: (i) => !!ctl[i]?.filing,
     cancelAll() { let n = 0; for (let i = 0; i < rows.length; i++) if (cancel(i)) n++; return n; },
   };
 }

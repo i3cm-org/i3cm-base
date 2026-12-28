@@ -2149,7 +2149,9 @@ file, else `application/octet-stream`. The pickup ticket is then filed with
   the file with "The upload address is not one of the API.". `Accept-Language` goes along.
 * While a batch runs, every way the frame leaves the page asks "Uploads are still running. Leaving
   cancels them." first: a changed address (a link, Back, Forward), a page opened from the tree or
-  the work bar, and a node of an aspect selected in the tree. Confirmed, the uploads are
+  the work bar, a node of an aspect selected in the tree, and a search from the header. A file
+  already being filed (its bytes are sent) does not count: it cannot be cancelled and ends by
+  itself. Confirmed, the uploads are
   cancelled and the frame goes on; declined, the page stays and the tree goes back to what is
   shown. After a declined Back or Forward the block writes the page's address again as a new
   entry of the history, marked as its own (`stay(url)`), so the next Back is again within the

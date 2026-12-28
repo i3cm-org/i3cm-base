@@ -271,9 +271,11 @@ test("a file whose ticket is being filed cannot be cancelled any more", async ()
   const b = uploadBatch({ api, send, folder: F, files: [file("a.pdf", 10)] });
   const run = b.run();
   await tick(() => !!release);
+  assert.equal(b.filing(0), true, "being filed");
   assert.equal(b.cancel(0), false);
   release();
   await run;
   assert.equal(b.rows[0].status, FILED);
+  assert.equal(b.filing(0), false);
   assert.equal(b.cancelAll(), 0);
 });

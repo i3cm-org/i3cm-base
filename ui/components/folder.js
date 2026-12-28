@@ -150,9 +150,10 @@ export class BaseFolder extends HTMLElement {
   get detail() { return folderDetail(this.getAttribute?.("detail")); }
   /** Whether files are being uploaded (leaving the page cancels them). */
   get uploading() {
-    // files that wait or run (a cancelled batch is not uploading, even before its loop has ended)
+    // files that wait or run and can still be cancelled (a cancelled batch is not uploading, even
+    // before its loop has ended; a file being filed is sent already and ends by itself)
     const b = this.#batch;
-    return !!b && !b.halted && b.rows.some((r) => r.status === WAITING || r.status === UPLOADING);
+    return !!b && !b.halted && b.rows.some((r, i) => (r.status === WAITING || r.status === UPLOADING) && !b.filing?.(i));
   }
   /** Cancel every upload still waiting or running. */
   cancelUploads() { this.#batch?.cancelAll(); }
