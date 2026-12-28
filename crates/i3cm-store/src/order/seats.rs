@@ -314,7 +314,11 @@ impl Exec<'_> {
             self.leave_kernel(saved);
             r?;
         }
-        self.seat_changes.push(SeatChange { room, kind: kind.clone(), seat: seat.to_string(), holder, add });
+        // the delete of a membership notes its change itself (as when its holder goes)
+        let change = SeatChange { room, kind: kind.clone(), seat: seat.to_string(), holder, add };
+        if !self.seat_changes.contains(&change) {
+            self.seat_changes.push(change);
+        }
         self.sync_derived(room, &kind).await
     }
 

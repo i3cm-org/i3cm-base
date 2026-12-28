@@ -205,8 +205,18 @@ fn activation_makes_the_module_visible_per_tenant() {
         assert_eq!(ex["active"], false);
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
-        assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:failures", "example:roomReader", "example:configurator"]));
+        assert_eq!(a["carriers"], json!(["example:system", "example:routine", "example:desk"]));
+        assert_eq!(
+            a["profiles"],
+            json!([
+                "example:writer",
+                "example:failures",
+                "example:roomReader",
+                "example:configurator",
+                "example:deskReader",
+                "example:deskAdmin"
+            ])
+        );
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -10331,5 +10341,65 @@ fn a_hook_asks_for_blockers_of_what_its_order_deleted() {
         let (code, _) = e.get(&format!("/v1/objects/{x}")).await;
         assert_eq!(code, 404);
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// Seats in module code (0.13.0, kernel feature `seats`): the module makes a room of its kind
+/// `example:desk` as its carrier and seats the keeper (a seat filled by operation) after asking
+/// with `may-caller` whether the person who asked reads the room; `seat-holders` and `seats-of`
+/// answer for the carrier; the `seat` hook notes every change.
+#[test]
+fn module_code_seats_and_hears_of_seating() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, v) = e.op("seats", json!({"action": "make", "name": "desk-1"})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["r"].as_str().unwrap().to_string();
+        let (_, me) = e.get("/v1/me").await;
+        let admin = me["id"].as_str().unwrap().to_string();
+        // the guardian may not seat the keeper itself: only the module's operation does
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/seats/keeper/holders"), json!({"holder": admin})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("seat.operation_only")), "{v}");
+        assert_eq!(v["params"]["operation"], "example:seats", "{v}");
+        let (code, v) = e.op("seats", json!({"action": "seat", "room": room, "holder": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.op("seats", json!({"action": "holders", "room": room})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["seats"][0]["name"], "keeper", "{v}");
+        assert_eq!(v["seats"][0]["holders"][0]["id"].as_str(), Some(admin.as_str()), "{v}");
+        assert_eq!(v["seats"][0]["holders"][0]["type"], "account", "{v}");
+        let (code, v) = e.op("seats", json!({"action": "of", "carrier": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["seats"][0]["room"].as_str(), Some(room.as_str()), "{v}");
+        assert_eq!(v["seats"][0]["kind"], "example:desk", "{v}");
+        // the hook heard of it
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("seat add keeper {admin}")), "{notes:?}");
+        // may-caller: the person's own rights, only on what the handle reads
+        let (code, v) = e.op("seats", json!({"action": "mayCaller", "id": room, "art": "read"})).await;
+        assert_eq!((code, v["may"].as_bool(), v["asDesk"].as_bool()), (200, Some(true), Some(true)), "{v}");
+        // a person who cannot read the room is refused by the module
+        let (pid, tok) = person(&e, &format!("desk-{}", uuid::Uuid::new_v4().simple()), &["example:writer"]).await;
+        let (code, v) = call(
+            &e,
+            reqwest::Method::POST,
+            &tok,
+            "/v1/modules/example/ops/seats",
+            Some(json!({"action": "seat", "room": room, "holder": pid})),
+        )
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.not_yours")), "{v}");
+        // unseat: the hook hears it as well
+        let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert_eq!(notes.iter().filter(|n| **n == format!("seat remove keeper {admin}")).count(), 1, "once: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| **n == format!("seat add keeper {admin}")).count(), 1, "once: {notes:?}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
+        assert_eq!(v["seats"][0]["operation"]["name"], "example:seats", "{v}");
+        // kernelOnly and hookOnly: no request runs the seat hook's handler
+        let (code, v) = e.op("onSeat", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.hook_only")), "{v}");
     });
 }

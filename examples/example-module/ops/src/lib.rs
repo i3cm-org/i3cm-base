@@ -164,6 +164,16 @@ impl Guest for Example {
             // 0.13: explicit transactions and failures of module code (see `tx`)
             #[cfg(feature = "v13")]
             "tx" => tx(conn, &args),
+            // 0.13, seats: desk rooms and their keeper (see `seats`)
+            #[cfg(feature = "v13")]
+            "seats" => seats(conn, &args),
+            // the `seat` hook of desk rooms: a note for each change, as the carrier `system`
+            #[cfg(feature = "v13")]
+            "onSeat" => {
+                let title = format!("seat {} {} {}", args["change"].as_str().unwrap_or(""), args["seat"].as_str().unwrap_or(""), args["holder"].as_str().unwrap_or(""));
+                note(&conn.impersonate("system")?, &title)?;
+                Ok("{}".into())
+            }
             // 0.13: an after-delete hook asks, as the carrier `blind` (a test catalog declares it),
             // what stands in the way of the delete it follows; it refuses with the answer when a
             // named holder is a note whose title contains "report"
@@ -821,6 +831,34 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
             Ok(json!({ "caught": first }).to_string())
         }
         other => Err(format!("unknown agent action {other}")),
+    }
+}
+
+/// Desk rooms (0.13, seats), one `action` per call, as the carrier `desk`: `make` (`name`: a room
+/// of kind `example:desk` in the module's room `example`), `seat` / `unseat` (`room`, `holder`: the keeper; `seat`
+/// asks first whether the caller may read the room, `may-caller`), `holders` (`room`, `seat`?),
+/// `of` (`carrier`), `mayCaller` (`id`, `art`: asked on the caller's own handle).
+#[cfg(feature = "v13")]
+fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
+    let desk = conn.impersonate("desk")?;
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    match args["action"].as_str().unwrap_or_default() {
+        "make" => {
+            let rooms: Value = serde_json::from_str(&desk.rooms()?).map_err(|e| e.to_string())?;
+            let ops = json!([{ "op": "create", "ref": "r", "room": rooms["example"], "types": { "base:Room": { "name": s("name"), "kind": "example:desk" } } }]);
+            desk.order(&ops.to_string())
+        }
+        "seat" | "unseat" => {
+            if !desk.may_caller(&s("room"), "read")? {
+                return Err(json!({ "error_id": "example.not_yours", "description": "the caller does not read the room", "params": {} }).to_string());
+            }
+            let ops = json!([{ "op": args["action"], "room": s("room"), "seat": "keeper", "holder": s("holder") }]);
+            desk.order(&ops.to_string())
+        }
+        "holders" => desk.seat_holders(&s("room"), args["seat"].as_str()),
+        "of" => desk.seats_of(&s("carrier")),
+        "mayCaller" => Ok(json!({ "may": conn.may_caller(&s("id"), &s("art"))?, "asDesk": desk.may_caller(&s("id"), &s("art"))? }).to_string()),
+        other => Err(format!("unknown action {other}")),
     }
 }
 

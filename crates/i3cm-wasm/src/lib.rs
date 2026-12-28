@@ -423,6 +423,10 @@ fn err(e: BaseError) -> String {
 fn engine_and_linker() -> IResult<(Engine, Linker<HostState>)> {
     let mut cfg = Config::new();
     cfg.epoch_interruption(true);
+    // the host functions of module code run on the fiber's stack: an order with hooks that
+    // write (a seat taken back runs the delete of its membership, then the `seat` hook) goes
+    // deeper than the default 2 MiB in a debug build
+    cfg.async_stack_size(8 << 20);
     let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
     let mut linker: Linker<HostState> = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
