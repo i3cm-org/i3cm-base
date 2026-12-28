@@ -514,7 +514,14 @@ impl Exec<'_> {
                     .with("max", max_links)
             };
             for r in &self.m.catalog.references {
-                if r.part_of || r.no_clone || r.name == CLONED_FROM || !self.m.set_is_a(closure.iter(), &r.holder.type_name) {
+                // a reference derived from seats is the kernel's: the clone gets it from the
+                // seats of the room it is linked to
+                if r.part_of
+                    || r.no_clone
+                    || r.seat.is_some()
+                    || r.name == CLONED_FROM
+                    || !self.m.set_is_a(closure.iter(), &r.holder.type_name)
+                {
                     continue;
                 }
                 if r.holder.type_name != ANY && !readable.contains_key(r.holder.type_name.as_str()) {

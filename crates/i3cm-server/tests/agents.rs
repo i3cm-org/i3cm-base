@@ -655,6 +655,13 @@ fn a_delegated_account_never_reaches_administration() {
             let (code, v) = e.call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(grant_order(what))).await;
             assert_eq!(code, 200, "{what}: {v}");
         }
+        // nor seats or unseats anyone, before anything of the room or the holder is asked:
+        // through module code `grant.reserved`, directly `rights.denied`
+        let seat = json!({"order": [{"op": "seat", "room": mroom, "seat": "keeper", "holder": other}]});
+        let (code, v) = e.call("POST", &at, "/v1/modules/agents/ops/orderAsSystem", Some(seat)).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (404, Some("grant.reserved"), Some("delegated")), "{v}");
+        let (code, v) = e.order(&at, json!([{"op": "unseat", "room": e.root, "seat": "keeper", "holder": agent}])).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["reason"].as_str()), (404, Some("rights.denied"), Some("delegated")), "{v}");
 
         // nobody adds it to a group, not even the tenant administrator, who cannot read the agent's
         // account: to the administrator it does not exist

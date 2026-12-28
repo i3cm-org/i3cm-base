@@ -11,13 +11,17 @@
 //! Who seats: for every seat, `grant` on `base:GroupMembership` at the room and the limits of
 //! granting over the seat's profiles (as for creating each assignment). A seat with `fill:
 //! "operation"` is seated only by module code of the kind's module running as its carrier; one
-//! with `fill: "grant"` by anyone with those rights, and every holder may take themself off it.
-//! A carrier of the kind's module unseats without the limit of its own rights (a module ends its
-//! own assignments). An order of an agent a person invited seats and unseats nobody.
+//! with `fill: "grant"` by anyone with those rights. `fill` governs seating only: whoever has
+//! those rights unseats from any seat, and every holder takes itself off (also at a room it does
+//! not read). A carrier of the kind's module unseats without the limit of its own rights (a
+//! module ends its own assignments). An order of an agent a person invited seats and unseats
+//! nobody.
 //!
 //! Each change is noted for the `seat` hooks (run by the module runtime after the operation) and
 //! rewrites the references the kind's module derives from the seats (`@seat`) at the objects the
-//! room serves, in the same order, without hooks; frozen objects keep their value.
+//! room serves, in the same order, without hooks; frozen objects keep their value. The same
+//! references follow a served object linked to a room or let go of it, given the served type, or
+//! cloned.
 //!
 //! TODO(module update): what an update of a module does to its kinds and their rooms (a kind or a
 //! seat dropped, profiles of a seat changed, rooms named in `rooms` with a kind) and the report of
@@ -53,10 +57,27 @@ pub(crate) fn seat_group_name(room: Uuid, seat: &str) -> String {
     format!("{SEAT_PREFIX}{room}:{seat}")
 }
 
+/// The SQL condition that group `g` (an alias of the group table) is a seat group of room
+/// `$room` the kernel made: a live `base:Group`, named `seat:<room>:<seat>`, marked
+/// `<kind>/<seat>` with the room's kind, and lying in the room. Only the kernel names and marks
+/// such a group, but a match by name alone would also take a group that lies elsewhere.
+pub(crate) fn seat_group_cond(m: &Model, room: &str, prefix_len: &str) -> Result<String> {
+    let rt = type_table(m.require_type(ROOM)?);
+    Ok(format!(
+        "g.{seat} = (SELECT r.{kind} FROM {rt} r WHERE r.tenant_id=g.tenant_id AND r.object_id={room} AND r.valid_to IS NULL LIMIT 1) || '/' || substr(g.{name}, {prefix_len}) \
+         AND EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=g.tenant_id AND p.object_id=g.object_id AND p.room_id={room} AND p.valid_to IS NULL) \
+         AND EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=g.tenant_id AND y.object_id=g.object_id AND y.type_name='{GROUP}' AND y.valid_to IS NULL AND y.deleted_at IS NULL)",
+        seat = col(GROUP_SEAT_ATTR),
+        kind = col(ROOM_KIND_ATTR),
+        name = col("name"),
+    ))
+}
+
 /// The seat groups at room `room` with their seat (`<module>:<kind>/<seat>`), and their direct
 /// members (accounts and groups), each as (seat name, group, members).
 pub(crate) async fn seats_of_room<C: GenericClient>(c: &C, m: &Model, tenant: Uuid, room: Uuid) -> Result<Vec<(String, Uuid, Vec<Uuid>)>> {
     let gt = type_table(m.require_type(GROUP)?);
+    let cond = seat_group_cond(m, "$4", "$3")?;
     let (Some(gr), Some(mr)) = (m.ref_def(MEMBERSHIP_GROUP), m.ref_def(MEMBERSHIP_MEMBER)) else { return Ok(vec![]) };
     let (gr, mr) = (ref_table(gr), ref_table(mr));
     let prefix = format!("{SEAT_PREFIX}{room}:");
@@ -69,11 +90,11 @@ pub(crate) async fn seats_of_room<C: GenericClient>(c: &C, m: &Model, tenant: Uu
                    JOIN {mr} x ON x.tenant_id=k.tenant_id AND x.a_id=k.a_id AND x.valid_to IS NULL \
                    JOIN object_state xs ON xs.tenant_id=x.tenant_id AND xs.object_id=x.b_id AND xs.valid_to IS NULL AND xs.deleted_at IS NULL) \
                    ON k.tenant_id=g.tenant_id AND k.b_id=g.object_id AND k.valid_to IS NULL \
-                 WHERE g.tenant_id=$1 AND g.valid_to IS NULL AND g.{seat} IS NOT NULL AND starts_with(g.{name}, $2) ORDER BY 3, 4",
+                 WHERE g.tenant_id=$1 AND g.valid_to IS NULL AND g.{seat} IS NOT NULL AND starts_with(g.{name}, $2) AND {cond} ORDER BY 3, 4",
                 seat = col(GROUP_SEAT_ATTR),
                 name = col("name"),
             ),
-            &[&tenant, &prefix, &((prefix.chars().count() + 1) as i32)],
+            &[&tenant, &prefix, &((prefix.chars().count() + 1) as i32), &room],
         )
         .await
         .map_err(db)?;
@@ -133,18 +154,20 @@ impl Exec<'_> {
         Ok(row.and_then(|r| r.get::<_, Option<String>>(0)).filter(|s| !s.is_empty()))
     }
 
-    /// The live seat group of seat `seat` at room `room`.
+    /// The live seat group of seat `seat` at room `room` (one the kernel made, lying in the room).
     async fn seat_group(&self, room: Uuid, seat: &str) -> Result<Option<Uuid>> {
         let gt = type_table(self.m.require_type(GROUP)?);
+        let name = seat_group_name(room, seat);
         let row = self
             .tx
             .query_opt(
                 &format!(
                     "SELECT g.object_id FROM {gt} g JOIN object_state s ON s.tenant_id=g.tenant_id AND s.object_id=g.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE g.tenant_id=$1 AND g.{} = $2 AND g.valid_to IS NULL LIMIT 1",
-                    col("name")
+                     WHERE g.tenant_id=$1 AND g.{} = $2 AND g.valid_to IS NULL AND {} LIMIT 1",
+                    col("name"),
+                    seat_group_cond(self.m, "$3", "$4")?
                 ),
-                &[&self.tenant(), &seat_group_name(room, seat)],
+                &[&self.tenant(), &name, &room, &((name.chars().count() - seat.chars().count() + 1) as i32)],
             )
             .await
             .map_err(db)?;
@@ -198,16 +221,32 @@ impl Exec<'_> {
         self.ctx.delegated = saved.1;
     }
 
-    /// `seat` (`add`) or `unseat` of `holder` on seat `seat` of room `room`.
+    /// `seat` (`add`) or `unseat` of `holder` on seat `seat` of room `room`. A holder takes itself
+    /// off a seat also at a room it cannot read (it sees the seat in its own list of seats); to
+    /// such a caller every refusal is the one for an unknown room.
     pub(super) async fn seat_op(&mut self, room: &str, seat: &str, holder: &str, add: bool) -> Result<()> {
+        let rid = self.resolve(room)?;
+        self.resolve(holder)?;
+        // an order of an agent a person invited seats and unseats nobody
+        if self.ctx.delegated.is_some() && !self.ctx.subject.kernel() {
+            return Err(delegated_refusal(self.ctx, GROUP_MEMBERSHIP));
+        }
+        let blind = !add
+            && !self.ctx.subject.kernel()
+            && self.resolve(holder)? == self.ctx.me()
+            && !self.store.readable_on(self.tx, self.ctx, rid).await?;
+        let r = self.seat_op_inner(room, seat, holder, add).await;
+        match r {
+            Err(e) if blind && (e.kind == i3cm_core::ErrorKind::NotFound || e.error_id.starts_with("seat.")) => Err(super::not_found(rid)),
+            r => r,
+        }
+    }
+
+    async fn seat_op_inner(&mut self, room: &str, seat: &str, holder: &str, add: bool) -> Result<()> {
         let tenant = self.tenant();
         let room = self.resolve(room)?;
         let holder = self.resolve(holder)?;
         let kernel = self.ctx.subject.kernel();
-        // an order of an agent a person invited seats and unseats nobody
-        if self.ctx.delegated.is_some() && !kernel {
-            return Err(delegated_refusal(self.ctx, GROUP_MEMBERSHIP));
-        }
         // the room stays while the order runs; the seat group is locked before its holders are read
         self.hold(&[room], false).await?;
         self.live(room).await?;
@@ -234,9 +273,10 @@ impl Exec<'_> {
             _ => return Err(super::not_found(holder)),
         };
         let carrier = self.carrier_of(&module).await?;
-        let self_unseat = !add && sd.by_grant() && holder == self.ctx.me();
+        // `fill` governs seating only: every holder takes itself off any seat
+        let self_unseat = !add && holder == self.ctx.me();
         if !kernel && !self_unseat {
-            if !sd.by_grant() && !carrier {
+            if add && !sd.by_grant() && !carrier {
                 let mut e = BaseError::conflict("seat.operation_only", "only the room kind's module seats this seat")
                     .with("room", room.to_string())
                     .with("seat", seat);
@@ -426,8 +466,7 @@ impl Exec<'_> {
     /// Bring the references derived from the seats of kind `kind` (`@seat`) at the live, not
     /// frozen objects room `room` serves to the holders of those seats now.
     pub(super) async fn sync_derived(&mut self, room: Uuid, kind: &str) -> Result<()> {
-        let refs: Vec<i3cm_core::catalog::RefDef> = self.m.seat_refs(kind).cloned().collect();
-        if refs.is_empty() {
+        if self.m.seat_refs(kind).next().is_none() {
             return Ok(());
         }
         let Some((_, def)) = self.m.room_kind(kind) else { return Ok(()) };
@@ -436,7 +475,6 @@ impl Exec<'_> {
         if self.room_kind_of(room).await?.as_deref() != Some(kind) {
             return Ok(());
         }
-        let tenant = self.tenant();
         let served: Vec<Uuid> = self
             .tx
             .query(
@@ -445,77 +483,140 @@ impl Exec<'_> {
                      WHERE v.tenant_id=$1 AND v.b_id=$2 AND v.valid_to IS NULL ORDER BY 1",
                     ref_table(&via)
                 ),
-                &[&tenant, &room],
+                &[&self.tenant(), &room],
             )
             .await
             .map_err(db)?
             .iter()
             .map(|r| r.get(0))
             .collect();
-        if served.is_empty() {
+        for obj in served {
+            self.sync_object(obj, kind).await?;
+        }
+        Ok(())
+    }
+
+    /// Object `obj` was linked to a room or let go of one over reference `reference`, or got a
+    /// type: where a room kind serves objects over that reference (or of such a type), the
+    /// references derived from its seats at `obj` follow the rooms `obj` is linked to now (none
+    /// left: no holders).
+    pub(super) async fn served_changed(&mut self, obj: Uuid, reference: Option<&str>, types: Option<&BTreeSet<String>>) -> Result<()> {
+        let kinds: Vec<String> = self
+            .m
+            .room_kinds()
+            .filter(|(full, _, k)| {
+                let Some(serves) = &k.serves else { return false };
+                if self.m.seat_refs(full).next().is_none() {
+                    return false;
+                }
+                let by_ref = reference.is_some_and(|r| self.m.ref_at(&serves.type_name, &serves.via).is_some_and(|d| d.name == r));
+                let by_type = types.is_some_and(|ts| self.m.set_is_a(ts.iter(), &serves.type_name));
+                by_ref || by_type
+            })
+            .map(|(full, _, _)| full)
+            .collect();
+        for kind in kinds {
+            self.sync_object(obj, &kind).await?;
+        }
+        Ok(())
+    }
+
+    /// Bring the references derived from the seats of kind `kind` at object `obj` (live, not
+    /// frozen) to the holders of those seats at the rooms of that kind `obj` is linked to. The
+    /// object is locked before the holders are read: an order that seats someone at the same
+    /// time waits for it and then reads the holders this order left.
+    async fn sync_object(&mut self, obj: Uuid, kind: &str) -> Result<()> {
+        let refs: Vec<i3cm_core::catalog::RefDef> = self.m.seat_refs(kind).cloned().collect();
+        let Some((_, def)) = self.m.room_kind(kind) else { return Ok(()) };
+        let Some(serves) = def.serves.clone() else { return Ok(()) };
+        let Some(via) = self.m.ref_at(&serves.type_name, &serves.via).cloned() else { return Ok(()) };
+        let tenant = self.tenant();
+        if !state_of(self.tx, tenant, obj, None).await?.is_some_and(|s| s.deleted.is_none()) {
             return Ok(());
         }
-        let seats = seats_of_room(self.tx, self.m, tenant, room).await?;
-        for obj in served {
-            if self.is_frozen(obj).await? {
+        let ot = types_of(self.tx, tenant, obj, None).await?;
+        let refs: Vec<_> = refs.into_iter().filter(|r| r.seat.is_some() && self.m.set_is_a(ot.keys(), &r.holder.type_name)).collect();
+        if refs.is_empty() {
+            return Ok(());
+        }
+        // locked first (without a version until something changes), then read
+        let saved = self.enter_kernel();
+        let r = self.lock_placing(&[obj]).await;
+        self.leave_kernel(saved);
+        r?;
+        if self.is_frozen(obj).await? {
+            return Ok(());
+        }
+        let rooms: Vec<Uuid> = self
+            .tx
+            .query(
+                &format!("SELECT DISTINCT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", ref_table(&via)),
+                &[&tenant, &obj],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let mut seats: Vec<(String, Uuid, Vec<Uuid>)> = vec![];
+        for room in rooms {
+            if state_of(self.tx, tenant, room, None).await?.is_some_and(|s| s.deleted.is_none())
+                && self.room_kind_of(room).await?.as_deref() == Some(kind)
+            {
+                seats.extend(seats_of_room(self.tx, self.m, tenant, room).await?);
+            }
+        }
+        for r in &refs {
+            let Some(src) = &r.seat else { continue };
+            let want: BTreeSet<Uuid> =
+                seats.iter().filter(|(s, _, _)| src.seats.contains(s)).flat_map(|(_, _, ms)| ms.iter().copied()).collect();
+            let tb = ref_table(r);
+            let have: Vec<(Uuid, Uuid)> = self
+                .tx
+                .query(&format!("SELECT id, b_id FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &obj])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|x| (x.get(0), x.get(1)))
+                .collect();
+            let had: BTreeSet<Uuid> = have.iter().map(|(_, b)| *b).collect();
+            if had == want {
                 continue;
             }
-            let ot = types_of(self.tx, tenant, obj, None).await?;
-            for r in &refs {
-                if !self.m.set_is_a(ot.keys(), &r.holder.type_name) {
-                    continue;
-                }
-                let Some(src) = &r.seat else { continue };
-                let want: BTreeSet<Uuid> =
-                    seats.iter().filter(|(s, _, _)| src.seats.contains(s)).flat_map(|(_, _, ms)| ms.iter().copied()).collect();
-                let tb = ref_table(r);
-                let have: Vec<(Uuid, Uuid)> = self
-                    .tx
-                    .query(&format!("SELECT id, b_id FROM {tb} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL"), &[&tenant, &obj])
-                    .await
-                    .map_err(db)?
-                    .iter()
-                    .map(|x| (x.get(0), x.get(1)))
-                    .collect();
-                let had: BTreeSet<Uuid> = have.iter().map(|(_, b)| *b).collect();
-                if had == want {
-                    continue;
-                }
-                let saved = self.enter_kernel();
-                let res = async {
-                    self.lock(&[obj]).await?;
-                    for (lid, b) in &have {
-                        if !want.contains(b) {
-                            self.tx
-                                .execute(
-                                    &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                                    &[&tenant, lid, &self.txn],
-                                )
-                                .await
-                                .map_err(db)?;
-                            self.unlinked.push(*lid);
-                            self.ends.insert(*b);
-                        }
-                    }
-                    for b in want.iter().filter(|b| !had.contains(b)) {
-                        let lid = Uuid::new_v4();
+            let saved = self.enter_kernel();
+            let res = async {
+                self.lock(&[obj]).await?;
+                for (lid, b) in &have {
+                    if !want.contains(b) {
                         self.tx
                             .execute(
-                                &format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,NULL,$5)"),
-                                &[&tenant, &lid, &obj, b, &self.txn],
+                                &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
+                                &[&tenant, lid, &self.txn],
                             )
                             .await
                             .map_err(db)?;
-                        self.links.push(lid);
+                        self.unlinked.push(*lid);
                         self.ends.insert(*b);
                     }
-                    self.touched.insert(obj);
-                    Ok::<(), BaseError>(())
                 }
-                .await;
-                self.leave_kernel(saved);
-                res?;
+                for b in want.iter().filter(|b| !had.contains(b)) {
+                    let lid = Uuid::new_v4();
+                    self.tx
+                        .execute(
+                            &format!("INSERT INTO {tb} (tenant_id, id, a_id, b_id, rank, valid_from) VALUES ($1,$2,$3,$4,NULL,$5)"),
+                            &[&tenant, &lid, &obj, b, &self.txn],
+                        )
+                        .await
+                        .map_err(db)?;
+                    self.links.push(lid);
+                    self.ends.insert(*b);
+                }
+                self.touched.insert(obj);
+                Ok::<(), BaseError>(())
             }
+            .await;
+            self.leave_kernel(saved);
+            res?;
         }
         Ok(())
     }
@@ -557,7 +658,7 @@ impl Exec<'_> {
     }
 
     /// The member of membership `id`.
-    async fn member_of(&self, id: Uuid) -> Result<Option<Uuid>> {
+    pub(super) async fn member_of(&self, id: Uuid) -> Result<Option<Uuid>> {
         let Some(mr) = self.m.ref_def(MEMBERSHIP_MEMBER).map(ref_table) else { return Ok(None) };
         Ok(self
             .tx
@@ -654,6 +755,25 @@ impl Exec<'_> {
                 return Err(super::not_found(id));
             }
             return Err(kernel_only(id).hint("seat and unseat holders with the order operations seat and unseat"));
+        }
+        Ok(())
+    }
+
+    /// Values the caller writes to `base:Group` (create, update, attach, clone): the mark of a
+    /// seat group (`seat.kernel_only`) and names starting with `seat:` (`group.name_reserved`)
+    /// are the kernel's.
+    pub(super) fn check_seat_values(&self, values: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let Some(v) = values.get(GROUP) else { return Ok(()) };
+        if v.get(GROUP_SEAT_ATTR).is_some_and(|x| !x.is_null()) {
+            return Err(BaseError::conflict("seat.kernel_only", "only the kernel marks a group as a seat")
+                .with("type", GROUP)
+                .with("attribute", GROUP_SEAT_ATTR));
+        }
+        if let Some(n) = v.get("name").and_then(Value::as_str).filter(|n| n.starts_with(SEAT_PREFIX)) {
+            return Err(BaseError::invalid("group.name_reserved", "group names starting with seat: are reserved for seats").with("name", n));
         }
         Ok(())
     }

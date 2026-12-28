@@ -761,12 +761,18 @@ impl Exec<'_> {
     /// membership needs `grant` on memberships in its room and the limits of granting for the
     /// assignments of its group (and the groups above it); a group `grant` on groups there.
     /// Seat groups, their memberships and assignments whose room is among `gone` (deleted with
-    /// it) end as the kernel's: the right to delete the room is enough.
+    /// it) end as the kernel's: the right to delete the room is enough. So does the membership in
+    /// a seat group of a holder among `gone`: deleting a holder takes it off its seats.
     pub(super) async fn check_cascade(&self, ids: &[Uuid], gone: &[Uuid]) -> Result<()> {
         for id in ids {
             let types = types_of(self.tx, self.tenant(), *id, None).await?;
-            if self.seat_room_of(*id, &types).await?.is_some_and(|r| gone.contains(&r)) {
-                continue;
+            if let Some(r) = self.seat_room_of(*id, &types).await? {
+                if gone.contains(&r) {
+                    continue;
+                }
+                if self.m.set_is_a(types.keys(), GROUP_MEMBERSHIP) && self.member_of(*id).await?.is_some_and(|x| gone.contains(&x)) {
+                    continue;
+                }
             }
             if self.m.set_is_a(types.keys(), ASSIGNMENT) {
                 self.check_ending(*id).await?;

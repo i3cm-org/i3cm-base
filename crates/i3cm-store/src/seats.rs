@@ -126,6 +126,21 @@ impl Store {
         let Some(rest) = name.as_deref().and_then(|n| n.strip_prefix(SEAT_PREFIX)) else { return Ok(None) };
         let Some((room, name)) = rest.split_once(':') else { return Ok(None) };
         let (Ok(room), Some((kind, _))) = (Uuid::parse_str(room), seat.rsplit_once('/')) else { return Ok(None) };
+        // a seat group the kernel made lies in its room and bears the room's kind
+        let prefix_len = (SEAT_PREFIX.chars().count() + room.to_string().len() + 2) as i32;
+        let made = c
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM {gt} g WHERE g.tenant_id=$1 AND g.object_id=$2 AND g.valid_to IS NULL AND {}",
+                    crate::order::seat_group_cond(&self.model, "$3", "$4")?
+                ),
+                &[&tenant, &g, &room, &prefix_len],
+            )
+            .await
+            .map_err(db)?;
+        if made.is_none() {
+            return Ok(None);
+        }
         Ok(Some((room, name.to_string(), kind.to_string())))
     }
 
@@ -176,12 +191,26 @@ impl Store {
     }
 
     /// Whether the caller may seat on (`add`) or unseat from a seat of room `room`, as far as it
-    /// can be told without running the order: no invited agent, `grant` on
-    /// `base:GroupMembership` at the room, and a seat filled by grant (a seat filled by operation
-    /// is seated by the module's code only). The order also checks the limits of granting over
-    /// the seat's profiles and can still refuse.
-    fn may_fill(&self, ctx: &Ctx, path: &[Uuid], sd: &SeatDef, k: &RoomKindDef, add: bool) -> bool {
-        ctx.delegated.is_none() && sd.by_grant() && !(add && k.retired) && ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[path.to_vec()])
+    /// can be told without running the order: no invited agent and `grant` on
+    /// `base:GroupMembership` at the room; to seat, a kind not retired and a seat filled by grant
+    /// or the caller a carrier of the kind's module running its code (`fill` governs seating
+    /// only). The order also checks the limits of granting over the seat's profiles and can
+    /// still refuse.
+    fn may_fill(&self, ctx: &Ctx, path: &[Uuid], sd: &SeatDef, k: &RoomKindDef, add: bool, carrier: bool) -> bool {
+        ctx.delegated.is_none()
+            && (!add || ((sd.by_grant() || carrier) && !k.retired))
+            && ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &[path.to_vec()])
+    }
+
+    /// Whether the caller is a carrier of module `module` running that module's code.
+    async fn runs_as_carrier_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, module: &str) -> Result<bool> {
+        if ctx.module_code.as_deref() != Some(module) && ctx.order.module.as_deref() != Some(module) {
+            return Ok(false);
+        }
+        Ok(c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND module=$2 AND account=$3", &[&ctx.tenant, &module, &ctx.me()])
+            .await
+            .map_err(db)?
+            .is_some())
     }
 
     /// The seats of room `room` (`GET /v1/rooms/{id}/seats`): its kind and every seat the kind
@@ -209,16 +238,18 @@ impl Store {
             }
         }
         let mut seats = vec![];
+        let carrier = self.runs_as_carrier_of(c, ctx, &module.name).await?;
         for sd in &k.seats {
-            let may_seat = self.may_fill(ctx, &path, sd, k, true);
-            let may_unseat = self.may_fill(ctx, &path, sd, k, false);
+            let may_seat = self.may_fill(ctx, &path, sd, k, true, carrier);
+            let may_unseat = self.may_fill(ctx, &path, sd, k, false, carrier);
             let mut holders = vec![];
             let mut hidden = 0;
             for (_, _, ms) in groups.iter().filter(|(s, _, _)| s == &sd.name) {
                 for h in ms {
                     match self.holder_entry(c, ctx, *h, lang).await? {
                         Some(mut v) => {
-                            let own = *h == ctx.me() && sd.by_grant() && ctx.delegated.is_none();
+                            // every holder takes itself off, whatever fills the seat
+                            let own = *h == ctx.me() && ctx.delegated.is_none();
                             v["_may"] = json!({"unseat": may_unseat || own});
                             holders.push(v);
                         }
@@ -293,9 +324,9 @@ impl Store {
                 "kindTitle": kind_title(k, lang),
                 "module": module.name,
                 "holder": x,
-                // only the holder itself leaves a seat filled by grant; one held through a group
-                // is left by leaving the group
-                "_may": {"unseat": me && h.via.is_none() && sd.by_grant() && ctx.delegated.is_none()},
+                // the holder itself leaves any seat, also at a room it does not read; one held
+                // through a group is left by leaving the group
+                "_may": {"unseat": me && h.via.is_none() && ctx.delegated.is_none()},
             });
             if let Some(r) = room {
                 v["roomTitle"] = json!(r.display_name);
@@ -309,11 +340,14 @@ impl Store {
                     v["serves"] = json!(serves);
                 }
             }
+            // the group the seat is held through: for a group the caller reads; in the caller's
+            // own list also its own group it does not read (without its title)
             if let Some(g) = h.via {
-                v["via"] = match self.summary(c, ctx, g, lang).await? {
-                    Some(s) => json!({"id": g, "title": s.display_name}),
-                    None => json!({"id": g}),
-                };
+                match self.summary(c, ctx, g, lang).await? {
+                    Some(s) => v["via"] = json!({"id": g, "title": s.display_name}),
+                    None if me => v["via"] = json!({"id": g}),
+                    None => {}
+                }
             }
             out.push(v);
         }
@@ -377,7 +411,10 @@ impl Store {
                 continue;
             }
             let mut v = json!({"room": h.room, "seat": h.seat, "kind": h.kind});
-            if let Some(g) = h.via {
+            // the group the seat is held through, where the carrier reads it
+            if let Some(g) = h.via
+                && self.readable_on(c, ctx, g).await?
+            {
                 v["via"] = json!(g);
             }
             out.push(v);
@@ -388,7 +425,9 @@ impl Store {
     /// An order run as code of module `module` with the identity of its carrier `carrier`
     /// (qualified), as module code that impersonates the carrier runs it; without hooks. For
     /// the kernel's tests of what only a module's carrier may do (room kinds, seats filled by
-    /// operation); module code runs through the module runtime.
+    /// operation); module code runs through the module runtime. Test builds only (feature
+    /// `test-hooks`).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub async fn execute_as_carrier(
         &self,
