@@ -361,7 +361,7 @@ exported from `@i3cm/ui`; `forgetFeatures` is the frame's own); every part that
 depends on a feature asks there: the [search slot](#the-search-slot) (`list-search`),
 [`<base-folder>`](#building-blocks) (`folders`, `seats`), the [seats of a room](#seats-of-a-room)
 and [My settings](#my-settings-and-my-seats) (`seats`), and the [module console](#module-console)
-in both modes (`room-kinds`, `seats`).
+in both modes (`room-kinds`, `seats`; for the dry run of an installation `install-dry-run`).
 
 * `serverFeatures(api)` resolves to a Set of names. `api` is the frame's `api(path, init)` or a
   fetch-like function such as the operator page's (an answer that is not ok counts as an error
@@ -616,10 +616,14 @@ secret is valid for the whole instance and also opens the other operator endpoin
   the page again (that would empty a secret being typed); the next drawing shows what they
   enable. A second click on "Install" while the first one is still being asked about does
   nothing.
-* **Withdrawals before installing:** on a server with room kinds or seats, "Install" first asks
-  the server for a dry run of the installation for every tenant
-  (`POST /v1/operator/modules/install?dry_run=true` with the operator secret and the same body,
-  `{"name", "version"}`). An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
+* **Withdrawals before installing:** on a server with room kinds or seats, "Install" opens a
+  panel before installing. Only when the server also names the feature `install-dry-run` in
+  `GET /v1/version` (the constant `INSTALL_DRY_RUN`) does it first ask the server for a dry run of
+  the installation for every tenant (`POST /v1/operator/modules/install?dry_run=true` with the
+  operator secret and the same body, `{"name", "version"}`). Without that feature no dry run is
+  sent at all: the panel is the plain confirmation (Install, Cancel) with the note "This server
+  cannot preview the withdrawals of an installation yet: they are in the report after the
+  start.". An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
   [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When

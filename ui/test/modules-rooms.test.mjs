@@ -354,7 +354,7 @@ const secret = "s".repeat(40);
 const installs = (c) => c.operatorApi.calls.filter((x) => x.path === "/v1/operator/modules/install");
 
 test("operator: the dry run per tenant shows withdrawals above the confirmation, which must accept them", async () => {
-  const c = operatorConsole({ [DRY]: { body: dryAnswer }, "POST /v1/operator/modules/install": installed }, ["seats"]);
+  const c = operatorConsole({ [DRY]: { body: dryAnswer }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
   const r = await c.reviewInstall("projects", "2.0.0");
@@ -390,7 +390,7 @@ test("operator: a dry run the server does not offer, refuses for this route or a
     [{ status: 500, body: { error_id: "server.error", description: "it broke", hint: "look at the log" } }, true],
   ];
   for (const [answer, shown] of cases) {
-    const c = operatorConsole({ [DRY]: answer, "POST /v1/operator/modules/install": installed }, ["room-kinds"]);
+    const c = operatorConsole({ [DRY]: answer, "POST /v1/operator/modules/install": installed }, ["room-kinds", "install-dry-run"]);
     document.connect(c);
     await c.loadRegistry(secret);
     const r = await c.reviewInstall("projects", "2.0.0");
@@ -405,9 +405,24 @@ test("operator: a dry run the server does not offer, refuses for this route or a
   }
 });
 
+test("operator: without the feature install-dry-run no dry run is sent: the plain confirmation with the note", async () => {
+  for (const features of [["seats"], ["room-kinds"]]) {
+    const c = operatorConsole({ [DRY]: { body: { installed: { module: "projects" } } }, "POST /v1/operator/modules/install": installed }, features);
+    document.connect(c);
+    await c.loadRegistry(secret);
+    const r = await c.reviewInstall("projects", "2.0.0");
+    assert.equal(r.state, "unavailable");
+    assert.equal(c.operatorApi.calls.filter((x) => x.path.includes("dry_run")).length, 0, "no dry run asked");
+    assert.ok(text(c).includes("This server cannot preview the withdrawals of an installation yet"));
+    assert.equal(installs(c).length, 0, "nothing installed before Install");
+    await c.confirmReview();
+    assert.equal(installs(c).length, 1);
+  }
+});
+
 test("operator: a dry run refused as not offered yet (install.dry_run_unsupported) says so, without an error; installing stays possible", async () => {
   const c = operatorConsole({ [DRY]: { status: 400, body: { error_id: "install.dry_run_unsupported", description: "this kernel offers no dry run of an install", hint: "install without dry_run" } },
-    "POST /v1/operator/modules/install": installed }, ["room-kinds", "seats"]);
+    "POST /v1/operator/modules/install": installed }, ["room-kinds", "seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
   const r = await c.reviewInstall("projects", "2.0.0");
@@ -421,7 +436,7 @@ test("operator: a dry run refused as not offered yet (install.dry_run_unsupporte
 });
 
 test("operator: a dry run answered as an installation is reported as installed; a tenant's unreadable report is said", async () => {
-  const c = operatorConsole({ [DRY]: { body: { installed: { module: "projects" }, note: "in force after the next start" } } }, ["seats"]);
+  const c = operatorConsole({ [DRY]: { body: { installed: { module: "projects" }, note: "in force after the next start" } } }, ["seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
   let event = null;
@@ -433,7 +448,7 @@ test("operator: a dry run answered as an installation is reported as installed; 
   assert.ok(all.includes("projects installed") && all.includes("after the next start"));
   assert.equal(event.installed.module, "projects");
   assert.equal(installs(c).length, 0, "not installed a second time");
-  const d = operatorConsole({ [DRY]: { body: { dry_run: true, tenants: [{ tenant: "u1", name: "acme", report: "garbled" }] } }, "POST /v1/operator/modules/install": installed }, ["seats"]);
+  const d = operatorConsole({ [DRY]: { body: { dry_run: true, tenants: [{ tenant: "u1", name: "acme", report: "garbled" }] } }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(d);
   await d.loadRegistry(secret);
   assert.equal((await d.reviewInstall("projects")).state, "ready");
@@ -448,7 +463,7 @@ test("operator: a dry run answered as an installation is reported as installed; 
   assert.equal(installs(d).length, 1);
   // cancelled while the "dry run" installed: the installation is still reported
   const gate = deferred();
-  const e = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: { installed: { module: "projects" } } })) }, ["seats"]);
+  const e = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: { installed: { module: "projects" } } })) }, ["seats", "install-dry-run"]);
   document.connect(e);
   await e.loadRegistry(secret);
   const pending = e.reviewInstall("projects");
@@ -477,7 +492,7 @@ test("operator: a second click while the first is asked asks nothing more", asyn
 });
 
 test("operator: a refused secret is forgotten and nothing else happens; a server without the features is asked as before", async () => {
-  const e = operatorConsole({ [DRY]: { status: 401, body: { error_id: "operator.denied", description: "secret refused" } } }, ["seats"]);
+  const e = operatorConsole({ [DRY]: { status: 401, body: { error_id: "operator.denied", description: "secret refused" } } }, ["seats", "install-dry-run"]);
   document.connect(e);
   await e.loadRegistry(secret);
   assert.equal(await e.reviewInstall("projects"), false, "neither a review nor the old question");
@@ -488,7 +503,7 @@ test("operator: a refused secret is forgotten and nothing else happens; a server
   assert.equal(await c.reviewInstall("projects", "2.0.0"), null);
   assert.deepEqual(c.operatorApi.calls.map((x) => x.path), ["/v1/operator/registry"]);
   assert.ok(!text(c).includes("Module sync of tenants"), "no sync view on such a server");
-  const d = operatorConsole({ "GET /v1/version": { body: { features: ["seats"] } }, [DRY]: { body: { dry_run: true, tenants: [] } } });
+  const d = operatorConsole({ "GET /v1/version": { body: { features: ["seats", "install-dry-run"] } }, [DRY]: { body: { dry_run: true, tenants: [] } } });
   document.connect(d);
   await d.loadRegistry(secret);
   const r = await d.reviewInstall("projects");
@@ -504,7 +519,7 @@ test("operator: a refused secret is forgotten and nothing else happens; a server
 
 test("operator: after a failed read of the features the console asks exactly once more before installing", async () => {
   let n = 0;
-  const c = operatorConsole({ "GET /v1/version": () => (n++ ? { body: { features: ["seats"] } } : { status: 503, body: {} }), [DRY]: { body: { dry_run: true, tenants: [] } } });
+  const c = operatorConsole({ "GET /v1/version": () => (n++ ? { body: { features: ["seats", "install-dry-run"] } } : { status: 503, body: {} }), [DRY]: { body: { dry_run: true, tenants: [] } } });
   document.connect(c);
   await c.loadRegistry(secret);
   const r = await c.reviewInstall("projects");
@@ -528,7 +543,7 @@ test("without an api function the console asks no features: they stay unknown", 
 
 test("operator: cancel, a newer review, a forgotten secret or a running installation win over a pending dry run", async () => {
   let gate = deferred();
-  const c = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: dryAnswer })), "POST /v1/operator/modules/install": installed }, ["seats"]);
+  const c = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: dryAnswer })), "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
   const first = c.reviewInstall("projects", "2.0.0");

@@ -16,6 +16,9 @@ import { frameTexts } from "../lib/frame-texts.js";
 const T0 = frameTexts;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 /** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
+/** The feature of `GET /v1/version` by which a server offers the dry run of an installation:
+ *  without it the console never sends `?dry_run=true` to the install route. */
+export const INSTALL_DRY_RUN = "install-dry-run";
 const announced = new WeakSet();
 const errLine = (e, prefix = null) => {
   const fresh = e && typeof e === "object" && !announced.has(e);
@@ -295,7 +298,8 @@ export class BaseModuleConsole extends HTMLElement {
     return answer;
   }
   /**
-   * Before installing `name` at `version`: on a server with room kinds and seats, the server's dry
+   * Before installing `name` at `version`: on a server with room kinds and seats that names the
+   * feature `install-dry-run` (INSTALL_DRY_RUN), the server's dry
    * run of the installation (POST /v1/operator/modules/install?dry_run=true) says per tenant what
    * it would change and withdraw; the review shows that before the confirmation. Returns null on a
    * server without these features (then the page asks as before), false when nothing is to be done
@@ -304,7 +308,8 @@ export class BaseModuleConsole extends HTMLElement {
    * `operator.denied`, 403) or answers in another form leaves the note that withdrawals are only
    * in the report after the start; a server that refuses it as not offered yet
    * (`install.dry_run_unsupported`) says it cannot preview them yet, without an error; other
-   * errors are shown. Installing stays possible.
+   * errors are shown. With room kinds or seats but without `install-dry-run` no dry run is sent:
+   * the review is the plain confirmation with the note that withdrawals cannot be previewed yet. Installing stays possible.
    */
   async reviewInstall(name, version) {
     if (this.#busy) return false;
@@ -317,6 +322,14 @@ export class BaseModuleConsole extends HTMLElement {
     }
     if (!this.#rooms) return null;
     if (this.#busy) return false;
+    if (!(this.features ?? []).includes(INSTALL_DRY_RUN)) {
+      // the server does not offer the dry run: no request, the plain confirmation with the note
+      const r = this.#review = { name, version, state: "unavailable", view: null, error: null, accepted: false, noPreview: true };
+      this.#regError = null; this.#installNote = null;
+      this.render();
+      this.querySelector?.('[data-focus="review"]')?.focus?.();
+      return r;
+    }
     const r = this.#review = { name, version, state: "checking", view: null, error: null, accepted: false };
     this.#regError = null; this.#installNote = null;
     this.render();
