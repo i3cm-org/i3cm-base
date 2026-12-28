@@ -539,7 +539,10 @@ impl Exec<'_> {
         let tenant = self.tenant();
         for r in todo {
             self.tx
-                .execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || $1::text || ':' || $2::text, 0))", &[&tenant, &r])
+                .execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || ($1::uuid)::text || ':' || ($2::uuid)::text, 0))",
+                    &[&tenant, &r],
+                )
                 .await
                 .map_err(db)?;
         }

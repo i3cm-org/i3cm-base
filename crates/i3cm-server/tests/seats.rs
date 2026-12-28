@@ -961,9 +961,12 @@ async fn sql() -> tokio_postgres::Client {
 /// The seat lock of a room (see the order's `lock_seats`) as another transaction takes it.
 async fn hold_seat_lock(c: &mut tokio_postgres::Client, tenant: Uuid, room: Uuid) -> tokio_postgres::Transaction<'_> {
     let tx = c.transaction().await.unwrap();
-    tx.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || $1::text || ':' || $2::text, 0))", &[&tenant, &room])
-        .await
-        .unwrap();
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('i3cm-seats:' || ($1::uuid)::text || ':' || ($2::uuid)::text, 0))",
+        &[&tenant, &room],
+    )
+    .await
+    .unwrap();
     tx
 }
 
