@@ -335,7 +335,7 @@ async fn env() -> Env {
 
 /// A fresh data directory for one test.
 fn data_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("i3cm-test-data-{}", Uuid::new_v4()))
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("test-data-{}", Uuid::new_v4()))
 }
 
 async fn env_with(store: Store) -> Env {

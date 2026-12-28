@@ -128,7 +128,7 @@ impl Env {
     }
 
     async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
-        let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
+        let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
         // tests run side by side on one database: a collision with another test's writes answers
@@ -3867,7 +3867,7 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
             .expect("cargo");
         assert!(st.success(), "building the example worker failed");
         let wasm = wdir.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm");
-        let work = std::env::temp_dir().join(format!("i3cm-worker-test-{}", std::process::id()));
+        let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("worker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         let pack = root.join("tools/typecat/pack.mjs");
@@ -6784,7 +6784,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
 fn modules_built_against_wit_0_6_keep_running() {
     rt().block_on(async {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v06-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v06");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v06", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -6818,7 +6818,7 @@ fn v09_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v09");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v09", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -7535,7 +7535,7 @@ fn v10_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v10");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -7606,7 +7606,7 @@ fn v12_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v12-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v12");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v12", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
