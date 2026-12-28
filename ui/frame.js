@@ -283,7 +283,7 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
-// a person menu opened while My settings has no tab yet asks for its tabs again
+// a person menu opened after a failed read of the tabs of My settings asks again
 $("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings(); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
@@ -855,6 +855,8 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
+  // a seat left in My seats can take pages away: the list is checked again
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
@@ -993,9 +995,9 @@ let mySettings = [];
 let settingsRead = null;
 /**
  * Read the tabs of "My settings" from the features of GET /v1/version (shared with the search slot;
- * nothing waits for it but an address of My settings). Resolves to whether there is a tab. While
- * none was read (a failed read, a server without them) it is asked again next time: when the person
- * menu opens and before the address of My settings is refused.
+ * nothing waits for it but an address of My settings). Resolves to whether there is a tab. A failed
+ * read of the version is asked again (when the person menu opens and before the address of My
+ * settings is refused); an answer is kept for the session (`serverFeatures`).
  */
 function readSettings() {
   const session = nav.session;
@@ -1005,10 +1007,14 @@ function readSettings() {
     mySettings = tabs;
     if (!tabs.length) settingsRead = null;
     if (tabs.length !== had && !$("#app").hidden) {
-      // an entry of the person menu that has the focus keeps it
-      const a = document.activeElement, key = $("#self-pages").contains(a) ? a.dataset.key : null;
+      // a header button or menu entry that has the focus keeps it (a button may move into "More")
+      const boxes = ["#self-pages", "#pages", "#more-pages"], a = document.activeElement;
+      const box = boxes.find((b) => $(b).contains(a)), key = box ? a.closest?.("[data-key]")?.dataset.key : null;
       renderPages();
-      if (key) $("#self-pages").querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+      if (key) {
+        const at = (b) => $(b).querySelector(`[data-key="${CSS.escape(key)}"]`);
+        (at(box) ?? boxes.map(at).find(Boolean))?.focus();
+      }
     }
     return tabs.length > 0;
   });

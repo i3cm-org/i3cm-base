@@ -329,7 +329,10 @@ export function mySeatsAnswer(raw) {
     const seatName = typeof r.seat === "string" ? r.seat : typeof r.seat?.name === "string" ? r.seat.name : null;
     if (!room || !seatName) continue;
     const viaRaw = r.via ?? null;
-    const via = viaRaw == null || viaRaw === "" ? null : typeof viaRaw === "string" ? viaRaw : asId(viaRaw) ?? (str(viaRaw?.name) || null);
+    // any via that is there counts as a group (fail closed: a group holder is never offered "Leave seat")
+    const via = viaRaw == null || viaRaw === "" || viaRaw === false ? null
+      : typeof viaRaw === "string" ? viaRaw
+        : typeof viaRaw === "object" ? asId(viaRaw) ?? (str(viaRaw.name || viaRaw.title) || "?") : String(viaRaw);
     const kind = str(r.kind);
     const key = `${room}|${seatName}|${via ?? ""}`;
     if (seen.has(key)) continue;

@@ -343,3 +343,41 @@ test("<base-my-seats>: with hide-heading the focus goes to the table, or to the 
   assert.equal(document.activeElement.localName, "p");
   assert.match(text(document.activeElement), /You hold no seats\./);
 });
+
+test("mySeatsAnswer: any via that is there is a group (fail closed)", () => {
+  for (const via of [{}, { title: "Sales" }, { name: "sales" }, 7, true]) {
+    const [r] = mySeatsAnswer([{ ...rows()[0], via }]);
+    assert.notEqual(r.via, null, JSON.stringify(via));
+    assert.equal(mySeatView(r).leave, false);
+  }
+  for (const via of [null, undefined, "", false]) assert.equal(mySeatsAnswer([{ ...rows()[0], via }])[0].via, null);
+});
+
+test("<base-my-seats>: a focus dropped while reading comes back; with hide-heading a target that is gone falls back to the table", async () => {
+  resetFocus();
+  const b = block({ "GET /v1/me/seats": { body: rows() } });
+  await settle(); await settle();
+  byFocus(b, `${K.lead}|leave`).focus();
+  const p = b.load();
+  document.activeElement = document.body; // a disabled button lost the focus
+  assert.equal(await p, "ok");
+  assert.equal(focusKey(), `${K.lead}|leave`);
+  // a focus moved elsewhere meanwhile stays there
+  const outside = document.createElement("button");
+  const q = b.load();
+  outside.focus();
+  await q;
+  assert.equal(document.activeElement, outside);
+  // hide-heading: "Try again" gone after a read that succeeds: the table, not the hidden heading
+  resetFocus();
+  let fail = true;
+  const h = document.createElement("base-my-seats");
+  h.setAttribute("hide-heading", "");
+  document.connect(h);
+  h.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => (fail ? { status: 500, body: { description: "boom" } } : { body: rows() }) });
+  await settle(); await settle();
+  byFocus(h, "again").focus();
+  fail = false;
+  await h.load();
+  assert.equal(document.activeElement.localName, "table");
+});

@@ -30,7 +30,8 @@ const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.mess
 export class BaseMySeats extends HTMLElement {
   #t = frameTexts;
   #api = null;
-  #notice = null;        // a refusal whose row is gone after reading again: shown above the table
+  #notice = null;
+  #held = null;          // the focus key to give back after loading        // a refusal whose row is gone after reading again: shown above the table
   #rows = null;          // the normalized answer (null before the first read)
   #error = null;
   #loading = false;
@@ -83,11 +84,14 @@ export class BaseMySeats extends HTMLElement {
     const api = this.#api;
     if (typeof api !== "function") return undefined;
     const gen = ++this.#gen;
+    // while loading the buttons are disabled and may drop the focus: it comes back afterwards
+    // (a read that overtakes another keeps the key the first one took)
+    this.#held ??= this.#focused();
     this.#loading = true; this.render();
     const features = await serverFeatures(api);
     if (gen !== this.#gen) return STALE;
     if (!features.includes("seats")) {
-      this.#loading = false; this.#unavailable = true; this.hidden = true; this.render();
+      this.#loading = false; this.#unavailable = true; this.hidden = true; this.#held = null; this.render();
       return "unavailable";
     }
     this.#unavailable = false; this.hidden = false;
@@ -105,15 +109,25 @@ export class BaseMySeats extends HTMLElement {
     }
     this.#loading = false;
     this.render();
+    // the focus fell to nothing meanwhile (not moved by someone): back to where it was
+    const held = this.#held, doc = globalThis.document, a = doc?.activeElement;
+    this.#held = null;
+    if (held && (!a || a === doc.body)) this.#focusKey(held);
     return this.#error ? "error" : "ok";
   }
 
   /** Focus the heading. */
   focusHeading() { this.#focusKey("head"); }
-  /** Focus by key; "head" is the table (or the note without seats) when the heading is hidden. */
+  /** Focus by key, else the heading; the heading is the table (or the note without seats) when it
+   *  is hidden, also as the fallback of a key that is gone. */
   #focusKey(key) {
-    const hidden = key === "head" && this.hasAttribute("hide-heading") ? this.#find("list") : null;
-    (hidden ?? this.#find(key) ?? this.#find("head"))?.focus?.();
+    const head = () => (this.hasAttribute("hide-heading") ? this.#find("list") : null) ?? this.#find("head");
+    ((key === "head" ? null : this.#find(key)) ?? head())?.focus?.();
+  }
+  /** The `data-focus` of the element of this block that has the focus, else null. */
+  #focused() {
+    const a = globalThis.document?.activeElement;
+    return a && a !== this && this.contains?.(a) ? a.getAttribute?.("data-focus") ?? null : null;
   }
 
   #row(key) { return this.#rows?.find((r) => r.key === key) ?? null; }

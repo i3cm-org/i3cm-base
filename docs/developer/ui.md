@@ -1030,9 +1030,10 @@ tab for it (`settingsTabs` in `ui/lib/pages.js`, from the `features` of `GET /v1
 with the search slot). The features are read beside the start, which does not wait for them;
 only an address of My settings waits (`readSettings` of `pageNav`), with "Loading…" in the page
 area; a page or node chosen meanwhile, or the end of the session, wins. Tabs that arrive while
-the person menu is open leave the focus on its entry. While no tab was read (a failed read, a server without
-the feature) they are asked again when the person menu opens and before the address of My
-settings is refused. With a tab, "My settings" is the first entry of the person menu and its
+the person menu is open leave the focus on its entry (and on a header button or an entry of
+"More"). Only a failed read of the version is asked again, when the person menu opens and before
+the address of My settings is refused; an answer is kept for the session, so a server without
+the feature is not asked again. Leaving a seat in My seats checks the list of pages again. With a tab, "My settings" is the first entry of the person menu and its
 address is accepted; without one there is neither, and the address shows "This page is not
 available.". Should the server list the frame page `settings` itself, that entry is used (once in
 the person menu) while the frame has a tab; without one it is a frame page this frame does not
@@ -1047,7 +1048,8 @@ is `GET` on `me/seats` under `/v1`: the seats the caller holds directly and thro
 at rooms the caller can read, each entry `{room, roomTitle?, serves?: [{id, title}], seat,
 seatTitle, kind, kindTitle, module, via?, holder, _may: {unseat}}`. `holder` is the carrier that
 sits on the seat directly (the caller, or with `via` the group), `via` the group as `{id, title}`,
-and `_may.unseat` is about that holder. The block reads the answer tolerantly (a list, or the
+and `_may.unseat` is about that holder. Any `via` that is there counts as a group (an unexpected
+shape too), so such a row never offers "Leave seat". The block reads the answer tolerantly (a list, or the
 list under `seats` or `items`); an entry without room or seat is left out. A seat held directly
 and through a group is two rows. A room id that is not an object id shows as text, not as a link.
 
@@ -1076,12 +1078,14 @@ the heading. Who sits through a group does not leave here.
 again first. A row that is gone then shows the refusal above the table (and the alert region says
 it) until the next read that succeeds, and the focus goes to the heading. **States:** loading `aria-busy` and "Loading…", an error with
 "Try again", no seats "You hold no seats."; `i3cm-changed` from elsewhere reads the list again.
+A focus that the disabled buttons of a read drop comes back to its element (or the heading) after
+it.
 
 | Attribute | Meaning |
 |---|---|
 | `heading` | the heading (default "My seats") |
 | `level` | the level of the heading, 2 to 6 (default 3) |
-| `hide-heading` | the heading only for a screen reader (where a tab names the block); the focus that would go to the heading goes to the table, or to the note "You hold no seats." |
+| `hide-heading` | the heading only for a screen reader (where a tab names the block); the focus that would go to the heading, also as the fallback of a target that is gone, goes to the table, or to the note "You hold no seats." |
 
 Properties: `api`, `t` (default: the frame's texts), `rows` and `unavailable` (read only). Methods: `load()`
 (resolves to `"ok"`, `"error"` or `"unavailable"`), `focusHeading()`. Events: `my-seats-loaded`
