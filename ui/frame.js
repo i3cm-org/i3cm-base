@@ -16,11 +16,13 @@ import "./components/action-result.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
+// the building block <base-folder> (folders of the kernel) for the templates of pages
+import "./components/folder.js";
 import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -29,7 +31,7 @@ import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, sta
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
-import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
+import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
 import { referencedRefusal, mergeBlockers, hasMore, blockerTexts, blockerDetail, readBlockers } from "./lib/blockers.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
@@ -48,6 +50,7 @@ const UI_DE = {
   ...CONSOLE_DE,
   ...SEARCH_DE,
   ...BLOCKS_DE,
+  ...FOLDER_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -1119,7 +1122,7 @@ function showPage(ns, t, context = null, { navigated = false } = {}) {
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
-  for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
+  for (const e of page.querySelectorAll("*")) { if ("apiBase" in e) e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1514,7 +1517,10 @@ async function askDelete(id, here, slot, button, editButton = null) {
     const view = referencedRefusal(e);
     if (view) paging = new AbortController();
     // only the refusal is read out at once; the list of references is read when the person goes to it
+    // the folders the object lies in (a server with folders names them; they never stand in the way)
+    const inFolders = folderLine(folderCount(e), T);
     const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
+      inFolders ? el("div", {}, inFolders) : "",
       view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
     // Escape closes the refusal as it closes the confirmation
     box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
@@ -1940,6 +1946,8 @@ window.addEventListener("hashchange", () => {
   if ($("#app").hidden) return;
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
   if (pageTree()?.owns()) return;
+  // Back or Forward between the folders of a <base-folder>: it selects the folder itself (popstate)
+  if (!$("#page").hidden && [...$("#page-content").querySelectorAll("base-folder")].some((f) => f.owns?.())) return;
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
