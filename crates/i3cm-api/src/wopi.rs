@@ -918,6 +918,15 @@ pub(crate) async fn put_file(
     if let Some(ts) = header(&h, "x-cool-wopi-timestamp").or_else(|| header(&h, "x-lool-wopi-timestamp")).filter(|t| !t.is_empty()) {
         match s.wopi_info(&ctx, &pass).await {
             Ok(i) if !i.modified.is_empty() && i.modified != ts => {
+                // a lost lock comes before an outdated state (the order of the reasons): the
+                // same comparison as the write's own
+                let given = header(&h, "x-wopi-lock").filter(|l| !l.is_empty());
+                if let Ok(cur) = s.wopi_get_lock(&ctx, &pass).await
+                    && given.is_some_and(|g| g != cur)
+                {
+                    let text = if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" };
+                    return save.refused(Reason::LockLost, text, &cur).await;
+                }
                 return save.refused(Reason::Outdated, reason_text(Reason::Outdated), "").await;
             }
             // the save is written only if the object is still at the version checked here

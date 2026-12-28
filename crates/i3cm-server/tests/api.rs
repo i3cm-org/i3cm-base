@@ -5201,6 +5201,29 @@ async fn open_save_conflicts_are_named_only_to_who_may_delete_the_account() {
             .await;
     assert_eq!((code, v["error_id"].as_str()), (409, Some("account.open_save_conflicts")), "{v}");
     assert_eq!(v["params"]["cases"][0]["id"], json!(case), "{v}");
+    // the blockers of the account's delete are listed, not hidden by its open cases
+    let (code, v) = sc_call(&env.admin, reqwest::Method::GET, &format!("/objects/{pid}/blockers"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(!v.to_string().contains(&case.to_string()), "{v}");
+}
+
+/// A save with an old timestamp whose lock is lost as well is kept as `lock_lost` (the first of
+/// the reasons), answered 409 with the current lock, not as `outdated`.
+#[tokio::test]
+async fn a_lost_lock_comes_before_an_outdated_state() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (_pid, person, _) = scan_editor(&env, "sc-order", false).await;
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "A", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc, &t, "B", b"late", &[("X-COOL-WOPI-Timestamp", "2001-01-01T00:00:00.000000Z")]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "A");
+    let case = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, case).await["reason"], "lock_lost");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
 }
 
 /// A request on a content route of the API: status and error body.

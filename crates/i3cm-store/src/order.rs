@@ -1011,7 +1011,14 @@ impl Store {
     /// a promise.
     pub async fn blockers(&self, ctx: &mut Ctx, id: Uuid, after: Option<&str>, limit: usize) -> Result<Value> {
         let mut sess = self.begin(ctx, &crate::session::Audit::default()).await?;
-        let res = match sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await {
+        // the trial delete is rolled back: open save conflicts of an account do not hide what
+        // blocks it (they end with it once the real delete confirms them)
+        let added = ctx.order.confirm.insert(crate::save_conflicts::CONFIRM.to_string());
+        let applied = sess.apply(self, ctx, &Op::Delete { id: id.to_string() }).await;
+        if added {
+            ctx.order.confirm.remove(crate::save_conflicts::CONFIRM);
+        }
+        let res = match applied {
             Ok(_) => sess.blockers_page(self, ctx, after, limit).await,
             Err(e) => Err(e),
         };

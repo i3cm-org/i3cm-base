@@ -469,16 +469,20 @@ impl Store {
             self.case_by_key(&**c, ctx.tenant, &key).await?
         };
         let Some(case) = case.filter(|c| c.sha256 == sha) else { return Ok(false) };
-        self.end_case(ctx, case.id, "accept").await?;
-        Ok(true)
+        // a refused save that added another version since leaves the case open
+        match self.end_case(ctx, case.id, "accept", Some(sha)).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.error_id == "order.retry" || e.error_id == "saveconflict.not_found" => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// End case `id` (the kernel deletes it) in a transaction of the person with `function`,
     /// as [`Store::person_order_ending_case`] does, with no order of the person after it.
-    async fn end_case(&self, ctx: &Ctx, id: Uuid, function: &str) -> Result<i64> {
+    async fn end_case(&self, ctx: &Ctx, id: Uuid, function: &str, sha: Option<&str>) -> Result<i64> {
         let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
         let mut k = kernel_of(ctx);
-        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id).await {
+        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id, sha).await {
             sess.discard_staged(self);
             sess.abort().await;
             return Err(e);
@@ -489,10 +493,23 @@ impl Store {
     }
 
     /// In the person's transaction `sess`: case `id`, still the caller's open case there, is
-    /// deleted by the kernel (`k`). No hook of module code runs on the types of a case.
-    async fn delete_case_in(&self, sess: &mut crate::session::Session, ctx: &Ctx, k: &mut Ctx, id: Uuid) -> Result<()> {
-        if self.own_case(sess.client(), ctx, id).await.is_err() {
+    /// deleted by the kernel (`k`). No hook of module code runs on the types of a case. Under the
+    /// person's lock, the one a refused save keeps its bytes under, so that no new version
+    /// arrives between the look and the delete; with `sha`, a case whose content is no longer
+    /// those bytes (a refused save added a version since the caller read it) answers
+    /// `order.retry` and stays open.
+    async fn delete_case_in(&self, sess: &mut crate::session::Session, ctx: &Ctx, k: &mut Ctx, id: Uuid, sha: Option<&str>) -> Result<()> {
+        let c = sess.client();
+        c.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&format!("person_room|{}|{}", ctx.tenant, ctx.me())])
+            .await
+            .map_err(db)?;
+        let Ok(case) = self.own_case(c, ctx, id).await else {
             return Err(not_found(id));
+        };
+        if sha.is_some_and(|s| s != case.sha256) {
+            return Err(BaseError::conflict("order.retry", "a refused save added a newer version to this case")
+                .with("id", id.to_string())
+                .hint("read the case again and repeat the request"));
         }
         sess.apply(self, k, &Op::Delete { id: id.to_string() }).await.map(|_| ())
     }
@@ -617,7 +634,7 @@ impl Store {
             expect: BTreeMap::from([(original.to_string(), expect)]),
             ..Default::default()
         };
-        let res = self.person_order_ending_case(ctx, id, "accept", &order).await?;
+        let res = self.person_order_ending_case(ctx, id, &case.sha256, "accept", &order).await?;
         Ok(json!({"id": id, "original": original, "txn": res.txn}))
     }
 
@@ -681,7 +698,7 @@ impl Store {
             ],
             ..Default::default()
         };
-        let res = self.person_order_ending_case(ctx, id, "keep", &order).await?;
+        let res = self.person_order_ending_case(ctx, id, &case.sha256, "keep", &order).await?;
         Ok(json!({"id": id, "created": res.created.get("kept"), "txn": res.txn}))
     }
 
@@ -692,16 +709,16 @@ impl Store {
             let c = self.client().await?;
             self.own_case(&**c, ctx, id).await?;
         }
-        let txn = self.end_case(ctx, id, "discard").await?;
+        let txn = self.end_case(ctx, id, "discard", None).await?;
         Ok(json!({"id": id, "txn": txn}))
     }
 
     /// One transaction of the person with `function`: the kernel deletes case `id`, then the
     /// person's `order` runs (with the hooks of module code). A refusal rolls both back.
-    async fn person_order_ending_case(&self, ctx: &Ctx, id: Uuid, function: &str, order: &Order) -> Result<crate::OrderResult> {
+    async fn person_order_ending_case(&self, ctx: &Ctx, id: Uuid, sha: &str, function: &str, order: &Order) -> Result<crate::OrderResult> {
         let mut sess = self.begin(ctx, &Audit { module: None, function: Some(function.into()), tool: None }).await?;
         let mut k = kernel_of(ctx);
-        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id).await {
+        if let Err(e) = self.delete_case_in(&mut sess, ctx, &mut k, id, Some(sha)).await {
             sess.discard_staged(self);
             sess.abort().await;
             return Err(e);

@@ -1117,6 +1117,7 @@ test("settings, configuration, color start and profile assign", () => {
     "base/backup.ts": fs.readFileSync(path.join(typesDir, "base/backup.ts"), "utf8"),
     "base/generators.ts": fs.readFileSync(path.join(typesDir, "base/generators.ts"), "utf8"),
     "base/failures.ts": fs.readFileSync(path.join(typesDir, "base/failures.ts"), "utf8"),
+    "base/saveconflicts.ts": fs.readFileSync(path.join(typesDir, "base/saveconflicts.ts"), "utf8"),
     "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
     // the base's types name its icons
     ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
