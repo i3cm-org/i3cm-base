@@ -1,7 +1,9 @@
 import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
 import { rightsPreview, activationPlan, activationOrder, registryView, compareRights, mergeRights, versionOf, compareVersions,
-  showsConditions, titleOf, reportView, paramLines, lastSyncOf, moduleOfError, featuresOf, roomFeatures, ROOM_ARTS } from "../lib/modules.js";
+  showsConditions, titleOf, paramLines, lastSyncOf, moduleOfError, featuresOf, roomFeatures, ROOM_ARTS,
+  dryRunView, withdrawalsOf, groupById, syncResultView, reportEmpty } from "../lib/modules.js";
+import { serverFeatures } from "../lib/features.js";
 
 /** The well-formed rights rows of a server answer (an answer that is not shaped as expected shows none). */
 const rightsOf = (a) => (Array.isArray(a?.rights) ? a.rights : [])
@@ -73,8 +75,10 @@ export class BaseModuleConsole extends HTMLElement {
   features = null;
   /** Operator: the installation under review, with the server's dry run (`state`: checking, ready, unavailable). */
   #review = null;
-  /** Operator: the module sync of tenants (state, the last forced sync and its result). */
-  #sync = { state: null, job: null, result: null, error: null };
+  /** Operator: the module sync of tenants (state, the last forced sync and its result, the tenant typed, what runs). */
+  #sync = { state: null, job: null, result: null, error: null, tenant: "", busy: null };
+  /** Modules whose report of the last sync is open (kept across renders). */
+  #openSyncs = new Set();
 
   get operatorMode() { return this.getAttribute("mode") === "operator"; }
   connectedCallback() { if (this.operatorMode || this.#modules) this.render(); else this.load(); }
@@ -82,15 +86,25 @@ export class BaseModuleConsole extends HTMLElement {
   /** Read the modules and the catalog again. */
   async load() {
     this.#loadError = null;
-    // the features decide what the preview shows of room kinds and seats; a server that names
-    // none (or does not answer) is treated as one without them
-    const features = this.features ? null : Promise.resolve().then(() => this.api("/v1/version", { retry: false })).then((r) => r.json()).then(featuresOf, () => []);
+    // the features decide what the preview shows of room kinds and seats; until they are read (or
+    // when they cannot be read) the console shows what it shows on a server without them, and a
+    // failed read is asked again at the next load
+    if (this.features == null) this.#readFeatures();
     try {
       const [mods, cat] = await Promise.all([this.api("/v1/modules").then((r) => r.json()), this.api("/v1/catalog").then((r) => r.json())]);
       this.#modules = mods; this.#catalog = cat;
     } catch (e) { this.#loadError = e; this.#modules ??= []; }
-    if (features) this.features = await features;
     this.render();
+  }
+  async #readFeatures() {
+    let f;
+    try { f = await serverFeatures(this.api); } catch { return; }
+    if (this.features != null) return;
+    this.features = f;
+    // a preview made before the features were known is made again (unless an activation runs)
+    const p = this.#prepared;
+    if (roomFeatures(f) && p && !this.#busy) this.prepare(p.name);
+    else this.render();
   }
   /** Whether the server has room kinds and seats (from its features). */
   get #rooms() { return roomFeatures(this.features); }
@@ -275,72 +289,111 @@ export class BaseModuleConsole extends HTMLElement {
     return answer;
   }
   /**
-   * Before installing `name` at `version`: on a server with room kinds and seats, its dry run per
-   * tenant (POST /v1/installs?dry_run=true) lists what the installation would withdraw; the review
-   * shows that before the confirmation. Returns null on a server without these features (then the
-   * page asks as before). A dry run the server does not offer leaves the note that withdrawals are
-   * only in the report after the start.
+   * Before installing `name` at `version`: on a server with room kinds and seats, the server's dry
+   * run of the installation (POST /v1/operator/modules/install?dry_run=true) says per tenant what
+   * it would change and withdraw; the review shows that before the confirmation. Returns null on a
+   * server without these features (then the page asks as before), false when nothing is to be done
+   * (an installation runs, or another review replaced this one), else the review. A dry run the
+   * server does not offer (404, 405), refuses for this route only (401 other than
+   * `operator.denied`, 403) or answers in another form leaves the note that withdrawals are only
+   * in the report after the start; other errors are shown. Installing stays possible.
    */
   async reviewInstall(name, version) {
-    if (this.#busy) return null;
+    if (this.#busy) return false;
     if (this.features == null) {
-      try { this.features = featuresOf(await (await this.operatorApi("/v1/version")).json()); } catch { this.features = []; }
+      try { const res = await this.operatorApi("/v1/version"); if (res.ok) this.features = featuresOf(await res.json()); } catch {}
     }
     if (!this.#rooms) return null;
-    const r = this.#review = { name, version, state: "checking", entries: [] };
+    if (this.#busy) return false;
+    const r = this.#review = { name, version, state: "checking", view: null, error: null, accepted: false };
     this.#regError = null; this.#installNote = null;
     this.render();
+    this.querySelector?.(".mc-review h3")?.focus?.();
     try {
-      const answer = await (await this.#operator("/v1/installs?dry_run=true", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(version ? { name, version } : { name }) })).json();
-      if (this.#review !== r) return r;
-      r.entries = answer; r.state = "ready";
+      const answer = await (await this.#operator("/v1/operator/modules/install?dry_run=true", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(version ? { name, version } : { name }) })).json().catch(() => null);
+      if (this.#review !== r) return false;
+      r.view = dryRunView(answer);
+      r.state = r.view ? "ready" : "unavailable";
     } catch (e) {
-      if (this.#review !== r) return r;
-      if (e?.status === 401) { this.#regError = e; this.#denied(e); this.#review = null; this.render(); return null; }
+      if (this.#review !== r) return false;
+      if (e?.status === 401 && e?.error_id === "operator.denied") { this.#regError = e; this.#denied(e); this.#review = null; this.render(); return false; }
       r.state = "unavailable";
+      if (!(e instanceof ApiError) || ![401, 403, 404, 405].includes(e.status)) r.error = e;
     }
     this.render();
-    this.querySelector?.(".mc-review h3")?.focus?.();
     return r;
   }
   get review() { return this.#review; }
-  /** Drop the installation under review. */
-  cancelReview() { this.#review = null; this.render(); }
-  /** Install what is under review. */
-  confirmReview() { const r = this.#review; if (!r || r.state === "checking") return null; this.#review = null; return this.install(r.name, r.version); }
+  /** Whether the installation under review withdraws something (then it must be accepted). */
+  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => t.report.withdraws.length); }
+  /** Accept the withdrawals of the installation under review. */
+  acceptWithdrawals(yes = true) { if (this.#review) { this.#review.accepted = yes; this.render(); } }
+  /** Drop the installation under review; the focus goes back to its button. */
+  cancelReview() {
+    const r = this.#review;
+    this.#review = null; this.render();
+    if (r) this.querySelector?.(`[data-focus="install-${esc(r.name)}"]`)?.focus?.();
+  }
+  /** Install what is under review (withdrawals accepted first). */
+  async confirmReview() {
+    const r = this.#review;
+    if (!r || r.state === "checking" || this.#busy) return null;
+    if (this.#withdraws && !r.accepted) { this.#regError = new Error(this.t("Accept the withdrawals first.")); this.render(); return null; }
+    this.#review = null;
+    const a = await this.install(r.name, r.version);
+    this.querySelector?.(".mc-installed")?.focus?.();
+    return a;
+  }
 
+  /** Run one action of the sync view at a time; its result is kept only while nothing newer came. */
+  async #syncStep(kind, run) {
+    if (this.#sync.busy) return undefined;
+    this.#sync.busy = kind; this.#sync.error = null; this.render();
+    const sync = this.#sync;
+    try { await run(sync); }
+    catch (e) {
+      if (this.#sync !== sync) return undefined;
+      // a refused secret is said where the secret is asked for
+      if (e?.status === 401) { this.#regError = e; this.#denied(e); }
+      else sync.error = e;
+    }
+    if (this.#sync === sync) sync.busy = null;
+    this.render();
+    return true;
+  }
   /** The sync state of the container (GET /v1/operator/modules/sync). */
   async loadSyncState() {
-    this.#sync.error = null;
-    try { this.#sync.state = await (await this.#operator("/v1/operator/modules/sync")).json(); }
-    catch (e) { this.#sync.error = e; this.#denied(e); }
-    this.render();
+    await this.#syncStep("state", async (s) => { const v = await (await this.#operator("/v1/operator/modules/sync")).json(); if (this.#sync === s) s.state = v; });
     return this.#sync.state;
   }
   /** Repeat the module sync of `tenant` (a name), or of all tenants; the job's result is read with `loadSyncResult`. */
   async forceSync(tenant = "") {
-    this.#sync.error = null; this.#sync.result = null;
-    try {
+    await this.#syncStep("force", async (s) => {
+      s.result = null;
       const body = tenant ? JSON.stringify({ tenant }) : undefined;
-      this.#sync.job = await (await this.#operator("/v1/operator/modules/sync", { method: "POST", ...(body ? { headers: { "Content-Type": "application/json" }, body } : {}) })).json();
-    } catch (e) { this.#sync.error = e; this.#denied(e); }
-    this.render();
+      const job = await (await this.#operator("/v1/operator/modules/sync", { method: "POST", ...(body ? { headers: { "Content-Type": "application/json" }, body } : {}) })).json();
+      if (this.#sync === s) s.job = job;
+    });
     return this.#sync.job;
   }
   /** The state and result of the last forced sync (GET /v1/operator/modules/sync/{job}). */
   async loadSyncResult() {
     const job = this.#sync.job?.job;
     if (job == null) return null;
-    this.#sync.error = null;
-    try { this.#sync.result = await (await this.#operator(`/v1/operator/modules/sync/${encodeURIComponent(job)}`)).json(); }
-    catch (e) { this.#sync.error = e; this.#denied(e); }
-    this.render();
+    await this.#syncStep("result", async (s) => {
+      const v = await (await this.#operator(`/v1/operator/modules/sync/${encodeURIComponent(job)}`)).json();
+      // an answer for a job that is no longer the last one is dropped
+      if (this.#sync === s && s.job?.job === job) s.result = v;
+    });
     return this.#sync.result;
   }
+  /** The tenant typed into the sync view (kept across renders). */
+  set syncTenant(v) { this.#sync.tenant = String(v ?? ""); }
+  get syncTenant() { return this.#sync.tenant; }
 
   /** A refused secret is forgotten, so that the form asks again (the tenant session is not touched). */
   #denied(e) { if (e?.status === 401) { this.#secret = ""; this.#registry = null; } }
-  forgetSecret() { this.#secret = ""; this.#registry = null; this.#installNote = null; this.#review = null; this.#sync = { state: null, job: null, result: null, error: null }; this.render(); }
+  forgetSecret() { this.#secret = ""; this.#registry = null; this.#installNote = null; this.#review = null; this.#sync = { state: null, job: null, result: null, error: null, tenant: "", busy: null }; this.render(); }
   async #operator(path, init = {}) {
     if (!this.#secret) throw new ApiError(401, { error_id: "operator.denied", description: this.t("The operator secret is missing.") });
     const r = await this.operatorApi(path, { ...init, headers: { ...(init.headers ?? {}), Authorization: `Bearer ${this.#secret}` } });
@@ -431,32 +484,40 @@ export class BaseModuleConsole extends HTMLElement {
       this.#rightsTable(s.rights));
   }
 
+  /** The room of a row as shown: "room of the seat" for a right of a seat profile without room. */
+  #roomText(r) { return this.#rooms && (r.seat || r.room == null) ? this.t("room of the seat") : r.room ?? "—"; }
+
   #rightsTable(rights) {
     const t = this.t;
     if (!rights.length) return el("p", { class: "empty" }, t("The module brings no rights."));
-    const why = { root: t("root room"), room: t("room of another module"), "any-type": t("all types"), "foreign-type": t("types of other modules"),
-      guardian: t("guardian: may do everything"), server: t("the server marks it as beyond the module"), "foreign-include": t("includes a profile of another module"), "foreign-carrier-profile": t("a carrier of the module gets a profile of another module"),
-      "reserved-art": t("a reserved right at a seat (grant, place, remove)"), "rights.room_art_broad": t("a right in the whole room, on every readable object"),
-      "rights.folder_broad": t("write on folders reaches every folder in the room, also of other folder types") };
+    const why = new Map([["root", t("root room")], ["room", t("room of another module")], ["any-type", t("all types")], ["foreign-type", t("types of other modules")],
+      ["guardian", t("guardian: may do everything")], ["server", t("the server marks it as beyond the module")], ["foreign-include", t("includes a profile of another module")], ["foreign-carrier-profile", t("a carrier of the module gets a profile of another module")],
+      ["reserved-art", t("a reserved right at a seat (grant, place, remove)")], ["rights.room_art_broad", t("a right in the whole room, without types")],
+      ["rights.folder_broad", t("write on folders reaches every folder in the room, also of other folder types")]]);
     // sign and condition only where a row has a minus or block right or a condition
     const cond = showsConditions(rights);
     const cols = cond ? [t("Reach"), t("Profile"), t("Sign"), t("Rights"), t("Types"), t("Room"), t("Condition")] : [t("Reach"), t("Profile"), t("Rights"), t("Types"), t("Room")];
-    // a right without types on a server with room kinds is a room right (rows only the server lists too)
-    const typeless = (r) => r.typeless || (this.#rooms && !r.types.length && r.art.some((a) => ROOM_ARTS.includes(a)));
+    // a right without types on a server with room kinds is a room right (rows only the server lists
+    // too): placing needs reading the object, the other kinds reach every object of the room
+    const typesText = (r) => {
+      if (!(r.typeless || (this.#rooms && !r.types.length && r.art.some((a) => ROOM_ARTS.includes(a))))) return r.types.join(", ");
+      return [r.art.includes("place") ? t("in the whole room, every readable object") : null,
+        r.art.some((a) => a !== "place" && ROOM_ARTS.includes(a)) ? t("in the whole room, every object") : null].filter(Boolean).join("; ");
+    };
     return el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
-        el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why[x] ?? x).join(", ")) : null),
+        el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
         el("td", {}, r.profile), cond ? el("td", {}, r.sign ?? "—") : null, el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")),
-        el("td", {}, typeless(r) ? t("in the whole room, every readable object") : r.types.join(", ")),
-        el("td", {}, r.seat || r.room === null ? t("room of the seat") : r.room), cond ? el("td", {}, r.when ?? "") : null))));
+        el("td", {}, typesText(r)),
+        el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null))));
   }
 
   /** The room kinds of a module with their seats: profiles, how a seat is filled, single. */
   #renderRoomKinds(kinds) {
     const t = this.t, lang = pageLang();
     if (!kinds.length) return null;
-    const how = { grant: t("directly or by an operation of the module"), operation: t("only by an operation of the module") };
+    const how = new Map([["grant", t("directly or by an operation of the module")], ["operation", t("only by an operation of the module")]]);
     return el("div", { class: "mc-kinds" },
       el("p", {}, `${t("Room kinds")}:`),
       ...kinds.map((k) => el("div", { class: "mc-kind", "data-kind": k.name },
@@ -467,38 +528,47 @@ export class BaseModuleConsole extends HTMLElement {
           el("tbody", {}, k.seats.map((x) => el("tr", { "data-seat": x.name },
             el("th", { scope: "row" }, titleOf(x.title, lang)),
             el("td", {}, x.profiles.join(", ")),
-            el("td", {}, how[x.fill] ?? x.fill ?? "—", x.operation ? ` (${x.operation})` : ""),
-            el("td", {}, x.single ? t("at most one holder") : "")))))
+            el("td", {}, how.get(x.fill) ?? x.fill ?? "—", x.operation ? ` (${x.operation})` : ""),
+            el("td", {}, x.single ? t("at most one holder") : t("several holders"))))))
           : el("p", { class: "empty" }, t("No seats.")))));
   }
 
-  /** The last sync report of a module, when the server names one (`lastSync`). */
+  /** The last sync report of a module, when the server names one (`lastSync: {at, report}`). */
   #renderLastSync(m) {
     const t = this.t, s = lastSyncOf(m);
     if (!s) return null;
-    const v = reportView(s.entries);
-    const n = v.withdrawals.reduce((a, g) => a + g.entries.length, 0), k = v.notices.reduce((a, g) => a + g.entries.length, 0);
+    const n = s.report.withdraws.length, k = s.report.changes.length + s.report.warnings.length;
     const counts = [n ? (n === 1 ? t("1 withdrawal") : fill(t("{n} withdrawals"), { n })) : null, k ? (k === 1 ? t("1 notice") : fill(t("{n} notices"), { n: k })) : null].filter(Boolean);
-    const head = `${t("Last sync")}${s.at ? ` ${s.at}` : ""}: ${counts.length ? counts.join(", ") : t("nothing to report")}`;
+    const at = s.at && !Number.isNaN(Date.parse(s.at)) ? new Date(s.at).toLocaleString(pageLang()) : s.at;
+    const head = `${t("Last sync")}${at ? ` ${at}` : ""}: ${counts.length ? counts.join(", ") : t("nothing to report")}`;
     if (!counts.length) return el("div", { class: "error-hint mc-last-sync" }, head);
-    return el("details", { class: "mc-last-sync" }, el("summary", { class: n ? "error-hint" : null }, head), this.#renderReport(s.entries));
+    // stays open across renders
+    return el("details", { class: "mc-last-sync", open: this.#openSyncs.has(m.name), ontoggle: (ev) => { if (ev.target?.open) this.#openSyncs.add(m.name); else this.#openSyncs.delete(m.name); } },
+      el("summary", { class: n ? "error-hint" : null, "data-focus": `last-sync-${m.name}` }, head), this.#renderReport(s.report));
   }
 
-  /** A report (dry run of an installation, sync): withdrawals first, then notices, grouped by id. */
-  #renderReport(entries) {
-    const t = this.t, v = reportView(entries);
-    const entry = (e) => el("li", { "data-id": e.id },
-      el("code", {}, e.id), e.tenant ? ` · ${t("Tenant")} ${e.tenant}` : "", e.module ? ` · ${e.module}` : "",
-      e.description ? el("div", {}, e.description) : null, e.hint ? el("div", { class: "error-hint" }, e.hint) : null,
-      paramLines(e.params).length ? el("ul", { class: "mc-params" }, paramLines(e.params).map((x) => el("li", {}, x))) : null);
-    const groups = (list) => list.map((g) => el("div", { class: "mc-report-group", "data-group": g.id }, el("h5", {}, g.id), el("ul", {}, g.entries.map(entry))));
+  /** One item of a report: id (or text), tenant, the server's text and hint, the parameters as a list. */
+  #reportItem(x) {
+    const t = this.t;
+    return el("li", { "data-id": x.id ?? null },
+      x.id ? el("code", {}, x.id) : null, x.text ? `${x.id ? " " : ""}${x.text}` : "", x.tenant ? ` · ${t("Tenant")} ${x.tenant}` : "",
+      x.description ? el("div", {}, x.description) : null, x.hint ? el("div", { class: "error-hint" }, x.hint) : null,
+      paramLines(x.params).length ? el("ul", { class: "mc-params" }, paramLines(x.params).map((y) => el("li", {}, y))) : null);
+  }
+  #reportGroups(groups) {
+    return groups.map((g) => el("div", { class: "mc-report-group", "data-group": g.id ?? "" }, g.id ? el("h6", {}, g.id) : null, el("ul", {}, g.items.map((x) => this.#reportItem(x)))));
+  }
+  /** A report `{changes, withdraws, warnings}`: withdrawals first, then changes and warnings, grouped by id. */
+  #renderReport(report) {
+    const t = this.t;
+    if (reportEmpty(report)) return el("p", { class: "empty" }, t("nothing to report"));
     return el("div", { class: "mc-report" },
-      v.withdrawals.length ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...groups(v.withdrawals)) : null,
-      v.notices.length ? el("section", { class: "mc-notices" }, el("h4", {}, t("Notices")), ...groups(v.notices)) : null,
-      !v.withdrawals.length && !v.notices.length ? el("p", { class: "empty" }, t("nothing to report")) : null);
+      report.withdraws.length ? el("section", { class: "mc-withdrawals" }, el("h5", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(groupById(report.withdraws))) : null,
+      report.changes.length ? el("section", { class: "mc-changes" }, el("h5", {}, t("Changes")), ...this.#reportGroups(groupById(report.changes))) : null,
+      report.warnings.length ? el("section", { class: "mc-warnings" }, el("h5", {}, t("Warnings")), ...this.#reportGroups(groupById(report.warnings))) : null);
   }
 
-  /** An error at the action: a refusal of a module (by its error id) is named as such. */
+  /** An error at the action: a refusal of a module (by `params.module`, else its error id) is named as such. */
   #errorLine(e) {
     const mod = moduleOfError(e, (this.#modules ?? []).map((m) => m.name));
     return errLine(e, mod ? fill(this.t("Refused by module {module}:"), { module: mod }) : null);
@@ -514,7 +584,7 @@ export class BaseModuleConsole extends HTMLElement {
         el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, Array.isArray(a.rooms) && a.rooms.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
-          el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${d.right.room}`)))) : null,
+          el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${this.#roomText(d.right)}`)))) : null,
         this.#rightsTable(rightsOf(a).map((r) => ({ ...r, reasons: [] }))))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       this.#error && !this.#prepared ? this.#errorLine(this.#error) : null,
@@ -522,6 +592,7 @@ export class BaseModuleConsole extends HTMLElement {
         el("fluent-button", { size: "small", "data-focus": "reload", onclick: () => globalThis.location?.reload() }, t("Reload"))) : null);
   }
 
+  // ---- rendering in operator mode (texts below are all in CONSOLE_DE: the operator page has no others) ----
   #renderOperator() {
     const t = this.t;
     const input = el("input", { type: "password", autocomplete: "new-password", class: "mc-secret", "aria-label": t("Operator secret"), "data-focus": "secret" });
@@ -535,7 +606,7 @@ export class BaseModuleConsole extends HTMLElement {
           input, el("fluent-button", { type: "submit", size: "small" }, t("Show registry"))),
       this.#regError ? errLine(this.#regError) : null,
       this.#review ? this.#renderReview() : null,
-      this.#installNote ? el("div", { class: "mc-installed", role: "status" },
+      this.#installNote ? el("div", { class: "mc-installed", role: "status", tabindex: "-1" },
         fill(t("{name} installed"), { name: this.#installNote.answer?.installed?.module ?? this.#installNote.name }), " — ",
         this.#installNote.answer?.note ?? t("in force after the next start"),
         ...(this.#installNote.answer?.installed?.warnings ?? []).map((w) => el("div", { class: "error-hint" }, w))) : null,
@@ -550,8 +621,9 @@ export class BaseModuleConsole extends HTMLElement {
             el("td", {}, this.#pending.has(r.name) ? t("after the next start") : !known ? "—" : r.installed ? t("yes") : t("no")),
             el("td", {}, el("fluent-button", { size: "small", "data-focus": `install-${r.name}`, disabled: this.#busy || this.#review?.state === "checking", onclick: async () => {
               const v = pick.value || r.latest;
-              // a server with room kinds and seats shows what the installation withdraws first
-              if (await this.reviewInstall(r.name, v)) return;
+              // a server with room kinds and seats shows what the installation withdraws first;
+              // only a server without them is asked as before
+              if ((await this.reviewInstall(r.name, v)) !== null) return;
               if (globalThis.confirm && !globalThis.confirm(fill(t("Install {name} {version}? It takes effect after the next start of the server."), { name: r.name, version: v }))) return;
               this.install(r.name, v);
             } }, known && r.installed ? t("Install again") : t("Install"))));
@@ -561,48 +633,71 @@ export class BaseModuleConsole extends HTMLElement {
 
   /** The installation under review: the server's dry run per tenant, withdrawals first, then the confirmation. */
   #renderReview() {
-    const t = this.t, r = this.#review;
+    const t = this.t, r = this.#review, v = r.view;
+    const withdraws = this.#withdraws;
+    const once = (key) => { const fresh = !announced.has(key); if (fresh) announced.add(key); return fresh ? "status" : null; };
     return el("section", { class: "panel mc-review", "data-module": r.name },
       el("h3", { tabindex: "-1" }, fill(t("Install {name} {version}?"), { name: r.name, version: r.version ?? "" })),
-      r.state === "checking" ? el("p", { role: "status" }, el("fluent-spinner", { size: "tiny" }), " ", t("The server is checking the installation…"))
-        : r.state === "unavailable" ? el("p", { class: "error-hint mc-no-dry-run" }, t("Withdrawals only in the report after the start"))
-        : el("div", {}, el("p", { role: "status" }, t("Checked by the server in a dry run for every tenant.")), this.#renderReport(r.entries)),
+      r.state === "checking" ? el("p", {}, el("fluent-spinner", { size: "tiny" }), " ", t("The server is checking the installation…"))
+        : r.state === "unavailable" ? el("div", {}, el("p", { class: "error-hint mc-no-dry-run", role: once(r) }, t("Withdrawals only in the report after the start")), r.error ? this.#errorLine(r.error) : null)
+        : el("div", {},
+          el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
+          // withdrawals of all tenants first, each named with its tenant
+          withdraws ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
+          v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
+            this.#renderReport({ ...x.report, withdraws: [] })))) : el("p", { class: "empty" }, t("No tenants."))),
+      withdraws ? el("label", { class: "mc-accept" },
+        el("input", { type: "checkbox", "data-focus": "accept-withdrawals", checked: r.accepted, disabled: this.#busy, onchange: (ev) => this.acceptWithdrawals(!!ev.target.checked) }),
+        " ", t("I accept the withdrawals: the rights, seats, profiles, rooms or carriers listed end with the update.")) : null,
       el("p", {}, t("It takes effect after the next start of the server.")),
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy, onclick: () => this.confirmReview() }, t("Install")),
+        el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy || (withdraws && !r.accepted), onclick: () => this.confirmReview() }, t("Install")),
         el("fluent-button", { "data-focus": "install-cancel", disabled: this.#busy, onclick: () => this.cancelReview() }, t("Cancel"))));
   }
 
   /** The module sync of tenants: state of this container, a forced sync and its result with its report. */
   #renderSync() {
-    const t = this.t, s = this.#sync;
-    const tenant = el("input", { type: "text", class: "mc-version", "aria-label": t("Tenant name (empty: all tenants)"), placeholder: t("Tenant name (empty: all tenants)"), "data-focus": "sync-tenant" });
+    const t = this.t, s = this.#sync, busy = !!s.busy;
+    const tenant = el("input", { type: "text", class: "mc-version", value: s.tenant, "aria-label": t("Tenant name"), placeholder: t("Tenant name"), "data-focus": "sync-tenant",
+      oninput: (ev) => { s.tenant = ev.target.value; } });
     const st = s.state;
-    const status = { running: t("running"), done: t("done"), failed: t("failed") };
-    const res = s.result;
-    // the report of the result: entries at the top or per tenant (each named with its tenant)
-    const tenants = Array.isArray(res?.tenants) ? res.tenants.filter((x) => x && typeof x === "object") : [];
-    const entries = [...(Array.isArray(res?.report) ? res.report : []),
-      ...tenants.flatMap((x) => (Array.isArray(x.report) ? x.report : []).map((e) => (e && typeof e === "object" && e.tenant == null ? { ...e, tenant: x.tenant ?? x.name } : e)))];
-    const failedOf = (x) => (Array.isArray(x.failed) ? x.failed : []).map((f) => (typeof f === "string" ? f : f?.module ?? f?.error_id ?? "")).filter(Boolean);
-    return el("section", { class: "panel mc-sync" },
-      el("h2", {}, t("Module sync of tenants")),
-      el("div", { class: "mc-bar" }, el("fluent-button", { size: "small", "data-focus": "sync-state", onclick: () => this.loadSyncState() }, t("Show sync state"))),
+    const status = new Map([["running", t("running")], ["done", t("done")], ["failed", t("failed")]]);
+    const res = syncResultView(s.result);
+    // a failed module: its error with text and hint, introduced by the module (`params.module`)
+    const failedLine = (f) => (typeof f === "string" ? el("div", { class: "error" }, f)
+      : errLine(Object.assign(new Error(f.description ?? f.error_id ?? ""), { hint: f.hint ?? null }), typeof f.params?.module === "string" ? `${f.params.module}:` : f.error_id ? `${f.error_id}:` : null));
+    const errorOf = (e) => (e == null ? null : typeof e === "string" ? el("div", { class: "error" }, e)
+      : errLine(Object.assign(new Error(e.description ?? e.error_id ?? ""), { hint: e.hint ?? null }), null));
+    const extra = (x) => paramLines(Object.fromEntries(Object.entries({ frozenSkipped: x.frozenSkipped, requiresUnmet: x.requiresUnmet })
+      .filter(([, v]) => v != null && v !== 0 && !(Array.isArray(v) && !v.length) && !(typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length))));
+    const once = (key) => { if (!key || announced.has(key)) return null; announced.add(key); return "status"; };
+    return el("section", { class: "panel mc-sync", "aria-busy": busy ? "true" : "false" },
+      el("h3", {}, t("Module sync of tenants")),
+      el("div", { class: "mc-bar" }, el("fluent-button", { size: "small", "data-focus": "sync-state", disabled: busy, onclick: () => this.loadSyncState() }, t("Show sync state"))),
       st && typeof st === "object" ? el("ul", { class: "mc-sync-state" },
         el("li", {}, `${t("Background pass done")}: ${st.backgroundDone ? t("yes") : t("no")}`),
         el("li", {}, `${t("Running")}: ${st.running ?? 0} · ${t("Queued")}: ${(st.queuedRequested ?? 0) + (st.queuedBackground ?? 0)}`),
         st.stale ? el("li", { class: "error-hint" }, t("This server runs an older module state than another one started later.")) : null,
         ...(Array.isArray(st.failing) ? st.failing : []).map((f) => el("li", { class: "error" }, `${t("Sync fails")}: ${f?.tenant ?? ""}`, f?.module ? ` (${f.module})` : "", f?.error ? ` · ${typeof f.error === "string" ? f.error : f.error.description ?? f.error.error_id ?? ""}` : ""))) : null,
-      el("form", { class: "mc-bar", onsubmit: (ev) => { ev.preventDefault(); this.forceSync(tenant.value.trim()); } },
-        tenant, el("fluent-button", { type: "submit", size: "small" }, t("Sync again"))),
+      el("form", { class: "mc-bar", onsubmit: (ev) => { ev.preventDefault(); if (s.tenant.trim()) this.forceSync(s.tenant.trim()); } },
+        tenant,
+        el("fluent-button", { type: "submit", size: "small", "data-focus": "sync-tenant-run", disabled: busy }, t("Sync this tenant")),
+        el("fluent-button", { size: "small", "data-focus": "sync-all", disabled: busy, onclick: () => {
+          if (globalThis.confirm && !globalThis.confirm(t("Sync all tenants again, lifecycle hooks included?"))) return;
+          this.forceSync("");
+        } }, t("Sync all tenants…"))),
       s.job?.job != null ? el("div", { class: "mc-bar" }, `${t("Sync")} ${s.job.job}`,
-        el("fluent-button", { size: "small", "data-focus": "sync-result", onclick: () => this.loadSyncResult() }, t("Show result"))) : null,
+        el("fluent-button", { size: "small", "data-focus": "sync-result", disabled: busy, onclick: () => this.loadSyncResult() }, t("Show result"))) : null,
       s.error ? this.#errorLine(s.error) : null,
-      res && typeof res === "object" ? el("div", { class: "mc-sync-result", role: "status" },
-        el("p", {}, `${t("Sync")} ${s.job?.job ?? ""}: ${status[res.status] ?? res.status ?? ""}`),
-        tenants.length ? el("ul", {}, tenants.map((x) => el("li", { class: failedOf(x).length ? "error" : null }, String(x.tenant ?? x.name ?? ""),
-          failedOf(x).length ? ` · ${t("failed modules")}: ${failedOf(x).join(", ")}` : ""))) : null,
-        res.status === "done" || entries.length ? this.#renderReport(entries) : null) : null);
+      res ? el("div", { class: "mc-sync-result" },
+        el("p", { role: once(s.result) }, `${t("Sync")} ${s.job?.job ?? ""}: ${status.get(res.status) ?? res.status ?? ""}`),
+        res.status === "failed" ? errorOf(res.error) : null,
+        // withdrawals of all tenants first, as a group of their own
+        res.tenants.some((x) => x.withdraws.length) ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(res.tenants))) : null,
+        res.tenants.length ? el("ul", { class: "mc-tenants" }, res.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
+          x.failed.length ? el("div", { class: "mc-failed-modules" }, `${t("failed modules")}:`, ...x.failed.map(failedLine)) : null,
+          reportEmpty({ ...x.report, withdraws: [] }) ? (x.failed.length || x.withdraws.length ? null : el("p", { class: "empty" }, t("nothing to report"))) : this.#renderReport({ ...x.report, withdraws: [] }),
+          extra(x).length ? el("ul", { class: "mc-params" }, extra(x).map((y) => el("li", {}, y))) : null))) : null) : null);
   }
 }
 customElements.define("base-module-console", BaseModuleConsole);

@@ -20,6 +20,8 @@ export function rightsPreview(catalog, name, opts = {}) {
   // a server with room kinds and seats (opts.rooms): profiles at seats have no room of their own,
   // rights may stand without types (in the whole room), and a missing sign is a plus
   const seated = opts.rooms ? seatProfiles(m) : new Set();
+  // profiles only the module's carriers hold (and no seat) are no profiles of people
+  const carried = new Set((m.carriers ?? []).flatMap((c) => (Array.isArray(c?.profiles) ? c.profiles : [])));
   const out = [];
   // what the server does not list as rights but grants all the same: a guardian profile may do
   // everything, an included profile of another module brings that module's rights, a carrier
@@ -32,19 +34,22 @@ export function rightsPreview(catalog, name, opts = {}) {
   for (const c of m.carriers ?? []) for (const prof of c.profiles ?? []) if (moduleOf(prof) !== name)
     out.push({ profile: `${c.name} (carrier)`, sign: "+", art: ["assigned"], types: [prof], room: "—", when: null, color: "red", reasons: ["foreign-carrier-profile"], extra: true });
   for (const p of m.profiles ?? []) {
-    const seat = seated.has(p.name);
+    const atSeat = seated.has(p.name);
+    const person = !carried.has(p.name) || atSeat;
     for (const r of p.rights ?? []) {
       const types = r.types ?? [], art = r.art ?? [];
+      // a right of a seat profile without a room acts at the room of the seat (a room of the
+      // module's kind): no reason by the room; one that names a room is judged by it
+      const seat = atSeat && (r.room == null || r.room === "");
       const reasons = [];
-      // the room of a seat is a room of the module's kind: no reason by the room
       if (!seat && !rooms.has(r.room)) reasons.push(r.room === "root" ? "root" : "room");
       if (types.some((t) => t === "*")) reasons.push("any-type");
       else if (types.some((t) => moduleOf(t) !== name)) reasons.push("foreign-type");
       const typeless = !!opts.rooms && !types.length && art.some((a) => ROOM_ARTS.includes(a));
       if (opts.rooms) {
-        if (seat && art.some((a) => RESERVED_SEAT_ARTS.includes(a))) reasons.push("reserved-art");
+        if (atSeat && art.some((a) => RESERVED_SEAT_ARTS.includes(a))) reasons.push("reserved-art");
         if (typeless) reasons.push("rights.room_art_broad");
-        if (art.includes("write") && types.includes("base:Folder")) reasons.push("rights.folder_broad");
+        if (person && art.includes("write") && types.includes("base:Folder")) reasons.push("rights.folder_broad");
       }
       const plus = opts.rooms ? (r.sign ?? "+") === "+" : r.sign === "+";
       const row = { profile: p.name, sign: r.sign, art, types, room: seat ? null : r.room, when: r.when ?? null,
@@ -65,7 +70,8 @@ export const RESERVED_SEAT_ARTS = ["grant", "place", "remove"];
 /** The profiles of module `m` that stand at a seat of one of its room kinds (qualified names). */
 export function seatProfiles(m) {
   const out = new Set();
-  for (const k of m?.roomKinds ?? []) for (const s of k?.seats ?? []) for (const p of s?.profiles ?? [])
+  const list = (x) => (Array.isArray(x) ? x : []);
+  for (const k of list(m?.roomKinds)) for (const s of list(k?.seats)) for (const p of list(s?.profiles))
     if (typeof p === "string") out.add(p.includes(":") ? p : `${m.name}:${p}`);
   return out;
 }
@@ -96,7 +102,8 @@ export function activationPlan(catalog, name) {
   return {
     module: name,
     requires: m.requires ?? [],
-    rooms: m.rooms ?? [],
+    // a fixed room may carry a kind: `{path, kind}`, shown as "path (kind)"
+    rooms: (m.rooms ?? []).map((r) => (r && typeof r === "object" ? (r.kind ? `${r.path} (${r.kind})` : String(r.path ?? "")) : r)),
     profiles: (m.profiles ?? []).map((p) => ({ name: p.name, includes: p.includes ?? [], guardian: !!p.guardian })),
     carriers: (m.carriers ?? []).map((c) => ({ name: c.name, profiles: c.profiles ?? [] })),
     imprints: (catalog.types ?? []).filter((t) => moduleOf(t.name) === name && (t.imprintsOn ?? []).length)
@@ -106,7 +113,7 @@ export function activationPlan(catalog, name) {
     roomKinds: (Array.isArray(m.roomKinds) ? m.roomKinds : []).filter((k) => k && typeof k === "object").map((k) => ({
       name: k.name, title: k.title ?? k.name, retired: !!k.retired,
       seats: (Array.isArray(k.seats) ? k.seats : []).filter((x) => x && typeof x === "object").map((x) => ({
-        name: x.name, title: x.title ?? x.name, profiles: x.profiles ?? [], fill: x.fill ?? null, single: !!x.single, operation: x.operation ?? null })),
+        name: x.name, title: x.title ?? x.name, profiles: Array.isArray(x.profiles) ? x.profiles.filter((y) => typeof y === "string") : [], fill: x.fill ?? null, single: !!x.single, operation: x.operation ?? null })),
     })),
   };
 }
@@ -250,50 +257,84 @@ export function updatedModules(before, mods, loaded) {
   return (Array.isArray(mods) ? mods : []).filter((m) => m && loaded.has(m.name) && before.get(m.name) != null && m.version != null && m.version !== before.get(m.name)).map((m) => m.name);
 }
 
-// ---- reports of a module sync: withdrawals and notices ----------------------------------------
-// A dry run of an installation and the report of a sync list entries
-// `{tenant, module, id, params, description, hint, withdraws}`. The ids below are known and
-// grouped in this order; others are shown as the server names them, after the known ones.
+// ---- reports of a module sync: withdrawals, changes and warnings ------------------------------
+// The operator's dry run of an installation (per tenant), the result of a sync (per tenant) and
+// `lastSync` of GET /v1/modules carry a report `{changes, withdraws, warnings}`: withdrawals are
+// the list `withdraws` (`{id, params}`); changes and warnings are texts or entries with an id.
 
-/** Ids that always withdraw something (unless the entry says `withdraws: false`). */
+/** The ids that withdraw something (rights, seats, profiles, rooms, carriers). */
 export const WITHDRAWAL_IDS = ["seats.removed", "seats.profile_removed", "profiles.retired", "rooms.retired",
   "rooms.retire_not_empty", "carriers.retired", "block_removed", "block_held"];
-/** The order of known ids. */
+/** The order of known ids in a report; other ids come after them. */
 export const REPORT_ORDER = ["seats.removed", "seats.profile_removed", "seats.single_violated", "profiles.retired",
   "rooms.retired", "rooms.retire_not_empty", "carriers.retired", "block_removed", "block_held",
   "folders.compartment_added", "folders.compartment_released", "types.supertype_added"];
 
-/** Whether a report entry withdraws something (rights, seats, profiles, rooms, carriers). */
-export function isWithdrawal(e) {
-  if (e?.withdraws === true) return true;
-  return e?.withdraws !== false && WITHDRAWAL_IDS.includes(e?.id);
+/** An item of a report: a text (`{text}`) or an entry with id, params, description, hint. */
+const reportItem = (x) => (typeof x === "string" ? { text: x }
+  : x && typeof x === "object" ? { id: typeof x.id === "string" ? x.id : null, params: x.params && typeof x.params === "object" ? x.params : null,
+    description: typeof x.description === "string" ? x.description : null, hint: typeof x.hint === "string" ? x.hint : null, text: typeof x.text === "string" ? x.text : null }
+  : null);
+
+/**
+ * A report in its fixed form `{changes, withdraws, warnings}`, each a list of items; null when
+ * `r` is not such an object (none of the three is a list).
+ */
+export function normalizeReport(r) {
+  if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+  if (!["changes", "withdraws", "warnings"].some((k) => Array.isArray(r[k]))) return null;
+  const list = (k) => (Array.isArray(r[k]) ? r[k].map(reportItem).filter(Boolean) : []);
+  return { changes: list("changes"), withdraws: list("withdraws"), warnings: list("warnings") };
+}
+
+/** Whether a report has nothing in it. */
+export const reportEmpty = (r) => !r || (!r.changes.length && !r.withdraws.length && !r.warnings.length);
+
+/**
+ * Items grouped by id: known ids in REPORT_ORDER, other ids after them in the order they came,
+ * items without an id last (one group with id null). Each group: `{id, known, items}`.
+ */
+export function groupById(items) {
+  const by = new Map();
+  for (const x of items ?? []) { const k = x?.id ?? null; (by.get(k) ?? by.set(k, []).get(k)).push(x); }
+  const known = REPORT_ORDER.filter((id) => by.has(id)).map((id) => ({ id, known: true, items: by.get(id) }));
+  const other = [...by.keys()].filter((id) => id !== null && !REPORT_ORDER.includes(id)).map((id) => ({ id, known: false, items: by.get(id) }));
+  return [...known, ...other, ...(by.has(null) ? [{ id: null, known: false, items: by.get(null) }] : [])];
 }
 
 /**
- * The well-formed entries of a report: an array of entries, or an object carrying one under
- * `report`, `entries` or `withdrawals`. Entries without an id are dropped.
+ * The answer of the operator's dry run of an installation
+ * (`{dry_run: true, module, version, tenants: [{tenant, name, report}]}`), or null when the answer
+ * has another form (then the console cannot say what the installation withdraws).
  */
-export function reportEntries(answer) {
-  const list = Array.isArray(answer) ? answer
-    : ["report", "entries", "withdrawals"].map((k) => answer?.[k]).find(Array.isArray) ?? [];
-  return list.filter((e) => e && typeof e === "object" && typeof e.id === "string" && e.id);
+export function dryRunView(answer) {
+  if (!answer || typeof answer !== "object" || answer.dry_run !== true || !Array.isArray(answer.tenants)) return null;
+  const tenants = answer.tenants.filter((t) => t && typeof t === "object")
+    .map((t) => ({ tenant: t.tenant ?? null, name: t.name ?? t.tenant ?? "", report: normalizeReport(t.report) ?? normalizeReport({ changes: [] }) }));
+  return { module: answer.module ?? null, version: answer.version ?? null, tenants };
+}
+
+/** The withdrawals of several tenants' reports, each item named with its tenant, grouped by id. */
+export function withdrawalsOf(tenants) {
+  return groupById((tenants ?? []).flatMap((t) => (t.report?.withdraws ?? []).map((x) => ({ ...x, tenant: t.name || t.tenant }))));
 }
 
 /**
- * A report grouped for display: `withdrawals` first, then `notices`; in each, one group per id,
- * known ids in REPORT_ORDER, unknown ones after them in the order they came. Each group:
- * `{id, known, entries}`.
+ * The result of a forced sync (GET /v1/operator/modules/sync/{job}): `{status, error, tenants}`;
+ * per tenant its changes and warnings (texts, or those of its `report`), the modules that failed
+ * (errors, the module in `params.module`), `frozenSkipped`, `requiresUnmet` and the report.
  */
-export function reportView(entries) {
-  const group = (list) => {
-    const by = new Map();
-    for (const e of list) (by.get(e.id) ?? by.set(e.id, []).get(e.id)).push(e);
-    const known = REPORT_ORDER.filter((id) => by.has(id)).map((id) => ({ id, known: true, entries: by.get(id) }));
-    const other = [...by.keys()].filter((id) => !REPORT_ORDER.includes(id)).map((id) => ({ id, known: false, entries: by.get(id) }));
-    return [...known, ...other];
-  };
-  const all = reportEntries(entries);
-  return { withdrawals: group(all.filter(isWithdrawal)), notices: group(all.filter((e) => !isWithdrawal(e))) };
+export function syncResultView(res) {
+  if (!res || typeof res !== "object") return null;
+  const tenants = (Array.isArray(res.tenants) ? res.tenants : []).filter((t) => t && typeof t === "object").map((t) => {
+    const report = normalizeReport(t.report);
+    const list = (k) => (report ? report[k] : Array.isArray(t[k]) ? t[k].map(reportItem).filter(Boolean) : []);
+    return { tenant: t.tenant ?? null, name: t.name ?? t.tenant ?? "", changes: list("changes"), warnings: list("warnings"),
+      withdraws: report?.withdraws ?? [], report: report ? { ...report } : { changes: list("changes"), withdraws: [], warnings: list("warnings") },
+      failed: (Array.isArray(t.failed) ? t.failed : []).filter((f) => f && (typeof f === "object" || typeof f === "string")),
+      frozenSkipped: t.frozenSkipped ?? null, requiresUnmet: t.requiresUnmet ?? null };
+  });
+  return { status: typeof res.status === "string" ? res.status : null, error: res.error ?? null, tenants };
 }
 
 /** The parameters of an entry as lines `key: value` (objects as JSON). */
@@ -302,29 +343,33 @@ export function paramLines(params) {
   return Object.entries(params).map(([k, v]) => `${k}: ${v != null && typeof v === "object" ? JSON.stringify(v) : String(v)}`);
 }
 
-/**
- * The last sync report of a module (`lastSync` of GET /v1/modules): `{at, entries}`, or null when
- * the server names none. `lastSync` is a list of entries or an object with them (and a time `at`).
- */
+/** The last sync of a module (`lastSync: {at, report}` of GET /v1/modules), or null. */
 export function lastSyncOf(m) {
   const s = m?.lastSync;
-  if (s == null) return null;
-  if (Array.isArray(s)) return { at: null, entries: reportEntries(s) };
-  if (typeof s !== "object") return null;
-  return { at: typeof s.at === "string" ? s.at : null, entries: reportEntries(s) };
+  if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+  const report = normalizeReport(s.report);
+  if (!report) return null;
+  return { at: typeof s.at === "string" ? s.at : null, report };
 }
 
+/** Namespaces of the server's own error ids: never taken for a module's (see moduleOfError). */
+export const KERNEL_ERROR_NAMESPACES = ["api", "attribute", "audit", "auth", "backup", "base", "blob", "carrier", "claim", "config",
+  "events", "file", "folder", "folders", "grant", "group", "install", "integrity", "lock", "mail", "module", "module_sync", "object",
+  "operation", "operator", "order", "placement", "profile", "registry", "rights", "room", "roomkind", "rooms", "seat", "seats",
+  "session", "tenant", "ticket", "transaction", "type", "types", "upload", "version"];
+
 /**
- * The module an error comes from, when its id is in the namespace of one of `modules` (names of
- * installed modules other than base): such an error is a module's refusal, for example from a
- * hook. Null for errors of the server (`lock.held`, `seat.…`).
+ * The module an error comes from: `params.module` when the error names one, else (a guess) the
+ * namespace of its id when that is an installed module other than base and not a namespace of
+ * the server's own errors. Null for errors of the server (`lock.held`, `seat.…`).
  */
 export function moduleOfError(e, modules) {
+  if (typeof e?.params?.module === "string" && e.params.module) return e.params.module;
   const id = typeof e?.error_id === "string" ? e.error_id : "";
   const i = id.indexOf(".");
   if (i <= 0) return null;
   const ns = id.slice(0, i);
-  return ns !== "base" && (modules ?? []).includes(ns) ? ns : null;
+  return !KERNEL_ERROR_NAMESPACES.includes(ns) && (modules ?? []).includes(ns) ? ns : null;
 }
 
 /** The features a server names in GET /v1/version (an empty list when it names none). */
