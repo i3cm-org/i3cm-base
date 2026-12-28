@@ -378,6 +378,55 @@ test("the folder picker: refused cursors read the roots and the subfolders anew;
   assert.ok(!dialog(f).querySelectorAll("div").some((d) => d.textContent.includes("page marker")));
 });
 
+test("a subfolder restart that finds no subfolders any more: the focus on the folder itself", async () => {
+  let n = 0;
+  const api = tree({
+    [`GET /v1/folders/${A}`]: { body: folder(A, "Projektmappe", { hasChildren: true }) },
+    [`GET /v1/folders/${A}/children`]: () => (n++ ? { body: { children: [], next: null } } : { body: { children: [sub(C, "Zeichnungen")], next: "c.1" } }),
+    [`GET /v1/folders/${A}/children?cursor=c.1`]: BAD,
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("More subfolders…") });
+  fire(byKey(f, `more:${A}`), "click");
+  await until(() => !byKey(f, `more:${A}`));
+  assert.ok(!byKey(f, `t:${C}`), "the subfolder gone is gone");
+  assert.equal(focused(), `t:${A}`, "no entry More subfolders… to go back to: the folder itself");
+});
+
+test("the folder picker: More subfolders… clicked twice reads once; the tree keeps one tab stop", async () => {
+  let release;
+  const late = new Promise((r) => { release = r; });
+  const api = tree({
+    "GET /v1/folders": { body: { folders: [sub(X, "Ablage", { hasChildren: true })], next: null } },
+    [`GET /v1/folders/${X}`]: { body: folder(X, "Ablage", { hasChildren: true }) },
+    [`GET /v1/folders/${X}/children`]: { body: { children: [sub(C, "Eins")], next: "k1" } },
+    [`GET /v1/folders/${X}/children?cursor=k1`]: async () => { await late; return { body: { children: [sub(E, "Zwei")], next: null } }; },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, "act:fileIn"), "click");
+  await until(() => dialog(f)?.textContent.includes("Ablage"));
+  const ablage = dialog(f).querySelectorAll("li").find((li) => li._id === X);
+  // the fake DOM does not reflect the attribute `hidden` into the property: two clicks open the group
+  fire(ablage.children[0], "click");
+  fire(ablage.children[0], "click");
+  const moreOf = () => dialog(f).querySelectorAll("li").find((li) => li.getAttribute("class") === "bf-more") ?? null;
+  await until(() => moreOf());
+  const more = moreOf();
+  fire(more, "click");
+  fire(more, "keydown", { key: "Enter" });
+  release();
+  await until(() => dialog(f).querySelectorAll("li").some((li) => li._id === E));
+  await settle();
+  assert.equal(api.calls.filter((c) => c.path === `/v1/folders/${X}/children?cursor=k1`).length, 1, "read once");
+  assert.equal(dialog(f).querySelectorAll("li").filter((li) => li._id === E).length, 1, "each subfolder once");
+  const stops = dialog(f).querySelectorAll("li").filter((li) => li.getAttribute("role") === "treeitem" && li.getAttribute("tabindex") === "0");
+  assert.deepEqual(stops.map((li) => li._id), [E], "one tab stop, on the subfolder added");
+  assert.equal(globalThis.document.activeElement?._id, E);
+  fire(more, "click");
+  await settle();
+  assert.equal(api.calls.filter((c) => c.path === `/v1/folders/${X}/children?cursor=k1`).length, 1, "a replaced entry does nothing");
+});
+
 test("type titles: the list shows the title of an entry's type; folder: true marks a folder", async () => {
   const api = tree({
     [`GET /v1/folders/${A}/items`]: items([item(D, "Angebot"), item(E, "Ablage", { types: ["base:Folder", "base:Structure", "dms:Binder"], folder: true })], 0, null,

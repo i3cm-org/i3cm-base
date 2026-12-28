@@ -346,10 +346,14 @@ export class BaseFolder extends HTMLElement {
       for (const c of got.rows) this.#node(c);
       this.#folders.set(id, { ...f, children: got.rows, childrenNext: got.next, childrenPages: got.pages });
       if (added[0]) { this.#focusTree = added[0].id; this.render(); this.#focus(`t:${added[0].id}`); return; }
-      last = got.next ? null : got.rows.at(-1)?.id ?? null;
-    } catch (e) { this.#moreFail.set(id, e); }
+      // nothing new: the entry "More subfolders…" again, else the last subfolder, else the folder itself
+      last = got.next ? null : got.rows.at(-1)?.id ?? id;
+    } catch (e) {
+      // the failure of a reading no longer wanted (the folder was read anew meanwhile) is dropped
+      if (this.#folders.get(id) !== f) return;
+      this.#moreFail.set(id, e);
+    }
     this.render();
-    // nothing new: the entry "More subfolders…" again, else the last subfolder
     if (last) { this.#focusTree = last; this.render(); this.#focus(`t:${last}`); } else this.#focus(`more:${id}`);
   }
 
@@ -394,7 +398,7 @@ export class BaseFolder extends HTMLElement {
     };
     // `pages` pages anew, or one more; a cursor the server does not know any more reads the list
     // from its start up to the same count, once (what was shown is replaced)
-    const had = fresh ? 0 : (l.pages ?? 1);
+    const had = fresh ? 0 : Math.max(1, l.pages ?? 1);
     try {
       const got = await readPages(read, { rows: fresh ? [] : l.rows, next: fresh ? null : l.next, pages: had, upTo: fresh ? pages : had + 1,
         rowsOf: (p) => p.rows.map((x) => itemOf(x, p.typeTitles)), stale: () => seq !== this.#listSeq || this.#sel !== id });
@@ -1125,13 +1129,17 @@ export class BaseFolder extends HTMLElement {
       // more subfolders than the pages read (`sub`: rows, next, pages, base): read on
       const moreEntry = (id, sub, level) => {
         const m = el("li", { role: "treeitem", class: "bf-more", "aria-level": String(level), tabindex: "-1" }, T("More subfolders…"));
+        let busy = false;
         const go = async () => {
+          // once: a second click or key while it reads, or an entry already replaced, does nothing
+          if (busy || !m.parentNode) return;
+          busy = true;
           let got;
           try {
             got = await readPages(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang),
               { rows: sub.rows, next: sub.next, pages: sub.pages, upTo: sub.pages + 1, rowsOf: (p) => p.children, base: sub.base, stale: () => over });
-          } catch (e) { if (!over) note.textContent = this.#describe(e); return; }
-          if (!got || over) return;
+          } catch (e) { busy = false; if (!over) note.textContent = this.#describe(e); return; }
+          if (!got || over || !m.parentNode) return;
           const ul = m.parentNode, shown = new Set(sub.rows.map((c) => c.id));
           const after = got.next ? moreEntry(id, { ...sub, rows: got.rows, next: got.next, pages: got.pages }, level) : null;
           // read from the first page again (the cursor was not known any more): the subfolders as the server lists them now
