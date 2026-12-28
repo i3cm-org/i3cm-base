@@ -4,7 +4,13 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.4 (2026-12-28)
+
+Pre-release of milestone 0.13, the fourth beta. The latest stable release stays 0.12.10.
+0.13.0-beta.4 is 0.13.0-beta.3 with the changes below; for an upgrade from 0.13.0-beta.3 only the
+upgrade notes below apply, from earlier versions also those of the releases since. The kernel adds
+its new columns and types at start; clients that read a hook refusal from the online office's save
+see 500 now, read that entry before the upgrade.
 
 - **An end runs on when its client goes.** `POST /v1/transactions/{id}/end` used to stop with
   the client's connection: a client that stopped waiting for a long end (thousands of objects)
