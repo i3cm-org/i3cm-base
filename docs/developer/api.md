@@ -1659,13 +1659,13 @@ are described in [type notation](types.md#structures-and-folders).
 
 | Request | Answer |
 | --- | --- |
-| `GET /v1/folders?q=&of=&cursor=&limit=` | `{folders, next, typeTitles}`: the readable folders without a parent folder, by name; `q` keeps names that contain it (ignoring case), `of` the folders of one object; `next` is the `cursor` of the next page (`null` on the last); a cursor that belongs to no list is `folder.bad_cursor`. Each entry: `id`, `name`, `title`, `displayName`, `types`, `coincident`, `compartment`, `folder` (`true`), `of`, `hasChildren`, `_may` `{rename, delete, mkdir}` |
-| `GET /v1/folders/{id}` | `id`, `name`, `title` (a compartment's title in the caller's language), `displayName`, `types`, `coincident`, `room` (the structure itself when coincident), `kind` (`null`), `compartment`, `compartments` `[{id, key, title, name}]`, `parent`, `path` `[{id, title}]` from the top (readable steps only), `of`, `accepts`, `typeTitles`, `frozen`, `hasChildren`, `operations` (`{}`), `_may` `{file, unfile, upload, mkdir, rename, delete}` |
+| `GET /v1/folders?q=&of=&cursor=&limit=` | `{folders, next, typeTitles}`: the readable folders without a parent folder, by name; `q` keeps names that contain it (ignoring case), `of` the folders of one object; `next` is the `cursor` of the next page (`null` on the last); a cursor that belongs to no list is `folder.bad_cursor`. Each entry: `id`, `name`, `title`, `displayName`, `types`, `type` (the first type attached of its own that the caller reads), `coincident`, `compartment`, `folder` (`true`), `of`, `hasChildren`, `_may` `{rename, delete, mkdir}` |
+| `GET /v1/folders/{id}` | `id`, `name`, `title` (a compartment's title in the caller's language), `displayName`, `types`, `coincident`, `room` (the structure itself when coincident), `kind` (the room kind of a coincident structure, else `null`), `compartment`, `compartments` `[{id, key, title, name}]`, `parent`, `path` `[{id, title}]` from the top (readable steps only), `of`, `accepts`, `typeTitles`, `frozen`, `hasChildren`, `operations` (the folder operations of its room kind by key, each `{title}`; `{}` without), `_may` `{file, unfile, upload, mkdir, rename, delete}` |
 | `GET /v1/folders/{id}/children?cursor=&limit=` | `{children, next, typeTitles}`: readable sub-folders by name, entries as in the list of top folders |
 | `GET /v1/folders/{id}/items?cursor=&q=&limit=` | `{items, hidden, next, typeTitles}`: readable entries by id, each `{id, title, types, folder, _may: {unfile, delete}}`; `types` are the readable type parts, supertypes included (a binder shows `base:Folder` too); `folder` is `true` for every folder, of any folder type; entries of objects deleted since (a frozen folder keeps them) carry `deleted: true`; `hidden` counts every entry the caller cannot read, whatever `q` says |
 | `POST /v1/folders/{id}/items` `{"object": "<id>"}` | files the object (an order answer) |
 | `DELETE /v1/folders/{id}/items/{object}` | takes it out; an object not filed there or unreadable is `folder.item_unknown` (404) |
-| `POST /v1/folders/{id}/children` `{"name": "…", "type"?: "…"}` | a new sub-folder where the folder lies (write on the folder), `created.folder`; `type` is `base:Folder` or a folder type the caller may create (another type is `folder.not_a_folder_type`), by default the folder's own most specific folder type (a binder's sub-folder is a binder, with its compartments), else `base:Folder`; the create hooks of its types run as for any `create` |
+| `POST /v1/folders/{id}/children` `{"name": "…", "type"?: "…"}` | a new sub-folder where the folder lies (write on the folder), `created.folder`; `type` is `base:Folder` or a folder type the caller may create (another type is `folder.not_a_folder_type`), by default the type its folder type names in `children`, else the folder's own most specific folder type (a binder's sub-folder is a binder, with its compartments), else `base:Folder`; it needs `create` on that type in the room it lands in (where the folder lies of its own first, then where it lies through its whole); the new folder lies only through its parent; the create hooks of its types run as for any `create` |
 | `PATCH /v1/folders/{id}` `{"name": "…"}` | renames the folder |
 | `DELETE /v1/folders/{id}` | deletes the folder with its sub-folders; what it files stays |
 
@@ -1673,7 +1673,34 @@ are described in [type notation](types.md#structures-and-folders).
 for a folder of no object). `typeTitles` maps every type name in `accepts` and in the entries'
 `types` to its title in the caller's language. Every changing route takes `?dry_run=true`. A
 folder the caller cannot read is `object.not_found`.
-Folder operations of a coincident structure come with room kinds in a later release.
+Folder operations of a coincident structure (`folderOperations` of its room kind) are listed under
+`operations`; the routes that run them come in a later release. Hanging an existing folder below a
+parent folder drops its own placements in the rooms where it then lies through the parent (those
+in other rooms stay).
+
+## Seats
+
+A room of a [room kind](types.md#room-kinds-and-seats) has the seats of its kind. `GET
+/v1/rooms/{id}/path` names the `kind` of each room (`null` without one).
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/rooms/{id}/seats` | `{room, kind, kindTitle, module, retired, serves, seats}` for a room the caller reads (else `object.not_found`); `serves` `[{id, title}]` the objects the room serves that the caller reads; `seats` every seat of the kind, empty ones included, each `{name, title, description, profiles: [{name, title, rights, assign}], single, fill, operation: {name, title} \| null, retired, holders, hiddenHolders, _may: {seat, unseat, operation}}`; `holders` the holders the caller reads, `{id, type: "account" \| "group", displayName (a person) \| title (a group or agent), me?: true, _may: {unseat}}`, `hiddenHolders` how many others. A room without a kind answers `kind: null, seats: []` |
+| `POST /v1/rooms/{id}/seats/{seat}/holders` `{"holder": "<id>"}` | the order operation `seat` (an order answer) |
+| `DELETE /v1/rooms/{id}/seats/{seat}/holders/{holder}` | the order operation `unseat` |
+| `GET /v1/me/seats` | `{seats}`: the seats the caller holds, itself or through its groups, each `{room, roomTitle?, serves?, seat, seatTitle, kind, kindTitle, module, via?: {id, title}, holder, _may: {unseat}}`; `roomTitle` and `serves` only for a room the caller reads; `via` the group of its own it holds the seat through |
+| `GET /v1/carriers/{id}/seats` | the same for a carrier the caller reads, in the rooms the caller reads |
+
+The order operations: `{"op": "seat", "room", "seat", "holder"}` seats an account or a group
+(seating it again changes nothing); `{"op": "unseat", "room", "seat", "holder"}` takes it off
+(`seat.not_holder` otherwise). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
+`seat.single_taken` (names the holder when the caller reads it; unseat and seat in one order hand
+the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
+`assign` for a group on a seat with profiles for accounts, `delegated`), `seat.operation_only`
+(`params.operation`), `rights.denied` without `grant` on `base:GroupMembership` at the room,
+`grant.beyond_own` beyond the caller's own rights. `_may` in the seats route asks the rights
+alone; the order also checks the limits of granting and can still refuse.
+`GET /v1/types/{t}/objects?seats=false` leaves seat groups out of a list of groups.
 
 ## References, rights and deletion
 

@@ -348,6 +348,75 @@ as a warning (`rights.folder_broad`).
 A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
 the same time. It is created with both types in one `create`; see [folders](api.md#folders).
 
+A folder type may name the type of its sub-folders with `children: "<type>"` (a subtype of
+`base:Folder`); `POST /v1/folders/{id}/children` without `type` creates one of it.
+
+## Room kinds and seats
+
+A module declares **room kinds** in `module.ts`: templates of rooms that serve an object of the
+module and come with **seats**, the roles people (or groups) hold at such a room.
+
+```ts
+export const roomKinds: RoomKindDef[] = [{
+  name: "mailbox", title: { en: "Mailbox", de: "Postfach" },
+  serves: { type: "Mailbox", via: "room" },   // the object the room serves, over a reference to it
+  seats: [
+    { name: "owner", title: { en: "Owner" }, profiles: ["owner"], single: true, fill: "grant" },
+    { name: "deputy", title: { en: "Deputy" }, profiles: ["reader"], fill: "operation", operation: "pickDeputy" },
+  ],
+}];
+```
+
+A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created; the kind is
+fixed afterwards (`room.kind_fixed`). Only the module's upgrade hook gives a room that has no kind
+one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the module made before it declared
+the kind. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
+`room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
+(`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
+(`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
+the kernel will start for the folder routes on it (operations marked `kernelOnly`; the routes
+come in a later release).
+
+A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
+`<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
+assignment of each of the seat's profiles there. Seating someone is a membership in that group;
+only the kernel writes seat groups, their assignments and memberships (`seat.kernel_only`), no one
+else names a group `seat:…` (`group.name_reserved`), and a seat group is a member or holder
+nowhere else (`seat.holder_invalid`, reason `seat`).
+
+- `profiles`: profiles of the module itself (`seat.foreign_profile`), without rights for a fixed
+  room and not `assign: "data"` (`seat.profile_fixed_room`). A profile with `*` or foreign types
+  is reported as a warning (`seat.profile_broad`).
+- `single: true`: one holder, an account (`seat.single_taken` when taken).
+- `fill: "grant"` (default): whoever may grant memberships at the room (`grant` on
+  `base:GroupMembership`) and holds the rights of the seat's profiles there seats; every holder
+  leaves on their own. `fill: "operation"`: only the module's code running as its carrier seats
+  (`seat.operation_only`, naming `operation`).
+- A carrier of the kind's module takes its own module's assignments and seats back without the
+  limit of its own rights (`grant.beyond_own` does not apply to ending them).
+- An agent a person invited seats and unseats nobody (`grant.reserved`, reason `delegated`).
+
+**Derived references.** A reference of the served type may derive from seats:
+
+```ts
+@seat("mailbox", "owner") owner?: Ref<Account, "ownedMailboxes", 1>;
+@seat("mailbox", ["owner", "deputy"]) staff?: Ref<Carrier, "staffedMailboxes">[];
+```
+
+The kernel writes it at every change of seating, in the same order, from the holders of the seats
+at the room the object serves (the union for several seats); a frozen object keeps its value.
+Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats under
+`derived.seat`. `@seat` belongs to an optional, not part-of reference of the served type, to
+`base:Carrier` (to an account where every seat is `single`); a single reference only for one
+`single` seat (`seat.bad_derived`).
+
+**The `seat` hook.** `{ kind: "mailbox", on: "seat", phase: "after", op: "seated" }` runs after
+every change of seating at a room of the kind, with `{room, kind, seat, holder, change: "add" |
+"remove"}`.
+
+Not yet: synchronising kinds and rooms on a module update (rooms of a kind a module drops, rooms
+named in `rooms` with a kind), the folder operations of a room kind, uploads into folders.
+
 ## Profiles
 
 ```ts

@@ -32,6 +32,30 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   cursors are opaque (name and id: a rename between pages skips nothing). `POST
   /v1/folders/{id}/children` takes an optional `type` (default: the parent's folder type). New
   error ids `folder.bad_cursor`, `folder.coincident_fixed`, `folder.not_a_folder_type`.
+- **Room kinds and seats.** Modules declare room kinds in `module.ts` (`roomKinds`): a room
+  given a kind at its creation (`base:Room.kind`, fixed afterwards) serves an object of the module
+  and has the kind's seats. A seat is a group of the kernel at the room with an assignment of each
+  of the seat's profiles; the order operations `seat` and `unseat` (also `POST`/`DELETE
+  /v1/rooms/{id}/seats/{seat}/holders`) make and end memberships in it. `fill: "grant"` seats are
+  filled by whoever may grant memberships and the seat's profiles there, and left by every holder
+  on their own; `fill: "operation"` seats only by the module's code as its carrier. `single`
+  seats take one account. References marked `@seat` are derived from the holders by the kernel.
+  The `seat` hook runs after each change of seating. New routes `GET /v1/rooms/{id}/seats`, `GET
+  /v1/me/seats`, `GET /v1/carriers/{id}/seats`; `GET /v1/rooms/{id}/path` names each room's
+  `kind`, `GET /v1/types/{t}` names `derived` seats, `?seats=false` leaves seat groups out of
+  lists. WIT 0.13.0 gains `seat-holders`, `seats-of` and `may-caller`; operations may be marked
+  `kernelOnly`. A carrier ends its own module's assignments without the limit of its own rights.
+  Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
+  `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
+  `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,
+  `seat.holder_invalid`, `seat.not_holder`, `seat.kernel_only`, `seat.retired`,
+  `seat.foreign_profile`, `seat.profile_fixed_room`, `seat.bad_derived`, `group.name_reserved`,
+  `attribute.derived`, `operation.kernel_only`; warning `seat.profile_broad`.
+- **Folders, continued.** `GET /v1/folders/{id}` names the room `kind` and the `operations` of a
+  coincident structure; folder entries carry `type`. A folder type names the type of its
+  sub-folders (`children`). A sub-folder made by `POST /v1/folders/{id}/children` needs `create`
+  on its actual type and lands where the folder lies of its own first; hanging an existing folder
+  below a parent drops its own placements where it then lies through the parent.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
 - **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
