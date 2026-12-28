@@ -21,8 +21,8 @@ const errorLine = (e) => el("div", { class: "error" }, e?.description || e?.mess
  * Only where the server names the feature `seats`; otherwise it asks nothing more and stays hidden
  * (`unavailable`).
  * Attributes: `heading` (default "My seats"), `level` (of the heading, 2 to 6; default 3),
- * `hide-heading` (the heading only for a screen reader and as a focus target, where a tab names
- * the block already).
+ * `hide-heading` (the heading only for a screen reader, where a tab names the block already; the
+ * focus then goes to the table or the note "You hold no seats." instead).
  * Properties: `api`, `t` (texts; default the frame's).
  * After leaving it reads the list again and dispatches `i3cm-changed`; `i3cm-changed` from
  * elsewhere makes it read again. Event `my-seats-loaded` (detail: the normalized rows).
@@ -94,7 +94,7 @@ export class BaseMySeats extends HTMLElement {
     try {
       const rows = mySeatsAnswer(await (await api("/v1/me/seats")).json());
       if (gen !== this.#gen) return STALE;
-      this.#rows = rows; this.#error = null;
+      this.#rows = rows; this.#error = null; this.#notice = null;
       if (this.#alert) this.#alert.textContent = "";
       // a panel of a row that is gone closes
       if (this.#panel && !rows.some((r) => r.key === this.#panel.key)) this.#panel = null;
@@ -109,7 +109,12 @@ export class BaseMySeats extends HTMLElement {
   }
 
   /** Focus the heading. */
-  focusHeading() { this.#find("head")?.focus?.(); }
+  focusHeading() { this.#focusKey("head"); }
+  /** Focus by key; "head" is the table (or the note without seats) when the heading is hidden. */
+  #focusKey(key) {
+    const hidden = key === "head" && this.hasAttribute("hide-heading") ? this.#find("list") : null;
+    (hidden ?? this.#find(key) ?? this.#find("head"))?.focus?.();
+  }
 
   #row(key) { return this.#rows?.find((r) => r.key === key) ?? null; }
 
@@ -196,7 +201,7 @@ export class BaseMySeats extends HTMLElement {
     this.#draw();
     const key = this.#focus ?? keep;
     this.#focus = null;
-    if (key) (this.#find(key) ?? this.#find("head"))?.focus?.();
+    if (key) this.#focusKey(key);
   }
 
   #draw() {
@@ -218,10 +223,10 @@ export class BaseMySeats extends HTMLElement {
     this.#body.replaceChildren(...[
       head, ...status,
       views.length
-        ? el("table", { class: "rs-table ms-table", "aria-labelledby": headId },
+        ? el("table", { class: "rs-table ms-table", "aria-labelledby": headId, tabindex: "-1", "data-focus": "list" },
           el("thead", {}, el("tr", {}, [T("Room"), T("Seat"), T("Kind"), T("Module"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
           el("tbody", {}, views.map((v) => this.#tr(v))))
-        : this.#loading ? null : el("p", { class: "empty" }, T("You hold no seats.")),
+        : this.#loading ? null : el("p", { class: "empty", tabindex: "-1", "data-focus": "list" }, T("You hold no seats.")),
     ].filter(Boolean));
   }
 

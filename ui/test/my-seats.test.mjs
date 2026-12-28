@@ -313,3 +313,33 @@ test("<base-my-seats>: a newer load() overtakes a running one", async () => {
   assert.equal(await first, "ok", "the older read resolves to the newer one's result");
   assert.deepEqual(b.rows.map((r) => r.key), [K.member], "the older answer is not shown");
 });
+
+test("<base-my-seats>: a refusal shown above the table goes with the next read that succeeds", async () => {
+  let reads = 0;
+  const b = block({ "GET /v1/me/seats": () => ({ body: ++reads > 1 ? [rows()[2]] : rows() }),
+    [`DELETE /v1/rooms/${R1}/seats/lead/holders/${ME}`]: { status: 409, body: { error_id: "seat.not_holder", description: "not a holder" } } });
+  await settle(); await settle();
+  b.ask(K.lead);
+  assert.equal(await b.confirm(), false);
+  assert.match(text(b.children[0]), /not a holder/);
+  assert.equal(await b.load(), "ok");
+  assert.doesNotMatch(text(b.children[0]), /not a holder/);
+});
+
+test("<base-my-seats>: with hide-heading the focus goes to the table, or to the note without seats", async () => {
+  resetFocus();
+  let list = [rows()[2]];
+  const b = document.createElement("base-my-seats");
+  b.setAttribute("hide-heading", "");
+  document.connect(b);
+  b.api = fakeApi({ "GET /v1/version": version(["seats"]), "GET /v1/me/seats": () => ({ body: list }),
+    [`DELETE /v1/rooms/${R2}/seats/member/holders/${ME}`]: () => { list = []; return { status: 204 }; } });
+  await settle(); await settle();
+  b.focusHeading();
+  assert.equal(document.activeElement.localName, "table");
+  b.ask(K.member);
+  assert.equal(await b.confirm(), true);
+  assert.equal(focusKey(), "list");
+  assert.equal(document.activeElement.localName, "p");
+  assert.match(text(document.activeElement), /You hold no seats\./);
+});

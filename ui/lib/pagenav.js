@@ -144,10 +144,12 @@ export function moduleLoads(loadNow) {
  *   readable     () => the aspects the caller may read (default: those of the start); the root
  *                of one of them gets its context without a request
  *   settings     () => whether "My settings" has a tab (its address is accepted only then)
+ *   readSettings () => promise: read the tabs of My settings; awaited by an address of My
+ *                settings while it has none (the open is stale when overtaken meanwhile)
  */
 export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () => Date.now(), history, location,
   loadModule = async () => true, templates = () => [], framePages = [], changed = () => {}, failed = () => {},
-  warn = () => {}, unauthorized = () => {}, readable = null, settings = () => false }) {
+  warn = () => {}, unauthorized = () => {}, readable = null, settings = () => false, readSettings = null }) {
   const list = pageListLoader({ fetch, url: `${base}/v1/ui/pages`, headers, now });
   let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null, startAspects = [];
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
@@ -288,6 +290,12 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       shown = null;
       const k = parsePageKey(p);
       if (!k) return { show: "not-available" };
+      const isSettings = k.frame && !k.module && k.name === "settings";
+      // My settings waits for its tabs; a newer open, a node or the end of the session wins
+      if (isSettings && !settings() && readSettings) {
+        try { await readSettings(); } catch { /* no tab: the address is refused below */ }
+        if (stale()) return { stale: true };
+      }
       let page = listed(k);
       if (!page && !list.fresh()) {
         await recheck();
@@ -300,8 +308,9 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
-      // My settings, also when the server lists it itself
-      if (page === SETTINGS_PAGE || (page.frame && !page.module && page.name === "settings")) { shown = page.key; return { show: "settings", page, bar: null }; }
+      // My settings, also when the server lists it itself; listed without a tab of the frame it
+      // is a frame page this frame does not have
+      if (isSettings && settings()) { shown = page.key; return { show: "settings", page, bar: null }; }
       if (page.frame) {
         shown = page.key;
         if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };

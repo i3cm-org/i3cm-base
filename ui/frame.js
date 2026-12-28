@@ -948,6 +948,8 @@ const nav = pageNav({
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
   warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
   settings: () => mySettings.length > 0,
+  // while it waits, the page area says so
+  readSettings: () => { pageArea().replaceChildren(el("p", { class: "gv-info", "aria-busy": "true" }, T("Loading…"))); return readSettings(); },
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -1002,7 +1004,12 @@ function readSettings() {
     const tabs = settingsTabs(f), had = mySettings.length;
     mySettings = tabs;
     if (!tabs.length) settingsRead = null;
-    if (tabs.length !== had && !$("#app").hidden) renderPages();
+    if (tabs.length !== had && !$("#app").hidden) {
+      // an entry of the person menu that has the focus keeps it
+      const a = document.activeElement, key = $("#self-pages").contains(a) ? a.dataset.key : null;
+      renderPages();
+      if (key) $("#self-pages").querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+    }
     return tabs.length > 0;
   });
   return settingsRead;
@@ -1012,7 +1019,7 @@ function renderPages() {
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
   // "My settings" first in the person menu, when the frame has a tab for it
-  const own = mySettings.length ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
+  const own = mySettings.length && !self.some((p) => p.key === SETTINGS_PAGE.key) ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
   $("#self-pages").replaceChildren(...[...own, ...self].map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
   markCurrent();
@@ -1116,8 +1123,6 @@ function markShownPage() {
 async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
   current = null;
   barMessage("open", null);
-  // My settings waits for its tabs (only this address: the rest of the frame does not wait)
-  if (key === SETTINGS_PAGE.key && !mySettings.length) await readSettings();
   const view = await nav.resolve({ p: key, a, n }, { push });
   if (view.stale) return;
   const p = view.page;
