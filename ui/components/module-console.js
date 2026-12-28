@@ -22,6 +22,9 @@ const errLine = (e, prefix = null) => {
   if (fresh) announced.add(e);
   return el("div", { class: "error", role: fresh ? "alert" : null }, prefix ? `${prefix} ` : "", e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 };
+/** An error of a server answer as an Error, the same one per answer (so it is announced once). */
+const errors = new WeakMap();
+const errorFrom = (f) => errors.get(f) ?? errors.set(f, Object.assign(new Error(f.description ?? f.error_id ?? ""), { hint: f.hint ?? null })).get(f);
 /** The language of the page, for titles the catalog gives in two languages. */
 const pageLang = () => String(globalThis.document?.documentElement?.lang || "en").slice(0, 2);
 /** The red rights of rows as a count per right (a right twice counts twice). */
@@ -79,6 +82,8 @@ export class BaseModuleConsole extends HTMLElement {
   #sync = { state: null, job: null, result: null, error: null, tenant: "", busy: null };
   /** Modules whose report of the last sync is open (kept across renders). */
   #openSyncs = new Set();
+  /** Operator: an installation is being asked about (review or confirmation). */
+  #asking = false;
 
   get operatorMode() { return this.getAttribute("mode") === "operator"; }
   connectedCallback() { if (this.operatorMode || this.#modules) this.render(); else this.load(); }
@@ -308,10 +313,12 @@ export class BaseModuleConsole extends HTMLElement {
     const r = this.#review = { name, version, state: "checking", view: null, error: null, accepted: false };
     this.#regError = null; this.#installNote = null;
     this.render();
-    this.querySelector?.(".mc-review h3")?.focus?.();
+    this.querySelector?.('[data-focus="review"]')?.focus?.();
     try {
       const answer = await (await this.#operator("/v1/operator/modules/install?dry_run=true", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(version ? { name, version } : { name }) })).json().catch(() => null);
       if (this.#review !== r) return false;
+      // a server that ignored dry_run has installed the module: say so, as after an installation
+      if (answer && typeof answer === "object" && answer.dry_run !== true && answer.installed) { this.#installedByCheck(r, answer); return false; }
       r.view = dryRunView(answer);
       r.state = r.view ? "ready" : "unavailable";
     } catch (e) {
@@ -321,11 +328,22 @@ export class BaseModuleConsole extends HTMLElement {
       if (!(e instanceof ApiError) || ![401, 403, 404, 405].includes(e.status)) r.error = e;
     }
     this.render();
+    this.querySelector?.('[data-focus="review"]')?.focus?.();
     return r;
+  }
+  /** A dry run answered as an installation: the module is installed; the review closes with a note. */
+  #installedByCheck(r, answer) {
+    this.#review = null;
+    this.#installNote = { name: r.name, version: r.version, answer };
+    this.#pending.add(r.name);
+    this.#regError = new Error(this.t("The server did not answer with a dry run: the module was installed."));
+    this.dispatchEvent(new CustomEvent("installed", { detail: answer, bubbles: true }));
+    this.render();
+    this.querySelector?.(".mc-installed")?.focus?.();
   }
   get review() { return this.#review; }
   /** Whether the installation under review withdraws something (then it must be accepted). */
-  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => t.report.withdraws.length); }
+  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => t.report?.withdraws.length); }
   /** Accept the withdrawals of the installation under review. */
   acceptWithdrawals(yes = true) { if (this.#review) { this.#review.accepted = yes; this.render(); } }
   /** Drop the installation under review; the focus goes back to its button. */
@@ -485,7 +503,7 @@ export class BaseModuleConsole extends HTMLElement {
   }
 
   /** The room of a row as shown: "room of the seat" for a right of a seat profile without room. */
-  #roomText(r) { return this.#rooms && (r.seat || r.room == null) ? this.t("room of the seat") : r.room ?? "—"; }
+  #roomText(r) { return this.#rooms && (r.seat || r.room === null) ? this.t("room of the seat") : r.room ?? ""; }
 
   #rightsTable(rights) {
     const t = this.t;
@@ -623,8 +641,13 @@ export class BaseModuleConsole extends HTMLElement {
               const v = pick.value || r.latest;
               // a server with room kinds and seats shows what the installation withdraws first;
               // only a server without them is asked as before
-              if ((await this.reviewInstall(r.name, v)) !== null) return;
-              if (globalThis.confirm && !globalThis.confirm(fill(t("Install {name} {version}? It takes effect after the next start of the server."), { name: r.name, version: v }))) return;
+              // one question at a time: a second click while the first is asked does nothing
+              if (this.#asking) return;
+              this.#asking = true;
+              try {
+                if ((await this.reviewInstall(r.name, v)) !== null) return;
+                if (globalThis.confirm && !globalThis.confirm(fill(t("Install {name} {version}? It takes effect after the next start of the server."), { name: r.name, version: v }))) return;
+              } finally { this.#asking = false; }
               this.install(r.name, v);
             } }, known && r.installed ? t("Install again") : t("Install"))));
         }))) : el("p", { class: "empty" }, t("The registry lists no modules."))) : null,
@@ -637,7 +660,7 @@ export class BaseModuleConsole extends HTMLElement {
     const withdraws = this.#withdraws;
     const once = (key) => { const fresh = !announced.has(key); if (fresh) announced.add(key); return fresh ? "status" : null; };
     return el("section", { class: "panel mc-review", "data-module": r.name },
-      el("h3", { tabindex: "-1" }, fill(t("Install {name} {version}?"), { name: r.name, version: r.version ?? "" })),
+      el("h3", { tabindex: "-1", "data-focus": "review" }, fill(t("Install {name} {version}?"), { name: r.name, version: r.version ?? "" })),
       r.state === "checking" ? el("p", {}, el("fluent-spinner", { size: "tiny" }), " ", t("The server is checking the installation…"))
         : r.state === "unavailable" ? el("div", {}, el("p", { class: "error-hint mc-no-dry-run", role: once(r) }, t("Withdrawals only in the report after the start")), r.error ? this.#errorLine(r.error) : null)
         : el("div", {},
@@ -645,7 +668,7 @@ export class BaseModuleConsole extends HTMLElement {
           // withdrawals of all tenants first, each named with its tenant
           withdraws ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
           v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
-            this.#renderReport({ ...x.report, withdraws: [] })))) : el("p", { class: "empty" }, t("No tenants."))),
+            x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
       withdraws ? el("label", { class: "mc-accept" },
         el("input", { type: "checkbox", "data-focus": "accept-withdrawals", checked: r.accepted, disabled: this.#busy, onchange: (ev) => this.acceptWithdrawals(!!ev.target.checked) }),
         " ", t("I accept the withdrawals: the rights, seats, profiles, rooms or carriers listed end with the update.")) : null,
@@ -665,9 +688,8 @@ export class BaseModuleConsole extends HTMLElement {
     const res = syncResultView(s.result);
     // a failed module: its error with text and hint, introduced by the module (`params.module`)
     const failedLine = (f) => (typeof f === "string" ? el("div", { class: "error" }, f)
-      : errLine(Object.assign(new Error(f.description ?? f.error_id ?? ""), { hint: f.hint ?? null }), typeof f.params?.module === "string" ? `${f.params.module}:` : f.error_id ? `${f.error_id}:` : null));
-    const errorOf = (e) => (e == null ? null : typeof e === "string" ? el("div", { class: "error" }, e)
-      : errLine(Object.assign(new Error(e.description ?? e.error_id ?? ""), { hint: e.hint ?? null }), null));
+      : errLine(errorFrom(f), typeof f.params?.module === "string" ? `${f.params.module}:` : f.error_id ? `${f.error_id}:` : null));
+    const errorOf = (e) => (e == null ? null : typeof e === "string" ? el("div", { class: "error" }, e) : errLine(errorFrom(e), null));
     const extra = (x) => paramLines(Object.fromEntries(Object.entries({ frozenSkipped: x.frozenSkipped, requiresUnmet: x.requiresUnmet })
       .filter(([, v]) => v != null && v !== 0 && !(Array.isArray(v) && !v.length) && !(typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length))));
     const once = (key) => { if (!key || announced.has(key)) return null; announced.add(key); return "status"; };

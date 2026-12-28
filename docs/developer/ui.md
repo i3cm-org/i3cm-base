@@ -489,13 +489,16 @@ administration tree. It keeps activating modules; there is no deactivation.
   the step as "{name} may be active", not as "not activated".
 * **Refusals at the action:** an error of the activation (or of its dry run) is shown in the
   panel of the prepared activation or of its result, with the server's text and hint, not only
-  at the top of the page. An error that names its module in `params.module` is introduced as
-  "Refused by module {module}:". Otherwise this is a guess: an error whose id is in the namespace
-  of an installed module other than `base` (`projects.…`, for example from a hook of that module:
-  `place`, `remove`, `seat`) is introduced the same way, unless the namespace is one the server
-  uses for its own errors (`lock`, `seat`, `folder`, `mail`, `events`, `backup` and the like,
-  `KERNEL_ERROR_NAMESPACES` in `ui/lib/modules.js`); then the error is shown as it comes, like
-  `lock.held`. The preview of an activation still names no hooks (see Known limits).
+  at the top of the page. An error whose id is in a namespace the server uses for its own errors
+  (`lock`, `seat`, `module`, `folder`, `events`, `backup` and the like) is shown as it comes, like
+  `lock.held`, also when it names a module in `params.module` (the server does so when it refuses
+  an activation). Any other error that names its module in `params.module` is introduced as
+  "Refused by module {module}:"; failing that, an error whose id is in the namespace of an
+  installed module other than `base` (`projects.…`, for example from a hook of that module:
+  `place`, `remove`, `seat`) is introduced the same way. Both are approximations: the list of the
+  server's namespaces (`KERNEL_ERROR_NAMESPACES` in `ui/lib/modules.js`) is taken from the server's
+  table of hints and can lag behind it, and a module named like one of them is not recognised by
+  its namespace. The preview of an activation still names no hooks (see Known limits).
 * **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
   `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
   ignored as well.
@@ -564,24 +567,31 @@ secret is valid for the whole instance and also opens the other operator endpoin
 * **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` (no secret,
   for at most 10 seconds) and passes the features on (`features`). While they are unknown, the
   console reads them itself before an installation. On a server that names neither `room-kinds`
-  nor `seats`, installing asks the confirmation as above and there is no sync view; nothing below
-  is asked.
+  nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
+  as above and there is no sync view; nothing below is asked. Setting the features does not draw
+  the page again (that would empty a secret being typed); the next drawing shows what they
+  enable. A second click on "Install" while the first one is still being asked about does
+  nothing.
 * **Withdrawals before installing:** on a server with room kinds or seats, "Install" first asks
   the server for a dry run of the installation for every tenant
   (`POST /v1/operator/modules/install?dry_run=true` with the operator secret and the same body,
   `{"name", "version"}`). An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
-  [Reports of a sync](#reports-of-a-sync)). When anything is withdrawn, a checkbox ("I accept
-  the withdrawals: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
+  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
+  anything is withdrawn, a checkbox ("I accept the withdrawals: …") must be ticked before
+  "Install" is enabled, as for red rights. Nothing is
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than
   `operator.denied`, 403), or answers in another form; any other error is shown in the panel with
   its hint. In all these cases installing stays possible and the secret is kept. Only
-  `operator.denied` forgets the secret, and then nothing else happens. A dry run still running
-  when the panel is cancelled, replaced by another one or the secret is forgotten is dropped; while
-  an installation runs, "Install" does nothing.
+  `operator.denied` forgets the secret, and then nothing else happens. An ok answer without
+  `"dry_run": true` that names `installed` comes from a server that installed instead of checking:
+  the panel closes, and the page reports the installation as after "Install" (with the note that
+  the server did not answer with a dry run, the module listed as "after the next start", and the
+  event `installed`). A dry run still running when the panel is cancelled, replaced by another
+  one or the secret is forgotten is dropped; while an installation runs, "Install" does nothing.
 * **Module sync of tenants** (only on a server with room kinds or seats): "Show sync state" reads
   `GET /v1/operator/modules/sync` (background pass done, running and queued syncs, a stale state,
   the tenants whose sync fails). "Sync this tenant" repeats the sync of the tenant named in the

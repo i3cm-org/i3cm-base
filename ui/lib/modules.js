@@ -310,7 +310,8 @@ export function groupById(items) {
 export function dryRunView(answer) {
   if (!answer || typeof answer !== "object" || answer.dry_run !== true || !Array.isArray(answer.tenants)) return null;
   const tenants = answer.tenants.filter((t) => t && typeof t === "object")
-    .map((t) => ({ tenant: t.tenant ?? null, name: t.name ?? t.tenant ?? "", report: normalizeReport(t.report) ?? normalizeReport({ changes: [] }) }));
+    // a tenant whose report cannot be read has none (null), shown as such
+    .map((t) => ({ tenant: t.tenant ?? null, name: t.name ?? t.tenant ?? "", report: normalizeReport(t.report) }));
   return { module: answer.module ?? null, version: answer.version ?? null, tenants };
 }
 
@@ -352,24 +353,35 @@ export function lastSyncOf(m) {
   return { at: typeof s.at === "string" ? s.at : null, report };
 }
 
-/** Namespaces of the server's own error ids: never taken for a module's (see moduleOfError). */
-export const KERNEL_ERROR_NAMESPACES = ["api", "attribute", "audit", "auth", "backup", "base", "blob", "carrier", "claim", "config",
-  "events", "file", "folder", "folders", "grant", "group", "install", "integrity", "lock", "mail", "module", "module_sync", "object",
-  "operation", "operator", "order", "placement", "profile", "registry", "rights", "room", "roomkind", "rooms", "seat", "seats",
-  "session", "tenant", "ticket", "transaction", "type", "types", "upload", "version"];
+/**
+ * Namespaces of the server's own error ids, never taken for a module's (see moduleOfError). An
+ * approximation: the namespaces of the server's table of hints, and those of rooms, folders and
+ * seats.
+ */
+export const KERNEL_ERROR_NAMESPACES = ["account", "after", "agent", "aspect", "assignment", "assurance", "attribute", "auth",
+  "backup", "base", "blockers", "bridge", "carrier", "carriers", "catalog", "check", "claim", "clone", "color", "config", "content",
+  "create", "database", "deployment", "device", "drone", "droneconfig", "ends", "events", "failure", "filter", "folder", "folders",
+  "generator", "grant", "group", "hide", "host", "i18n", "icon", "idempotency", "index", "install", "instance", "integrity",
+  "invitation", "list", "lock", "membership", "module", "module_sync", "move", "object", "objects", "operation", "operator", "order",
+  "page", "pane", "park", "path", "personal", "placement", "precondition", "profile", "profiles", "purge", "qr", "query", "redact",
+  "reference", "registry", "repair", "report", "request", "restore", "rights", "room", "roomkind", "rooms", "search", "seat", "seats",
+  "server", "settings", "signin", "tab", "template", "tenant", "text", "ticket", "time", "token", "tool", "tools", "tx", "type",
+  "types", "upgrade", "upload", "value", "version", "via", "wopi", "worker", "write"];
 
 /**
- * The module an error comes from: `params.module` when the error names one, else (a guess) the
- * namespace of its id when that is an installed module other than base and not a namespace of
- * the server's own errors. Null for errors of the server (`lock.held`, `seat.…`).
+ * The module an error comes from, or null for errors of the server. An error whose id is in a
+ * namespace of the server's own errors is the server's, even when it names a module in
+ * `params.module` (the server does so on refusing an activation). Otherwise `params.module`
+ * names the module, or (a guess) the namespace of the id when that is an installed module other
+ * than base.
  */
 export function moduleOfError(e, modules) {
-  if (typeof e?.params?.module === "string" && e.params.module) return e.params.module;
   const id = typeof e?.error_id === "string" ? e.error_id : "";
   const i = id.indexOf(".");
-  if (i <= 0) return null;
-  const ns = id.slice(0, i);
-  return !KERNEL_ERROR_NAMESPACES.includes(ns) && (modules ?? []).includes(ns) ? ns : null;
+  const ns = i > 0 ? id.slice(0, i) : "";
+  if (ns && KERNEL_ERROR_NAMESPACES.includes(ns)) return null;
+  if (typeof e?.params?.module === "string" && e.params.module) return e.params.module;
+  return ns && ns !== "base" && (modules ?? []).includes(ns) ? ns : null;
 }
 
 /** The features a server names in GET /v1/version (an empty list when it names none). */

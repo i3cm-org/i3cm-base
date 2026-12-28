@@ -130,7 +130,7 @@ test("reports have a fixed form: changes, withdraws, warnings; withdraws grouped
 
 test("the operator's dry run is read only in the kernel's form", () => {
   const v = dryRunView({ dry_run: true, module: "projects", version: "2.0.0", tenants: [{ tenant: "u1", name: "acme", report: kernelReport }, { tenant: "u2", name: "beta" }, null] });
-  assert.deepEqual(v.tenants.map((t) => [t.name, t.report.withdraws.length]), [["acme", 3], ["beta", 0]]);
+  assert.deepEqual(v.tenants.map((t) => [t.name, t.report?.withdraws.length ?? null]), [["acme", 3], ["beta", null]], "a tenant without a readable report has none");
   assert.deepEqual(withdrawalsOf(v.tenants).map((g) => [g.id, g.items.map((x) => x.tenant)]), [["seats.removed", ["acme"]], ["block_removed", ["acme"]], ["x.taken", ["acme"]]]);
   assert.equal(dryRunView({ tenants: [] }), null, "no dry_run: true");
   assert.equal(dryRunView({ dry_run: true }), null, "no tenants");
@@ -164,8 +164,10 @@ test("errors of a module are told apart from errors of the server; features are 
   assert.equal(moduleOfError({ error_id: "seat.single_taken" }, mods), null);
   assert.equal(moduleOfError({ error_id: "base.x" }, mods), null);
   assert.equal(moduleOfError({ error_id: "folder.cycle" }, mods), null, "a module named like a namespace of the server is not guessed");
-  assert.equal(moduleOfError({ error_id: "mail.x" }, mods), null);
-  assert.equal(moduleOfError({ error_id: "mail.x", params: { module: "mail" } }, mods), "mail", "params.module names the module");
+  assert.equal(moduleOfError({ error_id: "mail.x" }, mods), "mail", "mail is a module, not a namespace of the server");
+  assert.equal(moduleOfError({ error_id: "x_y.z", params: { module: "mail" } }, mods), "mail", "params.module names the module");
+  assert.equal(moduleOfError({ error_id: "module.development_only", params: { module: "projects" } }, mods), null, "the server's refusal naming a module stays the server's");
+  assert.equal(moduleOfError({ error_id: "account.x" }, [...mods, "account"]), null);
   assert.equal(moduleOfError(new Error("plain"), mods), null);
   assert.deepEqual(featuresOf({ features: ["seats", 3, "list-search"] }), ["seats", "list-search"]);
   assert.deepEqual(featuresOf(null), []);
@@ -367,7 +369,7 @@ test("operator: a dry run the server does not offer, refuses for this route or a
     [{ status: 405, body: {} }, false],
     [{ status: 401, body: { error_id: "auth.invalid_token", description: "token refused" } }, false],
     [{ status: 403, body: { error_id: "x" } }, false],
-    [{ body: { installed: { module: "projects" } } }, false],
+    [{ body: { tenants: [] } }, false],
     [{ status: 500, body: { error_id: "server.error", description: "it broke", hint: "look at the log" } }, true],
   ];
   for (const [answer, shown] of cases) {
@@ -384,6 +386,42 @@ test("operator: a dry run the server does not offer, refuses for this route or a
     assert.equal(installs(c).length, 1, "installing stays possible");
     assert.equal(installs(c)[0].init.headers.Authorization, `Bearer ${secret}`);
   }
+});
+
+test("operator: a dry run answered as an installation is reported as installed; a tenant's unreadable report is said", async () => {
+  const c = operatorConsole({ [DRY]: { body: { installed: { module: "projects" }, note: "in force after the next start" } } }, ["seats"]);
+  document.connect(c);
+  await c.loadRegistry(secret);
+  let event = null;
+  c.addEventListener("installed", (ev) => (event = ev.detail));
+  assert.equal(await c.reviewInstall("projects", "2.0.0"), false);
+  assert.equal(c.review, null, "no review pretends nothing happened");
+  const all = text(c);
+  assert.ok(all.includes("The server did not answer with a dry run: the module was installed."));
+  assert.ok(all.includes("projects installed") && all.includes("after the next start"));
+  assert.equal(event.installed.module, "projects");
+  assert.equal(installs(c).length, 0, "not installed a second time");
+  const d = operatorConsole({ [DRY]: { body: { dry_run: true, tenants: [{ tenant: "u1", name: "acme", report: "garbled" }] } } }, ["seats"]);
+  document.connect(d);
+  await d.loadRegistry(secret);
+  assert.equal((await d.reviewInstall("projects")).state, "ready");
+  assert.ok(text(d).includes("Tenant acme") && text(d).includes("The report of this tenant could not be read."));
+});
+
+test("operator: a second click while the first is asked asks nothing more", async () => {
+  const gate = deferred();
+  const c = operatorConsole({ "GET /v1/version": () => gate.p.then(() => ({ status: 503, body: {} })), "POST /v1/operator/modules/install": installed });
+  document.connect(c);
+  await c.loadRegistry(secret);
+  let asked = 0;
+  globalThis.confirm = () => { asked++; return true; };
+  byFocus(c, "install-projects").dispatchEvent({ type: "click" });
+  byFocus(c, "install-projects").dispatchEvent({ type: "click" });
+  gate.resolve();
+  await settle(); await settle(); await settle();
+  delete globalThis.confirm;
+  assert.equal(asked, 1);
+  assert.equal(installs(c).length, 1);
 });
 
 test("operator: a refused secret is forgotten and nothing else happens; a server without the features is asked as before", async () => {
