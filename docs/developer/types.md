@@ -347,6 +347,9 @@ as a warning (`rights.folder_broad`).
 
 A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
 the same time. It is created with both types in one `create`; see [folders](api.md#folders).
+Both types have an end `parent` and an end `children`; on a coincident structure the bare names
+(in `get`, `ends`, `GET /v1/objects/{id}/ends/{end}` and paths) are the room's, as on any room;
+the folder's parent is the room's parent anyway, and the folder routes read its sub-folders.
 
 A folder type may name the type of its sub-folders with `children: "<type>"` (a subtype of
 `base:Folder`); `POST /v1/folders/{id}/children` without `type` creates one of it.

@@ -358,6 +358,12 @@ async fn coincident_structures_follow_their_room() {
     assert_eq!(v["parent"].as_str().unwrap(), p.to_string(), "the parent folder is the room's parent");
     // a room lies in its parent only
     assert_eq!(env.admin.get_object(c, None).await.unwrap().rooms, vec![p]);
+    // `parent` and `children` stay the room's ends on a room that is a folder too
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let v = env.get(&env.admin, &format!("/objects/{c}/ends/parent")).await;
+    assert_eq!(ids(&v), vec![p.to_string()], "the parent room: {v}");
+    let v = env.get(&env.admin, &format!("/objects/{p}/ends/children")).await;
+    assert!(ids(&v).contains(&c.to_string()), "the child rooms: {v}");
 
     // the parent folder is the kernel's
     let other = env.folder(env.root, "other").await;
