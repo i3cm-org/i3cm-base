@@ -370,8 +370,9 @@ export const roomKinds: RoomKindDef[] = [{
 }];
 ```
 
-A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created; the kind is
-fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
+A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created, and only from
+a carrier of the module that declares the kind, not from anyone else, not even a guardian
+(`room.kind_foreign`); the kind is fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
 give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
 module made before it declared the kind. An update that names the kind a room has (or no kind for
 a room without one) and nothing else (empty types aside) changes nothing: it writes no version and

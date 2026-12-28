@@ -1879,8 +1879,17 @@ struct InstallBody {
 }
 
 /// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
-async fn install_create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InstallBody>) -> R<Json<Value>> {
+async fn install_create(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+    Json(b): Json<InstallBody>,
+) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
+    // a dry run of an install is not offered yet: refuse it rather than install for real
+    if q.contains_key("dry_run") {
+        return Err(BaseError::invalid("install.dry_run_unsupported", "this kernel offers no dry run of an install").into());
+    }
     Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
 }
 
