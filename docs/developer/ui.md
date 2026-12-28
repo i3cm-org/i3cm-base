@@ -356,7 +356,8 @@ or partial release. `save(obj, {"ns:Type": {attr: value}})` sends an order (`POS
 ### Features of the server
 
 What the server offers it names in `features` of `GET /v1/version` (no token needed). The frame
-has one reader for them, `ui/lib/features.js` (also exported from `@i3cm/ui`); every part that
+has one reader for them, `ui/lib/features.js` (`serverFeatures` and `hasFeature` are also
+exported from `@i3cm/ui`; `forgetFeatures` is the frame's own); every part that
 depends on a feature asks there: the [search slot](#the-search-slot) (`list-search`),
 [`<base-folder>`](#building-blocks) (`folders`, `seats`), the [seats of a room](#seats-of-a-room)
 and [My settings](#my-settings-and-my-seats) (`seats`), and the [module console](#module-console)
@@ -372,8 +373,8 @@ in both modes (`room-kinds`, `seats`).
   20 seconds in all.
 * A **successful answer is kept per `api` for the session**: nothing asks again, also not when a
   feature is missing. The frame ends the session at sign-out and after a 401 with
-  `forgetFeatures(api)`, so the next sign-in (perhaps after an update of the server) reads the
-  features anew; the operator page keeps its answer while it is open. A **failed read** (no answer, the timeout, an error answer, a body that is
+  `forgetFeatures(api)` (and forgets the answer of `listSearch` with `forgetListSearch(api)`), so
+  the next sign-in (perhaps after an update of the server) reads the features anew; the operator page keeps its answer while it is open. A **failed read** (no answer, the timeout, an error answer, a body that is
   not JSON) **rejects with its error and is not kept**: the next caller reads again. A caller can
   thus tell "the server lacks the feature" from "the server could not be asked" and decides what
   that means for it, failing closed where it must.

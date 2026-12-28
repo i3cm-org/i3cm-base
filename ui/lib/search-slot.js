@@ -8,6 +8,7 @@
 //   withSlot(path, text, opts)        a list's path with them
 //   probeVerdict(outcome)             what the answer to the probe says: the lists filter or not
 //   listSearch(api)                   whether the server's lists take `q` (asked once per `api`)
+//   forgetListSearch(api)             forget that answer (the end of a session)
 //   aborted(error)                    whether an error is only the abort of a stale request
 //   matchesLoaded(item, text)         whether an entry already loaded shows every word of a text
 //   loadedFilter(text)                that as a predicate for a list's `filter` (null: show all)
@@ -158,6 +159,10 @@ export function probeVerdict(outcome) {
 }
 
 const support = new WeakMap();
+/** Forget what `listSearch` keeps for `api` (the frame at the end of a session, with the features). */
+export function forgetListSearch(api) {
+  support.delete(api);
+}
 /**
  * Whether the server's lists take the search slot (`q`, `prefix`): resolves to true or false. True
  * when `GET /v1/version` names the feature `list-search` (read through lib/features.js, one read
