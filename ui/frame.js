@@ -40,7 +40,7 @@ import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAns
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
-import { serverFeatures } from "./lib/features.js";
+import { serverFeatures, forgetFeatures } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon } from "./lib/seats.js";
@@ -268,7 +268,7 @@ async function signOut() {
  */
 function clearSession() {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear();
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api);
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
@@ -305,7 +305,7 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
 // a person menu opened after a failed read of the tabs of My settings asks again
-$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings(); });
+$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings().catch(() => {}); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -1020,8 +1020,9 @@ let settingsRead = null;
 /**
  * Read the tabs of "My settings" from the features of GET /v1/version (lib/features.js, shared with
  * every caller; nothing waits for it but an address of My settings). Resolves to whether there is a
- * tab. Only a failed read of the version is asked again (when the person menu opens and before the
- * address of My settings is refused); an answer is kept for the session.
+ * tab; rejects when the version could not be read (or drawing the tabs failed). Only a failed read
+ * is asked again (when the person menu opens and before the address of My settings is refused); an
+ * answer is kept for the session.
  */
 function readSettings() {
   const session = nav.session;
@@ -1041,9 +1042,9 @@ function readSettings() {
       }
     }
     return tabs.length > 0;
-  }, () => {
+  }).catch((e) => {
     if (settingsRead === read) settingsRead = null;
-    return false;
+    throw e;
   });
   return read;
 }
@@ -1984,7 +1985,7 @@ async function start() {
   show("#app");
   fitHeader();
   // the tabs of "My settings" follow the server's features: read beside the start, not before it
-  readSettings();
+  readSettings().catch(() => {});
   const h = readAddress(location.hash);
   if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }

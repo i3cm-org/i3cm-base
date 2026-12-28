@@ -290,9 +290,17 @@ test("My settings waits for its tabs; an open overtaken meanwhile is stale", asy
   release();
   assert.deepEqual(await overtaken, { stale: true });
   // a failed read refuses the address
-  const failing = setup({ settings: () => false, readSettings: async () => { throw new Error("no version"); } });
+  let failed = 0;
+  const failing = setup({ settings: () => false, readSettings: async () => { failed++; throw new Error("no version"); } });
   await failing.nav.start();
   assert.equal((await failing.nav.resolve({ p: "_/settings" })).show, "not-available");
+  assert.equal(failed, 2, "a failed read is asked exactly once more");
+  // the second read brings the tabs (the first was a read joined with only its remaining time)
+  let late = 0, had = 0;
+  const second = setup({ settings: () => had > 0, readSettings: async () => { if (late++ === 0) throw new Error("timed out"); had = 1; } });
+  await second.nav.start();
+  assert.equal((await second.nav.resolve({ p: "_/settings" })).show, "settings");
+  assert.equal(late, 2);
 });
 
 test("_/settings listed by the server: My settings with a tab of the frame, else a frame page it does not have", async () => {

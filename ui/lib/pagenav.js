@@ -293,7 +293,12 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       const isSettings = k.frame && !k.module && k.name === "settings";
       // My settings waits for its tabs; a newer open, a node or the end of the session wins
       if (isSettings && !settings() && readSettings) {
-        try { await readSettings(); } catch { /* no tab: the address is refused below */ }
+        // a failed read is asked exactly once more: one still running when the address came was
+        // shared with only the time it had left (no tab after that: the address is refused below)
+        try { await readSettings(); } catch {
+          if (stale()) return { stale: true };
+          try { await readSettings(); } catch { /* refused below */ }
+        }
         if (stale()) return { stale: true };
       }
       let page = listed(k);

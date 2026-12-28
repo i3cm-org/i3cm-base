@@ -366,9 +366,14 @@ in both modes (`room-kinds`, `seats`).
   fetch-like function such as the operator page's (an answer that is not ok counts as an error
   answer, an `ApiError`). The version is read once, without retry, and cut off after 10 seconds
   (`FEATURES_TIMEOUT`, through `AbortSignal.timeout` where the browser has it); callers that ask
-  at the same time share the read.
+  at the same time share the read, so one that joins a read already running waits only for the
+  time it has left. Callers that wait for the answer before acting (the address of My settings,
+  "Install" in the module console) therefore ask exactly once more after a failed read: at most
+  20 seconds in all.
 * A **successful answer is kept per `api` for the session**: nothing asks again, also not when a
-  feature is missing. A **failed read** (no answer, the timeout, an error answer, a body that is
+  feature is missing. The frame ends the session at sign-out and after a 401 with
+  `forgetFeatures(api)`, so the next sign-in (perhaps after an update of the server) reads the
+  features anew; the operator page keeps its answer while it is open. A **failed read** (no answer, the timeout, an error answer, a body that is
   not JSON) **rejects with its error and is not kept**: the next caller reads again. A caller can
   thus tell "the server lacks the feature" from "the server could not be asked" and decides what
   that means for it, failing closed where it must.
@@ -379,7 +384,7 @@ in both modes (`room-kinds`, `seats`).
 
 What each caller does with a failure: the search slot then probes the lists (see there); the
 seats of a room and My seats show nothing, as without the feature; My settings asks again when
-the person menu opens or its address is used; `<base-folder>` shows the failure with "Try
+the person menu opens or its address is used (the address once more right away); `<base-folder>` shows the failure with "Try
 again"; the module console shows what it shows on a server without the features and reads them
 again at the next load or before an installation. Tested in `ui/test/features.test.mjs`.
 
@@ -599,7 +604,11 @@ secret is valid for the whole instance and also opens the other operator endpoin
 * **Features:** `operator.js` mounts the console first, then reads `GET /v1/version` through the
   [features reader](#features-of-the-server) (no secret, at most 10 seconds) and passes the
   features on (`features`). While they are unknown, the console asks the same reader before an
-  installation (a read still running is shared, a failed one is sent again). On a server that names neither `room-kinds`
+  installation. A read still running is shared, with only the time it has left: "Install" clicked
+  9 seconds into a hanging read would give up after one more second. So after a failed read the
+  console asks exactly once more, now a read of its own of at most 10 seconds; the wait before the
+  question is at most 20 seconds in all. Without an `operatorApi` (or `api` in tenant mode) the
+  console asks nothing and the features stay unknown (`null`). On a server that names neither `room-kinds`
   nor `seats`, and when `GET /v1/version` cannot be read, installing asks the plain confirmation
   as above and there is no sync view; nothing below is asked. Setting the features does not draw
   the page again (that would empty a secret being typed); the next drawing shows what they
@@ -1182,7 +1191,8 @@ filled when it is first chosen; the tab names its block, whose heading is then o
 reader and as a focus target. It is not in the list of pages: the frame has it while it has a
 tab for it (`settingsTabs` in `ui/lib/pages.js`, from the
 [features of the server](#features-of-the-server)). The features are read beside the start, which does not wait for them;
-only an address of My settings waits (`readSettings` of `pageNav`), with "Loading…" in the page
+only an address of My settings waits (`readSettings` of `pageNav`; after a failed read it asks
+exactly once more, since a read it joined had only its remaining time), with "Loading…" in the page
 area; a page or node chosen meanwhile, or the end of the session, wins. Tabs that arrive while
 the person menu is open leave the focus on its entry (and on a header button or an entry of
 "More"). Only a failed read of the version is asked again, when the person menu opens and before
@@ -2217,7 +2227,8 @@ From 0.13.
 
 ### Building blocks
 
-From 0.13, except `<base-aspect-tree>` and `<base-folder>`, which are built. A module puts building blocks into the
+From 0.13, except `<base-aspect-tree>`, `<base-folder>`, [`<base-room-seats>`](#seats-of-a-room) and
+[`<base-my-seats>`](#my-settings-and-my-seats), which are built. A module puts building blocks into the
 template of a page as custom elements. Attributes are text; an object comes from `context`. All
 building blocks use the default views, the rights and the error display of the frame.
 

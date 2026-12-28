@@ -1,7 +1,7 @@
 // The one reader of the server's features (lib/features.js): its contract for every caller.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { serverFeatures, hasFeature, featuresOf, FEATURES_TIMEOUT } from "../lib/features.js";
+import { serverFeatures, hasFeature, featuresOf, forgetFeatures, FEATURES_TIMEOUT } from "../lib/features.js";
 import { featuresOf as modulesFeaturesOf } from "../lib/modules.js";
 import { ApiError } from "../lib/api-error.js";
 
@@ -52,19 +52,43 @@ test("serverFeatures: a fetch-like answer that is not ok rejects as an ApiError 
   assert.equal(api.calls.length, 3, "the good answer is kept");
 });
 
-test("serverFeatures: a timeout, no answer or a body that is not JSON rejects and is read again", async () => {
+test("serverFeatures: the read is cut off by AbortSignal.timeout(10000); the abort rejects and is read again", async (t) => {
+  const had = AbortSignal.timeout, asked = [];
+  let ctl;
+  AbortSignal.timeout = (ms) => { asked.push(ms); ctl = new AbortController(); return ctl.signal; };
+  t.after(() => { AbortSignal.timeout = had; });
   let n = 0;
-  const api = async () => {
+  // like fetch: a request whose signal aborts rejects with the signal's reason
+  const api = (path, init) => {
     n++;
-    if (n === 1) { const e = new Error("timed out"); e.name = "TimeoutError"; throw e; }
-    if (n === 2) return { ok: true, json: async () => { throw new SyntaxError("<html>"); } };
-    return { ok: true, json: async () => ({ features: ["folders"] }) };
+    if (n === 1) return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+    if (n === 2) return Promise.resolve({ ok: true, json: async () => { throw new SyntaxError("<html>"); } });
+    return Promise.resolve({ ok: true, json: async () => ({ features: ["folders"] }) });
   };
-  await assert.rejects(serverFeatures(api), (e) => e.name === "TimeoutError");
+  const hanging = serverFeatures(api);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(asked, [10000]);
+  const timeout = new Error("timed out"); timeout.name = "TimeoutError";
+  ctl.abort(timeout);
+  await assert.rejects(hanging, (e) => e.name === "TimeoutError");
   await assert.rejects(serverFeatures(api), SyntaxError);
   assert.deepEqual([...await serverFeatures(api)], ["folders"]);
   assert.deepEqual([...await serverFeatures(api)], ["folders"]);
   assert.equal(n, 3);
+  assert.deepEqual(asked, [10000, 10000, 10000], "each read its own 10 seconds");
+});
+
+test("forgetFeatures: the kept answer is dropped, the next caller reads anew", async () => {
+  let features = ["folders"];
+  const api = fetchLike(() => ({ body: { features } }));
+  assert.equal(await hasFeature(api, "seats"), false);
+  assert.equal(await hasFeature(api, "seats"), false);
+  assert.equal(api.calls.length, 1);
+  features = ["folders", "seats"];
+  forgetFeatures(api);
+  assert.equal(await hasFeature(api, "seats"), true, "a new session after an update of the server");
+  assert.equal(api.calls.length, 2);
+  forgetFeatures(null);
 });
 
 test("serverFeatures: without an api function nothing is asked", async () => {

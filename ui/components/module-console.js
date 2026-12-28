@@ -102,6 +102,7 @@ export class BaseModuleConsole extends HTMLElement {
     this.render();
   }
   async #readFeatures() {
+    if (typeof this.api !== "function") return;
     let f;
     try { f = [...await serverFeatures(this.api)]; } catch { return; }
     if (this.features != null) return;
@@ -305,9 +306,12 @@ export class BaseModuleConsole extends HTMLElement {
    */
   async reviewInstall(name, version) {
     if (this.#busy) return false;
-    if (this.features == null) {
-      // at most 10 seconds (lib/features.js): the buttons wait for this question
-      try { const f = [...await serverFeatures(this.operatorApi)]; this.features ??= f; } catch {}
+    if (this.features == null && typeof this.operatorApi === "function") {
+      // the buttons wait for this question. A read still running (the page's own, at mounting) is
+      // shared with only the time it has left; after its failure the reader is asked exactly once
+      // more, a read of its own of at most 10 seconds (lib/features.js): at most 20 seconds in all
+      const read = () => serverFeatures(this.operatorApi).then((f) => { this.features ??= [...f]; });
+      try { await read(); } catch { try { await read(); } catch {} }
     }
     if (!this.#rooms) return null;
     if (this.#busy) return false;

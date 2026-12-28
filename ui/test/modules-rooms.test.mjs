@@ -470,6 +470,30 @@ test("operator: a refused secret is forgotten and nothing else happens; a server
   assert.equal(f.features, null, "an unread version is asked again next time");
 });
 
+test("operator: after a failed read of the features the console asks exactly once more before installing", async () => {
+  let n = 0;
+  const c = operatorConsole({ "GET /v1/version": () => (n++ ? { body: { features: ["seats"] } } : { status: 503, body: {} }), [DRY]: { body: { dry_run: true, tenants: [] } } });
+  document.connect(c);
+  await c.loadRegistry(secret);
+  const r = await c.reviewInstall("projects");
+  assert.equal(r.state, "ready", "the second read decided");
+  assert.equal(c.operatorApi.calls.filter((x) => x.path === "/v1/version").length, 2);
+  const d = operatorConsole({ "GET /v1/version": { status: 503, body: {} } });
+  document.connect(d);
+  await d.loadRegistry(secret);
+  assert.equal(await d.reviewInstall("projects"), null);
+  assert.equal(d.operatorApi.calls.filter((x) => x.path === "/v1/version").length, 2, "once more, not more");
+  assert.equal(d.features, null);
+});
+
+test("without an api function the console asks no features: they stay unknown", async () => {
+  const c = tenantConsole();
+  c.api = undefined;
+  document.connect(c);
+  await settle(); await settle();
+  assert.equal(c.features, null);
+});
+
 test("operator: cancel, a newer review, a forgotten secret or a running installation win over a pending dry run", async () => {
   let gate = deferred();
   const c = operatorConsole({ [DRY]: () => gate.p.then(() => ({ body: dryAnswer })), "POST /v1/operator/modules/install": installed }, ["seats"]);
