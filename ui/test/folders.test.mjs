@@ -4,7 +4,7 @@ import {
   addressFolder, withFolder, readerOf, folderView, orderedChildren, childrenPage, childrenPath, chainOf, underRoot, itemOf, listPage, rootOf,
   hiddenLine, listState, offers, folderActions, itemActions, undoable, takesUpload, takesFiling, movePlan, pickerPath,
   pickerRows, rmdirTexts, unfileQuestion, fileQuestion, refusal, focusAfter, moveIndex, folderDetail, actionLabel,
-  folderPage, objectAddress,
+  folderPage, objectAddress, typeTitlesOf, typeLabel, ofOf, mainType, pageFrom, BAD_CURSOR,
 } from "../lib/folders.js";
 import { FOLDER_DE } from "../lib/texts-de.js";
 
@@ -66,7 +66,8 @@ test("a folder answer as the block uses it", () => {
   const f = folderView({
     id: C.toUpperCase(), name: "Akte", title: "Akte", displayName: "Akte", types: ["base:Folder", "base:Room", "base:Structure"],
     coincident: true, room: C.toUpperCase(), kind: "projects:area", compartment: null, compartments: [], parent: B,
-    path: [{ id: A, title: "Top" }, { id: B, title: "Mid" }], of: null, accepts: ["dms:Document"], frozen: false, hasChildren: true,
+    path: [{ id: A, title: "Top" }, { id: B, title: "Mid" }], of: { id: D.toUpperCase(), title: "Projekt X" }, accepts: ["dms:Document"],
+    typeTitles: { "dms:Document": "Dokument", "base:Folder": 7 }, frozen: false, hasChildren: true,
     operations: { unfile: { title: "Herausnehmen" }, file: { title: "Ablegen" } },
     _may: { file: true, unfile: true, upload: false, mkdir: true, rename: true, delete: true },
   }, "de", { children: [{ id: D, name: "Sub", title: "Sub", compartment: null, hasChildren: false }], next: A });
@@ -83,6 +84,8 @@ test("a folder answer as the block uses it", () => {
   assert.deepEqual(f.children.map((c) => c.id), [D], "the first page of the subfolders");
   assert.equal(f.childrenNext, A, "the cursor of the next page");
   assert.deepEqual(f.titles, { unfile: "Herausnehmen", file: "Ablegen" });
+  assert.deepEqual(f.of, { id: D, title: "Projekt X" }, "of is {id, title}");
+  assert.deepEqual(f.typeTitles, { "dms:Document": "Dokument" }, "only titles that are text");
   assert.equal(folderView({ name: "x" }), null);
   const plain = folderView({ id: A, name: "Mappe", title: "Mappe", coincident: false, room: null, kind: null, compartment: "contracts",
     compartments: [], parent: null, path: [], accepts: [], frozen: true, hasChildren: false, operations: {}, _may: {} });
@@ -92,6 +95,8 @@ test("a folder answer as the block uses it", () => {
   assert.equal(plain.frozen, true);
   assert.equal(plain.accepts, null, "no accepted types: any type");
   assert.deepEqual([plain.children, plain.childrenNext], [[], null], "without a page: no subfolders");
+  assert.equal(plain.of, null, "a folder of no object");
+  assert.deepEqual(plain.typeTitles, {});
   assert.equal(folderView({ id: A }).may, null, "no _may: every value unknown");
 });
 
@@ -116,30 +121,68 @@ test("the page of an address: p or o, else the fragment without fo", () => {
   assert.equal(objectAddress("nope"), null);
 });
 
-test("entries of the list: title, type, folder references, deleted entries", () => {
-  const i = itemOf({ id: A, title: "Rechnung", types: ["dms:Document"], _may: { unfile: false, delete: true } });
-  assert.deepEqual([i.title, i.type, i.types, i.may, i.folder, i.deleted], ["Rechnung", "dms:Document", ["dms:Document"], { unfile: false, delete: true }, false, false]);
-  assert.equal(itemOf({ id: B, title: "Unter", types: ["base:Folder", "base:Structure"] }).folder, true);
-  assert.equal(itemOf({ id: B, title: "Mappe", types: ["dms:Binder", "base:Folder", "base:Structure"] }).folder, true, "a module's folder type carries base:Folder");
+test("entries of the list: title, type and its title, folder references, deleted entries", () => {
+  const titles = { "dms:Document": "Dokument", "dms:Binder": "Ordner", "base:Folder": "Mappe" };
+  const i = itemOf({ id: A, title: "Rechnung", types: ["dms:Document"], folder: false, _may: { unfile: false, delete: true } }, titles);
+  assert.deepEqual([i.title, i.type, i.typeTitle, i.types, i.may, i.folder, i.deleted],
+    ["Rechnung", "dms:Document", "Dokument", ["dms:Document"], { unfile: false, delete: true }, false, false]);
+  const sub = itemOf({ id: B, title: "Unter", types: ["base:Folder", "base:Structure"], folder: true }, titles);
+  assert.deepEqual([sub.folder, sub.type, sub.typeTitle], [true, "base:Folder", "Mappe"]);
+  const binder = itemOf({ id: B, title: "Mappe", types: ["base:Folder", "base:Structure", "dms:Binder"], folder: true }, titles);
+  assert.deepEqual([binder.folder, binder.type, binder.typeTitle], [true, "dms:Binder", "Ordner"], "the module's folder type, not its supertype");
+  assert.equal(itemOf({ id: B, title: "x", types: ["base:Folder"] }).folder, false, "only the server's folder: true makes a folder");
+  assert.equal(itemOf({ id: B, title: "x", types: ["x:Unknown"] }, titles).typeTitle, "x:Unknown", "a type without a title: its name");
   assert.equal(itemOf({ id: B, title: "x", types: ["dms:Document"] }).folder, false);
   assert.equal(itemOf({ id: C, title: "Alt", types: ["dms:Document"], deleted: true, _may: { unfile: false, delete: false } }).deleted, true);
   assert.equal(itemOf({ title: "no id" }), null);
   assert.equal(itemOf({ id: D, title: "" }).title, D, "without any title: the id");
   assert.equal(itemOf({ id: D, title: "t" }).type, "", "no types: no type");
+  assert.equal(itemOf({ id: D, title: "t" }).typeTitle, "");
+  assert.equal(mainType(["base:Structure", "base:Room", "base:Folder"]), "base:Room");
+  assert.equal(mainType([]), "");
 });
 
-test("a page of a list: rows, hidden, the next cursor of the body", () => {
-  assert.deepEqual(listPage({ items: [1], hidden: 3, next: "c2" }), { rows: [1], hidden: 3, next: "c2" });
-  assert.deepEqual(listPage({ items: [], hidden: 2, next: null }), { rows: [], hidden: 2, next: null });
-  assert.deepEqual(listPage({ folders: [1], next: "x" }), { rows: [1], hidden: 0, next: "x" });
+test("type titles: strings only, the name where none is given", () => {
+  assert.deepEqual(typeTitlesOf({ typeTitles: { "a:B": "Bee", "a:C": "", "a:D": null } }), { "a:B": "Bee" });
+  assert.deepEqual(typeTitlesOf({ typeTitles: ["a:B"] }), {});
+  assert.deepEqual(typeTitlesOf(null), {});
+  assert.equal(typeLabel("a:B", { "a:B": "Bee" }), "Bee");
+  assert.equal(typeLabel("a:B", null), "a:B");
+  assert.equal(typeLabel("", { "": "x" }), "");
+});
+
+test("of: {id, title}, the title only where given, null for no object", () => {
+  assert.deepEqual(ofOf({ id: A.toUpperCase(), title: "Kunde" }), { id: A, title: "Kunde" });
+  assert.deepEqual(ofOf({ id: A }), { id: A, title: null }, "an object the person cannot read: the id alone");
+  assert.equal(ofOf(null), null);
+  assert.equal(ofOf(A), null, "a bare id is not the kernel's shape");
+});
+
+test("an opaque cursor the server does not know: the list once from its start, else the failure", async () => {
+  const bad = Object.assign(new Error("bad"), { error_id: BAD_CURSOR });
+  const calls = [];
+  const read = async (c) => { calls.push(c); if (c) throw bad; return { rows: [1], next: "n" }; };
+  assert.deepEqual(await pageFrom(read, "x.6162"), { page: { rows: [1], next: "n" }, restarted: true });
+  assert.deepEqual(calls, ["x.6162", null]);
+  await assert.rejects(pageFrom(read, "x.6162", { retry: false }), (e) => e === bad, "a second time: the failure");
+  await assert.rejects(pageFrom(async () => { throw bad; }, null), (e) => e === bad, "without a cursor: the failure");
+  const other = Object.assign(new Error("gone"), { error_id: "object.not_found" });
+  await assert.rejects(pageFrom(async () => { throw other; }, "c"), (e) => e === other, "another refusal is not retried");
+  assert.deepEqual(await pageFrom(async (c) => c, "c"), { page: "c", restarted: false });
+});
+
+test("a page of a list: rows, hidden, the next cursor of the body, the type titles", () => {
+  assert.deepEqual(listPage({ items: [1], hidden: 3, next: "c2", typeTitles: { "a:B": "Bee" } }), { rows: [1], hidden: 3, next: "c2", typeTitles: { "a:B": "Bee" } });
+  assert.deepEqual(listPage({ items: [], hidden: 2, next: null }), { rows: [], hidden: 2, next: null, typeTitles: {} });
+  assert.deepEqual(listPage({ folders: [1], next: "x" }), { rows: [1], hidden: 0, next: "x", typeTitles: {} });
   assert.equal(listPage({ items: [], hidden: -1 }).hidden, 0);
   assert.equal(listPage({ items: [], hidden: "2" }).hidden, 0);
-  assert.deepEqual(listPage(null), { rows: [], hidden: 0, next: null });
+  assert.deepEqual(listPage(null), { rows: [], hidden: 0, next: null, typeTitles: {} });
 });
 
-test("roots of GET /v1/folders: the id of the object they belong to, hasChildren", () => {
-  assert.deepEqual(rootOf({ id: A, name: "Akte", title: "Akte", coincident: false, compartment: null, of: B.toUpperCase(), hasChildren: true, _may: { rename: true, delete: false, mkdir: true } }),
-    { id: A, title: "Akte", of: B, coincident: false, hasChildren: true, may: { rename: true, delete: false, mkdir: true } });
+test("roots of GET /v1/folders: the object they belong to as {id, title}, hasChildren", () => {
+  assert.deepEqual(rootOf({ id: A, name: "Akte", title: "Akte", coincident: false, compartment: null, folder: true, of: { id: B.toUpperCase(), title: "Kunde" }, hasChildren: true, _may: { rename: true, delete: false, mkdir: true } }),
+    { id: A, title: "Akte", of: { id: B, title: "Kunde" }, coincident: false, hasChildren: true, may: { rename: true, delete: false, mkdir: true } });
   assert.equal(rootOf({ id: A, name: "Frei", of: null }).of, null);
   assert.equal(rootOf({ id: A, name: "Frei" }).hasChildren, null);
   assert.equal(rootOf({ id: A, name: "R", coincident: true }).coincident, true);
@@ -252,7 +295,8 @@ test("the picker of Add…: the accepted type's list, else the search after a fi
   assert.equal(pickerPath(["dms:Document"], "other:T", "x"), "/v1/types/dms%3ADocument/objects?q=x&prefix=true", "only an accepted type");
   assert.equal(pickerPath(null, null, "  "), null, "the search needs a word");
   assert.equal(pickerPath([], null, "garten"), "/v1/search?q=garten&prefix=true");
-  assert.deepEqual(pickerRows({ hits: [{ id: A, displayName: "Garden", types: ["wiki:Page"] }] }).map((r) => [r.title, r.type]), [["Garden", "wiki:Page"]]);
+  assert.deepEqual(pickerRows({ hits: [{ id: A, displayName: "Garden", types: ["wiki:Page"] }] }).map((r) => [r.title, r.type, r.typeTitle]), [["Garden", "wiki:Page", "wiki:Page"]]);
+  assert.deepEqual(pickerRows({ items: [{ id: A, title: "Garten", types: ["wiki:Page"] }] }, { "wiki:Page": "Seite" }).map((r) => r.typeTitle), ["Seite"], "the folder's typeTitles label the types");
   assert.deepEqual(pickerRows([{ id: B, displayName: "Doc" }]).map((r) => r.title), ["Doc"]);
   assert.deepEqual(pickerRows({}), []);
 });

@@ -169,13 +169,52 @@ function operationTitles(answer) {
 const acceptsOf = (v) => { const a = Array.isArray(v) ? v.filter((t) => str(t)) : []; return a.length ? a : null; };
 const idOf = (v) => (isId(v) ? v.toLowerCase() : null);
 
+/**
+ * `typeTitles` of a folder answer: type name -> its title in the person's language (strings only),
+ * `{}` when the answer has none.
+ */
+export function typeTitlesOf(body) {
+  const v = body?.typeTitles, out = {};
+  if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, t] of Object.entries(v)) if (str(t)) out[k] = t;
+  return out;
+}
+
+/** The label of a type: its title from `typeTitles`, else the type name itself. */
+export const typeLabel = (name, titles) => (name ? str(titles?.[name]) ?? name : "");
+
+/**
+ * The object a folder belongs to (`of`: `{id, title}`, the title only where the person reads the
+ * object), as `{id, title}` with `title` null when it is not given; null for a folder of no object.
+ */
+export function ofOf(v) {
+  if (!v || typeof v !== "object" || !isId(v.id)) return null;
+  return { id: v.id.toLowerCase(), title: str(v.title) };
+}
+
+/** The error id of a cursor that belongs to no list: the list is read again from its start. */
+export const BAD_CURSOR = "folder.bad_cursor";
+
+/**
+ * A page of a folder list read with `read(cursor)`. A cursor the server does not know any more
+ * (`folder.bad_cursor`) reads the list from its start once (`restarted: true`; the caller merges
+ * the rows by id); with `retry` false, or a refusal without a cursor, the failure is thrown.
+ */
+export async function pageFrom(read, cursor, { retry = true } = {}) {
+  try { return { page: await read(cursor ?? null), restarted: false }; }
+  catch (e) {
+    if (!retry || !cursor || e?.error_id !== BAD_CURSOR) throw e;
+    return { page: await read(null), restarted: true };
+  }
+}
+
 /** The path of the subfolders of a folder (`GET /v1/folders/{id}/children`), with the cursor of a next page. */
 export const childrenPath = (id, cursor = null) =>
   `/v1/folders/${encodeURIComponent(id)}/children${cursor ? `?${new URLSearchParams({ cursor })}` : ""}`;
 
 /**
- * A page of `GET /v1/folders/{id}/children` (`{children, next}`): `{children, next}` with the
- * children in the order of the tree (orderedChildren) and `next` the cursor of the next page.
+ * A page of `GET /v1/folders/{id}/children` (`{children, next, typeTitles}`): `{children, next}`
+ * with the children in the order of the tree (orderedChildren) and `next` the cursor of the next
+ * page.
  */
 export function childrenPage(body, lang) {
   return { children: orderedChildren({ children: body?.children }, lang), next: str(body?.next) };
@@ -188,7 +227,8 @@ export function childrenPage(body, lang) {
  *   room (the room's id, or null), accepts (types one may file, or null for any), parent (the
  *   parent folder where readable), path (the readable ancestors from the top, without the folder
  *   itself), compartment (it is one), hasChildren, may (`_may` or null), titles (of the module's
- *   operations), children (orderedChildren), childrenNext (the cursor of more subfolders).
+ *   operations), of (ofOf), typeTitles (typeTitlesOf, the titles of `accepts`), children
+ *   (orderedChildren), childrenNext (the cursor of more subfolders).
  * Null for an answer without an id.
  */
 export function folderView(answer, lang, page = null) {
@@ -208,6 +248,8 @@ export function folderView(answer, lang, page = null) {
     hasChildren: answer.hasChildren === true,
     may: mayOf(answer),
     titles: operationTitles(answer),
+    of: ofOf(answer.of),
+    typeTitles: typeTitlesOf(answer),
     children: orderedChildren({ compartments: answer.compartments, children: page?.children }, lang),
     childrenNext: str(page?.next),
   };
@@ -231,42 +273,54 @@ export function underRoot(root, f) {
 /** The kernel's folder type: every folder, also one of a module's folder type, carries it among its `types`. */
 export const FOLDER_TYPE = "base:Folder";
 
+/** Kernel types an entry carries beside its own (supertypes of folders): not shown as its type. */
+const BEHIND = Object.freeze([FOLDER_TYPE, "base:Structure"]);
+
 /**
- * An entry of a folder's list, from `GET /v1/folders/{id}/items` (`{id, title, types, _may,
- * deleted}`): `{id, title, type, types, may, deleted, folder}`. `type` is the first type name.
- * `folder`: the entry is itself a folder (filed by reference: it opens in the block, the tree does
- * not descend into it), told by the type `base:Folder` among its `types`. `deleted`: an entry a
- * frozen folder keeps.
+ * The type shown for an entry: its first type that is not `base:Folder` or `base:Structure` (the
+ * kernel lists supertypes too, and a binder carries `base:Folder`), else the first; "" for none.
  */
-export function itemOf(x) {
+export const mainType = (types) => types.find((t) => !BEHIND.includes(t)) ?? types[0] ?? "";
+
+/**
+ * An entry of a folder's list, from `GET /v1/folders/{id}/items` (`{id, title, types, folder,
+ * _may, deleted}`): `{id, title, type, typeTitle, types, may, deleted, folder}`. `type` is the
+ * entry's type name (mainType), `typeTitle` its title from `titles` (the list's `typeTitles`),
+ * else the name. `folder`: the entry is itself a folder (filed by reference: it opens in the
+ * block, the tree does not descend into it), as the server says (`folder: true`). `deleted`: an
+ * entry a frozen folder keeps.
+ */
+export function itemOf(x, titles = null) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
   const types = Array.isArray(x.types) ? x.types.filter((t) => str(t)) : [];
+  const type = mainType(types);
   return {
-    id: x.id.toLowerCase(), title: titleOf(x), type: types[0] ?? "", types,
-    may: mayOf(x), deleted: x.deleted === true, folder: types.includes(FOLDER_TYPE),
+    id: x.id.toLowerCase(), title: titleOf(x), type, typeTitle: typeLabel(type, titles), types,
+    may: mayOf(x), deleted: x.deleted === true, folder: x.folder === true,
   };
 }
 
 /**
- * A page of a folder list, `{items, hidden, next}` of `GET /v1/folders/{id}/items` or `{folders,
- * next}` of `GET /v1/folders`: `{rows, hidden, next}`. `hidden` is the number of entries the person
- * cannot read (the whole folder's, also with a search; 0 when not given); `next` the `cursor` of
- * the next page, null on the last.
+ * A page of a folder list, `{items, hidden, next, typeTitles}` of `GET /v1/folders/{id}/items` or
+ * `{folders, next, typeTitles}` of `GET /v1/folders`: `{rows, hidden, next, typeTitles}`. `hidden`
+ * is the number of entries the person cannot read (the whole folder's, also with a search; 0 when
+ * not given); `next` the `cursor` of the next page (opaque), null on the last; `typeTitles` as
+ * typeTitlesOf.
  */
 export function listPage(body) {
   const raw = Array.isArray(body?.items) ? body.items : Array.isArray(body?.folders) ? body.folders : [];
   const hidden = Number.isInteger(body?.hidden) && body.hidden > 0 ? body.hidden : 0;
-  return { rows: raw, hidden, next: str(body?.next) };
+  return { rows: raw, hidden, next: str(body?.next), typeTitles: typeTitlesOf(body) };
 }
 
 /**
- * A root folder of `GET /v1/folders`: `{id, title, of, coincident, hasChildren, may}`; `of` the id
- * of the object it belongs to (where readable), or null.
+ * A root folder of `GET /v1/folders`: `{id, title, of, coincident, hasChildren, may}`; `of` the
+ * object it belongs to as ofOf (`{id, title}`), or null.
  */
 export function rootOf(x) {
   if (!x || typeof x !== "object" || !isId(x.id)) return null;
   return {
-    id: x.id.toLowerCase(), title: titleOf(x), of: idOf(x.of), coincident: x.coincident === true,
+    id: x.id.toLowerCase(), title: titleOf(x), of: ofOf(x.of), coincident: x.coincident === true,
     hasChildren: typeof x.hasChildren === "boolean" ? x.hasChildren : null, may: mayOf(x),
   };
 }
@@ -399,10 +453,13 @@ export function pickerPath(accepts, type, text) {
   return `/v1/search?${new URLSearchParams({ q, prefix: "true" })}`;
 }
 
-/** The candidates of a picker answer: hits of the search or rows of a list, as `{id, title, type}`. */
-export function pickerRows(body) {
+/**
+ * The candidates of a picker answer: hits of the search or rows of a list, as itemOf; `titles`
+ * (the folder's `typeTitles`, which name the types of `accepts`) label their types.
+ */
+export function pickerRows(body, titles = null) {
   const raw = Array.isArray(body) ? body : Array.isArray(body?.hits) ? body.hits : Array.isArray(body?.items) ? body.items : Array.isArray(body?.objects) ? body.objects : [];
-  return raw.map(itemOf).filter(Boolean);
+  return raw.map((x) => itemOf(x, titles)).filter(Boolean);
 }
 
 /**

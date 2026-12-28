@@ -50,10 +50,12 @@ const folder = (id, name, x = {}) => ({
   operations: {}, ...x,
 });
 /** An entry of `GET /v1/folders/{id}/children` or `GET /v1/folders`. */
-const sub = (id, name, x = {}) => ({ id, name, title: name, displayName: name, types: ["base:Folder", "base:Structure"], coincident: false, compartment: null, of: null, hasChildren: false, ...x });
+const sub = (id, name, x = {}) => ({ id, name, title: name, displayName: name, types: ["base:Folder", "base:Structure"], coincident: false, compartment: null, folder: true, of: null, hasChildren: false, ...x });
 /** An entry of `GET /v1/folders/{id}/items`. */
-const item = (id, title, x = {}) => ({ id, title, types: ["dms:Document"], ...x });
-const items = (list, hidden = 0, next = null) => ({ body: { items: list, hidden, next } });
+const item = (id, title, x = {}) => ({ id, title, types: ["dms:Document"], folder: false, ...x });
+const items = (list, hidden = 0, next = null, typeTitles = {}) => ({ body: { items: list, hidden, next, typeTitles } });
+/** The kernel's refusal of a cursor that belongs to no list. */
+const BAD = { status: 400, body: { error_id: "folder.bad_cursor", description: "the page marker does not belong to this list" } };
 
 /** A root A with the compartment B and the subfolder C; A lists D and E. */
 const tree = (extra = {}) => fakeApi({
@@ -146,12 +148,13 @@ test("a folder that is not available: the state, no actions", async () => {
 test("without folder: the readable roots, paged by the cursor of the body", async () => {
   const api = fakeApi({
     "GET /v1/version": { body: { features: ["folders"] } },
-    "GET /v1/folders": { body: { folders: [sub(A, "Akte 1", { of: D }), sub(B, "Frei")], next: B } },
+    "GET /v1/folders": { body: { folders: [sub(A, "Akte 1", { of: { id: D, title: "Kunde Meier" } }), sub(B, "Frei"), sub(E, "Fremd", { of: { id: X } })], next: B } },
     [`GET /v1/folders?cursor=${B}`]: { body: { folders: [sub(C, "Später")], next: null } },
   });
   const f = await block(api, { folder: null, ready: (x) => x.textContent.includes("Akte 1") });
   assert.ok(f.textContent.includes("Frei"));
-  assert.ok(!f.textContent.includes(D), "the id of the object it belongs to is not shown");
+  assert.ok(f.textContent.includes("Akte 1 · Kunde Meier"), "the title of the object it belongs to");
+  assert.ok(!f.textContent.includes(D) && !f.textContent.includes(X), "never its id, also not without a title");
   assert.ok(f.textContent.includes("Load more"));
   fire(byKey(f, "roots-more"), "click");
   await until(() => f.textContent.includes("Später"));
@@ -235,6 +238,63 @@ test("subfolders a page at a time: More subfolders… reads children with the cu
   assert.ok(api.calls.some((c) => c.path === `/v1/folders/${A}/children?cursor=${C}`));
 });
 
+test("a cursor the server does not know any more: the list once from its start, merged; a second failure is shown", async () => {
+  let first = 0;
+  const api = tree({
+    [`GET /v1/folders/${A}/items`]: () => (first++ ? items([item(D, "Angebot"), item(X, "Neu")], 0, "c2") : items([item(D, "Angebot")], 0, "c1")),
+    [`GET /v1/folders/${A}/items?cursor=c1`]: BAD,
+    [`GET /v1/folders/${A}/items?cursor=c2`]: items([item(E, "Brief")]),
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  const before = api.calls.length;
+  fire(byKey(f, "list-more"), "click");
+  await until(() => f.textContent.includes("Neu"));
+  assert.equal(f.querySelectorAll("li").filter((li) => li.getAttribute("data-key") === `i:${D}`).length, 1, "each entry once");
+  assert.ok(!f.textContent.includes("page marker"), "no failure shown");
+  assert.deepEqual(api.calls.slice(before).filter((c) => c.path.includes("/items")).map((c) => c.path),
+    [`/v1/folders/${A}/items?cursor=c1`, `/v1/folders/${A}/items`], "the refused cursor, then the start once");
+  fire(byKey(f, "list-more"), "click");
+  await until(() => f.textContent.includes("Brief"));
+  // the roots: the first page again fails as well, the failure is shown
+  let n = 0;
+  const roots = fakeApi({
+    ...VERSION,
+    "GET /v1/folders": () => (n++ ? { status: 503, body: { description: "busy now" } } : { body: { folders: [sub(A, "Akte 1")], next: "x.61" } }),
+    "GET /v1/folders?cursor=x.61": BAD,
+  });
+  const g = await block(roots, { folder: null, ready: (x) => x.textContent.includes("Akte 1") });
+  fire(byKey(g, "roots-more"), "click");
+  await until(() => g.textContent.includes("busy now"));
+  assert.ok(g.textContent.includes("Try again"));
+});
+
+test("a subfolder page with a cursor the server does not know: the subfolders from the first page, each once", async () => {
+  let n = 0;
+  const api = tree({
+    [`GET /v1/folders/${A}/children`]: () => (n++ ? { body: { children: [sub(C, "Zeichnungen"), sub(X, "Zusätze")], next: null } } : { body: { children: [sub(C, "Zeichnungen")], next: "c.1" } }),
+    [`GET /v1/folders/${A}/children?cursor=c.1`]: BAD,
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("More subfolders…") });
+  fire(byKey(f, `more:${A}`), "click");
+  await until(() => f.textContent.includes("Zusätze"));
+  assert.equal(f.querySelectorAll("li").filter((li) => li.getAttribute("data-key") === `t:${C}`).length, 1);
+  assert.ok(!f.textContent.includes("More subfolders…"));
+});
+
+test("type titles: the list shows the title of an entry's type; folder: true marks a folder", async () => {
+  const api = tree({
+    [`GET /v1/folders/${A}/items`]: items([item(D, "Angebot"), item(E, "Ablage", { types: ["base:Folder", "base:Structure", "dms:Binder"], folder: true })], 0, null,
+      { "dms:Document": "Dokument", "dms:Binder": "Aktenordner", "base:Folder": "Mappe", "base:Structure": "Struktur" }),
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  assert.ok(byKey(f, `i:${D}`).textContent.includes("Dokument"));
+  assert.ok(!f.textContent.includes("dms:Document"), "no type name where a title is given");
+  assert.ok(byKey(f, `i:${E}`).textContent.includes("Aktenordner"), "the module's folder type, not base:Folder");
+  assert.ok(byKey(f, `i:${E}`).textContent.includes("→"), "folder: true marks a folder");
+  fire(byKey(f, `i:${D}`), "click");
+  assert.deepEqual([f.context.type, f.context.typeTitle], ["dms:Document", "Dokument"]);
+});
+
 test("a new subfolder: the id from created.folder of the order's answer gets the focus", async () => {
   const api = tree({
     [`POST /v1/folders/${A}/children`]: { body: { txn: 7, created: { folder: X.toUpperCase() } } },
@@ -270,7 +330,7 @@ test("two blocks on a page: fo is read by the block whose root is on its way, th
 
 test("a folder filed by reference: under the root the block changes to it, outside it opens as an object", async () => {
   const api = tree({
-    [`GET /v1/folders/${A}/items`]: items([item(C, "Zeichnungen", { types: ["base:Folder", "base:Structure"] }), item(R, "Fremdmappe", { types: ["dms:Binder", "base:Folder", "base:Structure"] })]),
+    [`GET /v1/folders/${A}/items`]: items([item(C, "Zeichnungen", { types: ["base:Folder", "base:Structure"], folder: true }), item(R, "Fremdmappe", { types: ["dms:Binder", "base:Folder", "base:Structure"], folder: true })]),
     [`GET /v1/folders/${R}`]: { body: folder(R, "Fremdmappe", { types: ["dms:Binder", "base:Folder", "base:Structure"], parent: X, path: [{ id: X, title: "Anderswo" }] }) },
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("Fremdmappe") });
@@ -453,7 +513,7 @@ test("moving out of a coincident folder asks about the room first, then files an
 
 test("Delete object…: the question names the object; another selection closes it; a refusal lists the folders", async () => {
   const api = tree({
-    [`DELETE /v1/objects/${D}?dry_run=true`]: { body: { dry_run: true, folders: 2 } },
+    [`DELETE /v1/objects/${D}?dry_run=true`]: { body: { dry_run: true, params: { folders: 2 } } },
     [`DELETE /v1/objects/${E}?dry_run=true`]: { status: 409, body: { error_id: "object.referenced", description: "still referenced", params: { folders: 1, total: 1, blockers: [{ object: R, type: "x:Y" }] } } },
   });
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });

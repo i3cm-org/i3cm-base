@@ -19,8 +19,8 @@ export function offersDelete(obj) {
  *   links      references that end
  *   hidden     written objects and links the caller cannot read
  *   truncated  the lists stopped (more than the counts say)
- *   folders    in how many folders (`base:Folder`) the object lies, also folders the caller cannot
- *              read: only when the answer names `folders` (a server with folders); folders never
+ *   folders    in how many folders (`base:Folder`) the caller can read the object lies:
+ *              only when the answer names `params.folders` (a server with folders); folders never
  *              stand in the way of a delete
  * Without `_written` in the answer the counts are null (nothing to say beyond the object itself).
  */
@@ -35,13 +35,12 @@ export function deleteSummary(answer, id) {
 }
 
 /**
- * The number of folders an object lies in, from the answer of a delete dry run (`folders` at its
- * top level) or from the `params` of a refusal `object.referenced` (`params.folders`); null when
- * the answer names none.
+ * The number of folders the caller can read that file the object, from `params.folders` of the
+ * answer of a delete dry run or of a refusal `object.referenced`; null when the answer names none.
  */
 export function folderCount(answer) {
   if (!answer || typeof answer !== "object") return null;
-  const v = answer.folders ?? answer.params?.folders;
+  const v = answer.params?.folders;
   return Number.isInteger(v) && v >= 0 ? v : null;
 }
 

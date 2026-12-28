@@ -806,12 +806,12 @@ In the frame (`ui/frame.js`):
   part, and an open transaction), a hint when references the caller cannot see stand in the way
   as well (`more_hidden`, without number) and one when people chose the object in their settings
   (`hidden_settings`: they have to choose something else). The objects are not read for the
-  list. Where a server names in how many folders (`base:Folder`) the object lies (`folders` at
-  the top of the dry run's answer, `params.folders` in a refusal `object.referenced`; the kernel
-  with the feature `folders` does not name it yet, and the dialog then shows no such line), the
+  list. Where a server names in how many folders (`base:Folder`) the object lies
+  (`params.folders`, in the dry run's answer and in a refusal `object.referenced`; a server
+  without the feature `folders` names none, and the dialog then shows no such line), the
   dialog says "Lies in {n} folders. Frozen folders keep it as a
-  deleted entry." (one folder: "Lies in 1 folder. …"; no line at 0). The count includes folders
-  the caller cannot read; folders never stand in the way of a delete. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
+  deleted entry." (one folder: "Lies in 1 folder. …"; no line at 0). The count is that of the
+  folders the caller can read; folders never stand in the way of a delete. While the count exceeds the list, "Show all" reads `GET /v1/objects/{id}/blockers` page
   by page (`I3cm-Next`, at most 20 pages) into it and disappears at the end; hints once shown
   stay. Closing the refusal, or leaving the view, aborts that, and a failure is shown below the
   list. After the delete the frame reads the tree
@@ -1959,7 +1959,9 @@ decisions are in
 `ui/components/folder.js`.
 
 Words: a **folder** here is a `base:Folder` of the kernel, with compartments, subfolders and
-filed objects. An **aspect folder** is a sub node of an object in an aspect tree
+filed objects. The kernel shows a folder to whoever reads its folder part (a right on
+`base:Folder` or on its folder type, see [api](api.md)); subfolders and compartments move with
+their folder, and an object is filed in a folder once (filing it again changes nothing). An **aspect folder** is a sub node of an object in an aspect tree
 (`f:<id>:<key>`, see [Detail pane](#frame-and-modules)); the two have nothing to do with each
 other. The routes below are the kernel's, written without their prefix `/v1`.
 
@@ -1982,15 +1984,24 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   its `compartment` key). A subfolder is shown expandable unless its entry says
   `hasChildren: false`; it is read when it is expanded. Subfolders the person cannot read are not
   in the answer and not counted. Without `folder` the roots come from `GET folders?q=&cursor=`
-  (`{folders, next}`), with a search field and "Load more". The object a root belongs to (`of`)
-  comes as an id only and is not shown.
+  (`{folders, next, typeTitles}`), with a search field and "Load more". A root that belongs to an
+  object (`of`, `{id, title}`) shows the object's title after its own ("Files · Smith Ltd"),
+  also in the folder picker; where `of` has no title (the person cannot read the object) nothing
+  is added, never the id.
   When a page of subfolders names a `next`, the tree ends them with "More subfolders…", which
   reads the next page (`GET folders/{id}/children?cursor=<next>`).
-* **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next}`), the entries with
-  icon, title and type (the name of the first of `types`), "Load more" right after the list while
-  `next` names a next page (the `cursor` of the next request); after it the focus goes to the
-  first entry added. A folder filed in another one (an entry with `base:Folder` among its
-  `types`, which every folder type carries) has a folder mark and an arrow. Opening it changes the block to that folder (a
+* **Cursors** of the folder lists (roots, subfolders, entries) are opaque: the block passes on
+  `next` as it came. A cursor the server does not know any more (`folder.bad_cursor`) reads that
+  list once from its first page, merged by id with what is shown (`pageFrom` in
+  `ui/lib/folders.js`); a failure of that reading is shown as any other.
+* **List:** `GET folders/{id}/items?cursor=&q=` (`{items, hidden, next, typeTitles}`), the
+  entries with icon, title and type, "Load more" right after the list while `next` names a next
+  page (the `cursor` of the next request); after it the focus goes to the first entry added. The
+  type shown is the entry's first type other than `base:Folder` and `base:Structure` (the kernel
+  lists supertypes as well, a binder carries `base:Folder`), else the first, labelled with its
+  title from `typeTitles` (the type name where the answer gives none); the filter over loaded
+  entries matches that title. A folder filed in another one (`folder: true`, which the kernel sends
+  for a folder of any folder type) has a folder mark and an arrow. Opening it changes the block to that folder (a
   history entry) when it lies under the root; the tree does not descend into it. A folder outside
   the root opens as an object, as with `detail="page"`. A deleted entry that a
   frozen folder keeps (`deleted: true`) is struck through with "deleted", cannot be opened and
@@ -2029,8 +2040,8 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   chosen last.
 * **Detail:** `pane` reads the entry chosen (`GET objects/{id}`) into a region "Details" beside
   the list, with "Open"; `page` opens the object on Enter or a double click; `none` only
-  dispatches `select`. The property `context` holds `{id, title, type, types, folder}` of the
-  entry selected (null while none is); `select` carries it as `detail`. The selection, `context`,
+  dispatches `select`. The property `context` holds `{id, title, type, typeTitle, types,
+  folder}` of the entry selected (`type` the name, `typeTitle` its title as in the list) (null while none is); `select` carries it as `detail`. The selection, `context`,
   `select` and the detail area change together; another folder selects no entry (`select` with
   null). Further properties: `selected` (the folder selected), `rootId` (the root),
   `uploading`; methods `owns()`, `cancelUploads()` and `stay(url)`.
@@ -2076,7 +2087,8 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   subfolders…" as in the tree); a folder whose `_may.file` is false cannot be chosen, a room
   carries the mark "Room". Each picker's list has one tab stop and is moved with the arrows,
   Home and End; in the folder picker Right and Left expand and collapse. The selector "Type" of
-  "Add…" shows the type names of `accepts`.
+  "Add…" and the candidates show the titles of the types from the folder's `typeTitles` (the
+  type name where it has none).
 * **Rooms (coincident folders):** removing asks first ("Remove from {name}? The sharing through
   this room ends. …"; Delete opens the same question) and offers no Undo; moving out of a room
   asks the same question first; filing, adding and

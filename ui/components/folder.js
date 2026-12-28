@@ -11,7 +11,7 @@ import {
   FOLDER_FEATURE, FOLDER_STATE, folderDetail, isId, objectAddress, addressFolder, withFolder, folderPage, readerOf,
   folderView, childrenPath, childrenPage, chainOf, underRoot, itemOf, listPage, rootOf, listState, folderActions, itemActions,
   undoable, takesUpload, takesFiling, movePlan, pickerPath, pickerRows, rmdirTexts, unfileQuestion, fileQuestion,
-  refusal, focusAfter, moveIndex,
+  refusal, focusAfter, moveIndex, pageFrom, typeLabel,
 } from "../lib/folders.js";
 import { uploadBatch, uploadSender, statusText, batchSummary, UPLOADING, WAITING, FILED, REFUSED } from "../lib/uploading.js";
 
@@ -333,7 +333,8 @@ export class BaseFolder extends HTMLElement {
     if (!f?.childrenNext) return;
     this.#moreFail.delete(id);
     try {
-      const more = childrenPage(await (await this.#api(childrenPath(id, f.childrenNext))).json(), this.lang);
+      // a cursor the server does not know any more: the subfolders from the first page, merged by id
+      const { page: more } = await pageFrom(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang), f.childrenNext);
       const now = this.#folders.get(id) ?? f;
       const seen = new Set(now.children.map((c) => c.id));
       const added = more.children.filter((c) => !seen.has(c.id));
@@ -350,11 +351,15 @@ export class BaseFolder extends HTMLElement {
     const r = this.#roots = fresh ? { rows: [], next: null, q, error: null, loading: true } : { ...this.#roots, loading: true, error: null };
     this.render();
     try {
-      const qs = new URLSearchParams({ ...(q.trim() ? { q: q.trim() } : {}), ...(r.next && !fresh ? { cursor: r.next } : {}) });
-      const page = listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
+      const read = async (cursor) => {
+        const qs = new URLSearchParams({ ...(q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
+        return listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
+      };
+      // a cursor the server does not know any more: the roots from the first page, merged by id
+      const { page } = await pageFrom(read, fresh ? null : r.next);
       if (this.#roots !== r) return;
       const rows = page.rows.map(rootOf).filter(Boolean);
-      for (const x of rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: x.hasChildren, may: x.may, coincident: x.coincident });
+      for (const x of rows) this.#node({ id: x.id, title: x.title, compartment: false, hasChildren: x.hasChildren, may: x.may, coincident: x.coincident, of: x.of });
       this.#roots = { ...r, rows: [...r.rows, ...rows.filter((x) => !r.rows.some((y) => y.id === x.id))], next: page.next, loading: false };
     } catch (e) {
       if (this.#roots === r) this.#roots = { ...r, loading: false, error: e };
@@ -376,14 +381,21 @@ export class BaseFolder extends HTMLElement {
       : { ...before, loading: true, moreError: null };
     this.render();
     let rows = fresh ? [] : l.rows, next = fresh ? null : l.next, hidden = l.hidden, n = fresh ? 0 : (l.pages ?? 1);
+    const read = async (cursor) => {
+      const qs = new URLSearchParams({ ...(this.#search && q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
+      return listPage(await (await this.#api(`/v1/folders/${enc(id)}/items${qs.toString() ? `?${qs}` : ""}`, signal ? { signal } : {})).json());
+    };
+    // a cursor the server does not know any more reads the list from its start, once per reading
+    let restarted = false;
     try {
       for (let k = 0; k < pages; k++) {
         const cursor = k === 0 ? (fresh ? null : l.next) : next;
-        const qs = new URLSearchParams({ ...(this.#search && q.trim() ? { q: q.trim() } : {}), ...(cursor ? { cursor } : {}) });
-        const page = listPage(await (await this.#api(`/v1/folders/${enc(id)}/items${qs.toString() ? `?${qs}` : ""}`, signal ? { signal } : {})).json());
+        const got = await pageFrom(read, cursor, { retry: !restarted });
+        const page = got.page;
+        restarted ||= got.restarted;
         if (seq !== this.#listSeq || this.#sel !== id) return null;
         const seen = new Set(rows.map((r) => r.id));
-        rows = [...rows, ...page.rows.map(itemOf).filter((r) => r && !seen.has(r.id))];
+        rows = [...rows, ...page.rows.map((x) => itemOf(x, page.typeTitles)).filter((r) => r && !seen.has(r.id))];
         hidden = page.hidden; next = page.next; n++;
         if (!next) break;
       }
@@ -476,7 +488,7 @@ export class BaseFolder extends HTMLElement {
     if (id === this.#item && (id === null) === (this.#context === null)) return;
     this.#item = id;
     if (this.#dialogItem && this.#dialogItem !== id) this.#closeDialog();
-    this.#context = item ? { id: item.id, title: item.title, type: item.type, types: item.types, folder: this.#sel } : null;
+    this.#context = item ? { id: item.id, title: item.title, type: item.type, typeTitle: item.typeTitle, types: item.types, folder: this.#sel } : null;
     this.dispatchEvent(new CustomEvent("select", { detail: this.#context }));
     this.#pane = null;
     if (item && this.detail === "pane" && !item.folder && !item.deleted) this.#loadPane(item.id);
@@ -1011,12 +1023,12 @@ export class BaseFolder extends HTMLElement {
         if (!path) { list.replaceChildren(); note.textContent = T("Type a word to search."); return; }
         note.textContent = T("Loading…");
         try {
-          const rows = pickerRows(await (await this.#api(path)).json());
+          const rows = pickerRows(await (await this.#api(path)).json(), f.typeTitles);
           if (mine !== seq || over) return;
           note.textContent = rows.length ? "" : T("No entries.");
           list.replaceChildren(...rows.map((r) => el("li", { role: "option", tabindex: "-1", "aria-selected": "false",
             onclick: () => done(r), onkeydown: (ev) => { if (ev.key === "Enter") { ev.preventDefault?.(); done(r); } } },
-          r.title, r.type ? el("span", { class: "bf-type" }, ` ${r.type}`) : "")));
+          r.title, r.typeTitle ? el("span", { class: "bf-type" }, ` ${r.typeTitle}`) : "")));
           this.#firstStop(options);
         } catch (e) { if (mine === seq && !over) note.textContent = this.#describe(e); }
       };
@@ -1025,7 +1037,7 @@ export class BaseFolder extends HTMLElement {
         oninput: () => { clearTimeout(timer); timer = setTimeout(show, 150); }, onselect: (ev) => ev.stopPropagation?.() });
       const typeSel = accepts && accepts.length > 1
         ? el("label", {}, T("Type"), " ", el("select", { onchange: (ev) => { type = ev.target.value; show(); } },
-          ...accepts.map((t) => el("option", { value: t }, t))))
+          ...accepts.map((t) => el("option", { value: t }, typeLabel(t, f.typeTitles)))))
         : null;
       const box = el("div", { class: "of-note bf-dialog", role: "group", "aria-label": T("Add…"),
         onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); done(null); } } },
@@ -1078,7 +1090,7 @@ export class BaseFolder extends HTMLElement {
         // a subfolder known to have none is a leaf: no expander, no aria-expanded
         const leaf = x.hasChildren === false;
         const li = el("li", { role: "treeitem", "aria-level": String(level), "aria-expanded": leaf ? null : "false", tabindex: "-1" });
-        li._kids = kids;
+        li._kids = kids; li._id = x.id;
         const toggle = async () => {
           if (leaf) return;
           if (!kids.hidden) { kids.hidden = true; li.setAttribute("aria-expanded", "false"); return; }
@@ -1093,7 +1105,8 @@ export class BaseFolder extends HTMLElement {
         };
         const expand = el("button", { type: "button", class: "bf-expander", "aria-hidden": "true", tabindex: "-1", hidden: leaf ? true : null,
           onclick: (ev) => { ev.stopPropagation?.(); toggle(); } }, "›");
-        li.append(expand, el("span", { onclick: () => choose(x.id, li) }, x.title), x.coincident ? el("span", { class: "bf-badge" }, T("Room")) : "",
+        li.append(expand, el("span", { onclick: () => choose(x.id, li) }, x.title), x.of?.title ? el("span", { class: "bf-of" }, ` · ${x.of.title}`) : "",
+          x.coincident ? el("span", { class: "bf-badge" }, T("Room")) : "",
           kids);
         li.addEventListener("keydown", (ev) => {
           if (ev.target !== li) return;
@@ -1107,11 +1120,13 @@ export class BaseFolder extends HTMLElement {
       const moreEntry = (id, cursor, level) => {
         const m = el("li", { role: "treeitem", class: "bf-more", "aria-level": String(level), tabindex: "-1" }, T("More subfolders…"));
         const go = async () => {
-          let v;
-          try { v = childrenPage(await (await this.#api(childrenPath(id, cursor))).json(), this.lang); }
+          let v, restarted;
+          try { ({ page: v, restarted } = await pageFrom(async (c) => childrenPage(await (await this.#api(childrenPath(id, c))).json(), this.lang), cursor)); }
           catch (e) { if (!over) note.textContent = this.#describe(e); return; }
           if (over) return;
-          const added = v.children.map((c) => entry(c, level));
+          // read from the first page again (the cursor was not known any more): only what is not shown yet
+          const shown = new Set(restarted ? [...(m.parentNode?.children ?? [])].map((x) => x._id).filter(Boolean) : []);
+          const added = v.children.filter((c) => !shown.has(c.id)).map((c) => entry(c, level));
           m.replaceWith(...added, ...(v.next ? [moreEntry(id, v.next, level)] : []));
           const first = added[0];
           if (first) { for (const x of items()) x.setAttribute("tabindex", x === first ? "0" : "-1"); first.focus?.(); }
@@ -1125,8 +1140,14 @@ export class BaseFolder extends HTMLElement {
         note.textContent = T("Loading…");
         try {
           const q = String(input.value ?? "").trim();
-          const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(append && next ? { cursor: next } : {}) });
-          const page = listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
+          const read = async (cursor) => {
+            const qs = new URLSearchParams({ ...(q ? { q } : {}), ...(cursor ? { cursor } : {}) });
+            return listPage(await (await this.#api(`/v1/folders${qs.toString() ? `?${qs}` : ""}`)).json());
+          };
+          // a cursor the server does not know any more: the roots anew from the first page
+          const got = await pageFrom(read, append ? next : null);
+          const page = got.page;
+          if (got.restarted) append = false;
           if (mine !== seq || over) return;
           const rows = page.rows.map(rootOf).filter(Boolean);
           next = page.next;
@@ -1230,7 +1251,7 @@ export class BaseFolder extends HTMLElement {
     const l = this.#list;
     if (!l) return [];
     const filter = !this.#search ? loadedFilter(l.q) : null;
-    return filter ? l.rows.filter((r) => filter({ displayName: r.title, badge: r.type })) : l.rows;
+    return filter ? l.rows.filter((r) => filter({ displayName: r.title, badge: r.typeTitle })) : l.rows;
   }
 
   #listKey(ev, id) {
@@ -1416,7 +1437,7 @@ export class BaseFolder extends HTMLElement {
         ondragleave: () => this.#dropLeave(v.id),
         ondrop: (ev) => this.#drop(ev, v.id) },
       el("span", { class: "bf-expander", "aria-hidden": "true", onclick: (ev) => { ev.stopPropagation?.(); if (exp) this.#toggle(v.id); } }, exp ? (open ? "⌄" : "›") : ""),
-      el("span", { class: "bf-node-title" }, n.title || "…"),
+      el("span", { class: "bf-node-title" }, n.title || "…"), n.of?.title ? el("span", { class: "bf-of" }, ` · ${n.of.title}`) : null,
       this.#fail.has(v.id) && v.id !== this.#sel && open ? el("span", { class: "error" }, ` ${this.#describe(this.#fail.get(v.id))}`) : null);
       tree.append(li);
     }
@@ -1516,7 +1537,7 @@ export class BaseFolder extends HTMLElement {
           ondragend: () => { this.#dragFrom = null; } },
         el("span", { class: `bf-icon${r.folder ? " folder" : ""}`, "aria-hidden": "true" }),
         el("span", { class: "bf-item-title" }, r.title), r.deleted ? el("span", { class: "bf-deleted" }, ` (${T("deleted")})`) : null,
-        r.type ? el("span", { class: "bf-type" }, ` ${r.type}`) : null, r.folder ? el("span", { class: "bf-arrow", "aria-hidden": "true" }, " →") : null);
+        r.typeTitle ? el("span", { class: "bf-type" }, ` ${r.typeTitle}`) : null, r.folder ? el("span", { class: "bf-arrow", "aria-hidden": "true" }, " →") : null);
         list.append(li);
       }
       const st = listState({ rows: rows.length, hidden: l.hidden, q: l.q }, T);
@@ -1554,7 +1575,7 @@ export class BaseFolder extends HTMLElement {
       const x = globalThis.document.createElement("base-search-slot");
       x.setAttribute?.("label", this.#t("Search in this folder"));
       x.search = (text, signal) => {
-        if (!this.#search) { this.#list = { ...(this.#list ?? {}), q: text }; this.render(); const f = loadedFilter(text); const rows = (this.#list?.rows ?? []); return Promise.resolve({ items: f ? rows.filter((r) => f({ displayName: r.title, badge: r.type })) : rows, loaded: rows.length }); }
+        if (!this.#search) { this.#list = { ...(this.#list ?? {}), q: text }; this.render(); const f = loadedFilter(text); const rows = (this.#list?.rows ?? []); return Promise.resolve({ items: f ? rows.filter((r) => f({ displayName: r.title, badge: r.typeTitle })) : rows, loaded: rows.length }); }
         return this.#loadList(true, { q: text, signal }).then((l) => (l ? { items: l.rows, more: !!l.next } : null));
       };
       x.addEventListener?.("clear", () => { if (this.#list?.q) this.#loadList(true, { q: "" }); });
