@@ -127,6 +127,13 @@
   td.key { width: 30%; color: var(--colorNeutralForeground2); }
   .md :is(h1, h2, h3) { font-weight: var(--fontWeightSemibold); }
   .md a, a.link { color: var(--colorBrandForeground1); cursor: pointer; }
+  button.link { background: none; border: 0; padding: 0; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; text-decoration: underline; }
+  .rs-table th[scope="row"] { text-align: start; font-weight: 600; }
+  .rs-table td, .rs-table th { vertical-align: top; }
+  .rs-holders { list-style: none; margin: 0; padding: 0; }
+  .rs-tip, .rs-more { background: none; border: 0; padding: 0 2px; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; }
+  .rs-desc { display: block; font-weight: normal; color: var(--colorNeutralForeground2); }
+  .rs-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
   base-action { display: inline-flex; align-items: center; gap: 8px; }
   base-action .action-msg { color: var(--colorPaletteRedForeground1); }
   base-action { flex-wrap: wrap; }

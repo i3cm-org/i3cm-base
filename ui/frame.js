@@ -13,6 +13,7 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+import { seatSections, sectionFor } from "./components/room-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -22,7 +23,7 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -40,6 +41,7 @@ import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter } from "./lib/search-slot.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
+import { seatGroupIcon } from "./lib/seats.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -53,6 +55,7 @@ const UI_DE = {
   ...SEARCH_DE,
   ...BLOCKS_DE,
   ...FOLDER_DE,
+  ...SEATS_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -530,6 +533,8 @@ const ICONS = {
   node: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h4l1.5 1.5h7.5A1.5 1.5 0 0 1 18 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14.5z"/></svg>',
   object: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M4 3.5A1.5 1.5 0 0 1 5.5 2h9A1.5 1.5 0 0 1 16 3.5v13a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 16.5zM7 6h6v1H7zm0 3h6v1H7zm0 3h4v1H7z"/></svg>',
   file: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M5 2h6l4 4v10.5A1.5 1.5 0 0 1 13.5 18h-8A1.5 1.5 0 0 1 4 16.5v-13A1.5 1.5 0 0 1 5.5 2zm6 1v3h3z"/></svg>',
+  // a seat of a room (a seat group in a list): a chair
+  seat: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M6 2.5A1.5 1.5 0 0 1 7.5 1h5A1.5 1.5 0 0 1 14 2.5V10h1a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-.5V18h-1.5v-4.5h-7V18H5.5v-4.5H5a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1h1z"/></svg>',
 };
 
 /**
@@ -603,7 +608,7 @@ class BaseListView extends HTMLElement {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
         it.badge != null ? el("span", { class: "badge" }, it.badge) : null, el("span", { class: "secondary" }, it.secondary || ""));
-      li.querySelector(".icon").innerHTML = ICONS[it.icon] || ICONS.object;
+      li.querySelector(".icon").innerHTML = ICONS[seatGroupIcon(it)] || ICONS.object;
       li.addEventListener("click", () => this.choose(li, it, true));
       li._item = it;
       this.items.push(it); this.ul.append(li);
@@ -875,13 +880,32 @@ document.addEventListener("i3cm-changed", (ev) => {
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (!current) return;
   const { aspect, entry, parentName } = current;
-  // the tree too: names and counts of the entries that show the node, and what lies below it;
-  // writes in quick succession (a component that saves as one types) read the tree once
+  treeAfterWrite(aspect, entry);
+  // a block of seats a module put into its template reads its seats again itself: showing the
+  // node anew would take its focus and its announcement
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-room-seats") return;
+  select(aspect, entry, parentName);
+});
+/** After a write on the node shown: the tree too, names and counts of the entries that show the
+ *  node, and what lies below it; writes in quick succession (a component that saves as one types)
+ *  read the tree once. */
+function treeAfterWrite(aspect, entry) {
   const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
-  select(aspect, entry, parentName);
+}
+// a block of seats a module put into its template or page: the room is gone for the caller after
+// a write (the sections of the Details tab handle this themselves); the focus goes to the heading
+// of the node, or to the first heading of the page
+document.addEventListener("seats-gone", () => {
+  // on a page: its first heading that is shown (not inside something hidden), else the page itself
+  const shown = (e) => { for (let x = e; x; x = x.parentElement) if (x.hidden) return false; return true; };
+  const page = $("#page-content");
+  const h = !$("#page").hidden ? [...page.querySelectorAll("h1, h2, h3")].find(shown) ?? page.firstElementChild ?? page : current ? $("#title") : null;
+  if (!h) return;
+  if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
+  h.focus();
 });
 /** Tree items to read again after components wrote, collected over a short pause. */
 const treeAfterChange = new Set();
@@ -1352,6 +1376,8 @@ class BaseAspectTree extends HTMLElement {
     setScope(this.pane, scopeOf({ aspect: target.aspect }));
     this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
     if (summary) wireModules(this.pane, summary.i3cmContext);
+    // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1445,6 +1471,8 @@ async function select(aspect, entry, parentName) {
   // the entry shown after deleting an object below it says so once
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
+  // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1498,17 +1526,24 @@ function detailsView(detail, id) {
   const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del, editBtn) }, T("Delete…"));
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
-  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
+  const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
+  object.then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
+  // the seats of the room the object is served by, or of the room itself (only on a server with
+  // seats); after a write there the attributes are read again (derived fields), unless a form is
+  // open or another node is shown by the time the answer comes
+  const stale = () => !!formOpen() || current !== here;
+  const seats = objectSeats(id, here, object, () => (stale() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { if (stale()) return; detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
     ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
-    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    Object.assign(f, { api, t: T, lang: navigator.language || "en", seatTitles: seats.titles });
+    f.addEventListener("seats-show", (ev) => seats.focus(ev.detail?.kind));
     // cancelled: the object as it is now (someone may have changed it meanwhile)
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
@@ -1516,7 +1551,31 @@ function detailsView(detail, id) {
     f.edit(id).then(() => f.focusFirst());
   };
   show();
-  return box;
+  return el("div", {}, box, seats.box);
+}
+/**
+ * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
+ * `box`, the seat titles of its rooms for derived fields (`titles`, "kind/seat" → title, filled as
+ * the sections load) and `focus(kind)`, which moves to the section of that room kind (else the
+ * first). `object` is the object's answer as the Details tab read it (one read for both). Writes in
+ * a section read the attributes again (`reread`) instead of showing the whole node anew, so the
+ * focus and the announcement of the section stay.
+ */
+function objectSeats(id, here, object, reread) {
+  const box = el("div", { class: "seat-sections" }), titles = new Map();
+  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) { treeAfterWrite(here.aspect, here.entry); reread(); } });
+  // handled here (onGone), not by the frame's listener for blocks of modules
+  box.addEventListener("seats-gone", (ev) => ev.stopPropagation());
+  seatSections(box, { api, catalog: catalogOnce, id, object, t: T,
+    onLoaded: (m) => { for (const [k, v] of m) titles.set(k, v); formOpen()?.render?.(); },
+    // the room is gone for the caller after a write: the attributes are read again and the focus
+    // goes to the heading of the object, if it is still the one shown
+    onGone: () => {
+      if (current !== here) return;
+      reread();
+      const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
+    } }).catch(() => {});
+  return { box, titles, focus: (kind) => sectionFor(box, kind)?.focusHeading() };
 }
 /**
  * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;

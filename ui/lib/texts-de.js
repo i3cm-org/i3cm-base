@@ -111,3 +111,27 @@ export const FOLDER_DE = {
   "Cancel {name}": "{name} abbrechen", "uploading…": "lädt…",
   "The upload address is not one of the API.": "Die Adresse zum Hochladen gehört nicht zur API.",
 };
+
+// German texts of the seats of rooms (<base-room-seats>), of fields derived from seats and of the
+// version kinds that come with them.
+export const SEATS_DE = {
+  "Seats": "Plätze", "Seat": "Platz", "Holders": "Inhaber", "Actions": "Handlungen", "Room of:": "Raum von:", "Also for:": "Gilt auch für:",
+  "at most one holder": "höchstens ein Inhaber", "and 1 more you cannot read": "und 1 weiterer, für dich nicht lesbar",
+  "and {n} more you cannot read": "und {n} weitere, für dich nicht lesbar", "vacant": "unbesetzt",
+  "Fill seat…": "Besetzen…", "Remove": "Entfernen", "Replace…": "Ersetzen…", "Leave seat": "Platz verlassen",
+  "Fill: {seat}": "Besetzen: {seat}", "{title}: {seat}": "{title}: {seat}", "Remove: {holder} from {seat}": "Entfernen: {holder} von {seat}",
+  "Replace: {seat}": "Ersetzen: {seat}", "Leave seat: {seat}": "Platz verlassen: {seat}", "About {seat}": "Über {seat}",
+  "Remove {holder} from {seat}?": "{holder} von {seat} entfernen?", "Leave seat {seat}?": "Platz {seat} verlassen?",
+  "You lose the rights of this seat.": "Du verlierst die Rechte dieses Platzes.",
+  "You left the seat. The room is no longer readable for you.": "Platz verlassen. Der Raum ist für dich nicht mehr lesbar.",
+  "You left {seat}.": "Du hast {seat} verlassen.",
+  "The room is no longer readable for you.": "Der Raum ist für dich nicht mehr lesbar.",
+  "Group": "Gruppe", "Person": "Person", "Account": "Konto",
+  "{holder} now holds {seat}.": "{holder} sitzt jetzt auf {seat}.", "{holder} removed from {seat}.": "{holder} von {seat} entfernt.",
+  "filled by {module}": "wird von {module} besetzt", "Seats of rooms above": "Plätze übergeordneter Räume",
+  "Further people may have access through rooms above or direct assignments.": "Weitere Personen können über übergeordnete Räume oder direkte Zuordnungen Zugriff haben.",
+  "This room kind is no longer used.": "Diese Raumart wird nicht mehr verwendet.",
+  "Try again": "Erneut versuchen", "Close": "Schließen",
+  "through seat {title}": "über Platz {title}", "through the seats {list}": "über die Plätze {list}", "read-only field": "nur lesbar",
+  "seat changed": "Platz geändert", "changed by the system": "vom System umgestellt",
+};
