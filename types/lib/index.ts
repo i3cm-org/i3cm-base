@@ -123,6 +123,13 @@ export const mutual: FieldDeco = noopF;
  *  (with `@mutual`, either object), the kernel ends the link in the same order and the object at
  *  the other end gets a version. Not on `@partOf` and not where an end needs a link (min 1). */
 export const weak: FieldDeco = noopF;
+/** The kernel writes the reference from the holders of seats of the room kind `kind` (a kind of
+ *  this module, `name` or `ns:name`), at every change of seating, in the same order: the holders
+ *  of the seat (or the union of the seats) at the room the object serves (`serves.via` of the
+ *  kind). Only on the type the kind serves, pointing to `base:Carrier` (to `base:Account` for
+ *  single seats); a single reference for one `single` seat, else a list. Nobody else writes it
+ *  (`attribute.derived`); the type schema names it under `derived`. */
+export function seat(_kind: string, _seats: string | string[]): FieldDeco { return noopF; }
 /** Ordered reference (rank per target). */
 export const ordered: FieldDeco = noopF;
 /** Index the attribute for listing and range queries. */
@@ -182,7 +189,31 @@ export interface ProfileDef { name: string; guardian?: boolean; includes?: strin
  *  module that uploads into such a folder. `itemsFrom`: for existing data only, the attribute the
  *  folders kept their items in before. */
 export interface CompartmentDef { key: string; title: Record<string, string> }
-export interface FolderTypeDef { type: string; compartments?: CompartmentDef[]; upload?: string; accepts?: string[]; itemsFrom?: string }
+export interface FolderTypeDef { type: string; compartments?: CompartmentDef[]; upload?: string; accepts?: string[]; itemsFrom?: string; children?: string }
+/** `export const roomKinds: RoomKindDef[]` in module.ts: templates of rooms with seats. A room
+ *  carries a kind in `base:Room.kind` (`<module>:<name>`), set when it is created or once later in
+ *  the module's `upgrade` hook, by a carrier of the module with `create` on `base:Room` at the
+ *  parent. `serves`: the type of the module whose objects the room serves and their reference to
+ *  the room. `folder`: rooms of the kind are coincident structures (created with `base:Folder` as
+ *  well; `{ types }` limits what the folder shows); `folderOperations` name the module's
+ *  operations (`kernelOnly`) the folder routes run on them. `retired`: no new rooms and no new
+ *  seating.
+ *  A seat gives its holders the seat's profiles (the module's own, without a fixed room) at the
+ *  room and below it. `fill: "grant"`: anyone who may grant the profiles there seats, a holder
+ *  unseats themself; `fill: "operation"`: only the module's code seats (`operation` names the
+ *  operation the frame offers, input `{ room, seat, holder, change }`). `single`: at most one
+ *  holder, an account. Titles and descriptions per language. */
+export interface SeatDef { name: string; title: Record<string, string>; description?: Record<string, string>; profiles: string[]; single?: boolean; fill: "operation" | "grant"; operation?: string; operationTitle?: Record<string, string> }
+export interface FolderOperationDef { op: string; title: Record<string, string> }
+export interface RoomKindDef {
+  name: string;
+  title: Record<string, string>;
+  serves?: { type: string; via: string };
+  folder?: true | { types: string[] };
+  folderOperations?: { file?: FolderOperationDef; unfile?: FolderOperationDef; mkdir?: FolderOperationDef; rmdir?: FolderOperationDef; rename?: FolderOperationDef; upload?: FolderOperationDef };
+  seats: SeatDef[];
+  retired?: true;
+}
 /** `export const color: ColorDef` in module.ts: the number in the color scheme the module starts
  *  at (an integer from 0, default 0); after the scheme's last number it goes on at 0. */
 export interface ColorDef { start: number }
@@ -198,7 +229,7 @@ export interface ColorDef { start: number }
  *  `directOnly`, and the account is a person's (`operation.human_only` for agent accounts).
  *  `secretResult`: the answer carries a secret (a redemption code): it is never kept for a repeat
  *  with the same `Idempotency-Key` (`idempotency.secret_result`), nor by a generator run. */
-export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean }
+export interface OperationDef { name: string; impersonates?: string[]; dataSource?: boolean; hookOnly?: boolean; directOnly?: boolean; humanOnly?: boolean; secretResult?: boolean; kernelOnly?: boolean }
 /** `export const pane: PaneDef` in module.ts: the module offers the panes of agents. `type`: a type
  *  of the module with exactly one reference to `base:AgentAccount` (or a subtype); `show` and
  *  `keys`: operations of the module marked `directOnly` (or `humanOnly`), run in the caller's
@@ -237,7 +268,12 @@ export type HookDef =
    *  or none for all; `part`: a part of the object was created, changed, deleted or moved to
    *  another whole). It reads as the module's (first) carrier, only reads, and may refuse the
    *  transaction. The module needs a carrier. */
-  | { type: string; phase: "transaction"; on?: TransactionKind | TransactionKind[]; op: string };
+  | { type: string; phase: "transaction"; on?: TransactionKind | TransactionKind[]; op: string }
+  /** A change of seating at a room of the room kind `kind` (`ns:name`), in the order that made it:
+   *  per holder seated or unseated, directly or through `seat`/`unseat` of module code, and when a
+   *  holder is deleted (not when the room is deleted). Params `{ room, kind, seat, holder, change:
+   *  "add" | "remove" }`; phase after only. */
+  | { kind: string; on: "seat"; phase?: "after"; op: string };
 /** One entry of `changed` in the parameters of a transaction hook: the object, its kinds of
  *  change, whether it was deleted, the types attached and detached (sets), and `by`: the account
  *  that wrote the change (the identity of the code that ran it, a carrier rather than the outer

@@ -9,10 +9,14 @@ export abstract class Structure {
   @indexed name!: string;
 }
 
-/** Room: carrier of rights; every object lies in at least one room, a room in its parent. */
+/** Room: carrier of rights; every object lies in at least one room, a room in its parent.
+ * `kind`: the room kind (`<module>:<kind>`, `roomKinds` in module.ts) whose seats the room has;
+ * set when the room is created or once later by the kind's module, then fixed
+ * (`room.kind_fixed`). */
 @ns("base") @noFreeze @defaultView({ icon: "room.svg" }) @iconWeight(500)
 export class Room extends Structure {
   parent?: Ref<Room, "children">;
+  @indexed kind?: string;
 }
 
 /** Folder: orders objects without giving rights. A sub-folder is a part of its parent folder

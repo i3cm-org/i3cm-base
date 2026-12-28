@@ -1699,3 +1699,79 @@ test("@retries: processing types and their generated failure types", () => {
   assert.deepEqual(errs(`@ns("x") @failureContext("c") export class A {}\n`), ["failure.context_without_retries"]);
   assert.deepEqual(errs(`@ns("x") @retries(2) export class A {}\n@ns("x") export class AFailure {}\n`), ["failure.name_taken"]);
 });
+
+/** A module repo with room kinds: `files` replace or add files of the repo. */
+function kindRepo(files = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-kinds-"));
+  const all = {
+    "i3cm/module.ts": `import type { ProfileDef, RoomKindDef, HookDef } from "@i3cm/lib";
+export const module = { name: "mb", requires: ["base"] };
+export const rooms: string[] = [];
+export const profiles: ProfileDef[] = [
+  { name: "owner", rights: [{ sign: "+", art: ["read", "write"], types: ["mb:Mailbox"] }] },
+  { name: "reader", rights: [{ sign: "+", art: ["read"], types: ["mb:Mailbox"] }] },
+];
+export const operations = [{ name: "pickClerk" }];
+export const hooks: HookDef[] = [{ kind: "mailbox", on: "seat", phase: "after", op: "pickClerk" }];
+export const roomKinds: RoomKindDef[] = [{
+  name: "mailbox", title: { en: "Mailbox" }, serves: { type: "Mailbox", via: "room" },
+  seats: [
+    { name: "owner", title: { en: "Owner" }, profiles: ["owner"], single: true, fill: "grant" },
+    { name: "clerk", title: { en: "Clerk" }, profiles: ["reader"], fill: "operation", operation: "pickClerk" },
+  ],
+}];
+`,
+    "i3cm/types/mail.ts": `import { ns, seat, Ref } from "@i3cm/lib";
+import { Room, Account, Carrier } from "@i3cm/base";
+@ns("mb") export class Mailbox {
+  title!: string;
+  room?: Ref<Room, "mailboxes">;
+  @seat("mailbox", "owner") owner?: Ref<Account, "ownedMailboxes">;
+  @seat("mailbox", ["owner", "clerk"]) staff?: Ref<Carrier, "staffedMailboxes">[];
+}
+`,
+    ...files,
+  };
+  for (const [name, content] of Object.entries(all)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  return dir;
+}
+
+test("reads room kinds, seat hooks and @seat; qualifies names", () => {
+  const cat = buildCatalog(typesDir, { modules: [kindRepo()] });
+  const m = cat.modules.find((x) => x.name === "mb");
+  const k = m.roomKinds[0];
+  assert.equal(k.name, "mailbox");
+  assert.deepEqual(k.serves, { type: "mb:Mailbox", via: "room" });
+  assert.deepEqual(k.seats[0].profiles, ["mb:owner"]);
+  assert.equal(k.seats[1].operation, "pickClerk");
+  const h = m.hooks.find((x) => x.on === "seat");
+  assert.equal(h.kind, "mb:mailbox");
+  const owner = cat.references.find((r) => r.name === "mb:Mailbox.owner");
+  assert.deepEqual(owner.seat, { kind: "mb:mailbox", seats: ["owner"] });
+  const staff = cat.references.find((r) => r.name === "mb:Mailbox.staff");
+  assert.deepEqual(staff.seat, { kind: "mb:mailbox", seats: ["owner", "clerk"] });
+  assert.ok(cat.types.find((t) => t.name === "base:Room").attributes.some((a) => a.name === "kind"));
+  assert.ok(cat.types.find((t) => t.name === "base:Group").attributes.some((a) => a.name === "seat"));
+});
+
+test("refuses bad room kinds and @seat", () => {
+  const fails = (files, id) => {
+    let e;
+    try {
+      buildCatalog(typesDir, { modules: [kindRepo(files)] });
+    } catch (x) {
+      e = x;
+    }
+    assert.ok(e, `expected ${id}`);
+    assert.equal(e.id ?? e.error_id ?? e.errorId, id, String(e));
+  };
+  const base = fs.readFileSync(path.join(kindRepo(), "i3cm/module.ts"), "utf8");
+  fails({ "i3cm/module.ts": base.replace(`name: "owner", title`, `name: "own:er", title`) }, "roomKinds.bad_definition");
+  fails({ "i3cm/module.ts": base.replace(`profiles: ["owner"]`, `profiles: ["base:admin"]`) }, "seat.foreign_profile");
+  fails({ "i3cm/module.ts": base.replace(`op: "pickClerk" }];`, `op: "nothing" }];`) }, "typecat.unknown_operation");
+  const types = fs.readFileSync(path.join(kindRepo(), "i3cm/types/mail.ts"), "utf8");
+  fails({ "i3cm/types/mail.ts": types.replace(`@seat("mailbox", "owner")`, `@seat("mailbox", "nobody")`) }, "seat.bad_derived");
+});

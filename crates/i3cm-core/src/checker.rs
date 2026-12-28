@@ -330,6 +330,18 @@ pub fn check(m: &Model) -> Result<()> {
             {
                 return Err(bad("upload names an operation of the module").with("upload", op.clone()));
             }
+            if let Some(t) = &f.children
+                && (m.type_def(t).is_none() || !m.is_a(t, crate::catalog::FOLDER))
+            {
+                return Err(bad("children names a subtype of base:Folder").with("children", t.clone()));
+            }
+        }
+    }
+    check_room_kinds(m)?;
+    // `@seat` on references: the kernel writes their links from the holders of seats
+    for r in &c.references {
+        if let Some(src) = &r.seat {
+            check_seat_ref(m, r, src)?;
         }
     }
 
@@ -536,6 +548,23 @@ pub fn check(m: &Model) -> Result<()> {
                 .with("op", o.name.clone()));
             }
         }
+        // operations only the kernel starts (folder operations, uploads): no hook, schedule or
+        // request runs them
+        for o in module.operations.iter().filter(|o| o.kernel_only) {
+            if o.hook_only
+                || o.direct()
+                || o.data_source
+                || module.hooks.iter().any(|h| h.op == o.name)
+                || module.schedules.iter().any(|s| s.op == o.name)
+            {
+                return Err(err(
+                    "operation.kernel_only",
+                    "an operation only the kernel starts is not for hooks only, no data source, not only for requests, and no hook or schedule runs it",
+                )
+                .with("module", module.name.clone())
+                .with("op", o.name.clone()));
+            }
+        }
         // operations only a request starts: no hook and no schedule runs them (as typecat)
         for o in module.operations.iter().filter(|o| o.direct()) {
             if o.hook_only || module.hooks.iter().any(|h| h.op == o.name) || module.schedules.iter().any(|s| s.op == o.name) {
@@ -620,7 +649,23 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
     if h.end.is_some() && !matches!(h.on.as_str(), "link" | "unlink") {
         return Err(bad("`end` belongs to hooks on link and unlink"));
     }
+    if h.kind.is_some() != (h.on == "seat") {
+        return Err(bad("a hook on seat names a room kind (`kind`), and only it does"));
+    }
     match (h.on.as_str(), &h.filter) {
+        // seating changes at rooms of a kind, after each change, in the order that made it
+        ("seat", None) => {
+            if !h.type_name.is_empty() || h.text_type.is_some() {
+                return Err(bad("a hook on seat names a room kind, no type, text type or end"));
+            }
+            if h.phase != "after" {
+                return Err(bad("hooks on seat run in phase after"));
+            }
+            let kind = h.kind.as_deref().unwrap_or_default();
+            if m.room_kind(kind).is_none() {
+                return Err(err("seat.unknown", "a hook names an unknown room kind").with("module", module).with("kind", kind));
+            }
+        }
         // lifecycle: once per tenant when the module is activated or its version changes, as the
         // module's carrier
         ("activate" | "upgrade", None) => {
@@ -996,4 +1041,136 @@ pub fn pane_refs<'a>(m: &'a Model, t: &str) -> Vec<&'a crate::catalog::RefDef> {
                 && r.target.type_name != ANY
         })
         .collect()
+}
+
+/// Room kinds (`roomKinds`): names of their own, seats whose profiles are the module's own,
+/// carry no fixed room and are no `data` profiles (also those they include), a `fill` of
+/// [`crate::catalog::SEAT_FILL`], operations of the module, a served type with a reference to
+/// the room, and folder operations only for coincident kinds.
+fn check_room_kinds(m: &Model) -> Result<()> {
+    for module in &m.catalog.modules {
+        let has_op = |op: &str| module.operations.iter().any(|o| o.name == op || format!("{}:{}", module.name, o.name) == op);
+        let mut names = BTreeSet::new();
+        for k in &module.room_kinds {
+            let full = format!("{}:{}", module.name, k.name);
+            let bad = |d: &str| err("roomKinds.bad_definition", d).with("module", module.name.clone()).with("kind", full.clone());
+            if k.name.is_empty() || k.name.contains([':', '/']) || !names.insert(k.name.clone()) {
+                return Err(bad("each room kind has a name of its own, without : or /"));
+            }
+            if let Some(sv) = &k.serves {
+                let Some(r) = m.ref_at(&sv.type_name, &sv.via) else {
+                    return Err(bad("serves.via names a reference of the served type")
+                        .with("type", sv.type_name.clone())
+                        .with("via", sv.via.clone()));
+                };
+                if r.holder.max != Some(1)
+                    || !(r.target.type_name == crate::catalog::ROOM || m.is_a(&r.target.type_name, crate::catalog::ROOM))
+                {
+                    return Err(bad("serves.via names a reference to one base:Room").with("via", sv.via.clone()));
+                }
+            }
+            if let Some(crate::catalog::KindFolder::Types { types }) = &k.folder
+                && let Some(t) = types.iter().find(|t| m.type_def(t).is_none())
+            {
+                return Err(bad("folder.types names known types").with("type", t.clone()));
+            }
+            if !k.folder_operations.is_empty() && !k.is_folder() {
+                return Err(bad("folderOperations belong to a room kind with folder"));
+            }
+            for (key, o) in &k.folder_operations {
+                if !crate::catalog::FOLDER_OPERATION_KEYS.contains(&key.as_str()) {
+                    return Err(bad("folderOperations takes file, unfile, mkdir, rmdir, rename and upload").with("key", key.clone()));
+                }
+                if !has_op(&o.op) {
+                    return Err(bad("a folder operation names an operation of the module").with("op", o.op.clone()));
+                }
+            }
+            let mut seats = BTreeSet::new();
+            for st in &k.seats {
+                if st.name.is_empty() || st.name.contains([':', '/']) || !seats.insert(st.name.clone()) {
+                    return Err(bad("each seat has a name of its own, without : or /").with("seat", st.name.clone()));
+                }
+                if !crate::catalog::SEAT_FILL.contains(&st.fill.as_str()) {
+                    return Err(bad("fill is operation or grant").with("seat", st.name.clone()));
+                }
+                if let Some(op) = &st.operation
+                    && !has_op(op)
+                {
+                    return Err(bad("a seat's operation is an operation of the module")
+                        .with("seat", st.name.clone())
+                        .with("op", op.clone()));
+                }
+                if st.profiles.is_empty() {
+                    return Err(bad("a seat names at least one profile").with("seat", st.name.clone()));
+                }
+                for p in &st.profiles {
+                    check_seat_profile(m, &module.name, &full, &st.name, p, &mut BTreeSet::new())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A profile of a seat (and what it includes): the module's own (`seat.foreign_profile`), without
+/// a fixed room and no `data` profile (`seat.profile_fixed_room`).
+fn check_seat_profile(m: &Model, module: &str, kind: &str, seat: &str, p: &str, seen: &mut BTreeSet<String>) -> Result<()> {
+    if !seen.insert(p.to_string()) {
+        return Ok(());
+    }
+    let q = if p.contains(':') { p.to_string() } else { format!("{module}:{p}") };
+    let def = m.catalog.modules.iter().find(|x| x.name == module).and_then(|x| x.profiles.iter().find(|r| r.name == q));
+    let Some(def) = def else {
+        return Err(err("seat.foreign_profile", "a seat names a profile of its own module only")
+            .with("module", module)
+            .with("kind", kind)
+            .with("seat", seat)
+            .with("profile", p));
+    };
+    if def.assign() == "data" || def.rights.iter().any(|r| !r.room.is_empty()) {
+        return Err(err("seat.profile_fixed_room", "a profile of a seat names no fixed room and is no data profile")
+            .with("module", module)
+            .with("kind", kind)
+            .with("seat", seat)
+            .with("profile", q.clone()));
+    }
+    for i in &def.includes {
+        check_seat_profile(m, module, kind, seat, i, seen)?;
+    }
+    Ok(())
+}
+
+/// `@seat(kind, seats)` on a reference: a kind and seats that exist, held by the type the kind
+/// serves, pointing to carriers (to accounts only where every seat is `single`); a single
+/// reference only for one `single` seat.
+fn check_seat_ref(m: &Model, r: &crate::catalog::RefDef, src: &crate::catalog::SeatSource) -> Result<()> {
+    let bad = |d: &str| err("seat.bad_derived", d).with("reference", r.name.clone()).with("kind", src.kind.clone());
+    let Some((km, k)) = m.room_kind(&src.kind) else { return Err(bad("@seat names a room kind that exists")) };
+    if km.name != Model::module_of(&r.name) {
+        return Err(bad("@seat names a room kind of the reference's own module"));
+    }
+    let Some(sv) = &k.serves else { return Err(bad("the room kind of @seat names the type it serves")) };
+    if r.holder.type_name != sv.type_name && !m.is_a(&r.holder.type_name, &sv.type_name) {
+        return Err(bad("@seat belongs to the type the room kind serves").with("type", sv.type_name.clone()));
+    }
+    let mut all_single = !src.seats.is_empty();
+    for n in &src.seats {
+        let Some(st) = k.seat(n) else { return Err(bad("@seat names seats of the room kind").with("seat", n.clone())) };
+        all_single &= st.single;
+    }
+    if src.seats.is_empty() {
+        return Err(bad("@seat names at least one seat"));
+    }
+    let t = r.target.type_name.as_str();
+    let carriers = t == "base:Carrier" || (all_single && (t == "base:Account" || t == "base:PersonAccount"));
+    if !carriers {
+        return Err(bad("@seat points to base:Carrier (to base:Account only for single seats)").with("target", t));
+    }
+    if r.holder.max == Some(1) && !(all_single && src.seats.len() == 1) {
+        return Err(bad("a single reference derives from one single seat; else it is a list"));
+    }
+    if r.part_of || r.holder.min > 0 {
+        return Err(bad("@seat on an optional reference that is no part"));
+    }
+    Ok(())
 }

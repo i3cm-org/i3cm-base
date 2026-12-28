@@ -19,6 +19,10 @@ export abstract class Carrier {}
 @ns("base") @defaultView({ icon: "group.svg" }) @iconWeight(500)
 export class Group extends Carrier {
   @unique @indexed name!: string;
+  /** A seat group (`<module>:<kind>/<seat>`): the kernel's group of the holders of a seat at a
+   * room, named `seat:<room>:<seat>`. Only the kernel writes it, its assignments and its
+   * memberships (`seat.kernel_only`). */
+  @indexed seat?: string;
 }
 
 @ns("base") @abstractType

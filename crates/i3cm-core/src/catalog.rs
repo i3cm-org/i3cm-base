@@ -29,6 +29,7 @@ fn cloned_from_ref() -> RefDef {
         rights_relevant: false,
         no_clone: true,
         weak: false,
+        seat: None,
     }
 }
 /// The fields every failure type carries (generated per processing type, `@retries`).
@@ -61,6 +62,13 @@ pub const FOLDER_ITEMS: &str = "base:Folder.items";
 pub const SAVED_DOCUMENT: &str = "base:SavedDocument";
 /// Why a save did not reach its object: the part that makes a kept document an open case.
 pub const SAVE_CONFLICT: &str = "base:SaveConflict";
+/// The kind of a room (`base:Room.kind`, `<module>:<kind>`): set once, never changed.
+pub const ROOM_KIND_ATTR: &str = "kind";
+/// The seat a group is (`base:Group.seat`, `<module>:<kind>/<seat>`): set by the kernel only.
+pub const GROUP_SEAT_ATTR: &str = "seat";
+/// Prefix of the names of seat groups (`seat:<room>:<seat>`), reserved for them, and of the
+/// `origin` of their assignments (`seat:<module>:<kind>/<seat>`).
+pub const SEAT_PREFIX: &str = "seat:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -145,6 +153,124 @@ pub struct Module {
     /// its own, with their compartments and what may be filed in them.
     #[serde(rename = "folderTypes", default, skip_serializing_if = "Vec::is_empty")]
     pub folder_types: Vec<FolderTypeDef>,
+    /// The module's room kinds (`roomKinds` in `module.ts`): templates of rooms with seats.
+    #[serde(rename = "roomKinds", default, skip_serializing_if = "Vec::is_empty")]
+    pub room_kinds: Vec<RoomKindDef>,
+}
+
+/// The text of a title in language `lang`, else in English, else in any language; `None` without
+/// any.
+pub fn title_in(title: &BTreeMap<String, String>, lang: &str) -> Option<String> {
+    let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+    title.get(primary).or_else(|| title.get("en")).or_else(|| title.values().next()).cloned()
+}
+
+/// A room kind of a module (`roomKinds` in `module.ts`): the template of rooms that carry it in
+/// `base:Room.kind` (`<module>:<name>`). It names the seats of such a room, each with the
+/// profiles of the module a holder gets at the room (and below it). `serves`: the type of the
+/// module's objects such a room serves and their reference to the room (`via`). `folder`: rooms
+/// of the kind are coincident structures (`true`, or `{types}` to limit what the folder shows),
+/// with the module's operations for the folder routes (`folderOperations`). `retired`: no new
+/// rooms of the kind and no new seating.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoomKindDef {
+    pub name: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<ServesDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<KindFolder>,
+    #[serde(rename = "folderOperations", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_operations: BTreeMap<String, FolderOperationDef>,
+    #[serde(default)]
+    pub seats: Vec<SeatDef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+}
+
+impl RoomKindDef {
+    /// Rooms of the kind are coincident structures (room and folder in one).
+    pub fn is_folder(&self) -> bool {
+        match &self.folder {
+            Some(KindFolder::Flag(b)) => *b,
+            Some(KindFolder::Types { .. }) => true,
+            None => false,
+        }
+    }
+
+    /// The seat `name` of the kind.
+    pub fn seat(&self, name: &str) -> Option<&SeatDef> {
+        self.seats.iter().find(|s| s.name == name)
+    }
+}
+
+/// The keys `folderOperations` of a room kind may name: the folder routes on a coincident
+/// structure run these operations of the module.
+pub const FOLDER_OPERATION_KEYS: [&str; 6] = ["file", "unfile", "mkdir", "rmdir", "rename", "upload"];
+
+/// The type a room kind serves, and the reference of that type to the room (`Ref<base:Room>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServesDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub via: String,
+}
+
+/// `folder` of a room kind: `true`, or the types the folder shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KindFolder {
+    Flag(bool),
+    Types { types: Vec<String> },
+}
+
+/// An operation of the module the folder routes run on a coincident structure of the kind, with
+/// its title per language.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderOperationDef {
+    pub op: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+}
+
+/// How a seat is filled: only by the module's code (`operation`), or also directly by anyone who
+/// may grant its profiles there (`grant`).
+pub const SEAT_FILL: [&str; 2] = ["operation", "grant"];
+
+/// A seat of a room kind: holders (accounts and groups; with `single` one account) get the
+/// profiles of the seat at the room. `fill` says who seats (see [`SEAT_FILL`]); `operation` names
+/// the module's operation the frame offers for seating (input `{room, seat, holder, change}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SeatDef {
+    pub name: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub description: BTreeMap<String, String>,
+    pub profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single: bool,
+    pub fill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(rename = "operationTitle", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operation_title: BTreeMap<String, String>,
+}
+
+impl SeatDef {
+    /// Seated directly (`grant`) as well as by the module's code.
+    pub fn by_grant(&self) -> bool {
+        self.fill == "grant"
+    }
+}
+
+/// A reference whose links the kernel derives from the holders of seats (`@seat(kind, seats)`):
+/// the kind (`<module>:<name>`) and its seats, whose holders the reference names (a union).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeatSource {
+    pub kind: String,
+    pub seats: Vec<String>,
 }
 
 /// A folder type of a module: a subtype of `base:Folder` the module defines. The kernel creates
@@ -165,6 +291,10 @@ pub struct FolderTypeDef {
     pub accepts: Vec<String>,
     #[serde(rename = "itemsFrom", default, skip_serializing_if = "Option::is_none")]
     pub items_from: Option<String>,
+    /// The folder type a new sub-folder of such a folder takes when the route is given none
+    /// (`children`); none: the folder's own type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<String>,
 }
 
 /// A compartment of a folder type: a sub-folder that always exists, with its key (`compartment`
@@ -179,13 +309,7 @@ pub struct CompartmentDef {
 impl CompartmentDef {
     /// The title in language `lang`, else in English, else any, else the key.
     pub fn title_in(&self, lang: &str) -> String {
-        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
-        self.title
-            .get(primary)
-            .or_else(|| self.title.get("en"))
-            .or_else(|| self.title.values().next())
-            .cloned()
-            .unwrap_or_else(|| self.key.clone())
+        title_in(&self.title, lang).unwrap_or_else(|| self.key.clone())
     }
 }
 
@@ -315,6 +439,11 @@ pub struct OperationDef {
     /// `idempotency.secret_result`), nor as the result of a generator run.
     #[serde(rename = "secretResult", default, skip_serializing_if = "std::ops::Not::not")]
     pub secret_result: bool,
+    /// Runs only when the kernel starts it for a caller (the operations of folder routes and
+    /// uploads): a request, a hook, a schedule or module code calling it is refused with
+    /// `operation.kernel_only`; `caller` is in the call's context, never in its input.
+    #[serde(rename = "kernelOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub kernel_only: bool,
 }
 
 impl OperationDef {
@@ -363,6 +492,9 @@ pub struct FirstDef {
 pub struct HookDef {
     #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
     pub type_name: String,
+    /// Only for `on: "seat"`: the room kind (`<module>:<name>`) whose seating changes fire it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Named filter (`@name` or `@ns:name`) of a filter hook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -869,6 +1001,10 @@ pub struct RefDef {
     /// a link (min 1) at an object that keeps living (`reference.weak_not_allowed`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weak: bool,
+    /// The kernel writes the links from the holders of seats (`@seat`): nobody else writes them
+    /// (`attribute.derived`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatSource>,
 }
 
 impl RefDef {
@@ -1292,6 +1428,28 @@ impl Model {
     /// the folder part of their objects ([`Model::rights_types`]).
     pub fn folder_subtypes(&self) -> Vec<String> {
         self.catalog.types.iter().filter(|t| t.name != FOLDER && self.is_a(&t.name, FOLDER)).map(|t| t.name.clone()).collect()
+    }
+
+    /// The reference type `t` (or a supertype of it) holds at its end `end`.
+    pub fn ref_at(&self, t: &str, end: &str) -> Option<&RefDef> {
+        self.catalog.references.iter().find(|r| r.holder.end == end && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name)))
+    }
+
+    /// The room kind `full` (`<module>:<name>`) with its module.
+    pub fn room_kind(&self, full: &str) -> Option<(&Module, &RoomKindDef)> {
+        let (module, name) = full.split_once(':')?;
+        let m = self.catalog.modules.iter().find(|m| m.name == module)?;
+        m.room_kinds.iter().find(|k| k.name == name).map(|k| (m, k))
+    }
+
+    /// Every room kind of the module declarations with its full name (`<module>:<name>`).
+    pub fn room_kinds(&self) -> impl Iterator<Item = (String, &Module, &RoomKindDef)> {
+        self.catalog.modules.iter().flat_map(|m| m.room_kinds.iter().map(move |k| (format!("{}:{}", m.name, k.name), m, k)))
+    }
+
+    /// The references the kernel derives from the holders of seats of kind `kind`.
+    pub fn seat_refs(&self, kind: &str) -> impl Iterator<Item = &RefDef> {
+        self.catalog.references.iter().filter(move |r| r.seat.as_ref().is_some_and(|s| s.kind == kind))
     }
 
     /// The folder types of the module declarations, with the module that declares each.
