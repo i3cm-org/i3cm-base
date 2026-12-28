@@ -3,8 +3,9 @@
 //! read with `get`, `ends` and `query` (the example component built against 0.13.0, bound by a
 //! test catalog). Three shapes of a planning module:
 //!
-//! 1. removing a step with 60 dependencies: the operation asks `blockers` twice, then deletes the
-//!    step; an after-delete hook on each dependency reads it and what it names;
+//! 1. removing a step that 60 dependencies need: the operation asks `blockers` twice, then deletes
+//!    the dependencies and the step in one order; an after-delete hook on each dependency reads it
+//!    and what it names;
 //! 2. cloning a step with 20 dependencies: an after-create hook on the step and on each
 //!    dependency reads the object and what it names (21 runs);
 //! 3. adding the n-th dependency to a plan: a link hook reads the whole plan (`ends` and `get`
@@ -297,21 +298,21 @@ impl Env {
     }
 }
 
-/// Removing a step with 60 dependencies (two `blockers`, then the delete, an after-delete hook
-/// per dependency), cloning a step with 20 dependencies (an after-create hook per object, 21
+/// Removing a step that 60 dependencies need (two `blockers`, then the delete of the dependencies
+/// and the step, an after-delete hook per dependency), cloning a step with 20 dependencies (an after-create hook per object, 21
 /// runs) and adding dependencies one by one to a plan whose link hook reads the whole plan.
 #[test]
 fn hooks_that_read_cost_a_bounded_number_of_statements() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        // 1. remove a step with 60 dependencies
+        // 1. remove a step that 60 dependencies (of another step) need
         let e = Env::new().await;
         let (_, _, steps) = e.plan(3).await;
-        e.deps(steps[0], steps[1], 60).await;
+        e.deps(steps[1], steps[0], 60).await;
         let ctx = e.ctx(e.user).await;
         let (remove, r) = e
             .measure(
-                "remove a step with 60 dependencies (2 blockers, delete, 60 delete hooks)",
+                "remove a step 60 dependencies need (2 blockers, delete of the 60 and the step, 60 delete hooks)",
                 false,
                 e.rt.run_op(&ctx, "example", "costRemove", &json!({"id": steps[0].to_string()}), None),
             )

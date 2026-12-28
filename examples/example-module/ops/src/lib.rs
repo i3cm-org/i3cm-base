@@ -785,14 +785,19 @@ impl Guest for Example {
                 }
                 Ok(json!({ "read": read, "queried": queried }).to_string())
             }
-            // asks twice what stands in the way of deleting `id`, then deletes it (a module's
-            // "remove step")
+            // a module's "remove step": asks twice what stands in the way of deleting `id`, then
+            // deletes what does (the dependencies that need it) and `id` in one order
             #[cfg(feature = "v13")]
             "costRemove" => {
                 let id = args["id"].as_str().unwrap_or_default().to_string();
+                let first: Value = serde_json::from_str(&conn.blockers(std::slice::from_ref(&id))?).map_err(|e| e.to_string())?;
                 conn.blockers(std::slice::from_ref(&id))?;
-                conn.blockers(std::slice::from_ref(&id))?;
-                conn.order(&json!([{ "op": "delete", "id": id }]).to_string())
+                let mut gone: Vec<String> = first["blockers"].as_array().cloned().unwrap_or_default().iter().filter_map(|b| b["object"].as_str().map(str::to_string)).collect();
+                gone.sort();
+                gone.dedup();
+                let mut ops: Vec<Value> = gone.iter().map(|o| json!({ "op": "delete", "id": o })).collect();
+                ops.push(json!({ "op": "delete", "id": id }));
+                conn.order(&Value::Array(ops).to_string())
             }
             // what lies in a room (only what this identity may read), page by page
             "children" => {
