@@ -1264,6 +1264,32 @@ impl Model {
             .find_map(|a| self.catalog.modules.iter().flat_map(|m| &m.folder_types).find(|f| f.type_name == a.name))
     }
 
+    /// The types whose rights cover type part `t` of an object carrying `types` (its types,
+    /// implied ones and supertypes included): `t` itself, with two exceptions. The part
+    /// `base:Structure` (the name) follows the room part of a room, else the folder part. The
+    /// part `base:Folder` is covered by rights on `base:Folder` and on the folder types (subtypes
+    /// of `base:Folder`) the object carries. A block on any of them stops what a plus right on
+    /// another allows ([`crate::rights::Subject::may_part`]).
+    pub fn rights_types<'a>(&self, t: &str, types: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+        let types: Vec<&String> = types.into_iter().collect();
+        let t = if t == STRUCTURE { if types.iter().any(|x| *x == ROOM) { ROOM } else { FOLDER } } else { t };
+        let mut out = vec![t.to_string()];
+        if t == FOLDER {
+            for x in types {
+                if x != FOLDER && self.is_a(x, FOLDER) && !out.contains(x) {
+                    out.push(x.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The module types that derive from `base:Folder` (folder types), as rights on them cover
+    /// the folder part of their objects ([`Model::rights_types`]).
+    pub fn folder_subtypes(&self) -> Vec<String> {
+        self.catalog.types.iter().filter(|t| t.name != FOLDER && self.is_a(&t.name, FOLDER)).map(|t| t.name.clone()).collect()
+    }
+
     /// The folder types of the module declarations, with the module that declares each.
     pub fn folder_types(&self) -> impl Iterator<Item = (&str, &FolderTypeDef)> {
         self.catalog.modules.iter().flat_map(|m| m.folder_types.iter().map(move |f| (m.name.as_str(), f)))
@@ -1774,11 +1800,20 @@ impl Model {
         }
         for r in self.part_refs(t) {
             let w = &r.target.type_name;
-            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: vec![w.clone()] });
+            // rights on a folder type cover the folder part of its folders, and so reach their
+            // sub-folders as rights on `base:Folder` do
+            let mut first = vec![w.clone()];
+            if w == FOLDER {
+                first.extend(self.folder_subtypes());
+            }
+            out.push(WholeOrigin { origin: whole_origin(&r.name, 1), types: first });
             for up in self.plan_down(w, depth - 1) {
                 let Some(level) = whole_level(&up.origin) else { continue };
                 let origin = whole_origin(&r.name, level + 1);
                 let mut types = vec![w.clone()];
+                if w == FOLDER {
+                    types.extend(self.folder_subtypes());
+                }
                 for x in up.types {
                     if !types.contains(&x) {
                         types.push(x);

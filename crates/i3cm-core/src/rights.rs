@@ -15,7 +15,7 @@
 //! that type in objects of its subtypes (the attributes, texts and content declared there),
 //! never the subtypes' own parts; callers check each type part separately.
 
-use crate::catalog::{ANY, Art, FOLDER, ROOM, STRUCTURE, Sign};
+use crate::catalog::{ANY, Art, STRUCTURE, Sign};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -37,10 +37,10 @@ impl EffRight {
             || (self.arts.contains(&Art::All) && art != Art::Backup)
             || (self.sign == Sign::Plus && art == Art::Read && self.arts.contains(&Art::Write));
         // the part `base:Structure` (`name`) follows the right on the room or folder part of the
-        // same object; which of the two the object carries, the store decides per object
-        // (`Store::may_obj`), lists of both kinds take either
+        // same object: callers ask for those parts (`Model::rights_types`); a right never names
+        // `base:Structure` itself, only `*` covers it here
         if type_name == STRUCTURE {
-            return art_ok && self.types.iter().any(|t| t == ROOM || t == FOLDER || t == ANY);
+            return art_ok && self.types.iter().any(|t| t == ANY);
         }
         let type_ok = self.types.iter().any(|t| t == type_name || t == ANY);
         art_ok && type_ok
@@ -201,6 +201,21 @@ impl Subject {
             }
         }
         Decision::Denied
+    }
+
+    /// [`Subject::may`] for a type part that rights on several types cover (see
+    /// [`crate::catalog::Model::rights_types`]): a block on any of `types` stops it, a plus right
+    /// on any of them allows it.
+    pub fn may_part(&self, art: Art, types: &[String], places: &Places) -> bool {
+        let mut allowed = false;
+        for t in types {
+            match self.decide(art, t, places) {
+                Decision::Blocked { .. } => return false,
+                Decision::Allowed { .. } => allowed = true,
+                Decision::Denied => {}
+            }
+        }
+        allowed
     }
 
     /// The guardian role reaches what lies under the root (or nowhere yet), never a park room;
