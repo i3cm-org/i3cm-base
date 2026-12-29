@@ -697,7 +697,7 @@ export class BaseModuleConsole extends HTMLElement {
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
       withdraws ? el("label", { class: "mc-accept" },
         el("input", { type: "checkbox", "data-focus": "accept-withdrawals", checked: r.accepted, disabled: this.#busy, onchange: (ev) => this.acceptWithdrawals(!!ev.target.checked) }),
-        " ", t("I accept the withdrawals: the rights, seats, profiles, rooms or carriers listed end with the update.")) : null,
+        " ", t("I accept the withdrawals listed: each takes effect with the update as its entry says.")) : null,
       el("p", {}, t("It takes effect after the next start of the server.")),
       el("div", { class: "mc-bar" },
         el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy || (withdraws && !r.accepted), onclick: () => this.confirmReview() }, t("Install")),

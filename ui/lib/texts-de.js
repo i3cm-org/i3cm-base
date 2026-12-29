@@ -36,7 +36,7 @@ export const CONSOLE_DE = {
   "a right in the whole room, without types": "ein Recht im ganzen Raum, ohne Typen", "in the whole room, every object": "im ganzen Raum, jedes Objekt",
   "several holders": "mehrere Inhaber", "The report of this tenant could not be read.": "Der Bericht dieses Mandanten ließ sich nicht lesen.",
   "The server did not answer with a dry run: the module was installed.": "Der Server hat nicht mit einem Probelauf geantwortet: Das Modul wurde installiert.", "Accept the withdrawals first.": "Übernimm zuerst die Entzüge.",
-  "I accept the withdrawals: the rights, seats, profiles, rooms or carriers listed end with the update.": "Ich übernehme die Entzüge: Die genannten Rechte, Plätze, Profile, Räume oder Träger enden mit dem Update.",
+  "I accept the withdrawals listed: each takes effect with the update as its entry says.": "Ich übernehme die genannten Entzüge: Jeder wirkt mit dem Update so, wie sein Eintrag sagt.",
   "a reserved right at a seat (grant, place, remove)": "ein reserviertes Recht an einem Platz (grant, place, remove)",
   "write on folders reaches every folder in the room, also of other folder types": "Schreiben auf Mappen wirkt auf alle Mappen im Raum, auch fremder Mappentypen",
   "in the whole room, every readable object": "im ganzen Raum, jedes lesbare Objekt", "room of the seat": "Raum des Platzes",
