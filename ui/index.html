@@ -257,12 +257,13 @@
   .mc-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
   .mc-active { color: var(--colorPaletteGreenForeground1); }
   .mc-inactive { color: var(--colorNeutralForeground3); }
-  .mc-rights tr.mc-red td { background: color-mix(in srgb, var(--colorPaletteRedBackground2, #eeacb2) 35%, transparent); }
+  /* a note is a hint for the administrator, no warning: no red */
+  .mc-rights tr.mc-note td { background: color-mix(in srgb, var(--colorPaletteYellowBackground2, #fef7b2) 40%, transparent); }
   .mc-rights tr.mc-green td { background: color-mix(in srgb, var(--colorPaletteGreenBackground2, #9fd89f) 25%, transparent); }
   .mc-mark { white-space: nowrap; font-weight: var(--fontWeightSemibold); }
-  .mc-red .mc-mark { color: var(--colorPaletteRedForeground1); }
+  .mc-note .mc-mark { color: var(--colorNeutralForeground1); }
   .mc-green .mc-mark { color: var(--colorPaletteGreenForeground1); }
-  .mc-accept { display: block; margin-top: 12px; }
+  .mc-notes { margin-top: 12px; }
   /* the reason under the mark wraps (the mark itself does not), so the table stays narrow */
   .mc-why { font-weight: normal; font-size: var(--fontSizeBase200); color: var(--colorNeutralForeground2); white-space: normal; overflow-wrap: anywhere; min-width: 10em; max-width: 20em; }
   .mc-step { margin-top: 12px; }

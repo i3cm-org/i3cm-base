@@ -101,28 +101,28 @@ function fakeOperator(routes) {
   return f;
 }
 
-test("red rights must be accepted before the activation is sent; requirements go first", async () => {
+test("rights beyond the module are notes: the activation is sent without ticking anything; requirements go first", async () => {
   const c = consoleWith({ "POST /v1/modules/crm/activate": activation("crm"), "POST /v1/modules/sales/activate": activation("sales") });
   document.connect(c);
   await settle();
   const p = c.prepare("sales");
   await p.checked;
   assert.deepEqual(p.steps.map((s) => s.name), ["crm", "sales"]);
-  assert.equal(await c.activate(), null, "not without accepting the red rights");
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  assert.ok(p.steps.some((s) => s.rights.some((r) => r.color === "red")), "the fixture has rights beyond the module");
+  assert.ok(text(c).includes("Rights marked with a note reach beyond the module's own rooms or types."));
+  assert.ok(!text(c).includes("I accept"), "nothing to tick");
   const real = () => c.api.calls.filter((x) => x.method === "POST" && !x.path.includes("dry_run")).map((x) => x.path);
-  assert.deepEqual(real(), []);
-  c.accept();
   const r = await c.activate();
   assert.deepEqual(real(), ["/v1/modules/crm/activate", "/v1/modules/sales/activate"]);
   assert.deepEqual(r.done.map((a) => [a.module, a.differences.length]), [["crm", 0], ["sales", 0]]);
   assert.equal(r.failed, null);
 });
-
 test("a refusal stops the chain and is shown with its hint", async () => {
   const c = consoleWith({ "POST /v1/modules/crm/activate": { status: 422, body: { error_id: "profile.foreign_room", description: "a profile names a room that does not exist", hint: "activate the module the room belongs to first" } } });
   document.connect(c);
   await settle();
-  await c.prepare("sales").checked; c.accept();
+  await c.prepare("sales").checked;
   const r = await c.activate();
   assert.deepEqual(r, { done: [], failed: "crm" });
   assert.ok(c.textContent.includes("activate the module the room belongs to first"));
@@ -184,7 +184,7 @@ test("an activation already done counts, an unreadable answer counts as done, a 
   const c = consoleWith({ "POST /v1/modules/crm/activate": { status: 409, body: { error_id: "module.active", description: "module is already active" } }, "POST /v1/modules/sales/activate": { body: "not json" } });
   document.connect(c);
   await settle();
-  await c.prepare("sales").checked; c.accept();
+  await c.prepare("sales").checked;
   const r = await c.activate();
   assert.deepEqual(r.done.map((a) => [a.module, !!a.already, !!a.unreadable]), [["crm", true, false], ["sales", false, true]]);
   assert.equal(r.failed, null);
@@ -240,7 +240,7 @@ test("a dry run the server refuses blocks the activation; an answer that is no d
   const p = c.prepare("crm");
   assert.equal(await c.activate(), null, "not while the server checks");
   await p.checked;
-  c.accept();
+ 
   assert.equal(p.steps[0].check, "failed");
   assert.equal(await c.activate(), null);
   assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/crm/activate"));
@@ -263,16 +263,15 @@ test("a dry run the server refuses blocks the activation; an answer that is no d
   assert.ok(!old.api.calls.some((x) => x.path.includes("dry_run")));
 });
 
-test("new red rights from the dry run must be accepted again", async () => {
+test("notes the dry run adds are shown; nothing has to be accepted", async () => {
   const c = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": dry("crm", (a) => ({ ...a, rights: [...a.rights, { profile: "crm:x", art: ["write"], types: ["*"], room: "root", color: "red" }] })) });
   document.connect(c);
   await settle();
   const p = c.prepare("crm");
-  c.accept();
   await p.checked;
-  assert.equal(p.accepted, false);
+  assert.ok(p.steps[0].rights.some((r) => r.profile === "crm:x" && r.color === "red"));
+  assert.ok(!("accepted" in p) && !("reaccept" in p));
 });
-
 test("the list shows the version, a pending one, modules not loaded and a stale state", async () => {
   const mods = [{ name: "base", active: true, requires: [], version: "0.11.1" },
     { name: "crm", active: false, requires: ["base"], version: "0.4.0", sha256: "ab", latest: { version: "0.5.0", sha256: "cd" }, stale: { error_id: "module.stale", description: "older module state" } },
@@ -289,7 +288,7 @@ test("the list shows the version, a pending one, modules not loaded and a stale 
   assert.deepEqual(buttons(c), ["activate-crm"], "a module not loaded cannot be activated");
 });
 
-test("right before each step the server checks again: new red rights stop the chain until accepted", async () => {
+test("right before each step the server checks again: new notes do not stop the chain, they are in the result", async () => {
   const c = consoleWith({
     "POST /v1/modules/crm/activate": activation("crm"),
     "POST /v1/modules/sales/activate?dry_run=true": dry("sales", (a) => ({ ...a, rights: [{ profile: "sales:x", art: ["write"], types: ["*"], room: "root", color: "red" }] })),
@@ -298,17 +297,11 @@ test("right before each step the server checks again: new red rights stop the ch
   document.connect(c);
   await settle();
   await c.prepare("sales").checked;
-  c.accept();
   const r = await c.activate();
-  assert.deepEqual(r.done.map((a) => a.module), ["crm"]);
-  assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/sales/activate"), "sales is not sent with rights nobody accepted");
-  assert.deepEqual(c.prepared.steps.map((s) => [s.name, s.check]), [["sales", "server"]]);
-  assert.equal(c.prepared.accepted, false);
-  c.accept();
-  const again = await c.activate();
-  assert.deepEqual(again.done.map((a) => a.module), ["sales"], "accepted now: sent");
+  assert.deepEqual(r.done.map((a) => a.module), ["crm", "sales"]);
+  assert.equal(c.prepared, null);
+  assert.equal(c.api.calls.filter((x) => x.path === "/v1/modules/sales/activate?dry_run=true").length, 1, "the recheck right before sales");
 });
-
 test("a step that became active meanwhile counts as done; cancel does nothing while the activation runs", async () => {
   let release;
   const c = consoleWith({
@@ -319,7 +312,7 @@ test("a step that became active meanwhile counts as done; cancel does nothing wh
   await settle();
   await c.prepare("sales").checked;
   release = null;
-  c.accept();
+ 
   // the recheck before crm answers module.active once the activation has begun
   release = () => {};
   const running = c.activate();
@@ -336,7 +329,7 @@ test("a recheck answered as an activation is reported as possibly active and sto
   document.connect(c);
   await settle();
   await c.prepare("sales").checked;
-  c.accept();
+ 
   const r = await c.activate();
   assert.deepEqual(r.done.map((a) => [a.module, !!a.notDry]), [["crm", false], ["sales", true]]);
   assert.equal(r.failed, null, "not reported as not activated");
@@ -345,7 +338,7 @@ test("a recheck answered as an activation is reported as possibly active and sto
   document.connect(d);
   await settle();
   await d.prepare("sales").checked;
-  d.accept();
+ 
   const q = await d.activate();
   assert.deepEqual(q, { done: q.done, failed: "sales" });
   assert.deepEqual(q.done.map((a) => a.module), ["crm"]);
@@ -363,24 +356,6 @@ test("a red row the server judges without a catalog reason says so; a loadError 
   assert.ok(text(c).includes("package missing"));
 });
 
-test("acceptance stays when the dry run brings no new red; the same red right twice counts twice", async () => {
-  const c = consoleWith({});
-  document.connect(c);
-  await settle();
-  const p = c.prepare("crm");
-  c.accept();
-  await p.checked;
-  assert.equal(p.accepted, true, "the dry run confirmed what was shown");
-  const twice = consoleWith({ "POST /v1/modules/crm/activate?dry_run=true": dry("crm", (a) => ({ ...a, rights: [...a.rights, ...a.rights.filter((r) => r.color === "red").slice(0, 1)] })) });
-  document.connect(twice);
-  await settle();
-  const q = twice.prepare("crm");
-  twice.accept();
-  await q.checked;
-  assert.equal(q.accepted, false, "a red right granted once more must be accepted again");
-  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
-  assert.ok(text(twice).includes("accept them again"));
-});
 
 test("dry runs from 0.11.1-c1 on: earlier pre-releases get the catalog preview only, with a note", async () => {
   for (const [version, dry] of [["0.11.1-b2", false], ["0.11.1-c1", true], ["0.11.1", true], [undefined, false]]) {

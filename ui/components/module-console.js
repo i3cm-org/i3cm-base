@@ -21,14 +21,6 @@ const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""
  *  without it the console never sends `?dry_run=true` to the install route. */
 export const INSTALL_DRY_RUN = "install-dry-run";
 
-/** The label of the checkbox that accepts an installation's withdrawals: those listed, and those a
- *  tenant whose report could not be read may have (then nothing of it is listed). */
-function acceptText(tenants, t) {
-  const listed = tenants.some((x) => x.report?.withdraws.length), unread = tenants.some((x) => !x.report);
-  if (!unread) return t("I accept the withdrawals listed: each acts as its entry says.");
-  if (!listed) return t("I accept that the update may withdraw something where a tenant's report could not be read.");
-  return t("I accept the withdrawals listed, each as its entry says, and that the update may withdraw more where a tenant's report could not be read.");
-}
 /** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
 const announced = new WeakSet();
 const errLine = (e, prefix = null) => {
@@ -42,13 +34,6 @@ const errorFrom = (f) => errors.get(f) ?? errors.set(f, Object.assign(new Error(
 /** The language of the page, for titles the catalog gives in two languages. */
 const pageLang = () => String(globalThis.document?.documentElement?.lang || "en").slice(0, 2);
 /** The red rights of rows as a count per right (a right twice counts twice). */
-const redCount = (rows, prefix = "") => {
-  const m = new Map();
-  for (const r of rows) if (r.color === "red") { const k = `${prefix}${r.profile}|${[...(r.art ?? [])].sort()}|${[...(r.types ?? [])].sort()}|${r.room}`; m.set(k, (m.get(k) ?? 0) + 1); }
-  return m;
-};
-/** Whether `now` has a red right more often than `before`. */
-const moreRed = (before, now) => [...now].some(([k, n]) => n > (before.get(k) ?? 0));
 const th = (h) => el("th", { scope: "col" }, h);
 const caption = (text) => el("caption", { class: "sr-only" }, text);
 
@@ -63,9 +48,10 @@ const caption = (text) => el("caption", { class: "sr-only" }, text);
  *   features     the features of the server (GET /v1/version); read by the console itself in tenant
  *                mode when not set, and on the operator page before an installation
  * Lists installed modules (GET /v1/modules) with the version loaded; "Activate…" shows what the
- * activation creates and the rights it brings, read from the catalog (green: within the module,
- * red: beyond it) and checked by the server in a dry run (POST /v1/modules/{m}/activate?dry_run=true)
- * for each module whose requirements are active already; it asks for the red ones to be accepted.
+ * activation creates and the rights it brings, read from the catalog (within the module, or a note:
+ * beyond it) and checked by the server in a dry run (POST /v1/modules/{m}/activate?dry_run=true)
+ * for each module whose requirements are active already. Notes are hints for the administrator,
+ * who decides whether to activate; only a refusal of the server blocks.
  * The activation itself answers with the rights the server granted, compared with what was shown. With the operator secret, the registry
  * is listed and a module installed; an installation takes effect after the next start of the server.
  * Events: `activated` (detail: an array, one server answer per activated module), `installed`
@@ -145,7 +131,7 @@ export class BaseModuleConsole extends HTMLElement {
       const runnable = this.dryRuns && !!plan && !order.missing.length && !order.cycle && (plan.requires ?? []).every((r) => active.has(r));
       return { name: n, plan, catalogRights: rights, rights, check: runnable ? "pending" : "catalog", server: null, checkError: null };
     });
-    const p = { name, order, steps, accepted: false, checked: null };
+    const p = { name, order, steps, checked: null };
     this.#prepared = p;
     this.#result = null;
     p.checked = this.#dryRun(p);
@@ -154,10 +140,7 @@ export class BaseModuleConsole extends HTMLElement {
   }
   /** The server's dry run per runnable step; a refusal blocks the activation, its error is shown. */
   async #dryRun(p) {
-    const redKeys = () => new Map(p.steps.flatMap((s) => [...redCount(s.rights, `${s.name}|`)]));
     for (const s of p.steps.filter((x) => x.check === "pending")) {
-      // compared per step: what an earlier step showed has been seen
-      const before = redKeys();
       try {
         const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate?dry_run=true`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
         const answer = await res.json().catch(() => ({ unreadable: true }));
@@ -166,8 +149,6 @@ export class BaseModuleConsole extends HTMLElement {
         if (answer?.dry_run !== true) { await this.#activatedByCheck(p, s, answer); return p; }
         s.server = answer; s.check = "server";
         s.rights = mergeRights(s.catalogRights, rightsOf(answer));
-        // red rights the person had not seen yet must be accepted again
-        if (moreRed(before, redKeys()) && p.accepted) { p.accepted = false; p.reaccept = true; }
       } catch (e) {
         if (this.#prepared !== p) return p;
         s.check = "failed"; s.checkError = e;
@@ -195,8 +176,6 @@ export class BaseModuleConsole extends HTMLElement {
 
   /** Drop the prepared activation (not while it runs: what the server did counts). */
   cancel() { if (this.#busy) return; this.#prepared = null; this.#error = null; this.render(); }
-  /** Accept the red rights of the prepared activation (a click on the box, or a test). */
-  accept(yes = true) { if (this.#prepared && !this.#busy) { this.#prepared.accepted = yes; this.#prepared.reaccept = false; this.render(); } }
   get prepared() { return this.#prepared; }
   /**
    * Whether the server knows dry runs of an activation (from 0.11.1, named by the version of
@@ -213,23 +192,18 @@ export class BaseModuleConsole extends HTMLElement {
   async activate() {
     const p = this.#prepared;
     if (!p || this.#busy) return null;
-    const red = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
-    if (red && !p.accepted) { this.#error = new Error(this.t("Accept the rights marked red first.")); this.render(); return null; }
     if (p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed")) { this.#error = new Error(this.t("This module cannot be activated: see above.")); this.render(); return null; }
     if (p.steps.some((s) => s.check === "pending")) { this.#error = new Error(this.t("The server is still checking the activation.")); this.render(); return null; }
     this.#busy = true; this.#error = null; this.render();
     const done = [];
-    let recheck = false;
     try {
       for (const s of p.steps) {
-        // right before each step the server checks it again: rights it would grant now that were
-        // not shown (another administrator, a step before it, a later step of the chain) stop the
-        // chain until they are accepted
+        // right before each step the server checks it again (another administrator, a step before
+        // it): a refusal stops the chain; the rights it reports now are compared with the answer
         const fresh = this.dryRuns ? await this.#recheck(s) : "ok";
         if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
         // a server that ignored dry_run may have activated the step: say so, and go no further
         if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, rightsOf(fresh.answer)) : [], shown: shownRights(s, fresh.answer) }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
-        if (fresh === "changed") { recheck = true; break; }
         let answer;
         try {
           const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -246,26 +220,21 @@ export class BaseModuleConsole extends HTMLElement {
     this.#busy = false;
     const failed = this.#error && !done.at(-1)?.notDry ? p.steps[done.length]?.name ?? null : null;
     this.#result = done.length || failed ? { done, failed } : null;
-    if (recheck) {
-      // the steps not done stay prepared, with the rights the server reports now
-      this.#error = new Error(this.t("The server now reports rights that were not shown: check them and accept again."));
-      this.#prepared = { ...p, steps: p.steps.slice(done.length), accepted: false, reaccept: false };
-    } else this.#prepared = null;
+    this.#prepared = null;
     // what the server answered counts even if reading the list again fails
     for (const a of done) { if (a.notDry) continue; const m = this.#modules?.find((x) => x.name === a.module); if (m) m.active = true; }
     if (done.length) this.dispatchEvent(new CustomEvent("activated", { detail: done, bubbles: true }));
     await this.load();
-    // the focus goes to the result, or to the rights to accept again
+    // the focus goes to the result
     const last = done.at(-1);
-    if (recheck) this.querySelector?.(".mc-prepare h3")?.focus?.();
-    else if (last?.notDry) this.querySelector?.(`[data-activated="${esc(last.module)}"] h3`)?.focus?.();
+    if (last?.notDry) this.querySelector?.(`[data-activated="${esc(last.module)}"] h3`)?.focus?.();
     else this.querySelector?.(".mc-result h3, .mc-result .mc-failed")?.focus?.();
     return this.#result;
   }
 
   /**
-   * The dry run right before step `s` is activated: "ok" (s.rights updated), "changed" (red rights
-   * that were not shown), "active" (active already). A refusal is thrown: the activation would fail.
+   * The dry run right before step `s` is activated: "ok" (s.rights updated to what the server
+   * reports now), "active" (active already). A refusal is thrown: the activation would fail.
    */
   async #recheck(s) {
     let answer;
@@ -278,10 +247,8 @@ export class BaseModuleConsole extends HTMLElement {
       throw e;
     }
     if (answer?.dry_run !== true) return { notDry: true, answer: answer && typeof answer === "object" ? answer : {} };
-    const now = mergeRights(s.catalogRights, rightsOf(answer));
-    const added = moreRed(redCount(s.rights), redCount(now));
-    s.server = answer; s.check = "server"; s.rights = now;
-    return added ? "changed" : "ok";
+    s.server = answer; s.check = "server"; s.rights = mergeRights(s.catalogRights, rightsOf(answer));
+    return "ok";
   }
 
   // ---- operator: registry and installation ----
@@ -335,13 +302,13 @@ export class BaseModuleConsole extends HTMLElement {
     if (this.#busy) return false;
     if (!(this.features ?? []).includes(INSTALL_DRY_RUN)) {
       // the server does not offer the dry run: no request, the plain confirmation with the note
-      const r = this.#review = { name, version, state: "unavailable", view: null, error: null, accepted: false, noPreview: true };
+      const r = this.#review = { name, version, state: "unavailable", view: null, error: null, noPreview: true };
       this.#regError = null; this.#installNote = null;
       this.render();
       this.querySelector?.('[data-focus="review"]')?.focus?.();
       return r;
     }
-    const r = this.#review = { name, version, state: "checking", view: null, error: null, accepted: false };
+    const r = this.#review = { name, version, state: "checking", view: null, error: null };
     this.#regError = null; this.#installNote = null;
     this.render();
     this.querySelector?.('[data-focus="review"]')?.focus?.();
@@ -376,22 +343,16 @@ export class BaseModuleConsole extends HTMLElement {
     this.querySelector?.(".mc-installed")?.focus?.();
   }
   get review() { return this.#review; }
-  /** Whether the installation under review withdraws something (then it must be accepted). */
-  // a tenant whose report cannot be read may withdraw something as well: it must be accepted too
-  get #withdraws() { return !!this.#review?.view?.tenants.some((t) => !t.report || t.report.withdraws.length); }
-  /** Accept the withdrawals of the installation under review. */
-  acceptWithdrawals(yes = true) { if (this.#review) { this.#review.accepted = yes; this.render(); } }
   /** Drop the installation under review; the focus goes back to its button. */
   cancelReview() {
     const r = this.#review;
     this.#review = null; this.render();
     if (r) this.querySelector?.(`[data-focus="install-${esc(r.name)}"]`)?.focus?.();
   }
-  /** Install what is under review (withdrawals accepted first). */
+  /** Install what is under review. */
   async confirmReview() {
     const r = this.#review;
     if (!r || r.state === "checking" || this.#busy) return null;
-    if (this.#withdraws && !r.accepted) { this.#regError = new Error(this.t("Accept the withdrawals first.")); this.render(); return null; }
     this.#review = null;
     const a = await this.install(r.name, r.version);
     this.querySelector?.(".mc-installed")?.focus?.();
@@ -460,8 +421,6 @@ export class BaseModuleConsole extends HTMLElement {
     const active = globalThis.document?.activeElement;
     const focus = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
     this.#render();
-    // the line about a renewed acceptance is announced once, not on every render
-    if (this.#prepared?.reaccept === true) this.#prepared.reaccept = "told";
     if (focus) this.querySelector?.(`[data-focus="${esc(focus)}"]`)?.focus();
   }
   #render() {
@@ -497,7 +456,7 @@ export class BaseModuleConsole extends HTMLElement {
 
   #renderPrepared() {
     const t = this.t, p = this.#prepared;
-    const red = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
+    const notes = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
     const blocked = p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed");
     const checking = p.steps.some((s) => s.check === "pending");
     return el("section", { class: "panel mc-prepare", "data-module": p.name },
@@ -508,12 +467,10 @@ export class BaseModuleConsole extends HTMLElement {
       p.steps.length > 1 ? el("p", {}, fill(t("Activated in this order: {list}"), { list: p.steps.map((s) => s.name).join(" → ") })) : null,
       ...p.steps.map((s) => this.#renderStep(s)),
       this.#error ? this.#errorLine(this.#error) : null,
-      p.reaccept ? el("p", { class: "error", role: p.reaccept === "told" ? null : "alert" }, t("The server reports red rights that were not shown before: accept them again.")) : null,
-      red ? el("label", { class: "mc-accept" },
-        el("input", { type: "checkbox", "data-focus": "accept", checked: p.accepted, disabled: this.#busy, onchange: (ev) => this.accept(!!ev.target.checked) }),
-        " ", t("I accept the rights marked red: they reach beyond the module's own rooms or types.")) : null,
+      // notes are hints: the administrator decides whether to activate, nothing is to be ticked
+      notes ? el("p", { class: "mc-notes" }, t("Rights marked with a note reach beyond the module's own rooms or types. Activate the module only if you trust it with them.")) : null,
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || checking || (red && !p.accepted) || this.#busy, onclick: () => this.activate() }, t("Activate")),
+        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || checking || this.#busy, onclick: () => this.activate() }, t("Activate")),
         el("fluent-button", { "data-focus": "cancel", disabled: this.#busy, onclick: () => this.cancel() }, t("Cancel"))));
   }
 
@@ -565,8 +522,8 @@ export class BaseModuleConsole extends HTMLElement {
     return el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": focus,
       "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: fill(t("Rights of {module}"), { module: name }) }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
-      el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
-        el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
+      el("tbody", {}, rights.map((r) => el("tr", { class: r.color === "red" ? "mc-note" : "mc-green", "data-color": r.color },
+        el("td", { class: "mc-mark" }, r.color === "red" ? `ⓘ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
         el("td", {}, r.profile), cond ? el("td", {}, r.sign ?? "—") : null, el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")),
         el("td", {}, typesText(r)),
         el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null)))));
@@ -622,7 +579,7 @@ export class BaseModuleConsole extends HTMLElement {
     const t = this.t;
     if (reportEmpty(report)) return el("p", { class: "empty" }, t("nothing to report"));
     return el("div", { class: "mc-report" },
-      report.withdraws.length ? el("section", { class: "mc-withdrawals" }, el("h5", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(groupById(report.withdraws))) : null,
+      report.withdraws.length ? el("section", { class: "mc-withdrawals" }, el("h5", {}, t("Withdrawals")), ...this.#reportGroups(groupById(report.withdraws))) : null,
       report.changes.length ? el("section", { class: "mc-changes" }, el("h5", {}, t("Changes")), ...this.#reportGroups(groupById(report.changes))) : null,
       report.warnings.length ? el("section", { class: "mc-warnings" }, el("h5", {}, t("Warnings")), ...this.#reportGroups(groupById(report.warnings))) : null);
   }
@@ -642,7 +599,7 @@ export class BaseModuleConsole extends HTMLElement {
         a.notDry ? el("p", { class: "error" }, t("The server answered a dry run as an activation: the module may be active now.")) : null,
         el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, Array.isArray(a.rooms) && a.rooms.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
-        a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
+        a.differences.length ? el("div", { class: "mc-diff", role: "status" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${this.#roomText(d.right)}`)))) : null,
         this.#rightsTable((a.shown ?? rightsOf(a)).map((r) => ({ ...r, reasons: [] })), a.module, `rights-done-${a.module}`))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
@@ -698,7 +655,6 @@ export class BaseModuleConsole extends HTMLElement {
   /** The installation under review: the server's dry run per tenant, withdrawals first, then the confirmation. */
   #renderReview() {
     const t = this.t, r = this.#review, v = r.view;
-    const withdraws = this.#withdraws;
     const once = (key) => { const fresh = !announced.has(key); if (fresh) announced.add(key); return fresh ? "status" : null; };
     return el("section", { class: "panel mc-review", "data-module": r.name },
       el("h3", { tabindex: "-1", "data-focus": "review" }, fill(t("Install {name} {version}?"), { name: r.name, version: r.version ?? "" })),
@@ -709,15 +665,12 @@ export class BaseModuleConsole extends HTMLElement {
         : el("div", {},
           el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
           // withdrawals of all tenants first, each named with its tenant
-          withdrawalsOf(v.tenants).length ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
+          withdrawalsOf(v.tenants).length ? el("section", { class: "mc-withdrawals" }, el("h4", {}, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
           v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
-      withdraws ? el("label", { class: "mc-accept" },
-        el("input", { type: "checkbox", "data-focus": "accept-withdrawals", checked: r.accepted, disabled: this.#busy, onchange: (ev) => this.acceptWithdrawals(!!ev.target.checked) }),
-        " ", acceptText(v.tenants, t)) : null,
       el("p", {}, t("It takes effect after the next start of the server.")),
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy || (withdraws && !r.accepted), onclick: () => this.confirmReview() }, t("Install")),
+        el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy, onclick: () => this.confirmReview() }, t("Install")),
         el("fluent-button", { "data-focus": "install-cancel", disabled: this.#busy, onclick: () => this.cancelReview() }, t("Cancel"))));
   }
 
@@ -758,7 +711,7 @@ export class BaseModuleConsole extends HTMLElement {
         el("p", { role: once(s.result) }, `${t("Sync")} ${s.job?.job ?? ""}: ${status.get(res.status) ?? res.status ?? ""}`),
         res.status === "failed" ? errorOf(res.error) : null,
         // withdrawals of all tenants first, as a group of their own
-        res.tenants.some((x) => x.withdraws.length) ? el("section", { class: "mc-withdrawals" }, el("h4", { class: "error" }, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(res.tenants))) : null,
+        res.tenants.some((x) => x.withdraws.length) ? el("section", { class: "mc-withdrawals" }, el("h4", {}, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(res.tenants))) : null,
         res.tenants.length ? el("ul", { class: "mc-tenants" }, res.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
           x.failed.length ? el("div", { class: "mc-failed-modules" }, `${t("failed modules")}:`, ...x.failed.map(failedLine)) : null,
           reportEmpty({ ...x.report, withdraws: [] }) ? (x.failed.length || x.withdraws.length ? null : el("p", { class: "empty" }, t("nothing to report"))) : this.#renderReport({ ...x.report, withdraws: [] }),
