@@ -1131,7 +1131,7 @@ test("the holder picker: a type name as displayName is no name; registered accou
   assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"], [C, C]]);
 });
 
-test("<base-room-seats>: picker options named by pickerLabel, the live text uses the same name; a refusal of a choice shows its text at the row", async () => {
+test("<base-room-seats>: picker options named by pickerLabel, the live text names the holder as the seats read again do; a refusal of a choice shows its text at the row", async () => {
   let seated = false;
   const b = block({
     "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, type: "account", displayName: "Ada" }] }] } : {}) }),
@@ -1156,6 +1156,22 @@ test("<base-room-seats>: picker options named by pickerLabel, the live text uses
   byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
   await settle(); await settle(); await settle();
   assert.match(text(b), /Ada now holds Members\./, "named from the seats read again, not the picker label");
+});
+
+test("<base-room-seats>: a holder the seats read again name only by id is said by the picker's label", async () => {
+  let seated = false;
+  const b = block({
+    "GET /v1/rooms/r1/seats": () => ({ body: answer(seated ? { seats: [answer().seats[0], { ...answer().seats[1], holders: [{ id: A, type: "account" }] }] } : {}) }),
+    "GET /v1/profiles": { body: [{ name: "member", assign: "person" }] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], login: "ada" }] },
+    "POST /v1/rooms/r1/seats/members/holders": () => (seated = true, { status: 201, body: {} }),
+  });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
+  await settle(); await settle(); await settle();
+  assert.match(text(b), /ada now holds Members\./);
+  assert.doesNotMatch(text(b), new RegExp(`${A} now holds`));
 });
 
 test("<base-room-seats>: the rights of a profile as the kernel names them", async () => {

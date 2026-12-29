@@ -265,10 +265,10 @@ export class BaseRoomSeats extends HTMLElement {
     const p = this.#rows.get(name), seat = this.#seat(name);
     if (p?.panel !== "pick" || p.busy || !seat || !holder?.id) return;
     const label = holder.label || holder.displayName || holder.title || holder.id;
-    // said after reading again: the seats answer may name the holder where the picker had only an id
+    // said after reading again: named as the seats just read name the holder, else as in the picker
     const said = () => {
       const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === holder.id);
-      return fill(this.#T("{holder} now holds {seat}."), { holder: h?.name || label, seat: (s ?? seat).title });
+      return fill(this.#T("{holder} now holds {seat}."), { holder: h && h.name !== h.id ? h.name : label, seat: (s ?? seat).title });
     };
     const focus = `${name}|h|${holder.id}`;
     if (p.mode === "replace") {
