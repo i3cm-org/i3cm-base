@@ -552,6 +552,11 @@ pub const HINTS: &[(&str, &str)] = &[
         "a module refused deleting a part of the object: ask whoever may read the part, or detach it from the object first",
     ),
     ("delete.parts_changed", "the object got a part while the delete was prepared: send the delete again"),
+    (
+        "link.replace_refused",
+        "a link the replacing link would end cannot be ended: ask whoever may read its other end, or end that link first",
+    ),
+    ("unlink.refused", "a link at this end cannot be ended: ask whoever may read its other end to end it"),
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
     ("path.ambiguous", "name the type of the step explicitly"),

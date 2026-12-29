@@ -97,24 +97,30 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   order ended. This applies alike to orders of clients and SDKs and to orders of module code
   (also from hooks). Upgrade note: to replace a link, end the old one first; an order that links
   the new one first is now refused, in module code as well.
-- **Parts deleted with a whole of another module run their module's delete hooks.** Deleting an
-  object deleted its parts with it, and only the hooks of the object named ran. An account that
-  may create a type of module A could attach it to an object of module B, link that object as a
-  part of a throwaway whole and delete the whole: B's delete guard never ran. Now a part deleted
-  with its whole runs the `delete` hooks (`before`, `after`, `commit`) of every module whose type
-  it carries when the object deleted carries no type of that module (`id` the part, `deletedWith`
-  the object deleted), and transaction hooks see it as deleted; a `before` hook refusing refuses
-  the delete, for a part the caller cannot read as the generic 409 `delete.part_refused`. A
-  cascade within one module runs no hooks for its parts and costs nothing extra: a module protects
-  its own whole-part structures with link hooks on its part references and the delete hook of the
-  whole. A part linked by another order while the hooks ran refuses the delete with 409
-  `delete.parts_changed`. Kernel objects with delete rules of their own (rooms, groups,
-  memberships, assignments, save conflicts, compartments, objects the module sync manages) are no
-  longer linked as parts over a module's reference (409 `partOf.kernel_object`); a delete refuses
-  a group, membership or assignment among its parts, and an account among its parts is held to
-  the rules of deleting it by name. Upgrade note: a module whose objects may be parts of another
-  module's wholes now gets `delete` hooks for them; check `deletedWith` if the hook should act
-  differently.
+- **Parts deleted with their whole run their module's delete hooks.** Deleting an object deleted
+  its parts with it, and only the hooks of the object named ran. An account that may create a
+  type of module A could attach it to an object of module B, link that object as a part of a
+  throwaway whole and delete the whole: B's delete guard never ran. Now a part deleted with its
+  whole runs the `delete` hooks (`before`, `after`, `commit`) of every module whose type it
+  carries (`id` the part, `deletedWith` the object deleted), unless it hangs at its whole over
+  part references of that module only: a module guards links over its own part references with
+  its link hooks, so a cascade within its own whole-part structure runs no hooks for the parts
+  and reads no types of them. The kernel's references (`base:Folder.of`, `base:Folder.parent`)
+  and other modules' references count as foreign, also when the object deleted carries a type of
+  the module, so attaching a type of B to the throwaway whole does not get past B's guard either.
+  Transaction hooks see such parts as deleted. A `before` hook refusing refuses the delete; for a
+  part the caller cannot read a refusal of its hooks (also of a transaction hook over it) is the
+  generic 409 `delete.part_refused` (a refusal asking to repeat the request stays one, without
+  parameters). The parts are read only when an active module has a `delete` hook or a
+  transaction hook on deletes; a part linked by another order while the hooks ran, or whose
+  hooks would be others now (a type attached, a link over another reference), refuses the delete
+  with 409 `delete.parts_changed`. Kernel objects with delete rules of their own (rooms, groups,
+  memberships, assignments, save conflicts, compartments, objects the module sync manages) are
+  no longer linked as parts over a module's reference (409 `partOf.kernel_object`); a delete
+  refuses a group, membership or assignment among its parts, and an account among its parts is
+  held to the rules of deleting it by name. Upgrade note: a module whose objects may be parts of
+  other modules' wholes, or of kernel folders, now gets `delete` hooks for them; check
+  `deletedWith` if the hook should act differently.
 - **The kernel's links of a new object fire link hooks.** The links a `create` with `sameWholeAs`
   makes to the wholes of the model object, and those a clone makes (to its wholes, the links it
   takes over, the links between its objects), fire the `before`, `after` and `commit` link hooks
@@ -140,7 +146,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   made in the same step; the rooms of parts follow the new whole before the last-room check runs.
   Where no end is full it is a plain link; `base:Room.parent` ignores it, kernel-managed
   references refuse it as before. Links watched by module code are laid out before the hooks run;
-  if they changed when the link runs, it is refused with 409 `link.replace_changed`. The Rust
+  if they changed when the link runs, it is refused with 409 `link.replace_changed`. The rights
+  of ending them are checked before the hooks. A link to end at an other end the caller cannot
+  read is refused with the generic 409 `link.replace_refused`, and a hook refusing over such an
+  end the same way; an `unlink` by `end` refuses a link at an unreadable other end with the
+  generic 409 `unlink.refused` (both named that end before, as `object.not_found`). The Rust
   client has `Order::link_replace`. Feature `link-replace`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)

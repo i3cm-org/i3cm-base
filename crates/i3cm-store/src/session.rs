@@ -93,7 +93,7 @@ enum ExecTask<'a> {
     /// Lay out the links of a `create` with `sameWholeAs`.
     PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
     /// The parts a `delete` takes along, with their types.
-    CascadeParts(&'a Op, &'a mut Vec<(Uuid, Vec<String>)>),
+    CascadeParts(&'a Op, &'a BTreeSet<String>, &'a mut (BTreeSet<Uuid>, Vec<crate::order::CascadePart>)),
     /// The links a `link` with `replace` ends.
     ReplacePlan(&'a Op, &'a mut Vec<(String, Uuid, Uuid, Uuid)>),
     /// One page of the references in the way of what the order deleted (anchor, size, only
@@ -924,22 +924,31 @@ impl Session {
         Ok(planned)
     }
 
-    /// Before a `delete` runs with its hooks: the parts it takes along (not the object named),
-    /// with their types, so the delete hooks of their modules can run for them. The delete then
-    /// refuses a part that is not among these (linked meanwhile). Nothing is written.
-    pub async fn cascade_parts(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<(Uuid, Vec<String>)>> {
+    /// Before a `delete` runs with its hooks: the parts it takes along (not the object named)
+    /// that run the delete hooks of modules of `watching` (see [`crate::order::cascade_fires`]),
+    /// with their types. The delete then refuses (`delete.parts_changed`) a part that is not
+    /// among those it takes now (linked meanwhile) or whose hooks would be others now. Nothing is
+    /// written.
+    pub async fn cascade_parts(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        op: &Op,
+        watching: &BTreeSet<String>,
+    ) -> Result<Vec<crate::order::CascadePart>> {
         self.drop_reserved(op);
         if !matches!(op, Op::Delete { .. }) {
             return Ok(vec![]);
         }
         let dirty = self.state.rules_dirty;
-        let mut out = vec![];
-        let res = self.run_exec(store, ctx, ExecTask::CascadeParts(op, &mut out)).await;
+        let mut out = Default::default();
+        let res = self.run_exec(store, ctx, ExecTask::CascadeParts(op, watching, &mut out)).await;
         self.state.rules_dirty = dirty;
         res?;
-        let seen: BTreeSet<Uuid> = out.iter().map(|(p, _)| *p).collect();
-        self.reserved.push((op as *const Op as usize, crate::order::Prepared::DeleteParts(seen)));
-        Ok(out)
+        let (seen, parts) = out;
+        let fired = crate::order::fired_types(&parts);
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::DeleteParts { seen, watching: watching.clone(), fired }));
+        Ok(parts)
     }
 
     /// Before a `link` with `replace` runs with its hooks: the links it ends (reference, link,
@@ -1183,7 +1192,7 @@ impl Session {
             ExecTask::Freeze => ex.freeze_marked().await,
             ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
             ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
-            ExecTask::CascadeParts(op, out) => ex.cascade_parts(op).await.map(|r| *out = r),
+            ExecTask::CascadeParts(op, watching, out) => ex.cascade_parts(op, watching).await.map(|r| *out = r),
             ExecTask::ReplacePlan(op, out) => ex.replace_plan(op).await.map(|r| *out = r),
             ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
             ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),

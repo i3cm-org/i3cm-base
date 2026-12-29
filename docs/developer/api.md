@@ -1773,8 +1773,11 @@ ends are data.
   `object.last_room`, and the plain link with `cardinality.violated`. A part that lies only
   through a whole and loses it to the new link (the target's end was full) is still refused with
   `object.last_room`. Where no end is full, `replace: true` is a plain link. When module code
-  watches links, the links to end are read before the hooks run; if others are at the full ends
-  when the link runs, it is refused with 409 `link.replace_changed`. `replace` changes nothing
+  watches links, the links to end are read before the hooks run, with the rights of ending them;
+  if others are at the full ends when the link runs, it is refused with 409
+  `link.replace_changed`. A link to end that the caller may not end, at an other end it cannot
+  read, is refused with the generic 409 `link.replace_refused`, which names nothing of that end
+  (an `object.not_found` or `object.frozen` there would name it). `replace` changes nothing
   for `base:Room.parent` (linking a room moves it anyway, see [Moving a room](#moving-a-room)),
   and kernel-managed references (derived from seats, memberships, the holder of an assignment,
   the sponsor of an agent, `base:clonedFrom`) are refused as for a plain link. Feature
@@ -1793,8 +1796,9 @@ ends are data.
   the rights of each link it ends; without read the answer is `object.not_found`, as for a missing
   object, also for an unknown end name. At an end without links it needs the rights of ending a link
   there (write at a datum end, read at a lookup end) and changes nothing: the object gets no new
-  version. The form with `reference` and the link `id` stays; it needs read on one of the link's
-  ends (`reference.not_found`).
+  version. A link it may not end whose other end the caller cannot read is refused with the
+  generic 409 `unlink.refused`, which names nothing of that end. The form with `reference` and the
+  link `id` stays; it needs read on one of the link's ends (`reference.not_found`).
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
@@ -1820,11 +1824,13 @@ ends are data.
 * Group memberships need `grant` on the membership.
 * **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
   whole; the right to delete the whole suffices (see [Deleting, freezing and moving a
-  whole](#deleting-freezing-and-moving-a-whole)). A part of another module than the object deleted (it
-  carries a type of a module the object carries none of) runs the `delete` hooks of that module,
-  which may refuse the delete ([modules](modules.md)); for a part the caller cannot read such a
-  refusal is 409 `delete.part_refused`, naming no part. A part linked by another order while the
-  hooks ran refuses the delete with 409 `delete.parts_changed` (send it again). Rooms, groups,
+  whole](#deleting-freezing-and-moving-a-whole)). A part that carries a type of a module runs the
+  `delete` hooks of that module, which may refuse the delete ([modules](modules.md)), unless it
+  hangs at its whole over part references of that module only (the kernel's references and those
+  of other modules count as foreign); for a part the caller cannot read such a refusal is 409
+  `delete.part_refused`, naming no part. A part linked by another order while the
+  hooks ran, or whose hooks would be others now, refuses the delete with 409
+  `delete.parts_changed` (send it again). Rooms, groups,
   memberships, assignments, save conflicts, compartments and objects the kernel manages are never
   linked as parts over a module's reference (409 `partOf.kernel_object`), and a delete refuses a
   group, membership or assignment among its parts the same way; an account among the parts is

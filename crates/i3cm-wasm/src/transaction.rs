@@ -443,7 +443,7 @@ pub(crate) async fn take_unnamed(shared: &Shared) -> IResult<()> {
     for v in &kept {
         for (w, id) in v.get(UNNAMED).and_then(Value::as_object).into_iter().flatten() {
             let Ok(w) = Uuid::parse_str(w) else { continue };
-            let id = if id.as_str() == Some("clone.link_refused") { "clone.link_refused" } else { "create.link_refused" };
+            let id = super::GENERIC_REFUSALS.iter().find(|g| id.as_str() == Some(**g)).copied().unwrap_or("create.link_refused");
             g.entry(w).or_insert(id);
         }
     }
@@ -589,7 +589,11 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
         for (i, page) in list.chunks(PAGE).enumerate() {
             let params = json!({ "phase": TRANSACTION_PHASE, "type": h.type_name, "changed": page, "page": i, "pages": pages });
             // naming no whole the kernel linked a new object to (also of an earlier request)
-            hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params).await.map_err(|e| shared.scrub(e))?;
+            // and over a part a delete took along that the caller cannot read, the generic
+            // `delete.part_refused` (as for the part's delete hooks)
+            if let Err(e) = hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params.clone()).await {
+                return Err(super::tx_hook_refusal(shared, e, &params));
+            }
         }
     }
     Ok(())

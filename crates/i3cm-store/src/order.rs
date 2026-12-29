@@ -664,12 +664,83 @@ pub(crate) struct Exec<'a> {
 pub(crate) enum Prepared {
     /// A `create` with `sameWholeAs`.
     SameWhole(Reserved),
-    /// A `delete` whose parts the hooks of their modules were asked for: those parts. A part
-    /// that turns up under the delete's locks and is not among them refuses the delete.
-    DeleteParts(BTreeSet<Uuid>),
+    /// A `delete` whose parts the hooks of their modules were asked for: every part it took
+    /// along then, the modules watching parts, and the parts whose hooks ran with the types of
+    /// the modules that ran them (see [`cascade_fires`]). A part that turns up under the delete's
+    /// locks and is not among them, or a part whose hooks would now be others, refuses the delete.
+    DeleteParts { seen: BTreeSet<Uuid>, watching: BTreeSet<String>, fired: BTreeMap<Uuid, BTreeSet<String>> },
     /// A `link` with `replace` whose ended links the hooks of module code were told: their ids.
     /// Other links at the full ends under the link's locks refuse it (`link.replace_changed`).
     Replace(BTreeSet<Uuid>),
+}
+
+/// A part a `delete` takes along that runs the delete hooks of some modules: the part, all its
+/// types, and those modules (see [`cascade_fires`]).
+#[derive(Debug, Clone)]
+pub struct CascadePart {
+    pub id: Uuid,
+    pub types: Vec<String>,
+    pub modules: BTreeSet<String>,
+}
+
+/// The modules among `watching` whose `delete` hooks a part with these types runs when it is
+/// deleted with its whole, `via` the modules of the part references over which it hangs at the
+/// wholes the delete takes along: each module whose type the part carries, unless the part hangs
+/// there over references of that module only (its own whole-part structure, whose links the
+/// module guards with its own link hooks). A kernel reference (`base`) is foreign to every
+/// module, and so is another module's reference, also when the deleted object carries a type
+/// of the module.
+pub fn cascade_fires<'a>(
+    types: impl IntoIterator<Item = &'a String>,
+    via: &BTreeSet<&str>,
+    watching: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    types
+        .into_iter()
+        .map(|t| Model::module_of(t))
+        .filter(|m| watching.contains(*m) && (via.is_empty() || via.iter().any(|v| v != m)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a part reached over references of the modules `via` could run the delete hooks of
+/// a module of `watching` at all (before its types are read): some module of `watching` is not
+/// the module of every one of these references.
+fn cascade_may_fire(via: &BTreeSet<&str>, watching: &BTreeSet<String>) -> bool {
+    via.is_empty() || watching.iter().any(|w| via.iter().any(|v| v != w))
+}
+
+/// The refusal for an object the caller cannot read that caused `e`: `generic`, which names
+/// nothing; a refusal that only asks to repeat the request (`order.retry`, `tenant.busy`,
+/// `lock.held`, `value.reserved`) stays that, without its parameters; a fault of the kernel
+/// stays as it is.
+pub fn generic_refusal(e: BaseError, generic: BaseError) -> BaseError {
+    if e.kind == i3cm_core::ErrorKind::Internal {
+        return e;
+    }
+    if crate::transactions::is_transient(&e) {
+        let mut e = e;
+        e.params.clear();
+        return e;
+    }
+    generic
+}
+
+/// The parts whose delete hooks run, each with the types of the modules running them.
+pub(crate) fn fired_types(parts: &[CascadePart]) -> BTreeMap<Uuid, BTreeSet<String>> {
+    parts.iter().map(|p| (p.id, p.types.iter().filter(|t| p.modules.contains(Model::module_of(t))).cloned().collect())).collect()
+}
+
+/// `link.replace_refused`: a link a `link` with `replace` would end cannot be ended, and its
+/// other end is an object the caller cannot read (named nowhere).
+pub fn replace_refused() -> BaseError {
+    BaseError::conflict("link.replace_refused", "a link the replacing link would end cannot be ended")
+}
+
+/// `unlink.refused`: a link at the end of an object cannot be ended, and its other end is an
+/// object the caller cannot read (named nowhere).
+pub fn unlink_refused() -> BaseError {
+    BaseError::conflict("unlink.refused", "a link at this end cannot be ended")
 }
 
 /// A `create` with `sameWholeAs` laid out before its hooks run: the id of the new object and its
@@ -3292,14 +3363,44 @@ impl Exec<'_> {
         Ok(Some((Uuid::new_v4(), links)))
     }
 
-    /// The parts a `delete` takes along (the object named not among them), with their types, read
-    /// in one batch: for the delete hooks of their modules, before the delete runs. Reads only.
-    pub(crate) async fn cascade_parts(&self, op: &Op) -> Result<Vec<(Uuid, Vec<String>)>> {
-        let Op::Delete { id } = op else { return Ok(vec![]) };
-        let Ok(id) = self.resolve(id) else { return Ok(vec![]) };
-        let parts: Vec<Uuid> = self.with_parts(id).await?.into_iter().filter(|x| *x != id).collect();
-        let mut types = crate::read::types_of_many(self.tx, self.tenant(), &parts).await?;
-        Ok(parts.into_iter().map(|p| (p, types.remove(&p).map(|t| t.into_keys().collect()).unwrap_or_default())).collect())
+    /// The parts a `delete` takes along (the object named not among them), and those that run
+    /// the delete hooks of modules of `watching` ([`cascade_fires`]), for those hooks before the
+    /// delete runs. Reads only.
+    pub(crate) async fn cascade_parts(&self, op: &Op, watching: &BTreeSet<String>) -> Result<(BTreeSet<Uuid>, Vec<CascadePart>)> {
+        let Op::Delete { id } = op else { return Ok(Default::default()) };
+        let Ok(id) = self.resolve(id) else { return Ok(Default::default()) };
+        let tree = self.parts_tree(id).await?;
+        let fired = self.cascade_plan(id, &tree, watching).await?;
+        Ok((tree.order.iter().copied().filter(|x| *x != id).collect(), fired))
+    }
+
+    /// The parts of `tree` (not `id`, the object deleted) that run delete hooks of modules of
+    /// `watching` ([`cascade_fires`]): the types are read in one batch, only of parts that hang
+    /// at their wholes over a reference foreign to some watching module (a cascade within one
+    /// module reads nothing more).
+    async fn cascade_plan(&self, id: Uuid, tree: &crate::parts::Tree, watching: &BTreeSet<String>) -> Result<Vec<CascadePart>> {
+        if watching.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut seen = BTreeSet::new();
+        let ask: Vec<Uuid> = tree
+            .order
+            .iter()
+            .copied()
+            .filter(|x| *x != id && seen.insert(*x) && cascade_may_fire(&tree.via(*x).collect(), watching))
+            .collect();
+        if ask.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut types = crate::read::types_of_many(self.tx, self.tenant(), &ask).await?;
+        Ok(ask
+            .into_iter()
+            .filter_map(|p| {
+                let types: Vec<String> = types.remove(&p).map(|t| t.into_keys().collect()).unwrap_or_default();
+                let modules = cascade_fires(&types, &tree.via(p).collect(), watching);
+                (!modules.is_empty()).then_some(CascadePart { id: p, types, modules })
+            })
+            .collect())
     }
 
     /// The parts of a delete (`all`, the object `id` named among them) that are kernel objects
@@ -3379,7 +3480,39 @@ impl Exec<'_> {
             return Ok(vec![]);
         }
         let (Ok(a), Ok(b)) = (self.resolve(from), self.resolve(to)) else { return Ok(vec![]) };
-        Ok(self.full_end_links(def, a, b).await?.into_iter().map(|(l, a, b)| (def.name.clone(), l, a, b)).collect())
+        let links = self.full_end_links(def, a, b).await?;
+        // the rights of ending each of them, before any hook hears of it: a link the caller may
+        // not end is refused here, at an other end it cannot read as `link.replace_refused`
+        let tenant = self.tenant();
+        for (_, ha, hb) in &links {
+            let (Ok((_, pa)), Ok((_, pb))) = (self.live(*ha).await, self.live(*hb).await) else { continue };
+            let ta = types_of(self.tx, tenant, *ha, None).await?;
+            let tb = types_of(self.tx, tenant, *hb, None).await?;
+            if let Err(e) = self.check_link_rights(def, (*ha, &pa, &ta), (*hb, &pb, &tb), true).await {
+                let other = if *ha == a { *hb } else { *ha };
+                return Err(self.at_other_end(other, e, replace_refused()).await);
+            }
+        }
+        Ok(links.into_iter().map(|(l, a, b)| (def.name.clone(), l, a, b)).collect())
+    }
+
+    /// `e`, a refusal of ending a link whose other end (not named by the operation) is `other`:
+    /// when the caller cannot read `other`, `generic` instead, which names nothing (see
+    /// [`generic_refusal`]); otherwise `e`.
+    async fn at_other_end(&self, other: Uuid, e: BaseError, generic: BaseError) -> BaseError {
+        // a fault of the kernel, or a collision with another order (the database transaction
+        // may be aborted: nothing more is asked), stays as it is; nothing to hide at a new object
+        if e.kind == i3cm_core::ErrorKind::Internal || self.new_objects.contains(&other) {
+            return e;
+        }
+        if crate::transactions::is_transient(&e) {
+            return generic_refusal(e, generic);
+        }
+        match self.store.readable_on(self.tx, self.ctx, other).await {
+            Ok(true) => e,
+            // unreadable, or not to be asked (the database transaction failed): named nowhere
+            Ok(false) | Err(_) => generic_refusal(e, generic),
+        }
     }
 
     /// Link `from` to `to` over `reference` (operation `link`). With `replace`, the links at a
@@ -3599,11 +3732,15 @@ impl Exec<'_> {
         // versions, the rooms of parts): after the new link is written, so a part that lies only
         // through its whole follows the new whole's rooms instead of being left in none (the
         // check for a part left without a room applies to that state)
-        for (lid, _, _) in &replaced {
-            // the object named is an end of each of them and was read above
+        for (lid, ha, hb) in &replaced {
+            // the object named is an end of each of them and was read above; a refusal at the
+            // other end, which the caller may not be able to read, names nothing of it
             self.pre_checked = true;
             let end = Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None };
-            Box::pin(self.apply(&end)).await?;
+            if let Err(e) = Box::pin(self.apply(&end)).await {
+                let other = if *ha == a { *hb } else { *ha };
+                return Err(self.at_other_end(other, e, replace_refused()).await);
+            }
         }
         if def.part_of {
             // `b` has a part now
@@ -4360,13 +4497,17 @@ impl Exec<'_> {
                 let all = tree.order.clone();
                 // the parts the hooks of their modules were asked for before: one more (linked
                 // meanwhile by another order) would go without them
-                if let Some(Prepared::DeleteParts(seen)) = self.reserved.take()
-                    && all.iter().any(|x| *x != id && !seen.contains(x))
-                {
-                    return Err(BaseError::conflict(
-                        "delete.parts_changed",
-                        "the parts of the object changed while the hooks of their modules ran",
-                    ));
+                // (or a part whose hooks are others now: a type attached or detached, a link
+                // over another reference)
+                if let Some(Prepared::DeleteParts { seen, watching, fired }) = self.reserved.take() {
+                    let changed = all.iter().any(|x| *x != id && !seen.contains(x))
+                        || fired_types(&self.cascade_plan(id, &tree, &watching).await?) != fired;
+                    if changed {
+                        return Err(BaseError::conflict(
+                            "delete.parts_changed",
+                            "the parts of the object changed while the hooks of their modules ran",
+                        ));
+                    }
                 }
                 // kernel objects among the parts keep their own rules (see `check_kernel_parts`)
                 self.check_kernel_parts(id, &all).await?;
@@ -4812,11 +4953,15 @@ impl Exec<'_> {
                     self.hold(&late, strict).await?
                 }
                 for r in rows {
-                    let lid: Uuid = r.get(0);
-                    // the object named is one end of each of its links: read once, above
+                    let (lid, other): (Uuid, Uuid) = (r.get(0), r.get(1));
+                    // the object named is one end of each of its links: read once, above; a
+                    // refusal at the other end, which the caller may not be able to read, names
+                    // nothing of it
                     self.pre_checked = true;
-                    Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None }))
-                        .await?;
+                    let end = Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None };
+                    if let Err(e) = Box::pin(self.apply(&end)).await {
+                        return Err(self.at_other_end(other, e, unlink_refused()).await);
+                    }
                 }
             }
             Op::Unlink { reference, id, end: None, .. } => {
@@ -5737,6 +5882,23 @@ pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ct
 mod seen_tests {
     use super::*;
     use serde_json::json;
+
+    /// A part runs the delete hooks of a module whose type it carries unless it hangs at the
+    /// wholes of the delete over that module's own references only.
+    #[test]
+    fn cascade_fires_unless_over_the_modules_own_references() {
+        let watching: BTreeSet<String> = ["m".to_string(), "x".to_string()].into();
+        let types = vec!["m:Doc".to_string(), "x:Item".to_string(), "base:Object".to_string()];
+        let set = |v: &[&'static str]| v.iter().copied().collect::<BTreeSet<&str>>();
+        let fires = |via: &[&'static str]| cascade_fires(&types, &set(via), &watching).into_iter().collect::<Vec<_>>();
+        assert_eq!(fires(&["m"]), vec!["x"], "over m's own reference only x runs");
+        assert_eq!(fires(&["x"]), vec!["m"], "over x's reference m runs");
+        assert_eq!(fires(&["base"]), vec!["m", "x"], "the kernel's references are foreign to every module");
+        assert_eq!(fires(&["m", "x"]), vec!["m", "x"], "one foreign link suffices");
+        assert!(cascade_fires(&types, &set(&["m"]), &["m".to_string()].into()).is_empty());
+        assert!(!cascade_may_fire(&set(&["m"]), &["m".to_string()].into()), "a cascade within one module reads no types");
+        assert!(cascade_may_fire(&set(&["base"]), &["m".to_string()].into()));
+    }
 
     fn model() -> Model {
         Model::new(

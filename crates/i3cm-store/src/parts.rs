@@ -130,12 +130,20 @@ pub(crate) struct Tree {
     pub(crate) order: Vec<Uuid>,
     /// The live parts of each object of the tree, one level down, as [`links`] answers them.
     kids: std::collections::HashMap<Uuid, Vec<Uuid>>,
+    /// For each part of the tree: the modules of the part references over which it hangs at
+    /// wholes of the tree (`base` for the kernel's).
+    via: std::collections::HashMap<Uuid, std::collections::BTreeSet<String>>,
 }
 
 impl Tree {
     /// An object without parts.
     pub(crate) fn single(id: Uuid) -> Tree {
-        Tree { order: vec![id], kids: Default::default() }
+        Tree { order: vec![id], kids: Default::default(), via: Default::default() }
+    }
+
+    /// The modules of the part references over which part `x` hangs at wholes of the tree.
+    pub(crate) fn via(&self, x: Uuid) -> impl Iterator<Item = &str> + '_ {
+        self.via.get(&x).into_iter().flatten().map(String::as_str)
     }
 
     /// The live parts of `x` (one level down) as they were read.
@@ -154,6 +162,8 @@ pub(crate) async fn tree<C: GenericClient>(
     leaves: &std::collections::BTreeSet<Uuid>,
 ) -> Result<Tree> {
     let mut kids: std::collections::HashMap<Uuid, Vec<Uuid>> = Default::default();
+    let mut via: std::collections::HashMap<Uuid, std::collections::BTreeSet<String>> = Default::default();
+    let refs = part_refs(m);
     let mut seen: std::collections::HashSet<Uuid> = [root].into();
     let mut level = vec![root];
     while !level.is_empty() {
@@ -161,6 +171,9 @@ pub(crate) async fn tree<C: GenericClient>(
         let mut next = vec![];
         for l in links(c, m, tenant, By::Whole, &ask, Other::Live, Valid::Current).await? {
             kids.entry(l.whole).or_default().push(l.part);
+            if let Some(r) = refs.get(l.r) {
+                via.entry(l.part).or_default().insert(Model::module_of(&r.name).to_string());
+            }
             if seen.insert(l.part) {
                 next.push(l.part);
             }
@@ -179,5 +192,5 @@ pub(crate) async fn tree<C: GenericClient>(
             }
         }
     }
-    Ok(Tree { order, kids })
+    Ok(Tree { order, kids, via })
 }

@@ -7714,10 +7714,18 @@ async fn a_replacing_link_moves_a_part_that_lies_only_through_its_whole() {
     let (u, _) = env.person(&format!("replacer{}", Uuid::new_v4().simple()), &[]).await;
     env.admin.assign_in("t:page-maker", u, rb.parse().unwrap()).await.unwrap();
     let utok = env.admin.create_token(u).await.unwrap();
+    // the old scan is one it cannot read: the refusal is generic and names nothing of it
     let (code, e) = order(utok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s3, "replace": true}])).await;
-    assert!(code == 403 || code == 404, "{code} {e}");
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("link.replace_refused")), "{e}");
+    assert!(!e.to_string().contains(&s1) && !e.to_string().contains(&ra), "the old scan is not named: {e}");
     let pl = view(p.clone()).await["placements"].clone();
     assert!(pl.as_array().unwrap().contains(&json!({"room": ra, "origin": "whole"})), "{pl}");
+    // nor may it end that link at the page's end, and that refusal names nothing of it either
+    let (code, e) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("unlink.refused")), "{e}");
+    assert!(!e.to_string().contains(&s1), "the old scan is not named: {e}");
+    let pages: Value = http.get(format!("{base}/v1/objects/{s1}/ends/pages")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pages.as_array().map(Vec::len), Some(1), "the link stays: {pages}");
     // the new link alone it may make (no end full once the old link is gone)
     let (code, v) = order(tok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
     assert_eq!(code, 200, "{v}");

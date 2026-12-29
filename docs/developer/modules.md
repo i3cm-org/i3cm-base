@@ -1034,24 +1034,32 @@ export const filters: Record<string, FilterDef> = {
   in the operation only. Types attached or detached along with it (imprinted or implied by rules)
   run no hooks of their own; a check that must hold for them belongs on the named type.
   **Parts deleted with their whole:** a part deleted with its whole runs the `delete` hooks
-  (`before`, `after`, `commit`) of every module whose type it carries when the object the order
-  deletes carries no type of that module, as if it were deleted by name: `id` is the part,
-  `deletedWith` the object deleted, `op` the `delete` of it. A `before` hook that refuses refuses
-  the whole delete. So a module learns when its object goes with a whole of another module (an
-  account that may attach a foreign type and link your object as a part of a throwaway whole
-  cannot bypass your delete guard). The hooks run also for a part the caller cannot read; a
-  refusal for such a part is answered with the generic 409 `delete.part_refused`, which names
-  neither the part nor anything of the hook's error. A cascade within one module runs no hooks for
-  the parts (a folder of a document module with ten thousand documents of the same module costs
-  nothing extra): **a module protects its own whole-part structures itself**, with link hooks on
-  its part references (who may attach what to which whole) and with the `delete` hook of the
-  whole, which may read the whole's parts. Kernel types run no module hooks. The parts are read
-  once, before the hooks, and only when an active module other than those of the deleted object's
-  types has a `delete` hook or a transaction hook on deletes; a part linked meanwhile by another
-  order refuses the delete (409 `delete.parts_changed`, send it again). Kernel objects with delete
-  rules of their own (rooms, groups, memberships, assignments, save conflicts, compartments,
-  objects the module sync manages) never become parts over a module's reference (409
-  `partOf.kernel_object`).
+  (`before`, `after`, `commit`) of every module whose type it carries, as if it were deleted by
+  name: `id` is the part, `deletedWith` the object deleted, `op` the `delete` of it. A `before`
+  hook that refuses refuses the whole delete. The one exception: a part that hangs at its whole
+  (the whole of the delete through which the delete reaches it) over part references of the
+  module itself only runs no hooks of that module. Such a link the module guards with its own
+  link hooks on its part reference (who may attach what to which whole), and the `delete` hook of
+  the whole may read the whole's parts: **a module protects its own whole-part structures
+  itself**, and a folder of a document module with ten thousand documents filed over the
+  module's own reference costs nothing extra. Every other reference counts as foreign: one of
+  another module, and the kernel's (`base:Folder.of`, `base:Folder.parent`), whatever types the
+  object deleted carries. So an account that may attach a type of another module to your object,
+  or a type of your module to a throwaway whole, and link your object as a part over a reference
+  you do not guard cannot bypass your delete guard by deleting the whole. A document of your
+  module filed in a kernel folder runs your `delete` hooks when the folder is deleted. The hooks
+  run also for a part the caller cannot read; a refusal for such a part (in `before`, `after` or
+  `commit`, and a transaction hook refusing over it) is answered with the generic 409
+  `delete.part_refused`, which names neither the part nor anything of the hook's error (a
+  refusal that asks to repeat the request, `order.retry` or `tenant.busy`, stays one, without
+  parameters). Kernel types run no module hooks. When an active module has a `delete` hook or a
+  transaction hook on deletes, the parts of a deleted object are read before the hooks, one
+  statement per level of parts, and the types of the parts reached over a foreign reference in
+  one more; a part linked meanwhile by another order, or one whose hooks would be others now (a
+  type attached or detached, a link over another reference), refuses the delete (409
+  `delete.parts_changed`, send it again). Kernel objects with delete rules of their own (rooms,
+  groups, memberships, assignments, save conflicts, compartments, objects the module sync
+  manages) never become parts over a module's reference (409 `partOf.kernel_object`).
   **Deleting and references:** a delete keeps the object's links, and live references from outside
   protect their target: the order is refused with `object.referenced` at its end, after the `delete`
   hooks (see [Deleting](api.md#references-rights-and-deletion)). A module whose objects point at
@@ -1161,7 +1169,10 @@ export const filters: Record<string, FilterDef> = {
   ends the links at a full end fires, for each link it ends, the `unlink` hooks of both ends like
   an explicit `unlink`, and then the `link` hooks of the new link, in every phase; the `before`
   hooks run before anything changes, and `op` is the `link`. Module code sends it in `order` like
-  any other operation, to move a part whose only room comes from its whole.
+  any other operation, to move a part whose only room comes from its whole. The rights of ending
+  those links are checked before any hook runs. An other end the caller cannot read (of a link
+  `replace` ends, or of a link an `unlink` by `end` ends) is named by no answer: a hook refusing
+  over it is answered with the generic 409 `link.replace_refused` or `unlink.refused`.
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
@@ -1191,9 +1202,10 @@ export const filters: Record<string, FilterDef> = {
   the new whole get `part`). An object created and deleted in the same order is listed with
   `["create", "delete"]` and `"deleted": true`. What is deleted along with an object (its parts,
   see [Deleting](api.md#references-rights-and-deletion)) is listed only where its `delete` hooks
-  run (above: a part of another module than the object deleted), with `delete`, `"deleted": true`
-  and the types of those modules; otherwise `delete` stands only at the object the order deletes,
-  and its wholes get `part`. `on` narrows the hook to some kinds, one or a list
+  run (above: a part reached over a reference foreign to its module), with `delete`,
+  `"deleted": true` and the types of those modules; otherwise `delete` stands only at the object
+  the order deletes, and its wholes get `part`. A refusal of a transaction hook over such a part
+  the caller cannot read is the generic 409 `delete.part_refused`. `on` narrows the hook to some kinds, one or a list
   (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
   objects fit together: it reads the end state of the whole order, including what the order
   freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
