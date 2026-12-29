@@ -110,8 +110,15 @@ test("rights beyond the module are notes: the activation is sent without ticking
   assert.deepEqual(p.steps.map((s) => s.name), ["crm", "sales"]);
   const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
   assert.ok(p.steps.some((s) => s.rights.some((r) => r.color === "red")), "the fixture has rights beyond the module");
-  assert.ok(text(c).includes("Rights marked with a note reach beyond the module's own rooms or types."));
+  assert.ok(text(c).includes("Rights marked \"beyond\" reach further than the module's own rooms or types"));
   assert.ok(!text(c).includes("I accept"), "nothing to tick");
+  const find = (e, pred) => { for (const x of e?.children ?? []) { if (x instanceof HTMLElement) { if (pred(x)) return x; const f = find(x, pred); if (f) return f; } } return null; };
+  const button = find(c, (x) => x.getAttribute("data-focus") === "activate");
+  assert.equal(button.hasAttribute("disabled"), false, "Activate is enabled with notes");
+  assert.equal(button.getAttribute("aria-describedby"), "mc-notes-sales", "the notes line describes it");
+  assert.ok(find(c, (x) => x.getAttribute("id") === "mc-notes-sales"));
+  assert.ok(find(c, (x) => x.getAttribute("class") === "mc-note"), "a row marked as a note");
+  assert.ok(!find(c, (x) => x.getAttribute("class") === "mc-red"), "no red rows");
   const real = () => c.api.calls.filter((x) => x.method === "POST" && !x.path.includes("dry_run")).map((x) => x.path);
   const r = await c.activate();
   assert.deepEqual(real(), ["/v1/modules/crm/activate", "/v1/modules/sales/activate"]);
@@ -240,7 +247,7 @@ test("a dry run the server refuses blocks the activation; an answer that is no d
   const p = c.prepare("crm");
   assert.equal(await c.activate(), null, "not while the server checks");
   await p.checked;
- 
+
   assert.equal(p.steps[0].check, "failed");
   assert.equal(await c.activate(), null);
   assert.ok(!c.api.calls.some((x) => x.path === "/v1/modules/crm/activate"));
@@ -288,11 +295,13 @@ test("the list shows the version, a pending one, modules not loaded and a stale 
   assert.deepEqual(buttons(c), ["activate-crm"], "a module not loaded cannot be activated");
 });
 
-test("right before each step the server checks again: new notes do not stop the chain, they are in the result", async () => {
+test("right before each step the server checks again: new notes do not stop the chain, the result names them as differences", async () => {
+  const find = (e, pred) => { for (const x of e?.children ?? []) { if (x instanceof HTMLElement) { if (pred(x)) return x; const f = find(x, pred); if (f) return f; } } return null; };
+  const extra = { profile: "sales:x", art: ["write"], types: ["*"], room: "root", color: "red" };
   const c = consoleWith({
     "POST /v1/modules/crm/activate": activation("crm"),
-    "POST /v1/modules/sales/activate?dry_run=true": dry("sales", (a) => ({ ...a, rights: [{ profile: "sales:x", art: ["write"], types: ["*"], room: "root", color: "red" }] })),
-    "POST /v1/modules/sales/activate": activation("sales"),
+    "POST /v1/modules/sales/activate?dry_run=true": dry("sales", (a) => ({ ...a, rights: [...a.rights, extra] })),
+    "POST /v1/modules/sales/activate": { body: { ...activation("sales").body, rights: [...activation("sales").body.rights, extra] } },
   });
   document.connect(c);
   await settle();
@@ -301,7 +310,14 @@ test("right before each step the server checks again: new notes do not stop the 
   assert.deepEqual(r.done.map((a) => a.module), ["crm", "sales"]);
   assert.equal(c.prepared, null);
   assert.equal(c.api.calls.filter((x) => x.path === "/v1/modules/sales/activate?dry_run=true").length, 1, "the recheck right before sales");
+  const sales = r.done.find((a) => a.module === "sales");
+  assert.deepEqual(sales.differences.map((d) => [d.kind, d.right.profile]), [["server-only", "sales:x"]], "compared with what was shown at the click");
+  const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
+  const diff = find(c, (x) => x.getAttribute("class") === "mc-diff");
+  assert.ok(diff && text(diff).includes("only on the server: sales:x"), "a status, not an alert");
+  assert.equal(diff.getAttribute("role"), null);
 });
+
 test("a step that became active meanwhile counts as done; cancel does nothing while the activation runs", async () => {
   let release;
   const c = consoleWith({
@@ -312,7 +328,7 @@ test("a step that became active meanwhile counts as done; cancel does nothing wh
   await settle();
   await c.prepare("sales").checked;
   release = null;
- 
+
   // the recheck before crm answers module.active once the activation has begun
   release = () => {};
   const running = c.activate();
@@ -329,7 +345,7 @@ test("a recheck answered as an activation is reported as possibly active and sto
   document.connect(c);
   await settle();
   await c.prepare("sales").checked;
- 
+
   const r = await c.activate();
   assert.deepEqual(r.done.map((a) => [a.module, !!a.notDry]), [["crm", false], ["sales", true]]);
   assert.equal(r.failed, null, "not reported as not activated");
@@ -338,7 +354,7 @@ test("a recheck answered as an activation is reported as possibly active and sto
   document.connect(d);
   await settle();
   await d.prepare("sales").checked;
- 
+
   const q = await d.activate();
   assert.deepEqual(q, { done: q.done, failed: "sales" });
   assert.deepEqual(q.done.map((a) => a.module), ["crm"]);

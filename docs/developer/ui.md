@@ -432,9 +432,10 @@ administration tree. It keeps activating modules; there is no deactivation.
   `*`, **within** it (`"green"`) otherwise; minus and block rights are always within (only
   kernels and module states that still carry them have such rights). A right beyond the module is
   shown as a note, not as an error: its row (class `mc-note`) has a pale yellow background, no
-  red, and the mark "ⓘ beyond" with its reasons as text. Notes are hints for the administrator,
-  who decides whether to activate; only a refusal of the server blocks. Red in the console
-  stands for errors alone (a refusal of the server). Development-only modules are named in the
+  red, and the mark "ⓘ beyond" (the symbol hidden from screen readers) with its reasons as text.
+  Notes are hints for the administrator, who decides whether to activate; they never block.
+  What blocks is listed below (a refusal of the server, a missing or cyclic requirement); red in
+  the console is kept for such errors. Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
 * **Columns sign and condition:** shown only when at least one row of the table carries `-` or
   `block` as its sign or a condition (`when`). A plus sign, and no sign (rows only the server
@@ -487,8 +488,9 @@ administration tree. It keeps activating modules; there is no deactivation.
   one of the module's carriers. Neither the dry run nor the answer of the activation lists
   these, so they stay as the catalog gives them and are not compared with the answer.
 * **Notes are hints, nothing is accepted:** when a step has a right marked with a note, a line
-  above the buttons says "Rights marked with a note reach beyond the module's own rooms or
-  types. Activate the module only if you trust it with them." There is no checkbox and nothing
+  above the buttons says "Rights marked "beyond" reach further than the module's own rooms or
+  types, or act broadly in a room: the reason is in the row. Activate the module only if you
+  trust it with them."; "Activate" names it with `aria-describedby`. There is no checkbox and nothing
   to accept: the administrator decides by pressing "Activate" or "Cancel". "Activate" is
   disabled only while a check runs, while an activation runs, and when the activation is
   blocked (a required module that is missing, a cycle, a module the catalog does not describe,
@@ -536,10 +538,9 @@ administration tree. It keeps activating modules; there is no deactivation.
 * **Checked again before each step:** right before a step is activated, the console asks the
   server for a dry run of it again and merges the rights as above. So the later steps of a
   chain, catalog-only in the preview, are checked by the server before they are activated. The
-  step's rights become what the server reports now, and the answer of the activation is
-  compared with them. Rights beyond the module that were not shown before do not stop the
-  chain: they are notes like the others, and a difference to the answer is reported in the
-  result. A check answered with `module.active` counts the step as done ("was active
+  answer of the activation is compared with the rights shown when "Activate" was clicked, so a
+  right only this check brings is reported in the result as a difference. Rights beyond the
+  module that were not shown before do not stop the chain. A check answered with `module.active` counts the step as done ("was active
   already"); only a refused check stops the chain, like a refused activation. A check answered as an
   activation (see above) stops the chain with the message to reload the page; the result lists
   the step as "{name} may be active", not as "not activated".
@@ -568,8 +569,9 @@ administration tree. It keeps activating modules; there is no deactivation.
   ("room of the seat", "where the profile is assigned"); a right without a room only the server
   lists is marked by its profile (at no seat in the catalog: where it is assigned; otherwise, or
   unknown: the room of the seat). Differences are shown (a right only on the server, only in the preview, or
-  marked differently: within the module on one side, beyond it on the other) in a status block
-  (`mc-diff`, `role="status"`), not as an error. An ok answer that cannot be read
+  marked differently: within the module on one side, beyond it on the other) in a block set off by a neutral bar
+  (`mc-diff`, inside the result's live region), not as an error; a different mark reads
+  "beyond → within" or the other way round. An ok answer that cannot be read
   counts as done as well, and the console says so; there is then nothing to compare. After an
   activation the focus moves to the result. New views appear after reloading the
   page.
@@ -648,8 +650,10 @@ secret is valid for the whole instance and also opens the other operator endpoin
   start.". An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
-  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. The
-  withdrawals stand under the heading "Withdrawals", not in the colour of errors: like the notes
+  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so, and
+  above the withdrawals a line names those tenants: "The update may withdraw something where a
+  tenant's report could not be read: {tenants}". The withdrawals stand under the heading
+  "Withdrawals", set off by a neutral bar, not in the colour of errors: like the notes
   of an activation they are hints, here for the operator, who decides whether to install. There
   is no checkbox and nothing to accept: "Install" is enabled once the dry run has answered
   (disabled only while it is checked and while an installation runs). Nothing is

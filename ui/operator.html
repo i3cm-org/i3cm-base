@@ -26,6 +26,8 @@
   th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--colorNeutralStroke2); vertical-align: top; }
   th { font-weight: 600; color: var(--colorNeutralForeground2); }
   .mc-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  /* withdrawals and differences are notes: set off by a neutral bar, not in red */
+  .mc-withdrawals, .mc-diff { border-left: 4px solid var(--colorBrandStroke1, #0f6cbd); padding: 4px 0 4px 12px; margin: 8px 0; }
   .mc-secret, .mc-version { font: inherit; padding: 4px 6px; border-radius: 4px; border: 1px solid var(--colorNeutralStroke1);
     background: var(--colorNeutralBackground1); color: var(--colorNeutralForeground1); }
   .mc-installed { margin-top: 8px; }

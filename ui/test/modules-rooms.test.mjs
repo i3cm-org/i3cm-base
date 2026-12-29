@@ -463,6 +463,8 @@ test("operator: withdrawals listed and a tenant whose report could not be read: 
   await c.loadRegistry(secret);
   assert.equal((await c.reviewInstall("projects", "2.0.0")).state, "ready");
   assert.ok(text(c).includes("seats.removed") && text(c).includes("The report of this tenant could not be read."));
+  const all = text(byClass(c, "panel mc-review"));
+  assert.ok(all.indexOf("The update may withdraw something where a tenant's report could not be read: gamma") < all.indexOf("Tenant acme"), "said first, naming the tenant");
   assert.ok(!text(c).includes("I accept"));
   assert.ok(!byFocus(byClass(c, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
 });
@@ -483,6 +485,8 @@ test("operator: the dry run per tenant shows withdrawals first, as notes; Instal
   assert.ok(all.indexOf("seats.removed") < all.indexOf("profile projects:manager updated"), "withdrawals first");
   assert.ok(all.indexOf("Withdrawals") < all.indexOf("It takes effect after the next start of the server."), "before the confirmation");
   assert.ok(!all.includes("I accept"), "nothing to tick");
+  const heading = find(byClass(panel, "mc-withdrawals"), (x) => x.tagName?.toLowerCase?.() === "h4" || text(x) === "Withdrawals");
+  assert.equal(heading?.getAttribute("class") ?? null, null, "the heading is not in error colour");
   assert.equal(byFocus(panel, "install-confirm").hasAttribute("disabled"), false);
   assert.ok(all.includes("Tenant beta") && all.includes("nothing to report"));
   await c.confirmReview();

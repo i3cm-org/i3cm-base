@@ -33,7 +33,6 @@ const errors = new WeakMap();
 const errorFrom = (f) => errors.get(f) ?? errors.set(f, Object.assign(new Error(f.description ?? f.error_id ?? ""), { hint: f.hint ?? null })).get(f);
 /** The language of the page, for titles the catalog gives in two languages. */
 const pageLang = () => String(globalThis.document?.documentElement?.lang || "en").slice(0, 2);
-/** The red rights of rows as a count per right (a right twice counts twice). */
 const th = (h) => el("th", { scope: "col" }, h);
 const caption = (text) => el("caption", { class: "sr-only" }, text);
 
@@ -199,11 +198,13 @@ export class BaseModuleConsole extends HTMLElement {
     try {
       for (const s of p.steps) {
         // right before each step the server checks it again (another administrator, a step before
-        // it): a refusal stops the chain; the rights it reports now are compared with the answer
+        // it): a refusal stops the chain. The answer is compared with what was shown when Activate
+        // was clicked, so a right only the recheck brings is named as a difference
+        const seen = s.rights;
         const fresh = this.dryRuns ? await this.#recheck(s) : "ok";
         if (fresh === "active") { done.push({ module: s.name, already: true, differences: [] }); continue; }
         // a server that ignored dry_run may have activated the step: say so, and go no further
-        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(s.rights, rightsOf(fresh.answer)) : [], shown: shownRights(s, fresh.answer) }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
+        if (fresh?.notDry) { done.push({ ...fresh.answer, module: s.name, notDry: true, differences: Array.isArray(fresh.answer.rights) ? compareRights(seen, rightsOf(fresh.answer)) : [], shown: shownRights(s, fresh.answer) }); throw new Error(this.t("The server did not answer with a dry run; reload the page before activating.")); }
         let answer;
         try {
           const res = await this.api(`/v1/modules/${encodeURIComponent(s.name)}/activate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -214,7 +215,7 @@ export class BaseModuleConsole extends HTMLElement {
           if (e instanceof ApiError && e.error_id === "module.active") answer = { module: s.name, already: true };
           else throw e;
         }
-        done.push({ ...answer, module: answer.module ?? s.name, differences: Array.isArray(answer.rights) ? compareRights(s.rights, rightsOf(answer)) : [], shown: shownRights(s, answer) });
+        done.push({ ...answer, module: answer.module ?? s.name, differences: Array.isArray(answer.rights) ? compareRights(seen, rightsOf(answer)) : [], shown: shownRights(s, answer) });
       }
     } catch (e) { this.#error = e; }
     this.#busy = false;
@@ -457,6 +458,7 @@ export class BaseModuleConsole extends HTMLElement {
   #renderPrepared() {
     const t = this.t, p = this.#prepared;
     const notes = p.steps.some((s) => s.rights.some((r) => r.color === "red"));
+    const notesId = `mc-notes-${String(p.name).replace(/[^\w-]/g, "_")}`;
     const blocked = p.order.missing.length || p.order.cycle || p.steps.some((s) => !s.plan || s.check === "failed");
     const checking = p.steps.some((s) => s.check === "pending");
     return el("section", { class: "panel mc-prepare", "data-module": p.name },
@@ -468,9 +470,9 @@ export class BaseModuleConsole extends HTMLElement {
       ...p.steps.map((s) => this.#renderStep(s)),
       this.#error ? this.#errorLine(this.#error) : null,
       // notes are hints: the administrator decides whether to activate, nothing is to be ticked
-      notes ? el("p", { class: "mc-notes" }, t("Rights marked with a note reach beyond the module's own rooms or types. Activate the module only if you trust it with them.")) : null,
+      notes ? el("p", { class: "mc-notes", id: notesId }, t("Rights marked \"beyond\" reach further than the module's own rooms or types, or act broadly in a room: the reason is in the row. Activate the module only if you trust it with them.")) : null,
       el("div", { class: "mc-bar" },
-        el("fluent-button", { appearance: "primary", "data-focus": "activate", disabled: !!blocked || checking || this.#busy, onclick: () => this.activate() }, t("Activate")),
+        el("fluent-button", { appearance: "primary", "data-focus": "activate", "aria-describedby": notes ? notesId : null, disabled: !!blocked || checking || this.#busy, onclick: () => this.activate() }, t("Activate")),
         el("fluent-button", { "data-focus": "cancel", disabled: this.#busy, onclick: () => this.cancel() }, t("Cancel"))));
   }
 
@@ -523,7 +525,7 @@ export class BaseModuleConsole extends HTMLElement {
       "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: fill(t("Rights of {module}"), { module: name }) }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: r.color === "red" ? "mc-note" : "mc-green", "data-color": r.color },
-        el("td", { class: "mc-mark" }, r.color === "red" ? `ⓘ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
+        el("td", { class: "mc-mark" }, el("span", { "aria-hidden": "true" }, r.color === "red" ? "ⓘ " : "● "), r.color === "red" ? t("beyond") : t("within"), r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
         el("td", {}, r.profile), cond ? el("td", {}, r.sign ?? "—") : null, el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")),
         el("td", {}, typesText(r)),
         el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null)))));
@@ -592,6 +594,7 @@ export class BaseModuleConsole extends HTMLElement {
 
   #renderResult() {
     const t = this.t, res = this.#result;
+    const reach = (color) => t(color === "red" ? "beyond" : "within");
     return el("section", { class: "panel mc-result", role: "status" },
       ...res.done.map((a) => el("div", { "data-activated": a.module },
         el("h3", { tabindex: "-1" }, fill(t(a.already ? "{name} was active already" : a.notDry ? "{name} may be active" : "{name} is active"), { name: a.module })),
@@ -599,8 +602,8 @@ export class BaseModuleConsole extends HTMLElement {
         a.notDry ? el("p", { class: "error" }, t("The server answered a dry run as an activation: the module may be active now.")) : null,
         el("p", {}, [a.txn != null ? `${t("Transaction")} ${a.txn}` : null, Array.isArray(a.rooms) && a.rooms.length ? `${t("Rooms")}: ${a.rooms.join(", ")}` : null,
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
-        a.differences.length ? el("div", { class: "mc-diff", role: "status" }, t("The server granted other rights than the preview showed:"),
-          el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${this.#roomText(d.right)}`)))) : null,
+        a.differences.length ? el("div", { class: "mc-diff" }, t("The server granted other rights than the preview showed:"),
+          el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${reach(d.preview)} → ${reach(d.server)}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${this.#roomText(d.right)}`)))) : null,
         this.#rightsTable((a.shown ?? rightsOf(a)).map((r) => ({ ...r, reasons: [] })), a.module, `rights-done-${a.module}`))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       this.#error && !this.#prepared ? this.#errorLine(this.#error) : null,
@@ -664,7 +667,9 @@ export class BaseModuleConsole extends HTMLElement {
           r.error ? this.#errorLine(r.error) : null)
         : el("div", {},
           el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
-          // withdrawals of all tenants first, each named with its tenant
+          // withdrawals of all tenants first, each named with its tenant; a report that cannot be
+          // read may hide some: that is said here as well, naming the tenants
+          v.tenants.some((x) => !x.report) ? el("p", { class: "mc-withdrawals mc-unread" }, fill(t("The update may withdraw something where a tenant's report could not be read: {tenants}"), { tenants: v.tenants.filter((x) => !x.report).map((x) => x.name).join(", ") })) : null,
           withdrawalsOf(v.tenants).length ? el("section", { class: "mc-withdrawals" }, el("h4", {}, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
           v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
