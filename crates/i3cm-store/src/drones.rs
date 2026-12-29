@@ -658,18 +658,34 @@ impl Store {
         if !self.readable_on(c, ctx, m).await? {
             return Ok(false);
         }
-        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
         let closure = self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive);
-        let fresh = self.model.table_types(&closure);
-        let Some(rooms) = self.like_rooms(c, ctx, m, fallback, &closure).await? else { return Ok(false) };
+        let Some(places) = self.creates_in_rooms_of(c, ctx, m, t, fallback, &closure).await? else { return Ok(false) };
+        self.may_join_wholes(c, ctx, m, &closure, places).await
+    }
+
+    /// May an object of type `t` (carrying `closure`) be created with `sameRoomsAs` of `m`
+    /// (falling back to `fallback`), as an order checks the create in each room: the places it
+    /// would lie at, `None` when it may not.
+    pub(crate) async fn creates_in_rooms_of<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        m: Uuid,
+        t: &str,
+        fallback: Option<Uuid>,
+        closure: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Vec<Uuid>>>> {
+        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+        let fresh = self.model.table_types(closure);
+        let Some(rooms) = self.like_rooms(c, ctx, m, fallback, closure).await? else { return Ok(None) };
         let mut places: Vec<Vec<Uuid>> = vec![];
         for at in rooms {
             if !self.creates_at(c, ctx, t, &fresh, &at, art_of).await? {
-                return Ok(false);
+                return Ok(None);
             }
             places.extend(at);
         }
-        self.may_join_wholes(c, ctx, m, &closure, places).await
+        Ok(Some(places))
     }
 
     /// `create@A+B`: may one object carrying all these types be created at once (in the room

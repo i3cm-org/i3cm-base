@@ -256,7 +256,14 @@ impl Store {
         }
         let write = !frozen && self.may_obj(c, ctx, Art::Write, FOLDER, &st.places, id).await?;
         let rename = !frozen && !compartment && self.may_obj(c, ctx, Art::Write, STRUCTURE, &st.places, id).await?;
-        let mkdir = !frozen && write && ctx.subject.may(Art::Create, FOLDER, &st.places);
+        // as the route creates a sub-folder without a type: of the folder's child type, where
+        // the folder lies (else through its whole), linked to it
+        let mkdir = !frozen && write && {
+            let t = self.child_folder_type(c, ctx, id).await?;
+            let fallback = self.sub_folder_room(c, ctx, id, &t).await?;
+            let closure = self.model.implied_closure_in(&[t.clone()].into(), &ctx.inactive);
+            self.creates_in_rooms_of(c, ctx, id, &t, fallback, &closure).await?.is_some()
+        };
         let delete = !compartment && self.whole_right(c, ctx, Art::Delete, id, false, None).await?.is_none();
         Ok(json!({"file": write, "unfile": write, "upload": false, "mkdir": mkdir, "rename": rename, "delete": delete}))
     }
@@ -635,7 +642,12 @@ impl Store {
     /// folder's own types that bring `base:Folder`, else `base:Folder`.
     pub async fn folder_type_of(&self, ctx: &Ctx, id: Uuid) -> Result<String> {
         let c = self.client().await?;
-        let types = types_of(&**c, ctx.tenant, id, None).await?;
+        self.child_folder_type(&**c, ctx, id).await
+    }
+
+    /// [`Store::folder_type_of`] on client `c`.
+    async fn child_folder_type<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<String> {
+        let types = types_of(c, ctx.tenant, id, None).await?;
         let own: Vec<&String> = types.iter().filter(|(t, implied)| !**implied && self.model.is_a(t, FOLDER)).map(|(t, _)| t).collect();
         let t = own.iter().find(|t| !own.iter().any(|u| u != *t && self.model.is_a(u, t))).map(|t| t.to_string());
         // a folder type names the type of its sub-folders (`children`), else they are of its own
@@ -650,7 +662,12 @@ impl Store {
     /// folders if there is one.
     pub async fn folder_room(&self, ctx: &Ctx, id: Uuid, t: &str) -> Result<Option<Uuid>> {
         let c = self.client().await?;
-        let Some(st) = state_of(&**c, ctx.tenant, id, None).await? else { return Ok(None) };
+        self.sub_folder_room(&**c, ctx, id, t).await
+    }
+
+    /// [`Store::folder_room`] on client `c`.
+    async fn sub_folder_room<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, t: &str) -> Result<Option<Uuid>> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(None) };
         // where the folder lies of its own first, then where it lies through its whole (where the
         // whole lies of its own), placements by rules last
         let rank = |o: &[String]| {
@@ -665,7 +682,7 @@ impl Store {
         let mut rooms: Vec<(usize, Uuid)> = st.rooms.iter().zip(&st.origins).map(|(r, o)| (rank(o), *r)).collect();
         rooms.sort();
         for (_, r) in &rooms {
-            let path = crate::read::anc_path(&**c, ctx.tenant, *r).await?;
+            let path = crate::read::anc_path(c, ctx.tenant, *r).await?;
             if ctx.subject.may(Art::Create, t, &i3cm_core::rights::one(&path)) {
                 return Ok(Some(*r));
             }

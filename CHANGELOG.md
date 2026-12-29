@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **`_may.mkdir` of a folder says what `POST /v1/folders/{id}/children` without a type does.** It
+  checks the create of the sub-folder's type (the folder type's `children`, else the folder's own
+  type) in the rooms the route would place it in, no longer only of `base:Folder`. A caller with
+  the right on a folder type alone now sees `mkdir: true` on its folders; a writer of plain
+  folders sees `false` on a folder of a folder type, where the route refuses.
+
 ## 0.13.0-beta.5 (2026-12-29)
 
 Pre-release of milestone 0.13, the fifth beta. The latest stable release stays 0.12.10. It adds
