@@ -388,6 +388,28 @@ impl Session {
         self.client.as_ref().expect("session is open")
     }
 
+    /// Bound every further statement of the order's transaction to `ms` milliseconds (module
+    /// code: the time left until its deadline; a statement past it ends with `module.timeout`),
+    /// or lift the bound again (`None`: the database's own setting).
+    pub async fn limit_statements(&self, ms: Option<u64>) -> Result<()> {
+        match ms {
+            // never looser than what the database or role sets (in ms, 0: none)
+            Some(ms) => {
+                let ms = ms.max(1) as i64;
+                self.client()
+                    .execute(
+                        "SELECT set_config('statement_timeout', (CASE WHEN s.setting::bigint = 0 OR s.setting::bigint > $1 THEN $1 ELSE s.setting::bigint END)::text, true) \
+                         FROM pg_settings s WHERE s.name = 'statement_timeout'",
+                        &[&ms],
+                    )
+                    .await
+                    .map_err(db)?;
+            }
+            None => self.client().batch_execute("SET LOCAL statement_timeout TO DEFAULT").await.map_err(db)?,
+        }
+        Ok(())
+    }
+
     /// The explicit transaction of this request and whether the request is its end.
     pub fn tx_call(&self) -> Option<(Uuid, bool)> {
         self.tx.as_ref().map(|t| (t.id, t.end))
