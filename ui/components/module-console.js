@@ -525,7 +525,7 @@ export class BaseModuleConsole extends HTMLElement {
       "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: fill(t("Rights of {module}"), { module: name }) }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: r.color === "red" ? "mc-note" : "mc-green", "data-color": r.color },
-        el("td", { class: "mc-mark" }, el("span", { "aria-hidden": "true" }, r.color === "red" ? "ⓘ " : "● "), r.color === "red" ? t("beyond") : t("within"), r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
+        el("td", { class: "mc-mark" }, el("span", { "aria-hidden": "true" }, r.color === "red" ? "◆ " : "● "), r.color === "red" ? t("beyond") : t("within"), r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
         el("td", {}, r.profile), cond ? el("td", {}, r.sign ?? "—") : null, el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")),
         el("td", {}, typesText(r)),
         el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null)))));

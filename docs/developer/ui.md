@@ -432,7 +432,7 @@ administration tree. It keeps activating modules; there is no deactivation.
   `*`, **within** it (`"green"`) otherwise; minus and block rights are always within (only
   kernels and module states that still carry them have such rights). A right beyond the module is
   shown as a note, not as an error: its row (class `mc-note`) has a pale yellow background, no
-  red, and the mark "ⓘ beyond" (the symbol hidden from screen readers) with its reasons as text.
+  red, and the mark "◆ beyond" (the symbol, from the same block as "●" so that common fonts have it, hidden from screen readers) with its reasons as text.
   Notes are hints for the administrator, who decides whether to activate; they never block.
   What blocks is listed below (a refusal of the server, a missing or cyclic requirement); red in
   the console is kept for such errors. Development-only modules are named in the
