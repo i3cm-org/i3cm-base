@@ -261,6 +261,11 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
             return BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
                 .with("detail", dbe.message().trim_start_matches("tx.unsupported: ").to_string());
         }
+        // a statement module code caused ran past the deadline of that code
+        // (`Session::limit_statements`)
+        if dbe.code().code() == "57014" {
+            return BaseError::invalid("module.timeout", "a statement of module code ran past its deadline");
+        }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")
                 .with("constraint", dbe.constraint().unwrap_or("").to_string());
