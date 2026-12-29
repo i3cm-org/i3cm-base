@@ -446,12 +446,12 @@ test("seatSections: the room of a served object, and a room itself", async () =>
 test("<base-version-history> names the version kinds seat, part and migration", async () => {
   await import("../components/version-history.js");
   const h = document.createElement("base-version-history");
-  h.api = fakeApi({ "GET /v1/objects/o1/versions?newest=true": { body: [{ version: 4, kinds: ["part"] }, { version: 3, kinds: ["seat"] }, { version: 2, kinds: ["migration", "attributes"] }, { version: 1, kinds: ["created"] }] } });
+  h.api = fakeApi({ "GET /v1/objects/o1/versions?newest=true": { body: [{ version: 4, kinds: ["part"] }, { version: 3, kinds: ["seat"] }, { version: 2, kinds: ["migration", "attributes"] }, { version: 1, kinds: ["created", "state", "attributes"] }] } });
   document.connect(h);
   h.objectId = "o1";
   await settle(); await settle();
   const kinds = find(h, (e) => e.localName === "td" && e.getAttribute("class") === "vh-kinds").map(text);
-  assert.deepEqual(kinds.slice(0, 3), ["a part changed", "seat changed", "changed by the system, attributes"]);
+  assert.deepEqual(kinds, ["a part changed", "seat changed", "changed by the system, attributes", "created, attributes"], "state beside created is not shown");
   h.t = de;
   h.render();
   assert.deepEqual(find(h, (e) => e.localName === "td" && e.getAttribute("class") === "vh-kinds").map(text).slice(0, 3), ["ein Teil geändert", "Platz geändert", "vom System umgestellt, attributes"]);
