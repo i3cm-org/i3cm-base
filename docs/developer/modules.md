@@ -504,18 +504,25 @@ of one end (all its hooks together, counting only the time they run) has at most
 (`END_TIMEOUT`), and an end that module code calls does not run past that code's own deadline.
 The kernel's own work of the end (applying the transaction, filter memberships, settling, the
 placement rules) may take the time that was left until the transaction's deadline when the end
-started; past it, the end stops and the transaction is aborted as expired (`tx.expired`, see [Explicit transactions](transactions.md#deadlines-and-rollback)).
+started, checked after each step (a running step is not interrupted); past it, the end stops and
+the transaction is aborted as expired (`tx.expired`, see
+[Explicit transactions](transactions.md#deadlines-and-rollback)).
 Everything a handle reads or writes is checked against the rights of its identity.
 
 Within one frame of module code (one operation, hook or call), the kernel keeps the raw rows that
-`get`, `get-with`, `ends` and `query` read (an object's types, placements, object row, attributes,
-texts; of at most 10,000 objects, past that it starts anew) until the frame calls a host
-function other than these, `blockers` or `me`, or ends, and reads the targets of a page of `query`, of
+`get`, `get-with`, `ends` and `query` read (an object's types, placements, object row,
+attributes, texts, content details and hidden state; at most about 10,000 entries, an object
+counting once per type part, past that it starts anew) until the frame calls a host function
+other than these, `blockers` or `me`, or ends, and reads the targets of a page of `query`, of
 `ends` and of the references of `get` in a few statements for all of them; the rights of the
-handle are checked on every read as before. Reading the same objects again before writing is
-cheap, and a read after any other host call (`order`, `call`, `impersonate`, …) reads anew. A
-second `blockers` on the same handle with the same ids, with no host call but these reads in
-between, answers from the first.
+handle are checked on every read as before, against the kept placements and hidden state.
+Reading the same objects again before writing is cheap, and a read after any other host call
+(`order`, `call`, `impersonate`, …) reads anew. Reads are no snapshot: a repeated `get`,
+`get-with` or `query` may answer an object's attributes, types, placements and texts as first
+read, while its `references`, `ends` and the objects a `query` finds are read anew, so another
+order's commit in between can show in one and not the other. A second `blockers` on the same
+handle with the same ids, with only `get`, `get-with`, `ends`, `query` or `me` in between,
+answers from the first.
 
 `i3cm scaffold ops --lang rust` writes a frame for `ops/` with one branch per operation declared
 in `i3cm/module.ts` (see tools.md, Scaffolds).
