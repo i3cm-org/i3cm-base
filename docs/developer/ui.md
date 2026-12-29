@@ -627,8 +627,10 @@ secret is valid for the whole instance and also opens the other operator endpoin
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
   [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
-  anything is withdrawn, or a tenant's report cannot be read, a checkbox ("I accept the
-  withdrawals listed: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
+  anything is withdrawn, or a tenant's report cannot be read, a checkbox must be ticked before
+  "Install" is enabled, as for red rights: "I accept the withdrawals listed: each acts as its entry
+  says."; where a report could not be read it says that the update may withdraw something (more)
+  there. Nothing is
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than

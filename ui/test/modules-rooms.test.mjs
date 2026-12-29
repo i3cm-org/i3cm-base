@@ -357,6 +357,15 @@ const installed = { body: { installed: { module: "projects" }, note: "in force a
 const secret = "s".repeat(40);
 const installs = (c) => c.operatorApi.calls.filter((x) => x.path === "/v1/operator/modules/install");
 
+test("operator: withdrawals listed and a tenant whose report could not be read: the checkbox names both", async () => {
+  const body = { ...dryAnswer, tenants: [...dryAnswer.tenants, { tenant: "u3", name: "gamma", report: "garbled" }] };
+  const c = operatorConsole({ [DRY]: { body }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
+  document.connect(c);
+  await c.loadRegistry(secret);
+  assert.equal((await c.reviewInstall("projects", "2.0.0")).state, "ready");
+  assert.ok(text(c).includes("I accept the withdrawals listed, each as its entry says, and that the update may withdraw more where a tenant's report could not be read."));
+});
+
 test("operator: the dry run per tenant shows withdrawals above the confirmation, which must accept them", async () => {
   const c = operatorConsole({ [DRY]: { body: dryAnswer }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(c);
@@ -371,7 +380,7 @@ test("operator: the dry run per tenant shows withdrawals above the confirmation,
   const all = text(panel);
   assert.ok(all.includes("Withdrawals") && all.includes("seats.removed") && all.includes("Tenant acme") && all.includes("holders: 3"));
   assert.ok(all.indexOf("seats.removed") < all.indexOf("profile projects:manager updated"), "withdrawals first");
-  assert.ok(all.indexOf("Withdrawals") < all.indexOf("I accept the withdrawals"), "before the confirmation");
+  assert.ok(all.indexOf("Withdrawals") < all.indexOf("I accept the withdrawals listed: each acts as its entry says."), "before the confirmation");
   assert.ok(all.includes("Tenant beta") && all.includes("nothing to report"));
   assert.ok(byFocus(panel, "install-confirm").hasAttribute("disabled"), "not before accepting the withdrawals");
   assert.equal(await c.confirmReview(), null);
@@ -460,6 +469,7 @@ test("operator: a dry run answered as an installation is reported as installed; 
   // an unreadable report may hide withdrawals: it must be accepted like them
   assert.ok(byFocus(byClass(d, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
   assert.ok(!byClass(d, "mc-withdrawals"), "no empty group of withdrawals");
+  assert.ok(text(d).includes("I accept that the update may withdraw something where a tenant's report could not be read."), "not \"the withdrawals listed\" with none listed");
   assert.equal(await d.confirmReview(), null);
   assert.equal(installs(d).length, 0);
   d.acceptWithdrawals();

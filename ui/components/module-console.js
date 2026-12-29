@@ -18,6 +18,15 @@ const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""
 /** The feature of `GET /v1/version` by which a server offers the dry run of an installation:
  *  without it the console never sends `?dry_run=true` to the install route. */
 export const INSTALL_DRY_RUN = "install-dry-run";
+
+/** The label of the checkbox that accepts an installation's withdrawals: those listed, and those a
+ *  tenant whose report could not be read may have (then nothing of it is listed). */
+function acceptText(tenants, t) {
+  const listed = tenants.some((x) => x.report?.withdraws.length), unread = tenants.some((x) => !x.report);
+  if (!unread) return t("I accept the withdrawals listed: each acts as its entry says.");
+  if (!listed) return t("I accept that the update may withdraw something where a tenant's report could not be read.");
+  return t("I accept the withdrawals listed, each as its entry says, and that the update may withdraw more where a tenant's report could not be read.");
+}
 /** Errors are announced once (role=alert on the first render that shows them), not on every re-render. */
 const announced = new WeakSet();
 const errLine = (e, prefix = null) => {
@@ -697,7 +706,7 @@ export class BaseModuleConsole extends HTMLElement {
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
       withdraws ? el("label", { class: "mc-accept" },
         el("input", { type: "checkbox", "data-focus": "accept-withdrawals", checked: r.accepted, disabled: this.#busy, onchange: (ev) => this.acceptWithdrawals(!!ev.target.checked) }),
-        " ", t("I accept the withdrawals listed: each takes effect with the update as its entry says.")) : null,
+        " ", acceptText(v.tenants, t)) : null,
       el("p", {}, t("It takes effect after the next start of the server.")),
       el("div", { class: "mc-bar" },
         el("fluent-button", { appearance: "primary", "data-focus": "install-confirm", disabled: r.state === "checking" || this.#busy || (withdraws && !r.accepted), onclick: () => this.confirmReview() }, t("Install")),
