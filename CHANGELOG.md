@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.5.1 (2026-12-29)
 
 - **A database statement module code causes ends with the deadline of that code.** Before, the
   deadline (`module.timeout`, 10 s) stopped only the module's own code: a query or write it had
