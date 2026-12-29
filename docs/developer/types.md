@@ -25,8 +25,8 @@ export class JournalLine {
   `@requires` and attach it to them in the module's `upgrade` hook. The one exception is
   `base:Folder` added on top of the chain (a type becomes a folder type, kernel feature
   `folder-supertype`): the module sync gives the existing objects the folder part, see
-  [late folder types](#late-folder-types). Not for a type whose objects are rooms
-  (`folder.attach_room`).
+  [late folder types](#late-folder-types). Not for a type any of whose objects is a room,
+  coincident ones included (`folder.attach_room`).
 * `Ref<T, "end", "card">` references an object carrying type `T`; the second argument names the
   opposite end, the optional third one its cardinality (`"0..n"` by default, also `"1..n"`,
   `"0..1"`, `"1"`). Cardinality at this end follows the form: `Ref` = 1, `Ref?` = 0..1,
@@ -344,8 +344,8 @@ export const folderTypes: FolderTypeDef[] = [
 `type` is a type of the module that derives from `base:Folder`; `compartments` are sub-folders
 the kernel creates with every new folder of the type (named by the English title, shown in the
 caller's language); `accepts` limits what the folder and every folder below it file; `upload`
-names an operation of the module for uploads (used in a later release); `itemsFrom` and
-`nameFrom` serve a type that becomes a folder type in an update (below). A declaration that does
+names an operation of the module for uploads (no route uses it in this release); `itemsFrom`
+and `nameFrom` serve a type that becomes a folder type in an update (below). A declaration that does
 not fit is `folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is
 reported as a warning (`rights.folder_broad`).
 
@@ -362,8 +362,8 @@ export const folderTypes: FolderTypeDef[] = [{ type: "Binder", itemsFrom: "items
 `itemsFrom` is the end of the reference the type's own part held, `nameFrom` the attribute; both
 name what the type no longer declares (`folderTypes.bad_definition` otherwise). The install
 accepts `base:Folder` added on top of the chain of a type with objects, unless one of them is a
-room (`folder.attach_room`); any other change of supertypes stays refused. The module sync of
-each tenant then, before the module's own sync and its `upgrade` hook, gives every object of the
+room (`folder.attach_room`, coincident ones included); any other change of supertypes stays
+refused. The module sync of each tenant then, before the module's own sync and its `upgrade` hook, gives every object of the
 type the parts `base:Folder` and `base:Structure` with the same id and moves the values: the
 links become links of `base:Folder.items` (`@weak` from then on: a link to an object deleted
 before is not taken over, except at a frozen folder; an object is filed once), the value becomes
@@ -372,7 +372,10 @@ then the old values show nowhere, as for any attribute the schema no longer name
 strong reference protects nothing. An object that is a folder already through another type gets
 the old links added to the ones it files and the old name only where it has none; an open
 explicit transaction with objects of the type, pending links of the old reference or writes to
-an object the move takes holds the move back (`folder.move_blocked`) until it ends. Frozen
+an object the move takes holds the move back (`folder.move_blocked`) until it ends. In the sync,
+which also covers objects made after the install's check, a coincident room is merged like any
+other folder, and a room without the folder part fails the module's sync with
+`folder.attach_room`. Frozen
 objects are moved too, with their content as it was; every object moved gets a version of the kernel's own, listed with the kind `migration`. See
 [Modules](modules.md#late-folder-types) for the sync.
 
@@ -411,8 +414,8 @@ needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, 
 `room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
 (`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
 (`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
-the kernel will start for the folder routes on it (operations marked `kernelOnly`; the routes
-come in a later release). A declaration that does not fit is `roomKinds.bad_definition` (with
+the kernel will start for the folder routes on it (operations marked `kernelOnly`; those routes
+are not part of this release). A declaration that does not fit is `roomKinds.bad_definition` (with
 `module` and `kind`): a kind or seat name that is empty, repeated or holds `:` or `/`, a
 `serves.via` that is not a reference of the served type to one `base:Room`, unknown types in
 `folder`, `folderOperations` on a kind without `folder` or with other keys, an operation (of a
@@ -480,8 +483,9 @@ every change of seating at a room of the kind, with `{room, kind, seat, holder, 
 operation `{"op": "adopt", "room", "seat", "group"}` turns a group that lies in a room of the kind
 into the seat group of `seat`, see [modules](modules.md#groups-become-seats).
 
-Not yet: synchronising kinds and rooms on a module update (rooms of a kind a module drops, rooms
-named in `rooms` with a kind), the folder operations of a room kind, uploads into folders.
+Not part of this release: synchronising kinds and rooms on a module update (rooms of a kind a
+module drops, rooms named in `rooms` with a kind), the folder operations of a room kind, uploads
+into folders.
 
 ## Profiles
 

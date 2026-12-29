@@ -908,8 +908,8 @@ export const filters: Record<string, FilterDef> = {
 * An operation marked `kernelOnly: true` runs only when the kernel starts it for a caller (the
   folder operations of a room kind, see [room kinds](types.md#room-kinds-and-seats)): a request,
   a schedule, a hook and a call from module code are refused with `operation.kernel_only`; it is
-  neither `hookOnly`, `directOnly` nor a data source. The routes that start such operations come
-  in a later release.
+  neither `hookOnly`, `directOnly` nor a data source. Routes that start such operations are not
+  part of this release.
 * An operation marked `hookOnly: true` runs only as a hook of its module. A request
   (`POST /v1/modules/{m}/ops/{op}`), a schedule and a call from module code (`call`, `call-data`)
   are refused with `module.hook_only` (400) before it runs. Mark hook handlers this way: otherwise
@@ -993,7 +993,7 @@ export const filters: Record<string, FilterDef> = {
   carrier without this mark, also when an agent's order queued their work: what they end is the
   module's responsibility, so a module must not let an agent's input decide which rights a
   schedule ends. The kernel's own work
-  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
+  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. <a id="hooks"></a>Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). A `before` hook does not
   run when the caller cannot read the object the operation names; the order answers
@@ -1320,9 +1320,11 @@ export const filters: Record<string, FilterDef> = {
   object the move takes that it wrote or holds) fails the module's sync with
   `folder.move_blocked` (`module`, `type`); the next sync, after the transaction committed, was
   rolled back or expired, moves the objects. Each object moved gets a version (kind `migration`
-  in its version list); a frozen one keeps its content as it was. An object of the type that is
-  a room without the folder part fails the module's sync with `folder.attach_room` (the install
-  refuses it already where it finds one); a room that is a folder already is merged. The sync report names the move per type as a change `{"id":
+  in its version list); a frozen one keeps its content as it was. The install refuses the change
+  while any object of the type is a room (`folder.attach_room`), coincident ones included. In
+  the sync, which also covers objects made after that check, a coincident room is merged like any
+  other folder and a room without the folder part fails the module's sync with
+  `folder.attach_room`. The sync report names the move per type as a change `{"id":
   "types.supertype_added", "params": {"module", "type", "supertype", "objects", "frozen",
   "items", "names"}}` (`changeEntries` of the sync); a dry run of the install names the objects
   that would get the folder part (`objects`). Activating a module that was not active moves its

@@ -359,7 +359,7 @@ rule that holds for it places it again on its own). A model object with no room 
 of the model object (`@partOf`), over the same reference, or over the one part reference that fits
 the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
 `link`; a model object without a whole gives a new object without one. These links fire the link
-hooks of module code like an explicit `link` ([modules](modules.md)): a hook guarding the whole may
+hooks of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding the whole may
 refuse the `create`. When the caller cannot read that whole, such a refusal is 409
 `create.link_refused`, naming nothing of the whole or of the hook's error. `sameWholeAs` goes with
 `sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
@@ -1686,7 +1686,7 @@ for a folder of no object). `typeTitles` maps every type name in `accepts` and i
 `types` to its title in the caller's language. Every changing route takes `?dry_run=true`. A
 folder the caller cannot read is `object.not_found`.
 Folder operations of a coincident structure (`folderOperations` of its room kind) are listed under
-`operations`; the routes that run them come in a later release. Hanging an existing folder below a
+`operations`; routes that run them are not part of this release. Hanging an existing folder below a
 parent folder drops its own placements in the rooms where it then lies through the parent (those
 in other rooms stay).
 
@@ -1720,8 +1720,9 @@ alone; the order also checks the limits of granting and can still refuse.
 `{"op": "adopt", "room", "seat", "group"}` (feature `seat-adopt`, module code of the kind's module
 as its carrier only) makes a group lying in the room the seat group of `seat`, its members the
 holders; errors `seat.adopt_mismatch` (`reason`, and `missing`/`extra`/`hidden` for the
-assignments; `members` when a member is not visible to the caller, naming none) and
-`seat.adopt_exists`, see [modules](modules.md#groups-become-seats). The group is locked before
+assignments; `members` when a member is not visible to the caller, naming none),
+`seat.adopt_exists`, and `seat.operation_only` (`room`, `seat`) when the caller is not the
+carrier of the kind's module, see [modules](modules.md#groups-become-seats). The group is locked before
 its assignments and members are read; a link to it made meanwhile waits and is then refused as
 one to a seat group.
 `GET /v1/types/{t}/objects?seats=false` leaves seat groups out of a list of groups.
@@ -1838,7 +1839,7 @@ ends are data.
 * **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
   whole; the right to delete the whole suffices (see [Deleting, freezing and moving a
   whole](#deleting-freezing-and-moving-a-whole)). A part that carries a type of a module runs the
-  `delete` hooks of that module, which may refuse the delete ([modules](modules.md)), unless it
+  `delete` hooks of that module, which may refuse the delete ([modules](modules.md#hooks)), unless it
   hangs at its whole over part references of that module only (the kernel's references and those
   of other modules count as foreign); for a part the caller cannot read such a refusal is 409
   `delete.part_refused`, naming no part. A part linked by another order while the
@@ -2018,7 +2019,7 @@ holds are not; of a `@mutual` reference too, only the links the object holds), a
 of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
 that points to the next page points to the clone of that page in the clone. Each of these links (a
 clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
-of module code like an explicit `link` ([modules](modules.md)): a hook guarding a whole may refuse
+of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding a whole may refuse
 the clone (409 `clone.link_refused`, naming nothing of the whole, when the caller cannot read it). A link to an object
 outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
 alone to another part of its whole. Where the target takes only one such link (an end with at most

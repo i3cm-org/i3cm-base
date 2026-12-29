@@ -702,7 +702,7 @@ with its id, its tenant where several tenants are shown together, the text and h
 after them as the server names them, in the order they came; texts last. A report of another form
 is not read. The server gives such reports from the feature `install-dry-run` on, in its dry runs
 of an installation and in the tenants of a sync job; of the withdrawals it names
-`profiles.retired` and `block_removed` so far, of the changes `types.supertype_added` (see
+`profiles.retired` and `block_removed`, of the changes `types.supertype_added` (see
 [Installing modules](../operator/tenants-and-modules.md#installing-modules)).
 
 ### Version history

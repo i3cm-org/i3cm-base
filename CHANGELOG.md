@@ -12,37 +12,26 @@ types, a dry run of an installation, `link` with `replace: true`, and the module
 `room`. Three checks are stricter: an end with a maximum is checked at each link, not only at the
 end of the order; rooms, groups, memberships, assignments and other kernel objects with delete
 rules of their own are no parts over a module's reference (`partOf.kernel_object`); and a part
-deleted with its whole runs the `delete` hooks of its modules. For an upgrade from
-0.13.0-beta.4.1 read the upgrade notes below: rooms keep their name in `base:Structure`, link
+deleted with its whole runs the `delete` hooks of its modules. Placement rules may step over
+attached types and pass over objects in a person's own room; module timeouts and traps are
+logged. An `unlink` by `end` naming a `target` the caller cannot read now answers 404
+`reference.not_found` whether a link exists or not. For an upgrade from 0.13.0-beta.4.1 read
+the upgrade notes below: rooms keep their name in `base:Structure`, link
 hooks also fire for the links the kernel makes for `sameWholeAs` and clones, and several
 refusals over objects the caller cannot read are now generic errors that name no ids.
 
 - **Folders.** The new abstract kernel type `base:Structure` holds the `name` of rooms and of the
-  new `base:Folder`. A folder files objects that lie elsewhere (`items`, `@weak`: deleting an
-  object ends its filing everywhere, a folder protects nothing; an object is filed once, and
-  taking it out ends every filing), forms trees over `parent` without a depth limit, and belongs
-  to an object over `of`; neither `parent` nor `of` forms a cycle (`folder.cycle`). A structure
-  with `base:Room` and `base:Folder` is coincident: created as one, its parent folder follows its
-  room. Modules declare folder types in `module.ts` (`folderTypes`: compartments, accepted types,
-  the type of sub-folders `children`). Attaching a folder type creates its compartments,
-  detaching it frees them. A compartment, and a sub-folder made in an order with its parent, lies
-  only where its folder lies and moves with it; a compartment is not placed or taken out on its
-  own. Folders with compartments can be cloned. New routes under `/v1/folders` list, read, file,
-  take out, create, rename and delete folders. A sub-folder needs write on its parent (a frozen
-  parent takes none); `POST /v1/folders/{id}/children` takes an optional `type` (default: the
-  parent's folder type), needs `create` on that type, and the new folder lands where its parent
-  lies of its own first. Hanging an existing folder below a parent drops its own placements where
-  it then lies through the parent. Folder answers carry `typeTitles`, `of` as `{id, title}`, and
-  `folder` and `type` on entries; `GET /v1/folders/{id}` names the room `kind` and the
-  `operations` of a coincident structure. Folder list cursors are opaque (name and id: a rename
-  between pages skips nothing). The dry run of a delete and `object.referenced` carry
-  `params.folders`. Lists and searches over `base:Structure` ask each object for the right on the
-  part it carries (rooms: `base:Room`, folders: `base:Folder`), so a right or a block on folders
-  does not reach rooms. A right on a module's folder type covers the `base:Folder` part of its
-  folders; creating or cloning an object with such a folder part without the right answers
-  `rights.denied` naming that folder type. The folder routes need read on the folder part. The
-  catalog lists the folder types; feature `folders`. New error ids: `folder.cycle`,
-  `folder.two_wholes`, `folder.coincident_parent`, `folder.coincident_items`,
+  new `base:Folder`. A folder files objects that lie elsewhere (`items`, `@weak`: a folder
+  protects nothing; an object is filed once), forms trees over `parent` and belongs to an object
+  over `of`; neither forms a cycle (`folder.cycle`). A structure with `base:Room` and
+  `base:Folder` is coincident: created as one, its parent folder follows its room. Modules declare
+  folder types in `module.ts` (`folderTypes`: compartments, accepted types, the type of
+  sub-folders `children`); attaching a folder type creates its compartments, which lie and move
+  only with their folder. New routes under `/v1/folders` list, read, file, take out, create,
+  rename and delete folders; they need read on the folder part. A right on a module's folder type
+  covers the `base:Folder` part of its folders, and a right or block on folders does not reach
+  rooms. Feature `folders`; see [Folders](docs/developer/api.md#folders). New error ids:
+  `folder.cycle`, `folder.two_wholes`, `folder.coincident_parent`, `folder.coincident_items`,
   `folder.coincident`, `folder.coincident_fixed`, `folder.compartment_fixed`,
   `folder.type_not_accepted`, `folder.attach_room`, `folder.item_unknown`, `folder.bad_cursor`,
   `folder.not_a_folder_type`, `folderTypes.bad_definition`, `rights.structure_type`; warning
@@ -52,27 +41,15 @@ refusals over objects the caller cannot read are now generic errors that name no
   and has the kind's seats. A seat is a group of the kernel at the room with an assignment of each
   of the seat's profiles; the order operations `seat` and `unseat` (also `POST`/`DELETE
   /v1/rooms/{id}/seats/{seat}/holders`) make and end memberships in it. `fill: "grant"` seats are
-  filled by whoever may grant memberships and the seat's profiles there, and left by every holder
-  on their own; `fill: "operation"` seats only by the module's code as its carrier. `single`
-  seats take one account. References marked `@seat` are derived from the holders by the kernel.
-  The `seat` hook runs after each change of seating. New routes `GET /v1/rooms/{id}/seats`, `GET
-  /v1/me/seats`, `GET /v1/carriers/{id}/seats`; `GET /v1/rooms/{id}/path` names each room's
-  `kind`, `GET /v1/types/{t}` names `derived` seats, `?seats=false` leaves seat groups out of
-  lists. WIT 0.13.0 gains `seat-holders`, `seats-of` and `may-caller`; operations may be marked
-  `kernelOnly`. A carrier ends its own module's assignments without the limit of its own rights.
-  Deleting a room ends its seats as the kernel: the right to delete the room is enough.
-  Deleting a holder takes it off its seats as the kernel as well. `fill` governs seating only:
-  whoever may grant memberships at the room and the module's carrier unseat from any seat, and a
-  holder leaves any seat on its own, also at a room it does not read. The derived references
-  follow a served object linked to a room or let go of it, given the served type, or cloned.
-  Only a kernel group lying in its room counts as a seat group; no one else names or marks a group
-  like one. Naming the kind a room already has in an update writes nothing, and
-  so does any update left with no value (`"types": {}`, empty types): no version, no right beyond
-  reading. A change of seating and the derived references of an object being linked to the room
-  at the same time wait for each other (a seat lock per room), so the object misses no holder.
-  A lock on a served object refuses a change of seating only where it changes that object, and
-  names the object and the lock's holder only to a caller who reads it.
-  Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
+  filled by whoever may grant memberships and the seat's profiles there, `fill: "operation"`
+  seats only by the module's code as its carrier; `single` seats take one account. A holder
+  leaves any seat on its own. Seat groups, their memberships and assignments are the kernel's,
+  and group names starting with `seat:` are reserved. References marked `@seat` are derived from
+  the holders by the kernel; the `seat` hook runs after each change of seating. New routes `GET
+  /v1/rooms/{id}/seats`, `GET /v1/me/seats`, `GET /v1/carriers/{id}/seats`; WIT 0.13.0 gains
+  `seat-holders`, `seats-of` and `may-caller`; operations may be marked `kernelOnly`. Features
+  `room-kinds` and `seats`; see [Room kinds and
+  seats](docs/developer/types.md#room-kinds-and-seats). New error ids `roomKinds.bad_definition`,
   `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
   `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,
   `seat.holder_invalid`, `seat.not_holder`, `seat.kernel_only`, `seat.retired`,
@@ -155,7 +132,8 @@ refusals over objects the caller cannot read are now generic errors that name no
   of ending them are checked before the hooks. A link to end at an other end the caller cannot
   read is refused with the generic 409 `link.replace_refused`, and a hook refusing over such an
   end the same way; an `unlink` by `end` refuses a link at an unreadable other end with the
-  generic 409 `unlink.refused` (both named that end before, as `object.not_found`). The Rust
+  generic 409 `unlink.refused` (an `unlink` by `end` named that end before, as
+  `object.not_found`). The Rust
   client has `Order::link_replace`. Feature `link-replace`.
 - **Placement rules over attached types.** The second step of a placement target (`end.end2`)
   may name a data end on `base:Room` of a type of the rule's module that is attached to the object
@@ -173,57 +151,61 @@ refusals over objects the caller cannot read are now generic errors that name no
   failed with `placement.denied` (`art` `read`) when the carrier could not read the object.
   Explicit `place` and `move` by the caller still answer `room.park_boundary`.
 - **Groups become seats (`adopt`).** The new order operation `{"op": "adopt", "room", "seat",
-  "group"}` turns an existing group lying in a room with a kind into the seat group of `seat`,
-  for the step from groups to seats in existing tenants. Only module code of the kind's module as
-  its carrier adopts, with the rights of seating. The group's live assignments must be exactly the
-  seat's profiles at the room (`seat.adopt_mismatch`, `reason` `assignments` with `missing` and
-  `extra`; also `room`, `member`, `single`, `group`), and the seat must have no seat group there
-  yet (`seat.adopt_exists`); every member passes the checks of `seat`. The kernel renames the
-  group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its assignments; members
-  keep exactly their rights, the `seat` hook runs per member with `add`, and derived references
-  are written. The Rust client has `Order::adopt`. Feature `seat-adopt`. Every member must be
-  visible to the caller (as a holder of `seat`; its own account and groups need no read right),
-  otherwise one `seat.adopt_mismatch` with `reason` `members` that names no member and no count;
-  an extra assignment at a room the caller cannot read is not listed in `extra`, `hidden: true`
-  says there is one. The group is locked before its assignments and members are read: a link to
-  it (an assignment, a membership in it or of it) that an adoption waited for is seen, and one
+  "group"}` turns an existing group lying in a room with a kind into the seat group of `seat`, for
+  the step from groups to seats in existing tenants. Only module code of the kind's module as its
+  carrier adopts (`seat.operation_only` otherwise), with the rights of seating. The group's live
+  assignments must be exactly the seat's profiles at the room (`seat.adopt_mismatch`, `reason`
+  `assignments` with `missing` and `extra`; also `room`, `member`, `single`, `group`), and the seat
+  must have no seat group there yet (`seat.adopt_exists`); every member passes the checks of `seat`.
+  The kernel renames the group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its
+  assignments; members keep exactly their rights, the `seat` hook runs per member with `add`, and
+  derived references are written. The Rust client has `Order::adopt`. Feature `seat-adopt`. Every
+  member must be visible to the caller (as a holder of `seat`; its own account and groups need no
+  read right), otherwise one `seat.adopt_mismatch` with `reason` `members` that names no member and
+  no count; an extra assignment at a room the caller cannot read is not listed in `extra`, `hidden:
+  true` says there is one. The group is locked before its assignments and members are read: a link
+  to it (an assignment, a membership in it or of it) that an adoption waited for is seen, and one
   that waited for an adoption is refused as one to a seat group. A group a module's sync keeps is
   not adopted (`base.managed`).
-- **`unlink` by end with a target the caller cannot read.** An `unlink` by `end` naming a
-  `target` the caller cannot read answered 409 `unlink.refused` when a link to it existed and 404
-  `reference.not_found` when not, which told whether such a link exists. It now answers 404
-  `reference.not_found` either way, takes no lock on the target, runs no link hook and changes
-  nothing; `unlink.refused` stays for links the kernel finds at an end where no `target` was
-  named. An `unlink` by link id refused at an end the caller cannot read answered
-  `object.not_found` naming that end; it now answers as for an unknown link id
-  (`reference.not_found` with the link `id`). The caller's own account and groups need no read
-  right as the `target`, as for `link`: a caller that cannot read its own account object still
-  takes it off by end.
-- **A type becomes a folder type in an update.** A new version of a module may declare
-  `extends base:Folder` for a type that has objects (the one change of supertypes an install
-  accepts for such a type; a type whose objects are rooms is refused with `folder.attach_room`,
-  any other change stays `install.supertype_changed`). Its `folderTypes` entry names where the type
-  kept its items and its name before: `itemsFrom` (existing) and the new `nameFrom`. Before the
-  module's own sync in a tenant, the kernel gives every object of the type, frozen and deleted
-  ones included, the parts `base:Folder` and `base:Structure` with the same id, moves the old
-  links into `base:Folder.items` (now `@weak`) and the old value into `base:Structure.name`, and
-  ends or empties the old values in the same step; in pages of 500 objects, each a transaction of
-  its own, taken up again by the next sync if one fails. Each object moved gets a version of the
-  kernel's own, with the new kind `migration` in its version list; a frozen object keeps its
-  content as it was. The sync report and the dry run of an install name the move as a change
-  `types.supertype_added` (`changeEntries` of the sync). Feature `folder-supertype`. Whether the
-  move is due goes by the data (objects of the type without the folder part, or with an old name
-  or old links left), not by the version the tenant recorded, so a package built again under the
-  same version moves too. An object that is a folder already through another type gets the old
-  items added to the ones it files (each object once) and the old name only where it has none. An
-  open explicit transaction with rows the move would miss or take half (an object of the type it
-  created, a pending link or unlink in the old items table, a write to an object the move takes)
-  fails the module's sync with the new `folder.move_blocked` (`module`, `type`); the next sync,
-  after the transaction ended, moves; a folder it creates with its folder part pending holds
-  nothing back. A room that is a folder already (coincident) is merged like any other folder;
-  only a room without the folder part is `folder.attach_room`. An activation moves under the
-  tenant's sync lock, after checking that the instance is not superseded (`module.stale`) and the
-  module still inactive.
+- **`unlink` by end with a target the caller cannot read.** An `unlink` by `end` naming a `target`
+  the caller cannot read answers 404 `reference.not_found` whether a link to it exists or not, takes
+  no lock on the target, runs no link hook and changes nothing. Before, with no link it answered
+  `reference.not_found`, but with a link it answered 404 `object.not_found` naming the target where
+  ending the link needed write on it, and ended the link where the target's end is a lookup end
+  (which needs nothing of it): the answer told whether such a link exists. The generic 409
+  `unlink.refused` is for links the kernel finds at an end where no `target` was named, when ending
+  one is refused at an other end the caller cannot read. An `unlink` by link id refused at an end
+  the caller cannot read answered `object.not_found` naming that end; it now answers as for an
+  unknown link id (`reference.not_found` with the link `id`). The caller's own account and groups
+  need no read right as the `target`, as for `link`: a caller that cannot read its own account
+  object still takes it off by end.
+- **A type becomes a folder type in an update.** A new version of a module may declare `extends
+  base:Folder` for a type that has objects (the one change of supertypes an install accepts for such
+  a type; a type whose objects are rooms is refused with `folder.attach_room`, any other change
+  stays `install.supertype_changed`). Its `folderTypes` entry names where the type kept its items
+  and its name before: `itemsFrom` (existing) and the new `nameFrom`. Before the module's own sync
+  in a tenant, the kernel gives every object of the type, frozen and deleted ones included, the
+  parts `base:Folder` and `base:Structure` with the same id, moves the old links into
+  `base:Folder.items` (`@weak`, unlike the old reference) and the old value into
+  `base:Structure.name`, and ends or empties the old values in the same step; in pages of 500
+  objects, each a transaction of its own, taken up again by the next sync if one fails. Each object
+  moved gets a version of the kernel's own, with the new kind `migration` in its version list; a
+  frozen object keeps its content as it was. The sync report and the dry run of an install name the
+  move as a change `types.supertype_added` (`changeEntries` of the sync). Feature
+  `folder-supertype`. Whether the move is due goes by the data (objects of the type without the
+  folder part, or with an old name or old links left), not by the version the tenant recorded, so a
+  package built again under the same version moves too. An object that is a folder already through
+  another type gets the old items added to the ones it files (each object once) and the old name
+  only where it has none. An open explicit transaction with rows the move would miss or take half
+  (an object of the type it created, a pending link or unlink in the old items table, a write to an
+  object the move takes) fails the module's sync with the new `folder.move_blocked` (`module`,
+  `type`); the next sync, after the transaction ended, moves; a folder it creates with its folder
+  part pending holds nothing back. The install refuses the change while any object of the type is a
+  room (`folder.attach_room`), coincident ones included. In the sync, which also covers objects made
+  after that check, a coincident room is merged like any other folder and a room without the folder
+  part fails the module's sync with `folder.attach_room`. An activation moves under the tenant's
+  sync lock, after checking that the instance is not superseded (`module.stale`) and the module
+  still inactive.
 - **`query` by room.** `query` of module code takes the filter key `room`: only objects placed in
   that room, paged and filtered like any query, read from the room's placements without the rest
   of its content (`query("base:Assignment", {"room": r, "references": true})`: the assignments at
@@ -253,13 +235,30 @@ Upgrade notes:
   differently.
 - Link hooks now also fire for the links the kernel makes for `sameWholeAs` and clones. In phase
   `before` one end of such a link does not exist yet: check the parameter `new` and read only the
-  end that exists.
-- Clients handle the generic 409 refusals that name no ids: `create.link_refused`,
-  `clone.link_refused`, `delete.part_refused`, `link.replace_refused` and `unlink.refused`. 409
-  `delete.parts_changed` and `link.replace_changed` mean: send the request again.
+  end that exists. `op` of such a hook is the `create` (for a clone, as create hooks of a clone
+  see it), not a `link`; in `after` and `commit` there is no `new`.
+- Clients show these as a refusal without detail and do not retry: `create.link_refused`,
+  `clone.link_refused`, `delete.part_refused`, `link.replace_refused`, `unlink.refused`. 409
+  `delete.parts_changed` and `link.replace_changed` are safe to send again unchanged.
 - `unlink` by `end` with a `target` the caller cannot read answers 404 `reference.not_found`
-  whether a link exists or not, and an `unlink` by link id refused at an end the caller cannot
-  read answers as for an unknown link id.
+  whether a link exists or not (before, with a link, it ended it at a lookup end or answered
+  `object.not_found`), and an `unlink` by link id refused at an end the caller cannot read answers
+  as for an unknown link id.
+- Module code: the `query` filter key `room` now means "placed in that room". A filter that
+  compared an attribute named `room` in the short form `{"room": …}` must use `{"equals":
+  {"room": …}}`.
+- An `update` that names no value (`"types": {}`, empty types) writes no version, of the object
+  or of its wholes, and changes nothing; before, it gave the object a new version.
+- Group names starting with `seat:` are reserved: a `create`, `update` or `attach` that gives a
+  group such a name is refused with `group.name_reserved`, and writing `base:Group.seat` with
+  `seat.kernel_only`. An existing group with such a name keeps it and stays an ordinary group
+  (only the kernel's mark makes a seat group); an update that names its `name` must give one
+  without the prefix.
+- A `place` or `reparent` rule now passes over an object in a person's own room; before, the
+  order failed with `placement.denied` (`art` `read`) when the carrier could not read the object.
+  A module that relied on that refusal no longer gets it.
+- Version lists (`GET /v1/objects/{id}/versions`) may name the new kind `migration`; clients with
+  a closed list of kinds must accept it.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 
