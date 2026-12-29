@@ -604,7 +604,7 @@ mod tests {
         assert_eq!((a.reference.as_str(), via.as_str(), b.reference.as_str()), ("p:Task.assignees", "p:Tray", "p:Tray.taskRoom"));
         assert!(ix.reserved.contains_key("p:Tray.taskRoom"));
         let why = |target: &str| {
-            let e = rules(rule(target), json!([])).err().expect("refused");
+            let e = rules(rule(target), json!([])).expect_err("refused");
             (e.error_id.clone(), e.params.get("reason").and_then(Value::as_str).unwrap_or_default().to_string())
         };
         assert_eq!(why("assignees.nothing"), ("placement.bad_target".into(), "unknown end".into()));
