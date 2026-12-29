@@ -506,15 +506,10 @@ impl Store {
                 continue;
             }
             // as an order checks a part (`check_part`): the name of a structure follows its room
-            // or folder part, and a right on a folder type covers the folder part
-            let mut ok = false;
-            for cand in self.model.rights_types(x, fresh.iter()) {
-                if self.may_place(c, ctx, art_of(x), &cand, at).await? {
-                    ok = true;
-                    break;
-                }
-            }
-            if !ok {
+            // or folder part, and a right on a folder type covers the folder part; a block on any
+            // of them refuses
+            let cands = self.model.rights_types(x, fresh.iter());
+            if !ctx.subject.may_part(art_of(x), &cands, at) {
                 return Ok(false);
             }
         }

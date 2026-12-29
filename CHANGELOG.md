@@ -10,7 +10,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   checks the create of the sub-folder's type (the folder type's `children`, else the folder's own
   type) in the rooms the route would place it in, no longer only of `base:Folder`. A caller with
   the right on a folder type alone now sees `mkdir: true` on its folders; a writer of plain
-  folders sees `false` on a folder of a folder type, where the route refuses.
+  folders sees `false` on a folder of a folder type, where the route refuses. An abstract child
+  type or one of an inactive module gives `false`.
+- **`may(room, "create@<type>")` honours a block on a part the new object needs**, as the order
+  does: a block on `base:Folder` refuses `create@<folder type>` even with a create right on the
+  folder type.
 
 ## 0.13.0-beta.5 (2026-12-29)
 

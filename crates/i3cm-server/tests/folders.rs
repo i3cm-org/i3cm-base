@@ -108,6 +108,8 @@ fn catalog() -> Catalog {
                     {"sign": "block", "art": ["read", "create"], "types": ["base:Folder"]}]},
                 {"name": "fx:binders", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["fx:Binder"]}]},
                 {"name": "fx:bindermaker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["fx:Binder"]}]},
+                {"name": "fx:bindernofolder", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["fx:Binder"]},
+                    {"sign": "block", "art": ["create"], "types": ["base:Folder"]}]},
                 {"name": "fx:notes", "rights": [{"sign": "+", "art": ["read"], "types": ["fx:Note"]}]}
             ]}))
         .unwrap(),
@@ -905,6 +907,12 @@ async fn a_new_sub_folder_takes_a_folder_type() {
     assert_eq!(s, 200, "{v}");
     let v = env.get(&maker, &format!("/folders/{plain}")).await;
     assert_eq!(v["_may"]["mkdir"], false, "no right on plain folders: {v}");
+    // a block on base:Folder refuses the folder part of a new binder, in _may as in the route
+    let blocked = env.user("fx:bindernofolder", Some(room)).await;
+    let v = env.get(&blocked, &format!("/folders/{b}")).await;
+    assert_eq!(v["_may"]["mkdir"], false, "{v}");
+    let (s, v) = mkdir(&blocked, b, json!({"name": "no"})).await;
+    assert_eq!((s, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
 }
 
 /// A right on one module's folder type reaches the compartments and sub-folders of its own

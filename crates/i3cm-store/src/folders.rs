@@ -260,9 +260,13 @@ impl Store {
         // the folder lies (else through its whole), linked to it
         let mkdir = !frozen && write && {
             let t = self.child_folder_type(c, ctx, id).await?;
-            let fallback = self.sub_folder_room(c, ctx, id, &t).await?;
-            let closure = self.model.implied_closure_in(&[t.clone()].into(), &ctx.inactive);
-            self.creates_in_rooms_of(c, ctx, id, &t, fallback, &closure).await?.is_some()
+            // a create refuses an abstract type and one of an inactive module before any right
+            let creatable = self.model.type_def(&t).is_some_and(|d| !d.is_abstract) && !ctx.inactive.contains(Model::module_of(&t));
+            creatable && {
+                let fallback = self.sub_folder_room(c, ctx, id, &t).await?;
+                let closure = self.model.implied_closure_in(&[t.clone()].into(), &ctx.inactive);
+                self.creates_in_rooms_of(c, ctx, id, &t, fallback, &closure).await?.is_some()
+            }
         };
         let delete = !compartment && self.whole_right(c, ctx, Art::Delete, id, false, None).await?.is_none();
         Ok(json!({"file": write, "unfile": write, "upload": false, "mkdir": mkdir, "rename": rename, "delete": delete}))
