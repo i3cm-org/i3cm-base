@@ -2025,6 +2025,14 @@ async fn link_events(
         Op::Unlink { reference, id, end: Some(end), target } => {
             let Some(obj) = s.resolve_id(id) else { return Ok(LinkPlan::default()) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
+            // a target the caller cannot see: the kernel answers as for one not linked, so no
+            // hook hears of a link to it (nor is it locked here)
+            if let Some(t) = tgt
+                && !s.is_new(t)
+                && !shared.store.sees(c, ctx, t).await?
+            {
+                return Ok(LinkPlan::default());
+            }
             ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt, ctx.module_code.as_deref()).await?)
         }
         Op::Create { types, same_whole_as: Some(_), .. } => {

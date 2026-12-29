@@ -1801,8 +1801,12 @@ ends are data.
   object, also for an unknown end name. At an end without links it needs the rights of ending a link
   there (write at a datum end, read at a lookup end) and changes nothing: the object gets no new
   version. A link it may not end whose other end the caller cannot read is refused with the
-  generic 409 `unlink.refused`, which names nothing of that end. The form with `reference` and the
-  link `id` stays; it needs read on one of the link's ends (`reference.not_found`).
+  generic 409 `unlink.refused`, which names nothing of that end. A `target` the caller cannot read
+  is answered as a target not linked (404 `reference.not_found`), whether a link to it exists or
+  not, and nothing changes; `unlink.refused` comes only where the caller named no `target`. The
+  form with `reference` and the link `id` stays; it needs read on one of the link's ends
+  (`reference.not_found`), and a refusal at an end the caller cannot read is answered as for an
+  unknown link id (404 `reference.not_found` with the `id`).
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).

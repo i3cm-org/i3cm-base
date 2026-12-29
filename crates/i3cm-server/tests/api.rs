@@ -7711,6 +7711,7 @@ async fn a_replacing_link_moves_a_part_that_lies_only_through_its_whole() {
     )
     .await;
     assert_eq!(code, 200, "{v}");
+    let s1_link = v["links"][0].as_str().unwrap().to_string();
     let (u, _) = env.person(&format!("replacer{}", Uuid::new_v4().simple()), &[]).await;
     env.admin.assign_in("t:page-maker", u, rb.parse().unwrap()).await.unwrap();
     let utok = env.admin.create_token(u).await.unwrap();
@@ -7724,6 +7725,25 @@ async fn a_replacing_link_moves_a_part_that_lies_only_through_its_whole() {
     let (code, e) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
     assert_eq!((code, e["error_id"].as_str()), (409, Some("unlink.refused")), "{e}");
     assert!(!e.to_string().contains(&s1), "the old scan is not named: {e}");
+    // naming the unreadable scan as the target: answered as a target not linked, whether the link
+    // exists (s1) or not (the room ra, unreadable as well), and as for a readable scan not linked
+    let unlink_target =
+        |t: String| order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan", "target": t}]));
+    let linked = unlink_target(s1.clone()).await;
+    let unlinked = unlink_target(ra.clone()).await;
+    let readable = unlink_target(s3.clone()).await;
+    assert_eq!((linked.0, linked.1["error_id"].as_str()), (404, Some("reference.not_found")), "{linked:?}");
+    assert_eq!((linked.0, &linked.1["error_id"], &linked.1["params"]), (unlinked.0, &unlinked.1["error_id"], &unlinked.1["params"]));
+    assert_eq!((linked.0, &linked.1["error_id"], &linked.1["params"]), (readable.0, &readable.1["error_id"], &readable.1["params"]));
+    assert!(!linked.1.to_string().contains(&s1), "the scan is not named: {linked:?}");
+    // by link id: a refusal at the unreadable scan answers as an unknown link id
+    let (code, e) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": s1_link}])).await;
+    let unknown = Uuid::new_v4().to_string();
+    let (code2, e2) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": unknown}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (404, Some("reference.not_found")), "{e}");
+    assert_eq!((code, &e["error_id"]), (code2, &e2["error_id"]), "{e} {e2}");
+    assert_eq!(e["params"]["id"].as_str(), Some(s1_link.as_str()), "{e}");
+    assert!(!e.to_string().contains(&s1), "the scan is not named: {e}");
     let pages: Value = http.get(format!("{base}/v1/objects/{s1}/ends/pages")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
     assert_eq!(pages.as_array().map(Vec::len), Some(1), "the link stays: {pages}");
     // the new link alone it may make (no end full once the old link is gone)

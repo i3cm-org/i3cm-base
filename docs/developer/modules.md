@@ -1180,7 +1180,9 @@ export const filters: Record<string, FilterDef> = {
   any other operation, to move a part whose only room comes from its whole. The rights of ending
   those links are checked before any hook runs. An other end the caller cannot read (of a link
   `replace` ends, or of a link an `unlink` by `end` ends) is named by no answer: a hook refusing
-  over it is answered with the generic 409 `link.replace_refused` or `unlink.refused`.
+  over it is answered with the generic 409 `link.replace_refused` or `unlink.refused`. An `unlink`
+  by `end` whose `target` the caller cannot read runs no link hook: it is answered as for a target
+  not linked (`reference.not_found`).
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state

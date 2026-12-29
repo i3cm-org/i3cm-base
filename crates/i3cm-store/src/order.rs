@@ -4901,6 +4901,13 @@ impl Exec<'_> {
                 self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
+                // a target the caller named but cannot see (nor could, before it was deleted)
+                // answers as one not linked, whether a link to it exists or not: nothing of it is
+                // locked, read or ended
+                let blind = match want {
+                    Some(t) if !self.new_objects.contains(&t) => !self.store.sees(self.tx, self.ctx, t).await?,
+                    _ => false,
+                };
                 // the object and every other end in one sorted batch (no crosswise waiting); with
                 // the object locked no link can be added at it, so the links read afterwards are
                 // exactly the ones ended (and the ones the hooks saw)
@@ -4908,8 +4915,11 @@ impl Exec<'_> {
                     "SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL",
                     ref_table(&def)
                 );
-                let others: Vec<Uuid> =
-                    self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let others: Vec<Uuid> = if blind {
+                    vec![]
+                } else {
+                    self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+                };
                 let mut all = others.clone();
                 all.push(obj);
                 // ends of the other side are data when the object holds the reference and the
@@ -4933,14 +4943,17 @@ impl Exec<'_> {
                 self.lock_placing(&lock).await?;
                 self.hold(&hold, strict).await?;
                 let (_, places) = self.live(obj).await?;
-                let rows = self
-                    .tx
-                    .query(
-                        &format!("SELECT id, {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
-                        &[&tenant, &obj, &want],
-                    )
-                    .await
-                    .map_err(db)?;
+                let rows = if blind {
+                    vec![]
+                } else {
+                    self.tx
+                        .query(
+                            &format!("SELECT id, {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
+                            &[&tenant, &obj, &want],
+                        )
+                        .await
+                        .map_err(db)?
+                };
                 if rows.is_empty() {
                     // the rights of ending a link at this end, so that an empty end answers as a
                     // populated one would: write where the object's end is a datum, read at a
@@ -4981,149 +4994,174 @@ impl Exec<'_> {
                 let reference = reference.as_ref().ok_or_else(|| {
                     BaseError::invalid("order.unlink_form", "unlink names a link by `reference` and `id`, or an end by `id` and `end`")
                 })?;
-                let id = &Uuid::parse_str(id).map_err(|_| {
-                    BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`")
-                })?;
-                let def = self
-                    .m
-                    .ref_def(reference)
-                    .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?
-                    .clone();
-                self.check_managed([&def.holder.type_name])?;
-                if def.seat.is_some() && !self.ctx.subject.kernel() {
-                    return Err(derived_error(&def.name));
-                }
-                let tb = ref_table(&def);
-                let row = self
-                    .tx
-                    .query_opt(&format!("SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
-                    .await
-                    .map_err(db)?
-                    .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
-                let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
-                self.check_folder_unlink(&def, a).await?;
-                if def.name == ROOM_PARENT {
-                    self.check_managed_object(a).await?;
-                    // a room always lies in its parent: ending the link alone moves nothing (the
-                    // room stays where it is until a new parent is linked in the same order, and
-                    // the link is restored at the end otherwise); it needs `remove` on rooms in
-                    // the parent, like moving the room
-                    self.lock_room_tree().await?;
-                    if a != self.ctx.root && !self.new_objects.contains(&a) {
-                        let (_, places) = self.live(a).await?;
-                        if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
-                            return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
-                        }
-                    }
-                    self.tx
-                        .execute(
-                            &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                            &[&tenant, id, &self.txn],
-                        )
-                        .await
-                        .map_err(db)?;
-                    self.unlinked.push(*id);
-                    self.touched.insert(a);
-                    return Ok(());
-                }
-                // the live end lets go of a deleted one (what a `delete` hook does to release a
-                // reference), whichever side holds, at a lookup or a datum end: only the live
-                // object is written; the deleted one is held and gets no version
-                let tx = self.tx;
-                let deleted =
-                    |x: Uuid| async move { state_of(tx, tenant, x, None).await.map(|st| st.is_some_and(|st| st.deleted.is_some())) };
-                let (a_gone, b_gone) = (deleted(a).await?, deleted(b).await?);
-                let dead = match (a_gone, b_gone) {
-                    (true, false) => Some((a, b)),
-                    (false, true) => Some((b, a)),
-                    _ => None,
-                };
-                match dead {
-                    // in id order, as `lock` takes several objects
-                    Some((d, l)) if d < l => {
-                        self.hold(&[d], false).await?;
-                        self.lock(&[l]).await?;
-                    }
-                    Some((d, l)) => {
-                        self.lock(&[l]).await?;
-                        self.hold(&[d], false).await?;
-                    }
-                    None => self.lock_link(&def, a, b).await?,
-                }
-                let (a_gone, b_gone) = (dead.is_some() && a_gone, dead.is_some() && b_gone);
-                // the reference may have ended while this order waited for its ends
-                if self
-                    .tx
-                    .query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
-                    .await
-                    .map_err(db)?
-                    .is_none()
-                {
-                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
-                }
-                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
-                    return Err(assignment_fixed());
-                }
-                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
-                    return Err(membership_fixed());
-                }
-                let (_, pa) = if a_gone { self.live_or_deleted(a).await? } else { self.live(a).await? };
-                let (_, pb) = self.live_or_deleted(b).await?;
-                let ta = types_of(self.tx, tenant, a, None).await?;
-                let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_operator_holder(&def.name, a, b, &tb_types).await?;
-                if a_gone || b_gone {
-                    // the rights of the live end alone: write where its end is a datum, read at
-                    // a lookup end
-                    let (l, places, types, need, write) = if a_gone {
-                        (b, &pb, &tb_types, &def.target.type_name, def.is_datum(Side::Target))
-                    } else {
-                        (a, &pa, &ta, &def.holder.type_name, true)
-                    };
-                    let end3: End3<'_> = (l, places, types);
-                    let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
-                    let r = if ok { Ok(()) } else { Err(denied(if write { Art::Write } else { Art::Read }, need)) };
-                    self.hidden(l, r).await?;
-                } else {
-                    let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
-                    let r = self.hidden(a, r).await;
-                    let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
-                    r?;
-                }
-                self.check_room_end(&def.name).await?;
-                if !a_gone {
-                    self.not_frozen(a, None).await?;
-                }
-                if def.is_datum(Side::Target) && !b_gone {
-                    self.not_frozen(b, None).await?;
-                }
-                self.tx
-                    .execute(
-                        &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                        &[&tenant, id, &self.txn],
-                    )
-                    .await
-                    .map_err(db)?;
-                if def.part_of && !a_gone {
-                    self.sync_whole(a).await?;
-                }
-                self.unlinked.push(*id);
-                if a_gone {
-                    self.ends.insert(a);
-                } else {
-                    self.touched.insert(a);
-                }
-                if def.is_datum(Side::Target) && !b_gone {
-                    self.touched.insert(b)
-                } else {
-                    self.ends.insert(b)
-                };
-                // an object let go of the room that served it: the references derived from that
-                // room's seats go
-                if !a_gone {
-                    Box::pin(self.served_changed(a, Some(&def.name), None)).await?;
+                Box::pin(self.unlink_by_id(reference, id)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `unlink` of link `id` over `reference`. An answer that would name an end of the link the
+    /// caller cannot see (`object.not_found` for it, from a check at that end) is the answer for
+    /// an unknown link id: whether a link to an object the caller cannot see exists, and which
+    /// object that is, shows nowhere.
+    async fn unlink_by_id(&mut self, reference: &str, id: &str) -> Result<()> {
+        let r = self.unlink_by_id_inner(reference, id).await;
+        let Err(e) = r else { return Ok(()) };
+        let (Ok(lid), Some(def)) = (Uuid::parse_str(id), self.m.ref_def(reference)) else { return Err(e) };
+        let named = e.params.get("id").and_then(Value::as_str).and_then(|x| Uuid::parse_str(x).ok());
+        let Some(named) = named.filter(|_| e.error_id == "object.not_found") else { return Err(e) };
+        let ends = self
+            .tx
+            .query_opt(&format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND id=$2 LIMIT 1", ref_table(def)), &[&self.tenant(), &lid])
+            .await
+            .map_err(db)?;
+        match ends {
+            Some(row) if row.get::<_, Uuid>(0) == named || row.get::<_, Uuid>(1) == named => {
+                Err(BaseError::not_found("reference.not_found", "reference not found").with("id", lid.to_string()))
+            }
+            _ => Err(e),
+        }
+    }
+
+    async fn unlink_by_id_inner(&mut self, reference: &str, id: &str) -> Result<()> {
+        let tenant = self.tenant();
+        let id = &Uuid::parse_str(id).map_err(|_| {
+            BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`")
+        })?;
+        let def = self
+            .m
+            .ref_def(reference)
+            .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference))?
+            .clone();
+        self.check_managed([&def.holder.type_name])?;
+        if def.seat.is_some() && !self.ctx.subject.kernel() {
+            return Err(derived_error(&def.name));
+        }
+        let tb = ref_table(&def);
+        let row = self
+            .tx
+            .query_opt(&format!("SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
+        let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+        self.check_folder_unlink(&def, a).await?;
+        if def.name == ROOM_PARENT {
+            self.check_managed_object(a).await?;
+            // a room always lies in its parent: ending the link alone moves nothing (the
+            // room stays where it is until a new parent is linked in the same order, and
+            // the link is restored at the end otherwise); it needs `remove` on rooms in
+            // the parent, like moving the room
+            self.lock_room_tree().await?;
+            if a != self.ctx.root && !self.new_objects.contains(&a) {
+                let (_, places) = self.live(a).await?;
+                if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
+                    return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
                 }
             }
+            self.tx
+                .execute(
+                    &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
+                    &[&tenant, id, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+            self.unlinked.push(*id);
+            self.touched.insert(a);
+            return Ok(());
+        }
+        // the live end lets go of a deleted one (what a `delete` hook does to release a
+        // reference), whichever side holds, at a lookup or a datum end: only the live
+        // object is written; the deleted one is held and gets no version
+        let tx = self.tx;
+        let deleted = |x: Uuid| async move { state_of(tx, tenant, x, None).await.map(|st| st.is_some_and(|st| st.deleted.is_some())) };
+        let (a_gone, b_gone) = (deleted(a).await?, deleted(b).await?);
+        let dead = match (a_gone, b_gone) {
+            (true, false) => Some((a, b)),
+            (false, true) => Some((b, a)),
+            _ => None,
+        };
+        match dead {
+            // in id order, as `lock` takes several objects
+            Some((d, l)) if d < l => {
+                self.hold(&[d], false).await?;
+                self.lock(&[l]).await?;
+            }
+            Some((d, l)) => {
+                self.lock(&[l]).await?;
+                self.hold(&[d], false).await?;
+            }
+            None => self.lock_link(&def, a, b).await?,
+        }
+        let (a_gone, b_gone) = (dead.is_some() && a_gone, dead.is_some() && b_gone);
+        // the reference may have ended while this order waited for its ends
+        if self
+            .tx
+            .query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
+            .await
+            .map_err(db)?
+            .is_none()
+        {
+            return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
+        }
+        if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+            return Err(assignment_fixed());
+        }
+        if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+            return Err(membership_fixed());
+        }
+        let (_, pa) = if a_gone { self.live_or_deleted(a).await? } else { self.live(a).await? };
+        let (_, pb) = self.live_or_deleted(b).await?;
+        let ta = types_of(self.tx, tenant, a, None).await?;
+        let tb_types = types_of(self.tx, tenant, b, None).await?;
+        self.check_operator_holder(&def.name, a, b, &tb_types).await?;
+        if a_gone || b_gone {
+            // the rights of the live end alone: write where its end is a datum, read at
+            // a lookup end
+            let (l, places, types, need, write) = if a_gone {
+                (b, &pb, &tb_types, &def.target.type_name, def.is_datum(Side::Target))
+            } else {
+                (a, &pa, &ta, &def.holder.type_name, true)
+            };
+            let end3: End3<'_> = (l, places, types);
+            let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
+            let r = if ok { Ok(()) } else { Err(denied(if write { Art::Write } else { Art::Read }, need)) };
+            self.hidden(l, r).await?;
+        } else {
+            let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
+            let r = self.hidden(a, r).await;
+            let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+            r?;
+        }
+        self.check_room_end(&def.name).await?;
+        if !a_gone {
+            self.not_frozen(a, None).await?;
+        }
+        if def.is_datum(Side::Target) && !b_gone {
+            self.not_frozen(b, None).await?;
+        }
+        self.tx
+            .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
+            .await
+            .map_err(db)?;
+        if def.part_of && !a_gone {
+            self.sync_whole(a).await?;
+        }
+        self.unlinked.push(*id);
+        if a_gone {
+            self.ends.insert(a);
+        } else {
+            self.touched.insert(a);
+        }
+        if def.is_datum(Side::Target) && !b_gone {
+            self.touched.insert(b)
+        } else {
+            self.ends.insert(b)
+        };
+        // an object let go of the room that served it: the references derived from that
+        // room's seats go
+        if !a_gone {
+            Box::pin(self.served_changed(a, Some(&def.name), None)).await?;
         }
         Ok(())
     }

@@ -177,6 +177,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its assignments; members
   keep exactly their rights, the `seat` hook runs per member with `add`, and derived references
   are written. The Rust client has `Order::adopt`. Feature `seat-adopt`.
+- **`unlink` by end with a target the caller cannot read.** An `unlink` by `end` naming a
+  `target` the caller cannot read answered 409 `unlink.refused` when a link to it existed and 404
+  `reference.not_found` when not, which told whether such a link exists. It now answers 404
+  `reference.not_found` either way, takes no lock on the target, runs no link hook and changes
+  nothing; `unlink.refused` stays for links the kernel finds at an end where no `target` was
+  named. An `unlink` by link id refused at an end the caller cannot read answered
+  `object.not_found` naming that end; it now answers as for an unknown link id
+  (`reference.not_found` with the link `id`).
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

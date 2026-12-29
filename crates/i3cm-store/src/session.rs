@@ -469,6 +469,11 @@ impl Session {
         self.lifecycle
     }
 
+    /// Whether the order created object `id`.
+    pub fn is_new(&self, id: Uuid) -> bool {
+        self.state.new_objects.contains(&id)
+    }
+
     /// The changes of seating the operations so far made (directly with `seat`/`unseat`, or when
     /// a holder was deleted), each handed out once: the `seat` hooks run on them.
     pub fn take_seat_changes(&mut self) -> Vec<crate::order::SeatChange> {

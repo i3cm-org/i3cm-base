@@ -281,6 +281,13 @@ impl Store {
         })
     }
 
+    /// Whether the caller sees object `id`: reads it, or sees it through `grant` on its kind
+    /// (assignments, groups, memberships), as an operation asks of the objects it names; for an
+    /// object deleted since: could read it where it lay (see [`Self::readable_or_was`]).
+    pub async fn sees<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        Ok(crate::order::seen_by(self, c, ctx, id).await? || self.readable_or_was(c, ctx, id).await?)
+    }
+
     /// Whether the caller may read object `id` now (any of its active types).
     /// A hidden object is readable only for a caller who may hide it.
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
