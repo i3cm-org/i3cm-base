@@ -41,8 +41,11 @@ export function rightsPreview(catalog, name, opts = {}) {
       // a right of a seat profile without a room acts at the room of the seat (a room of the
       // module's kind): no reason by the room; one that names a room is judged by it
       const seat = atSeat && (r.room == null || r.room === "");
+      // on such a server a right without a room has no fixed room: it acts only where its profile
+      // is assigned, so it names no room of another module either
+      const unfixed = !seat && !!opts.rooms && (r.room == null || r.room === "");
       const reasons = [];
-      if (!seat && !rooms.has(r.room)) reasons.push(r.room === "root" ? "root" : "room");
+      if (!seat && !unfixed && !rooms.has(r.room)) reasons.push(r.room === "root" ? "root" : "room");
       if (types.some((t) => t === "*")) reasons.push("any-type");
       else if (types.some((t) => moduleOf(t) !== name)) reasons.push("foreign-type");
       const typeless = !!opts.rooms && !types.length && art.some((a) => ROOM_ARTS.includes(a));
@@ -52,9 +55,10 @@ export function rightsPreview(catalog, name, opts = {}) {
         if (person && art.includes("write") && types.includes("base:Folder")) reasons.push("rights.folder_broad");
       }
       const plus = opts.rooms ? (r.sign ?? "+") === "+" : r.sign === "+";
-      const row = { profile: p.name, sign: r.sign, art, types, room: seat ? null : r.room, when: r.when ?? null,
+      const row = { profile: p.name, sign: r.sign, art, types, room: seat || unfixed ? null : r.room, when: r.when ?? null,
         color: reasons.length && plus ? "red" : "green", reasons };
       if (seat) row.seat = true;
+      if (unfixed) row.unfixed = true;
       if (typeless) row.typeless = true;
       out.push(row);
     }

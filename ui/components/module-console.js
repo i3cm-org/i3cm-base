@@ -536,7 +536,10 @@ export class BaseModuleConsole extends HTMLElement {
   }
 
   /** The room of a row as shown: "room of the seat" for a right of a seat profile without room. */
-  #roomText(r) { return this.#rooms && (r.seat || r.room === null) ? this.t("room of the seat") : r.room ?? ""; }
+  #roomText(r) {
+    if (this.#rooms && r.unfixed) return this.t("where the profile is assigned");
+    return this.#rooms && (r.seat || r.room === null) ? this.t("room of the seat") : r.room ?? "";
+  }
 
   #rightsTable(rights) {
     const t = this.t;

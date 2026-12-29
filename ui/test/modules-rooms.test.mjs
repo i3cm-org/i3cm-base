@@ -35,6 +35,8 @@ const projects = {
       { sign: "+", art: ["read"], types: ["projects:Project"], room: "projects" },
     ] },
     { name: "projects:bot", rights: [{ art: ["write"], types: ["base:Folder"], room: "projects" }] },
+    // a person profile at no seat whose right names no room: it acts where the profile is assigned
+    { name: "projects:viewer", rights: [{ art: ["read"], types: ["projects:Project"] }] },
   ],
 };
 const catalog = { modules: [{ name: "base", requires: [], rooms: [], profiles: [] }, projects], types: [] };
@@ -71,6 +73,9 @@ test("with room kinds: seat profiles have the room of the seat; reserved kinds, 
   // a profile only the module's carrier holds is no profile of people: no folder reason
   assert.deepEqual(row("projects:bot", "write").reasons, ["foreign-type"]);
   assert.ok(!r.some((x) => x.profile === "projects:clerk" && x.seat), "a profile at no seat keeps its room");
+  const loose = row("projects:viewer", "read");
+  assert.deepEqual([loose.room, loose.unfixed, loose.seat, loose.color, loose.reasons], [null, true, undefined, "green", []],
+    "a right without a room at no seat acts where its profile is assigned: no room of another module");
   assert.ok(r.some((x) => x.room === "projects" && x.color === "green"), "an own room given as an object counts as own");
 });
 
@@ -81,6 +86,8 @@ test("without room kinds the preview stays as before: no seats, no new reasons, 
   assert.ok(!("seat" in own));
   assert.equal(own.color, "green", "no sign: not counted as plus (as before)");
   assert.deepEqual(own.reasons, ["room"]);
+  const loose = r.find((x) => x.profile === "projects:viewer");
+  assert.deepEqual([loose.room, "unfixed" in loose, loose.reasons], [undefined, false, ["room"]], "without room kinds as before");
   assert.ok(!r.some((x) => x.reasons.some((y) => y.startsWith("rights.") || y === "reserved-art")));
 });
 
@@ -242,6 +249,7 @@ test("the preview shows room kinds and seats on a server with seats, and none wi
   assert.ok(all.includes("at most one holder") && all.includes("several holders") && all.includes("only by an operation of the module") && all.includes("projects:setLead"));
   assert.ok(all.includes("This room kind is no longer used."));
   assert.ok(all.includes("room of the seat"));
+  assert.ok(all.includes("where the profile is assigned"), "a right without a room at no seat");
   assert.ok(all.includes("in the whole room, every object"), "typeless delete: every object");
   assert.ok(all.includes("in the whole room, every readable object; in the whole room, every object"), "place reads, remove does not");
   assert.ok(all.includes("a reserved right at a seat") && all.includes("a right in the whole room, without types"));

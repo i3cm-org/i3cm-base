@@ -452,6 +452,9 @@ administration tree. It keeps activating modules; there is no deactivation.
     column says "room of the seat". Rights of such profiles are red on `*`, on types of other
     modules and for the reserved kinds `grant`, `place` and `remove`. A right of a seat profile
     that does name a room (the kernel refuses such profiles) is judged by that room;
+  * a right of any other profile that names no room has no fixed room: it acts only where its
+    profile is assigned. The Room column says "where the profile is assigned", and the right is not
+    red for its room;
   * a right of the kinds `place`, `remove`, `delete` or `freeze` without types is a right in the
     whole room: the Types column says "in the whole room, every object" (for `place`, which needs
     reading the object: "in the whole room, every readable object"), and the right is red with the
