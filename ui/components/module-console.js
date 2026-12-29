@@ -532,13 +532,14 @@ export class BaseModuleConsole extends HTMLElement {
         : s.check === "failed" ? el("div", { class: "mc-check" }, el("p", {}, t("The server would refuse this activation:")), this.#errorLine(s.checkError))
         : el("p", { class: "mc-check" }, this.dryRuns ? t("Preview from the catalog: the server checks this module once the modules before it are active.")
           : t("Preview from the catalog only: this server cannot check an activation in advance.")),
-      this.#rightsTable(s.rights));
+      this.#rightsTable(s.rights, s.name, `rights-${s.name}`));
   }
 
   /** The room of a row as shown: "room of the seat" for a right of a seat profile without room. */
   #roomText(r) { return this.#rooms && (r.seat || r.room === null) ? this.t("room of the seat") : r.room ?? ""; }
 
-  #rightsTable(rights) {
+  /** The rights of module `name` as a table; `focus` names its scroll region for focus after a render. */
+  #rightsTable(rights, name, focus) {
     const t = this.t;
     if (!rights.length) return el("p", { class: "empty" }, t("The module brings no rights."));
     const why = new Map([["root", t("root room")], ["room", t("room of another module")], ["any-type", t("all types")], ["foreign-type", t("types of other modules")],
@@ -556,7 +557,8 @@ export class BaseModuleConsole extends HTMLElement {
         r.art.some((a) => a !== "place" && ROOM_ARTS.includes(a)) ? t("in the whole room, every object") : null].filter(Boolean).join("; ");
     };
     // a wide table scrolls sideways in a region of its own (reachable by keyboard), not the page
-    return el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: t("Rights") }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
+    return el("div", { class: "rs-scroll", role: "region", tabindex: "0", "data-focus": focus,
+      "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: fill(t("Rights of {module}"), { module: name }) }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
         el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
@@ -637,7 +639,7 @@ export class BaseModuleConsole extends HTMLElement {
           Array.isArray(a.carriers) && a.carriers.length ? `${t("Carriers")}: ${a.carriers.join(", ")}` : null, a.imprinted ? fill(t("{n} objects received imprinted types"), { n: a.imprinted }) : null].filter(Boolean).join(" · ")),
         a.differences.length ? el("div", { class: "error mc-diff", role: "alert" }, t("The server granted other rights than the preview showed:"),
           el("ul", {}, a.differences.map((d) => el("li", {}, `${d.kind === "color" ? `${d.preview} → ${d.server}` : t(d.kind === "server-only" ? "only on the server" : "only in the preview")}: ${d.right.profile} ${(d.right.art ?? []).join(",")} ${(d.right.types ?? []).join(",")} @ ${this.#roomText(d.right)}`)))) : null,
-        this.#rightsTable(rightsOf(a).map((r) => ({ ...r, reasons: [] }))))),
+        this.#rightsTable(rightsOf(a).map((r) => ({ ...r, reasons: [] })), a.module, `rights-done-${a.module}`))),
       res.failed ? el("p", { class: "error mc-failed", tabindex: "-1" }, fill(t("{name} was not activated."), { name: res.failed })) : null,
       this.#error && !this.#prepared ? this.#errorLine(this.#error) : null,
       res.done.length ? el("p", {}, t("Reload the page to see the views of the new modules."), " ",

@@ -461,8 +461,6 @@ administration tree. It keeps activating modules; there is no deactivation.
     the module's carriers hold, and that stands at no seat, counts as no profile of people;
   * a right without a sign counts as a plus right.
 
-  On a narrow screen the rights table scrolls sideways in a region of its own (`.rs-scroll`,
-  focusable, named "Rights: table, scrolls sideways"), and the reason under "beyond" wraps.
   The colour comes from the server's dry run; the computation in the browser only follows it. A
   red row of the dry run that names its own reasons (`reasons`, or `reason`) shows those; reasons
   the console does not know are shown as the server names them. Without the features the console
@@ -543,6 +541,9 @@ administration tree. It keeps activating modules; there is no deactivation.
 * **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
   `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
   ignored as well.
+* **Wide rights tables:** every rights table (preview and result) scrolls sideways in a region
+  of its own (`.rs-scroll`, focusable, named "Rights of {module}: table, scrolls sideways"), and
+  the reason under "beyond" wraps, so on a narrow screen Profile and Room stay reachable.
 * **Answer of the activation:** the answer of `POST /v1/modules/{name}/activate` is
   authoritative: the console shows the transaction, rooms, carriers, the number of objects that
   received imprinted types and the rights the server granted, and compares these rights with the
