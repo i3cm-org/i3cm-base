@@ -6,7 +6,7 @@ const T0 = frameTexts;
 let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
 /** What changed in a version (`kinds` of the list), as shown. */
-const KIND = { created: "created", state: "deleted or restored", frozen: "frozen", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you", seat: "seat changed", migration: "changed by the system" };
+const KIND = { created: "created", state: "deleted or restored", frozen: "frozen", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you", seat: "seat changed", part: "a part changed", migration: "changed by the system" };
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
 

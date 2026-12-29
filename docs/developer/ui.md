@@ -627,8 +627,10 @@ secret is valid for the whole instance and also opens the other operator endpoin
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
   [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
-  anything is withdrawn, or a tenant's report cannot be read, a checkbox ("I accept the
-  withdrawals: …") must be ticked before "Install" is enabled, as for red rights. Nothing is
+  anything is withdrawn, or a tenant's report cannot be read, a checkbox must be ticked before
+  "Install" is enabled, as for red rights: "I accept the withdrawals listed: each acts as its entry
+  says."; where a report could not be read it says that the update may withdraw something (more)
+  there. Nothing is
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than
@@ -719,8 +721,8 @@ object; without it the server answers `rights.denied` and the tab shows that err
   `created` "created", `state` "deleted or restored", `frozen` "frozen" (the version that froze the
   object), `attributes` "attributes", `type` "types",
   `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you",
-  `seat` "seat changed" (a field derived from seats followed a change of the holders) and
-  `migration` "changed by the system".
+  `seat` "seat changed" (a field derived from seats followed a change of the holders), `part`
+  "a part changed" (nothing of the object itself changed) and `migration` "changed by the system".
   A kind the component does not know is shown as text, as the server names it. A version whose
   changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
   account and shows "—" there.
