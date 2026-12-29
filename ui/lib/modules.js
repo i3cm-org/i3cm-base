@@ -41,8 +41,11 @@ export function rightsPreview(catalog, name, opts = {}) {
       // a right of a seat profile without a room acts at the room of the seat (a room of the
       // module's kind): no reason by the room; one that names a room is judged by it
       const seat = atSeat && (r.room == null || r.room === "");
+      // on such a server a right without a room has no fixed room: it acts only where its profile
+      // is assigned, so it names no room of another module either
+      const unfixed = !seat && !!opts.rooms && (r.room == null || r.room === "");
       const reasons = [];
-      if (!seat && !rooms.has(r.room)) reasons.push(r.room === "root" ? "root" : "room");
+      if (!seat && !unfixed && !rooms.has(r.room)) reasons.push(r.room === "root" ? "root" : "room");
       if (types.some((t) => t === "*")) reasons.push("any-type");
       else if (types.some((t) => moduleOf(t) !== name)) reasons.push("foreign-type");
       const typeless = !!opts.rooms && !types.length && art.some((a) => ROOM_ARTS.includes(a));
@@ -52,9 +55,10 @@ export function rightsPreview(catalog, name, opts = {}) {
         if (person && art.includes("write") && types.includes("base:Folder")) reasons.push("rights.folder_broad");
       }
       const plus = opts.rooms ? (r.sign ?? "+") === "+" : r.sign === "+";
-      const row = { profile: p.name, sign: r.sign, art, types, room: seat ? null : r.room, when: r.when ?? null,
+      const row = { profile: p.name, sign: r.sign, art, types, room: seat || unfixed ? null : r.room, when: r.when ?? null,
         color: reasons.length && plus ? "red" : "green", reasons };
       if (seat) row.seat = true;
+      if (unfixed) row.unfixed = true;
       if (typeless) row.typeless = true;
       out.push(row);
     }
@@ -67,12 +71,19 @@ export const ROOM_ARTS = ["place", "remove", "delete", "freeze"];
 /** Kinds of rights reserved at seats: red in a profile of a seat. */
 export const RESERVED_SEAT_ARTS = ["grant", "place", "remove"];
 
-/** The profiles of module `m` that stand at a seat of one of its room kinds (qualified names). */
+/**
+ * The profiles of module `m` that stand at a seat of one of its room kinds (qualified names), with
+ * the module's own profiles they include: those act at the room of the seat as well.
+ */
 export function seatProfiles(m) {
   const out = new Set();
   const list = (x) => (Array.isArray(x) ? x : []);
+  const q = (p) => (p.includes(":") ? p : `${m.name}:${p}`);
   for (const k of list(m?.roomKinds)) for (const s of list(k?.seats)) for (const p of list(s?.profiles))
-    if (typeof p === "string") out.add(p.includes(":") ? p : `${m.name}:${p}`);
+    if (typeof p === "string") out.add(q(p));
+  const byName = new Map(list(m?.profiles).filter((p) => typeof p?.name === "string").map((p) => [q(p.name), p]));
+  for (const name of out) for (const inc of list(byName.get(name)?.includes))
+    if (typeof inc === "string" && byName.has(q(inc))) out.add(q(inc));
   return out;
 }
 
@@ -184,7 +195,7 @@ export function registryView(registry, installed) {
   });
 }
 
-/** A right without a room of its own (a seat profile's: the room of the seat) comes as null, "" or not at all. */
+/** A right without a room of its own (at the room of the seat, or where its profile is assigned) comes as null, "" or not at all. */
 const roomOf = (v) => (v === "" || v === undefined ? null : v);
 /** What tells rights apart when the catalog and the server are compared: profile, arts, types, room. */
 const rightKey = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [...(r.types ?? [])].sort(), roomOf(r.room)]);
@@ -208,9 +219,15 @@ export function mergeRights(preview, answered) {
     // red by the server's judgement: its own reasons, the catalog's, or that the server says so
     if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"])) : [], source: "server" });
   }
+  // the catalog's profiles: those with a row at the seat, and all it knows (a right without a room
+  // that only the server lists acts at the room of the seat, or, for a known profile at no seat,
+  // where the profile is assigned; an unknown profile is taken as at a seat, as before)
+  const own = (preview ?? []).filter((r) => !r.extra);
+  const atSeat = new Set(own.filter((r) => r.seat).map((r) => r.profile)), known = new Set(own.map((r) => r.profile));
   for (const list of left.values()) for (const y of list) {
     const row = { profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: roomOf(y.room), when: null, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? ["server"]) : [], source: "server" };
-    if (y.seat === true || roomOf(y.room) === null) row.seat = true;
+    if (y.seat !== true && roomOf(y.room) === null && known.has(y.profile) && !atSeat.has(y.profile)) row.unfixed = true;
+    else if (y.seat === true || roomOf(y.room) === null) row.seat = true;
     out.push(row);
   }
   return out;
