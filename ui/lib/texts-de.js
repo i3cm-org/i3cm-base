@@ -9,7 +9,7 @@ export const CONSOLE_DE = {
   "I accept the rights marked red: they reach beyond the module's own rooms or types.": "Ich übernehme die rot markierten Rechte: Sie reichen über die eigenen Räume oder Typen des Moduls hinaus.",
   "Activate": "Aktivieren", "Cancel": "Abbrechen", "The catalog does not describe {name}.": "Der Katalog beschreibt {name} nicht.", "Rooms": "Räume",
   "Carriers": "Träger", "Attached to existing objects": "An vorhandene Objekte angehängt", "The module brings no rights.": "Das Modul bringt keine Rechte mit.",
-  "root room": "Wurzelraum", "room of another module": "Raum eines anderen Moduls", "all types": "alle Typen", "types of other modules": "Typen anderer Module",
+  "root room": "Wurzelraum", "room of another module": "Raum eines anderen Moduls", "where the profile is assigned": "wo das Profil zugewiesen wird", "all types": "alle Typen", "types of other modules": "Typen anderer Module",
   "Profile": "Profil", "Sign": "Vorzeichen", "Rights": "Rechte", "Types": "Typen", "Room": "Raum", "Condition": "Bedingung", "beyond": "darüber hinaus", "within": "im Modul",
   "{name} is active": "{name} ist aktiv", "{n} objects received imprinted types": "{n} Objekte haben aufgeprägte Typen bekommen",
   "The server granted other rights than the preview showed:": "Der Server hat andere Rechte vergeben, als die Vorschau zeigte:",
