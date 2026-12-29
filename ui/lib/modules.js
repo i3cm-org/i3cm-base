@@ -66,6 +66,11 @@ export function rightsPreview(catalog, name, opts = {}) {
   return out;
 }
 
+/**
+ * Reasons only the browser judges (the server's dry run does not mark them yet): a row red for one
+ * of them stays red when the server answers it green, and that is no deviation of the answer.
+ */
+export const BROWSER_REASONS = ["reserved-art", "rights.room_art_broad", "rights.folder_broad"];
 /** Kinds of rights that stand without types for the whole room (a room right). */
 export const ROOM_ARTS = ["place", "remove", "delete", "freeze"];
 /** Kinds of rights reserved at seats: red in a profile of a seat. */
@@ -216,8 +221,12 @@ export function mergeRights(preview, answered) {
   for (const r of preview ?? []) {
     if (r.extra) { out.push({ ...r, source: "catalog" }); continue; }
     const y = left.get(key(r))?.shift();
+    if (!y) continue;
     // red by the server's judgement: its own reasons, the catalog's, or that the server says so
-    if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"])) : [], source: "server" });
+    if (y.color === "red") { out.push({ ...r, color: "red", reasons: reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"]), source: "server" }); continue; }
+    // green by the server, but red in the catalog for a reason the server does not judge: stays red
+    const own = r.color === "red" ? (r.reasons ?? []).filter((x) => BROWSER_REASONS.includes(x)) : [];
+    out.push({ ...r, color: own.length ? "red" : "green", reasons: own, source: "server", ...(own.length ? { browserRed: true } : {}) });
   }
   // the catalog's profiles: those with a row at the seat, and all it knows (a right without a room
   // that only the server lists acts at the room of the seat, or, for a known profile at no seat,
@@ -253,6 +262,7 @@ export function versionOf(m) {
  * (`rights: [{profile, art, types, room, color}]`): entries only on one side, or with another
  * colour. Empty when the preview was right.
  */
+const browserOnlyRed = (x) => x.color === "red" && (x.browserRed || (!!x.reasons?.length && x.reasons.every((r) => BROWSER_REASONS.includes(r))));
 export function compareRights(preview, answered) {
   preview = (preview ?? []).filter((r) => !r.extra);
   const key = rightKey;
@@ -265,7 +275,7 @@ export function compareRights(preview, answered) {
       const x = xs[i], y = ys[i];
       if (!x) out.push({ kind: "server-only", right: y });
       else if (!y) out.push({ kind: "preview-only", right: x });
-      else if (x.color !== y.color) out.push({ kind: "color", right: y, preview: x.color, server: y.color });
+      else if (x.color !== y.color && !(browserOnlyRed(x) && y.color !== "red")) out.push({ kind: "color", right: y, preview: x.color, server: y.color });
     }
   }
   return out;

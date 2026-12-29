@@ -136,6 +136,21 @@ test("the server's reasons win for red rows; a row only the server lists without
   assert.deepEqual(plain.find((x) => x.art.join() === "grant").reasons, ["reserved-art"]);
 });
 
+test("red for a reason only the browser judges stays red when the server answers green, and is no deviation", () => {
+  const preview = rightsPreview(catalog, "projects", { rooms: true });
+  const green = preview.map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "green" }));
+  const m = mergeRights(preview, green);
+  const row = (profile, art) => m.find((x) => x.profile === profile && x.art.join() === art && !x.extra);
+  assert.deepEqual([row("projects:manager", "grant").color, row("projects:manager", "grant").reasons, row("projects:manager", "grant").browserRed], ["red", ["reserved-art"], true]);
+  assert.deepEqual([row("projects:member", "delete").color, row("projects:member", "delete").reasons], ["red", ["rights.room_art_broad"]]);
+  assert.deepEqual(row("projects:clerk", "write").reasons, ["rights.folder_broad"], "a reason the server judges (types) gives way, the folder reason stays");
+  assert.deepEqual([row("projects:manager", "read").color, row("projects:manager", "read").reasons], ["green", []], "* is the server's to judge");
+  assert.deepEqual([row("projects:member", "read").color, row("projects:member", "read").reasons], ["green", []], "a type of another module as well");
+  assert.deepEqual(compareRights(m, green), [], "after activation the same green answer is no deviation");
+  assert.deepEqual(compareRights(preview, green).map((d) => d.right.profile + " " + d.right.art.join()).sort(),
+    ["projects:bot write", "projects:clerk write", "projects:manager read", "projects:manager read", "projects:member read"], "against the catalog only the reasons the server judges differ");
+});
+
 test("a seat profile's right the server names with room \"\" is the catalog's row at the room of the seat", () => {
   const preview = rightsPreview(catalog, "projects", { rooms: true });
   const seatRows = preview.filter((r) => r.seat);
