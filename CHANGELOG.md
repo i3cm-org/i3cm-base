@@ -9,11 +9,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **A database statement module code causes ends with the deadline of that code.** Before, the
   deadline (`module.timeout`, 10 s) stopped only the module's own code: a query or write it had
   started, a slow named filter or a wait for a row lock, ran on to its end, holding the database
-  connection and the order's locks, sometimes for minutes. Now each statement of an order made
-  while module code runs is cancelled when the time left to that code is up, and the order ends
-  with 400 `module.timeout`. The kernel's own work outside module code (applying a transaction,
-  migrations, the module sync) is not bounded. Module code that ran expensive queries close to
-  the deadline may now see `module.timeout` where it used to finish late.
+  connection and the order's locks, sometimes for minutes. Now each statement of the order made
+  while module code runs may take at most the time that code had left when it was called (never
+  more than a `statement_timeout` the database or role sets), and one past it ends the order with
+  400 `module.timeout`. The bound is per statement: a host call that runs many statements can
+  still end somewhat after the deadline. The kernel's own work outside module code (applying a
+  transaction, migrations, the module sync) and orders module code starts in an explicit
+  transaction of its own are not bounded yet. Module code that ran expensive queries close to the
+  deadline may now see `module.timeout` where it used to finish late.
 
 - **`_may.mkdir` of a folder says what `POST /v1/folders/{id}/children` without a type does.** It
   checks the create of the sub-folder's type (the folder type's `children`, else the folder's own

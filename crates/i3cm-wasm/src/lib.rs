@@ -3124,11 +3124,17 @@ async fn run_frame(
             None => None,
         }
     };
-    let r = inst.call_run(&mut store, conn, &op, &params).await;
-    order.statement_ms.store(prev_ms, Ordering::SeqCst);
+    let r = i3cm_store::context::MODULE_FRAME.scope(true, inst.call_run(&mut store, conn, &op, &params)).await;
+    // back in the caller's frame: what is left of its time now (never more than it had), none
+    // for the kernel's own work
+    let back = (prev_ms > 0).then(|| {
+        let left = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)).max(1) * TICK_MS;
+        left.min(prev_ms)
+    });
+    order.statement_ms.store(back.unwrap_or(0), Ordering::SeqCst);
     if let Some(s) = order.session.lock().await.as_mut() {
         // an aborted transaction refuses this as well; it is rolled back anyway
-        let _ = s.limit_statements((prev_ms > 0).then_some(prev_ms)).await;
+        let _ = s.limit_statements(back).await;
         if let Some(names) = outer {
             s.swap_local(names);
         }

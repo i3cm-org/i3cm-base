@@ -262,9 +262,9 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
                 .with("detail", dbe.message().trim_start_matches("tx.unsupported: ").to_string());
         }
         // a statement module code caused ran past the deadline of that code
-        // (`Session::limit_statements`)
-        if dbe.code().code() == "57014" {
-            return BaseError::invalid("module.timeout", "a statement of module code ran past its deadline");
+        // (`Session::limit_statements`); elsewhere a cancel stays what it is
+        if dbe.code().code() == "57014" && in_module_frame() {
+            return BaseError::invalid("module.timeout", "a statement of module code ran past its deadline").with("sqlstate", "57014");
         }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")
@@ -275,6 +275,17 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
     }
     // no answer of the database: the connection failed or was closed
     BaseError::internal(format!("database: {e}")).with("fault", "connection")
+}
+
+tokio::task_local! {
+    /// Set while module code runs in this task (its host calls included): a cancelled statement
+    /// there is the module's `module.timeout`.
+    pub static MODULE_FRAME: bool;
+}
+
+/// Whether module code runs in this task ([`MODULE_FRAME`]).
+pub fn in_module_frame() -> bool {
+    MODULE_FRAME.try_with(|b| *b).unwrap_or(false)
 }
 
 impl Store {
