@@ -726,6 +726,7 @@ object; without it the server answers `rights.denied` and the tab shows that err
   `content` "content", `text` "texts", `reference` "references", `hidden` "not visible to you",
   `seat` "seat changed" (a field derived from seats followed a change of the holders), `part`
   "a part changed" (nothing of the object itself changed) and `migration` "changed by the system".
+  `state` beside `created` (the first version) is not shown: nothing was deleted or restored there.
   A kind the component does not know is shown as text, as the server names it. A version whose
   changes the caller may not read (`{"version", "at", "kinds": ["hidden"]}`) comes without
   account and shows "—" there.
