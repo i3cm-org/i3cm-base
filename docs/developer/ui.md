@@ -449,7 +449,8 @@ administration tree. It keeps activating modules; there is no deactivation.
   (`{path, kind}`) is listed as "path (kind)". On such a server the rights of the preview also
   change:
   * the rights of a profile at a seat (or of a profile of the module it includes) that name no
-    room act at the room of the seat; the Room column says "room of the seat". Rights of such
+    room act at the room of the seat (a profile also assigned by hand is judged as at the seat,
+    which errs on the safe side); the Room column says "room of the seat". Rights of such
     profiles are red on `*`, on types of other modules and for the reserved kinds `grant`, `place`
     and `remove`. A right of a seat profile that does name a room (the kernel refuses such
     profiles) is judged by that room;
@@ -549,7 +550,10 @@ administration tree. It keeps activating modules; there is no deactivation.
   authoritative: the console shows the transaction, rooms, carriers, the number of objects that
   received imprinted types and the rights the server granted, and compares these rights with the
   merged rows of the dry run made right before the step (the catalog preview on a server
-  without dry runs). Differences are shown (a right only on the server, only in the preview, or
+  without dry runs). The granted rights are listed in the catalog's order with its room marks
+  ("room of the seat", "where the profile is assigned"); a right without a room only the server
+  lists is marked by its profile (at no seat in the catalog: where it is assigned; otherwise, or
+  unknown: the room of the seat). Differences are shown (a right only on the server, only in the preview, or
   with another colour). An ok answer that cannot be read
   counts as done as well, and the console says so; there is then nothing to compare. After an
   activation the focus moves to the result; no result is shown when no step was done and none

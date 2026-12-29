@@ -219,11 +219,14 @@ export function mergeRights(preview, answered) {
     // red by the server's judgement: its own reasons, the catalog's, or that the server says so
     if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"])) : [], source: "server" });
   }
+  // the catalog's profiles: those with a row at the seat, and all it knows (a right without a room
+  // that only the server lists acts at the room of the seat, or, for a known profile at no seat,
+  // where the profile is assigned; an unknown profile is taken as at a seat, as before)
+  const own = (preview ?? []).filter((r) => !r.extra);
+  const atSeat = new Set(own.filter((r) => r.seat).map((r) => r.profile)), known = new Set(own.map((r) => r.profile));
   for (const list of left.values()) for (const y of list) {
     const row = { profile: y.profile, sign: null, art: y.art ?? [], types: y.types ?? [], room: roomOf(y.room), when: null, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? ["server"]) : [], source: "server" };
-    // without a room: a profile the catalog has at no seat has no fixed room, else the room of the seat
-    const known = (preview ?? []).find((r) => !r.extra && r.profile === y.profile && (r.seat || r.unfixed));
-    if (y.seat !== true && roomOf(y.room) === null && known?.unfixed) row.unfixed = true;
+    if (y.seat !== true && roomOf(y.room) === null && known.has(y.profile) && !atSeat.has(y.profile)) row.unfixed = true;
     else if (y.seat === true || roomOf(y.room) === null) row.seat = true;
     out.push(row);
   }

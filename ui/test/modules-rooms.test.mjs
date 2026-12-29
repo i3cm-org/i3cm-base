@@ -160,7 +160,10 @@ test("a seat profile's right the server names with room \"\" is the catalog's ro
   const both = mergeRights(preview, [{ profile: "projects:viewer", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
   assert.equal(both.find((r) => r.profile === "projects:viewer").unfixed, true);
   assert.deepEqual(compareRights([viewer], [{ profile: "projects:viewer", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]), []);
-  // a row only the server lists with room "" is a seat row too
+  // also for a profile whose catalog rows all name a room
+  const clerk = mergeRights(preview, [{ profile: "projects:clerk", art: ["read"], types: ["projects:Document"], room: "", color: "green" }]).find((r) => r.types.join() === "projects:Document");
+  assert.deepEqual([clerk.unfixed, clerk.seat], [true, undefined]);
+  // a row only the server lists with room "" of a profile the catalog does not know is a seat row
   const only = mergeRights([], [{ profile: "projects:y", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
   assert.deepEqual([only[0].room, only[0].seat], [null, true]);
 });
