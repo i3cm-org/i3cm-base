@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readPages, placePages, labelled, pageKey, parsePageKey, templateOf } from "../lib/pages.js";
+import { readPages, placePages, labelled, pageKey, parsePageKey, templateOf, settingsTabs } from "../lib/pages.js";
 import { ShapeError } from "../lib/failure.js";
 
 // A mock of GET /v1/ui/pages for a tenant administrator who also connects mailboxes.
@@ -121,4 +121,11 @@ test("the template of a page", () => {
   assert.equal(templateOf(ts, "postbox", "drone"), ts[2]);
   assert.equal(templateOf(ts, "postbox", "main"), null);
   assert.equal(templateOf(ts, "mail", "main"), null);
+});
+
+test("settingsTabs: My seats only with the feature seats; no feature, no tab", () => {
+  assert.deepEqual(settingsTabs(["list-search", "seats"]), [{ name: "seats", title: "My seats" }]);
+  assert.deepEqual(settingsTabs(["list-search"]), []);
+  assert.deepEqual(settingsTabs(undefined), []);
+  assert.deepEqual(settingsTabs("seats"), [], "only a list counts");
 });

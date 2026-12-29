@@ -305,6 +305,7 @@ pub const FEATURES: &[&str] = &[
     "events",
     "failures",
     "folders",
+    "get-with",
     "host-objects",
     "host-trust-audit",
     "install-objects",
@@ -2385,7 +2386,14 @@ async fn tx_end(
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     let b = body.map(|b| b.0).unwrap_or_default();
-    Ok(Json(serde_json::to_value(s.end_transaction(&r.ctx, id, &b).await?).unwrap_or_default()))
+    // an end, once begun, runs to `committed` or `aborted` in a task of its own: a client that
+    // closes the connection meanwhile (a long end) neither cuts it off nor leaves it `ending`;
+    // it reads the outcome with `GET /v1/transactions/{id}`
+    let ctx = r.ctx.clone();
+    let res = tokio::spawn(async move { s.end_transaction(&ctx, id, &b).await })
+        .await
+        .map_err(|e| BaseError::internal(format!("the end of the transaction stopped: {e}")))??;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
 async fn tx_rollback(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {

@@ -70,6 +70,90 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   below a parent drops its own placements where it then lies through the parent.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
+
+## 0.13.0-beta.4.1 (2026-12-29)
+
+Pre-release of milestone 0.13: 0.13.0-beta.4 with cheaper reads of module code, a cheaper
+`detach`, the new `get-with` and a time limit for the end of a transaction that counts module
+code only. The latest stable release stays 0.12.10. Read the entries below for what changes for
+module code, and the upgrade note on the end of a transaction.
+
+- **Module code reads cheaply within an order.** `get`, `ends` and `query` of module code read
+  every object they touched on their own, several statements each (types, placements, object row,
+  attributes, texts), and every target of a reference was read as a whole object to check that
+  the handle may read it; hooks that read a plan of a few dozen objects sent tens of thousands of
+  statements per order and ran into the 10 s timeout. Now the targets of a page of `query`, of
+  `ends` and of the references of `get` are read in a few statements for all of them, and the
+  first page of all reference ends of an object in one statement. One frame of module code keeps
+  the raw rows it read until it calls a host function other than `get`, `get-with`, `ends`,
+  `query`, `blockers` or `me` (each other may write) or ends; the rights of the handle are checked
+  on every read as before, against the kept placements and hidden state. A second `blockers` on
+  the same handle with the same ids, with only `get`, `get-with`, `ends`, `query` or `me` in
+  between, answers from the first. Bound filters of module hooks are asked only for objects that
+  have their type or a subtype of it, and the wholes the transaction hooks of an order need are
+  read in one statement per level. Measured
+  (debug build, `tests/hook_cost.rs`): removing a step 60 dependencies need (two `blockers`, one
+  order, 60 after-delete hooks that read) 16,878 statements and `module.timeout` after 10 s →
+  6,921 statements in 8.9 s; cloning a step with 20 dependencies (21 after-create hooks that read)
+  7,659 → 2,242 statements (4.2 s → 1.8 s); the 40th dependency of a plan whose link hook reads
+  the whole plan 2,628 → 286 statements, growing by 2.9 instead of 56.8 statements per existing
+  dependency.
+  Upgrade: nothing to do. Reads are no snapshot: within one frame, until the next other host
+  call, a repeated `get`, `get-with` or `query` may answer an object's attributes, types,
+  placements and texts as first read, while its `references`, `ends` and the objects a `query`
+  finds are read anew. Another order's commit in between can therefore show in one and not the
+  other. Rely on neither; call any other host function to read everything anew.
+- **Detaching a type no longer walks the object's neighbours.** A `detach` checked every object
+  linked to the object (all 10,000 parts of a whole, for a working type of the whole) as if it had
+  been written: end-state checks, unique values, bound filters, and the parts were listed in the
+  order's `_written`. A detach makes and ends no link; now only the neighbours over a reference
+  whose end at the object needs a type it loses are checked with it (the order is refused with
+  `reference.type_lost` for those anyway). Detaching a type without references from a whole with
+  2,000 parts, with an after-detach and a transaction hook (debug build): 8,230 → 167 statements
+  (4.3 s → 0.15 s); it no longer grows with the number of parts.
+  Upgrade: nothing to do. `_written.updated` of a detach no longer names the neighbours of the
+  object (they never got a version); clients that reloaded them after a detach no longer do.
+- **`get-with`: `get` with a choice of reference ends.** WIT `i3cm:module@0.13.0` adds
+  `get-with(id, options)`: `{"ends": ["<end>", …]}` reports only those ends in `references`, an
+  empty list none; without `ends` it answers as `get`; malformed options are
+  `module.bad_get_options`. Feature `get-with` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `get-with` needs this kernel (name the feature
+  in `kernelFeatures`).
+- **The end of an explicit transaction counts the time of module code only.** The 5 min for all
+  hooks of an end (`END_TIMEOUT`) used to run from the start of the end, so the kernel's own work
+  (applying 10,000 objects, filter memberships, settling, placement rules) used them up and the
+  last hook was cut off with `module.timeout`. Now only the time hooks run counts against it (each
+  hook still has 10 s from its start). The kernel's own work is held against the transaction's
+  deadline, checked after each step (a running step is not interrupted): past it the end stops,
+  the transaction is aborted as `expired` (`tx.expired` with `phase`, `kernelMs`, `elapsedMs`) and
+  an error is logged with the transaction, the tenant, the phase and the times. The transaction
+  no longer stays `ending` past its deadline while the kernel works.
+  Upgrade: an end whose kernel work passes the transaction's deadline used to commit and is now
+  aborted as `expired`, its work lost. End large transactions well before their deadline or open
+  them with a longer `ttl`.
+- **Docs: transaction hooks read deleted objects.** modules.md said that an object deleted in the
+  order cannot be read by a transaction hook any more. For a module that names `minKernel`
+  0.13.0-beta.2 or later it can, as in `delete` hooks: `get` answers its state before the order,
+  marked `"deleted": true`, also at the end of an explicit transaction whose earlier request
+  deleted it; tests now cover both cases.
+  Upgrade: nothing to do.
+
+## 0.13.0-beta.4 (2026-12-28)
+
+Pre-release of milestone 0.13, the fourth beta. The latest stable release stays 0.12.10.
+0.13.0-beta.4 is 0.13.0-beta.3 with the changes below; for an upgrade from 0.13.0-beta.3 only the
+upgrade notes below apply, from earlier versions also those of the releases since. The kernel adds
+its new columns and types at start. Clients that read a hook refusal from the online office's save
+see 500 now, and deleting an account with open save conflicts needs a confirmation; read that entry
+before the upgrade.
+
+- **An end runs on when its client goes.** `POST /v1/transactions/{id}/end` used to stop with
+  the client's connection: a client that stopped waiting for a long end (thousands of objects)
+  left the transaction `ending` until its deadline, holding its locks, and then `aborted` with
+  cause `expired`, without a word in the log. The end now runs to its outcome whether or not the
+  client waits: `committed`, `aborted`, or `open` again when it ran into a lock (`order.retry`;
+  repeat the end). The client reads it with `GET /v1/transactions/{id}`.
+  Upgrade: nothing to do.
 - **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
   object an order wrote or deleted read each `@partOf` table of the catalog on its own, several
   times; with many module types a module order of a few dozen objects sent about 20,000
@@ -80,20 +164,23 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   together, and the end-state checks read the states and types of all objects at once. Measured
   with a catalog of 19 part references (debug build): a project order of 42 objects 3,725 → 1,397
   statements (1.5 s → 0.54 s), a clone with 7 parts 1,158 → 459, the delete of a whole with 70
-  parts 18,169 → 1,540 statements (7.7 s → 1.2 s). The count no longer depends on the number of
+  parts 18,169 → 1,540 statements (7.7 s → 1.2 s). The count no longer grows with the number of
   part tables or the size of the tenant; a new test holds that. Behaviour is unchanged, except that
   a delete refused because it would leave a frozen whole behind may name another of several frozen
   wholes.
+  Upgrade: nothing to do.
 - **`blockers` in explicit transactions.** `blockers` in module code asks against the state of
   the transaction when the open order is a request of one (its earlier requests and the open
   order's own links count), and against the end state in a transaction hook; before, a transaction
   hook got `blockers.unavailable` (the transaction's own locks counted as someone else's). The
   answer names what the end of the transaction will refuse with `object.referenced`; a delete
   request inside the transaction still passes, and the reference check stays at the end.
+  Upgrade: nothing to do; module code that handled `blockers.unavailable` in a transaction hook
+  may drop that.
 - **A save the kernel refuses becomes a save conflict.** When an online office's regular save
-  (not an autosave) of an edit session is refused (the document is gone or unreadable, the right
-  to write is gone, it was frozen, the lock was lost, the office saw an outdated state, or a
-  content hook refused), the kernel keeps the bytes as a read-only document of the new kernel
+  (not an autosave; an exit save counts as regular) of an edit session is refused (the document
+  is gone or unreadable, the right to write is gone, it was frozen, the lock was lost, the office
+  saw an outdated state, or a content hook or another check of the save's order refused), the kernel keeps the bytes as a read-only document of the new kernel
   types `base:SavedDocument` and `base:SaveConflict` in the person's own room (made for it if
   needed). The office gets the answer it knows plus `X-I3cm-Save-Conflict: <id>`; a hook refusal
   now answers 500 with `X-WOPI-ServerError` instead of the hook's status. A pass that expired at
@@ -116,7 +203,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `filename`, `media_type`) and `wopi_buffer` (`session`), added at start; passes issued before
   have no recorded version or name. The catalog gains the two kernel types (their tables and a
   unique index on `saveKey`) and `base:self` reads them in the person's own room. Clients that
-  read a hook refusal from the office's PutFile status see 500 now.
+  read a hook refusal from the office's PutFile status see 500 now. Clients and module code that
+  delete accounts handle 409 `account.open_save_conflicts` (repeat with the confirmation). For every
+  save a lost lock is now answered before an outdated state: a save with both gets 409 with
+  `X-WOPI-Lock`, not 1010.
 
 Upgrade notes:
 

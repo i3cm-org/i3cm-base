@@ -2871,19 +2871,6 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// The objects at the other end of every current link of `id`, split by the kind of their
-    /// end: (datum ends, whose objects get a version when the link ends; lookup ends, which get
-    /// none).
-    async fn neighbours_split(&self, id: Uuid) -> Result<(Vec<Uuid>, Vec<Uuid>)> {
-        let (mut datum, mut lookup) = (vec![], vec![]);
-        for (r, other, holds) in self.neighbour_links(id).await? {
-            // `holds`: the neighbour is the target; otherwise the holder (always a datum)
-            let side = if holds { Side::Target } else { Side::Holder };
-            if r.is_datum(side) { datum.push(other) } else { lookup.push(other) }
-        }
-        Ok((datum, lookup))
-    }
-
     /// Every current link of `id` over every reference, in one statement: (reference, the object
     /// at the other end, whether `id` holds the link), by reference in catalog order. The person
     /// who invited an agent, and the person of a delegation, are no neighbours of theirs (only
@@ -3942,9 +3929,33 @@ impl Exec<'_> {
                 self.touched.insert(id);
                 self.detached.insert(id);
                 self.searched.insert(id);
-                let (datum, lookup) = self.neighbours_split(id).await?;
-                self.touched.extend(datum);
-                self.ends.extend(lookup);
+                // a detach makes and ends no link: only the neighbours over a reference whose end
+                // at this object needs a type it loses now are checked with it (the end of the
+                // order refuses such links, `reference.type_lost`); the parts of a whole that
+                // loses a working type are not walked
+                let had: BTreeSet<String> = cur.keys().cloned().collect();
+                let lost = |need: &str| need != ANY && self.m.set_is_a(&had, need) && !self.m.set_is_a(&closure, need);
+                let affected: BTreeSet<String> = self
+                    .m
+                    .catalog
+                    .references
+                    .iter()
+                    .filter(|r| lost(&r.holder.type_name) || lost(&r.target.type_name))
+                    .map(|r| r.name.clone())
+                    .collect();
+                if !affected.is_empty() {
+                    let (mut datum, mut lookup) = (vec![], vec![]);
+                    for (r, other, holds) in self.neighbour_links(id).await? {
+                        if !affected.contains(&r.name) {
+                            continue;
+                        }
+                        // `holds`: the neighbour is the target; otherwise the holder (a datum)
+                        let side = if holds { Side::Target } else { Side::Holder };
+                        if r.is_datum(side) { datum.push(other) } else { lookup.push(other) }
+                    }
+                    self.touched.extend(datum);
+                    self.ends.extend(lookup);
+                }
             }
             Op::Delete { id } => {
                 let id = self.resolve(id)?;

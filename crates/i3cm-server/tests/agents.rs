@@ -143,7 +143,7 @@ fn crew_setup() -> &'static (PathBuf, PathBuf) {
         unsafe { std::env::set_var("I3CM_TRUSTED_PROXIES", "127.0.0.1") };
         let root = root();
         let ex = root.join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v11-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v11");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v11", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))

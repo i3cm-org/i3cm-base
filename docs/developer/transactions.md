@@ -78,7 +78,8 @@ The transaction as answered:
   is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
   to `committed` or `aborted`, or back to `open` when the end ran into a lock (`order.retry`, see
   [End](#end)). A caller that lost the answer of `end` reads the transaction until it is one of
-  them: `open` again means repeat the end.
+  them: `open` again means repeat the end. An end over HTTP runs on when its client closes the
+  connection (a client that stops waiting for a long end): it still reaches its outcome.
 - `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
   `description`, `params`) or `broken`.
 - `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
@@ -272,7 +273,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `tx.not_found` | 404 | no such transaction, or not the caller's | | no |
 | `tx.bad_id` | 400 | `transaction` is not an id | | no |
 | `tx.not_open` | 409 | the transaction is not open (any more) | `state` | no |
-| `tx.expired` | 409 | an order or `end` after the deadline | | yes (`expired`) |
+| `tx.expired` | 409 | an order or `end` after the deadline, or an `end` whose kernel work passes it | at the end: `transaction`, `phase`, `kernelMs`, `elapsedMs` | yes (`expired`; a dry run: no) |
 | `tx.bad_ttl` | 400 | `ttl` out of range at `begin` | `min`, `max` | – |
 | `tx.too_many` | 409 | the account has too many open transactions at `begin` | `max` | – |
 | `tx.too_large` | 409 | the transaction wrote more objects than allowed | `max`, `objects` | yes |
@@ -409,6 +410,19 @@ does not extend it. An order after the deadline aborts the transaction (`tx.expi
 that runs every minute aborts the others, so a transaction past its deadline may stay `open` (or
 `ending`) for up to a minute and keep its locks and reserved values that long. A transaction
 whose end is still running is left to the next round.
+
+The deadline also bounds the end itself: the kernel's own work of the end (applying the
+transaction, filter memberships, settling, the placement rules; `phase` `memberships`, `apply`,
+`settle`, `placement rules`, `hooks`, `transaction hooks`) may take the time that was left until
+the deadline when the end started; the time module code runs in hooks of the end does not count
+against it, it has a budget of its own (each
+hook 10 s from its start, all of them together at most 5 min of running module code,
+`END_TIMEOUT`). So an end can commit after the deadline by up to the time its hooks ran plus
+the kernel's final checks and commit. When the kernel's work passes the deadline, the end stops
+at its next step (a running step is not interrupted), the
+transaction is aborted as `expired` (`tx.expired`, with `phase`, `kernelMs` and `elapsedMs`) and
+an error is logged with the transaction, the tenant, the phase and the times; it never stays in
+`ending`. A dry run answers the same error (logged as well) and leaves the transaction open.
 
 Rollback and abort delete the pending versions, clear `closing_tx`, remove the objects the
 transaction created with everything keyed on them (as a purge does), end its locks and give

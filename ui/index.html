@@ -86,6 +86,32 @@
   base-aspect-tree .at-pane { min-width: 0; }
   base-aspect-tree .at-pane h2 { margin: 0 0 8px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
   @media (max-width: 720px) { base-aspect-tree[data-detail="pane"] { grid-template-columns: 1fr; } }
+  /* the building block <base-folder>: the tree of folders, the list of the folder selected, its detail beside it */
+  base-folder { display: block; min-width: 0; }
+  base-folder .bf-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 8px; }
+  base-folder .bf-head .bf-crumbs { flex-basis: 100%; font-size: var(--fontSizeBase200); }
+  base-folder .bf-title { margin: 0; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
+  base-folder .bf-badge { padding: 0 6px; border-radius: var(--borderRadiusMedium, 4px); background: var(--colorNeutralBackground3); font-size: var(--fontSizeBase200); }
+  base-folder .bf-body { display: grid; grid-template-columns: minmax(180px, 280px) 1fr; gap: 16px; }
+  base-folder[data-detail="pane"] .bf-body { grid-template-columns: minmax(180px, 280px) 1fr minmax(200px, 320px); }
+  base-folder .bf-tree, base-folder .bf-list, base-folder .bf-pane { min-width: 0; }
+  base-folder ul.bf-nodes, base-folder ul.bf-items, base-folder ul.bf-pick { list-style: none; margin: 0; padding: 0; }
+  base-folder .bf-node, base-folder .bf-item, base-folder .bf-pick li { padding: 2px 4px; cursor: pointer; border-radius: var(--borderRadiusMedium, 4px); }
+  base-folder .bf-node.selected, base-folder .bf-item.selected { background: var(--colorNeutralBackground1Selected); }
+  base-folder .bf-expander { display: inline-block; width: 1.2em; text-align: center; border: 0; background: none; color: inherit; }
+  base-folder .bf-item.deleted .bf-item-title { text-decoration: line-through; color: var(--colorNeutralForeground3); }
+  base-folder .bf-type, base-folder .bf-of, base-folder .bf-note, base-folder .bf-hidden { color: var(--colorNeutralForeground3); font-size: var(--fontSizeBase200); }
+  base-folder .bf-icon.folder::before { content: "▣ "; }
+  base-folder .bf-toolbar { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 8px; }
+  base-folder .bf-group { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  base-folder .bf-group-title { font-size: var(--fontSizeBase200); color: var(--colorNeutralForeground3); }
+  base-folder .bf-menu { border: 1px solid var(--colorNeutralStroke1); border-radius: var(--borderRadiusMedium, 4px); padding: 4px; margin-bottom: 8px; background: var(--colorNeutralBackground1); }
+  base-folder .bf-menu [role="menuitem"] { padding: 2px 8px; cursor: pointer; }
+  base-folder .bf-menu [role="separator"] { border-top: 1px solid var(--colorNeutralStroke2); margin: 4px 0; }
+  base-folder .bf-input { display: block; width: 100%; box-sizing: border-box; margin: 4px 0; }
+  base-folder .bf-result { display: flex; gap: 8px; align-items: center; min-height: 1.5em; }
+  base-folder .bf-uploads ul { list-style: none; padding: 0; }
+  @media (max-width: 720px) { base-folder .bf-body, base-folder[data-detail="pane"] .bf-body { grid-template-columns: 1fr; } }
   .more { color: var(--colorBrandForeground1); font-style: italic; }
   .count { color: var(--colorNeutralForeground3); margin-left: 6px; }
   section#detail { overflow: auto; padding: 16px 24px; min-width: 0; }
@@ -101,6 +127,14 @@
   td.key { width: 30%; color: var(--colorNeutralForeground2); }
   .md :is(h1, h2, h3) { font-weight: var(--fontWeightSemibold); }
   .md a, a.link { color: var(--colorBrandForeground1); cursor: pointer; }
+  button.link { background: none; border: 0; padding: 0; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; text-decoration: underline; }
+  .rs-table th[scope="row"] { text-align: start; font-weight: 600; }
+  .rs-table td, .rs-table th { vertical-align: top; }
+  .rs-scroll { overflow-x: auto; max-width: 100%; }
+  .rs-holders, .rs-serves { list-style: none; margin: 0; padding: 0; }
+  .rs-tip, .rs-more { background: none; border: 0; padding: 0 2px; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; }
+  .rs-desc { display: block; font-weight: normal; color: var(--colorNeutralForeground2); }
+  .rs-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
   base-action { display: inline-flex; align-items: center; gap: 8px; }
   base-action .action-msg { color: var(--colorPaletteRedForeground1); }
   base-action { flex-wrap: wrap; }

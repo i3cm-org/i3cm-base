@@ -63,7 +63,9 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | host user in the tool `cli:<user>` of a command's audit line (`MAX_CLI_USER_CHARS`) | 64 characters, control characters removed | | — (cut) |
 | characters of one input into an agent's pane (`MAX_KEYS`) | 1,024 (characters, not bytes) | keeps one input short | `pane.keys_too_long` |
 | order of module code (operation, hook, schedule) (`ORDER_TIMEOUT`) | 10 s; at the end of an explicit transaction 10 s per hook from its start (applying the transaction does not count) | one module must not block the instance | `module.timeout` |
-| all hooks of the end of an explicit transaction (`END_TIMEOUT`, `END_BUDGET_FACTOR` × `ORDER_TIMEOUT`) | 5 min; an end module code calls not past that code's own deadline; no end from code inside an end | a large end must not run without bound | `module.timeout`, `tx.nested_end` |
+| module code of the end of an explicit transaction, all hooks together (`END_TIMEOUT`, `END_BUDGET_FACTOR` × `ORDER_TIMEOUT`) | 5 min, counting only the time module code runs (the kernel's own work of the end does not count); an end module code calls not past that code's own deadline; no end from code inside an end | a large end must not run without bound | `module.timeout`, `tx.nested_end` |
+| the kernel's own work of the end of an explicit transaction (applying it, filter memberships, settling, placement rules; the time of hooks does not count) | the time left until the transaction's deadline when the end starts, checked after each step (a running step is not interrupted) | the kernel's work of an end must not run without bound | `tx.expired` (the transaction is aborted as `expired`, an error is logged with transaction, tenant, phase and times) |
+| raw rows module code keeps within one frame for `get`, `get-with`, `ends`, `query` | about 10,000 entries (an object counts once per type part); past that the frame reads anew | reads of module code must not hold unbounded host memory | none (only extra reads) |
 | lock wait of a request of module code beside its open order (`SIDE_LOCK_TIMEOUT_SECS`) | 5 s | the open order waits for the request and would never free its rows | `order.retry` (409) |
 | requests of module code beside their open orders at once (`side_slots`), wait for one (`SIDE_SLOT_WAIT_SECS`) | a quarter of the database pool, at least 1; 2 s | each holds a second connection beside its order's | `server.busy` (409) |
 | wait for an object another order holds (`LOCK_WAIT_SECS`) | 5 s | orders on the same objects queue; nobody waits forever | 409 `order.retry` (repeated once by the server for orders) |
@@ -964,7 +966,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -2795,14 +2797,16 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
 
 ## Save conflicts
 
-A regular save (not an autosave) of an office edit pass that the kernel refuses is kept as a
+A regular save (not an autosave; an exit save counts as regular) of an office edit pass that the kernel refuses is kept as a
 save conflict ([office.md](../operator/office.md#refused-saves-are-kept)): a read-only object
 of the kernel types `base:SavedDocument` (the bytes as its content) and `base:SaveConflict`
 (why) in the person's own room, one per account, document and pass; a later refused save of
 the pass becomes a new version of it. The reason is the first that holds of `unreadable`,
 `denied`, `frozen`, `lock_lost`, `outdated` and `hook`. The office gets its usual answer with
-`X-I3cm-Save-Conflict: <id>`. Autosaves, view passes and agents' saves keep nothing and get the
-answers they had before. Only the kernel creates, changes or ends a case; the person reads it
+`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of agents and of a
+person at the limit keep nothing but get the new answers (a hook refusal: 500
+`wopi.save_refused`). For every save a lost lock is now answered before an outdated state (409
+with `X-WOPI-Lock` instead of 1010). Only the kernel creates, changes or ends a case; the person reads it
 and its earlier versions and ends it with one of the routes below. No hook of module code runs
 on the two types: the module check refuses a hook or filter hook on them
 (`hook.save_conflict`) and a type that imprints on them (`type.imprints_on_save_conflict`).
@@ -2818,14 +2822,14 @@ on the two types: the module check refuses a hook or filter hook on them
   person saw>}`: one order of the person writes the case's bytes as the original's new version
   (rights, locks, freezing and content hooks as for any save; `I3cm-Lock` presents the person's
   own lock), and the case ends in the same transaction. A case kept from a pass issued before
-  0.13 has no media type and file name; the original keeps its own. Answers `{"id",
+  0.13.0-beta.4 has no media type and file name; the original keeps its own. Answers `{"id",
   "original", "txn"}`; a refusal (`version.changed`, `lock.held`, `rights.denied`,
   `object.not_found`, …) leaves the case open.
 - `POST /v1/save-conflicts/{id}/keep` with `{"room": "<id>", "types": ["ns:Type"] | {"ns:Type":
   {values}}, "name"?: "..."}`: one order of the person creates a new object in `room` with these
   types and the case's bytes, file name and media type; `name` (else the name of the original
-  the person saw) fills the text attribute `name` of the first type that has one, where the
-  body leaves it out. The person's `create` right, the hooks of the types' modules and the
+  the person saw) fills the text attribute `name` of the first type, in alphabetical order, that
+  has one and whose `name` the body leaves out. The person's `create` right, the hooks of the types' modules and the
   room's rules apply; the person's own room refuses it (`personal.type_not_allowed`). Answers
   `{"id", "created", "txn"}`; a refusal leaves the case open.
 - `POST /v1/save-conflicts/{id}/discard`: the case ends. Answers `{"id", "txn"}`.
@@ -2877,9 +2881,10 @@ their status.
 A module may declare settings each person makes for themselves: one subtype of
 `base:PersonSettings` ([types](types.md#settings-and-configuration)). A person's settings are an
 ordinary object of that type, one per module, in the person's personal room: a room outside the
-tree under the root, made by the person's first `PUT /v1/settings/{module}`, where the kernel
-assigns the person `base:self` (`read`, `write`, `create`, `history` on the settings of every
-module). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
+tree under the root, made by the person's first `PUT /v1/settings/{module}` or the first refused
+save the kernel keeps for them, where the kernel assigns the person `base:self` (`read`, `write`,
+`create`, `history` on the settings of every module; `read` and `history` on `base:SavedDocument`
+and `read` on `base:SaveConflict`, the person's [save conflicts](#save-conflicts)). The person reads and writes the object like any other (`GET /v1/objects/{id}`, orders,
 `GET /v1/types/{type}/objects`, views, `grep`, the mount); the routes below are shorthands. An
 order creates settings only in a personal room that exists already (its id is `room` in
 `GET /v1/settings`).
@@ -2960,7 +2965,8 @@ declare ([modules.md](modules.md#pages)) and the frame's own pages about the who
 * `icon`: the address of the page's icon, a file of the module's `ui/icons/` served without a token
   under `/v1/ui/modules/{path}`; absent when the page declares none or the module does not carry
   the file.
-* The frame's pages: `devices` (`self`, every account but drones and agents a person invited),
+* The frame's pages: `devices` and `save-conflicts` (`self`, every account but drones and agents a
+  person invited),
   `invite-agent` (`self`, people holding `base:agentInviter`), `modules` and `drones`
   (`tenantadmin`, for tenant administrators: those `GET /v1/workers` answers).
 * Not listed: pages of modules inactive in the tenant, pages whose `requires` do not hold,

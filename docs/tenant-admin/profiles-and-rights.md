@@ -319,10 +319,12 @@ upgrade; their module rooms and carrier accounts show one new version then.
 
 ## Settings of people
 
-Each person has a personal room, made the first time the person saves settings: a room outside the
-tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
-(read, write, create and history on the settings of every module). It holds the person's settings
-only, one object per module. Settings are a person's own choices (a signature, notifications, a
+Each person has a personal room, made the first time the person saves settings or the kernel keeps
+a refused office save for them: a room outside the tree under the root, like a park room, where the
+kernel assigns the person the profile `base:self` (read, write, create and history on the settings
+of every module; read on their save conflicts). It holds the person's settings, one object per
+module, and their open save conflicts, which the person reads but cannot change; deleting an
+account with open save conflicts needs a confirmation. Settings are a person's own choices (a signature, notifications, a
 favourite color scheme), not data of the tenant: the kernel keeps them out of administration, so a
 person can trust that what they set for themselves stays theirs.
 

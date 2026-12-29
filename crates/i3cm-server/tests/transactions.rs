@@ -1354,3 +1354,48 @@ async fn memberships_are_refused_in_a_transaction() {
     assert_eq!(err_id(err), "tx.unsupported");
     assert!(e.admin.get_object(m.parse().unwrap(), None).await.is_ok(), "the membership stays");
 }
+
+/// An end the client stops waiting for (it closes the connection while the end runs) runs on to
+/// its outcome: the transaction does not stay `ending` until its deadline.
+#[tokio::test]
+async fn an_end_runs_on_when_the_client_goes() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let t = begin(&u, json!({})).await;
+    let ops: Vec<Value> = (0..1500).map(|i| create(&format!("n{i}"), json!({"title": format!("item {i}")}))).collect();
+    let r = order(&u, Some(t), ops).await.unwrap();
+    let last: Uuid = r["created"]["n1499"].as_str().unwrap().parse().unwrap();
+    // the client gives up long before the end is done: its request future and connection go
+    let gone =
+        tokio::time::timeout(std::time::Duration::from_millis(20), u.post_value(&format!("/transactions/{t}/end"), &json!({}))).await;
+    assert!(gone.is_err(), "the end of 1500 objects took less than 20 ms; the test proves nothing: {gone:?}");
+    let mut st = state(&u, t).await;
+    for _ in 0..600 {
+        if st["state"] != "ending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        st = state(&u, t).await;
+    }
+    assert_eq!(st["state"], "committed", "{st}");
+    assert_eq!(title(&u, last).await.as_deref(), Some("item 1499"));
+}
+
+/// Measurement, not run by default: the end of a transaction of `I3CM_TX_OBJECTS` (10,001) new
+/// objects, its time (`cargo test … -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore]
+async fn measure_a_large_end() {
+    let n: usize = std::env::var("I3CM_TX_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_001);
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let t = begin(&u, json!({})).await;
+    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+        let ops: Vec<Value> = chunk.iter().map(|i| create(&format!("n{i}"), json!({"title": format!("item {i}")}))).collect();
+        order(&u, Some(t), ops).await.unwrap();
+    }
+    let start = std::time::Instant::now();
+    let r = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await;
+    eprintln!("end of {n} objects: {:?}, ok={}", start.elapsed(), r.is_ok());
+    assert!(r.is_ok(), "{r:?}");
+}
