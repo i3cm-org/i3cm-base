@@ -2,6 +2,7 @@
 // sections of an object, and fields derived from seats in the object form.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   may, seatsAnswer, seatView, holderKind, pickerLabel, pickerCandidates, rightText, hiddenHoldersText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
   confirmTexts, seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, derivedSeats, derivedNote,
@@ -804,6 +805,9 @@ test("<base-room-seats>: the table is named by its heading; the description is n
   assert.equal(text(desc), "Leads the project");
   const tip = byFocus(b, "lead|tip");
   assert.deepEqual([text(tip), tip.getAttribute("aria-label")], ["i", "About Lead"], "a plain letter (drawn as a circle by CSS), named by the seat");
+  const css = fs.readFileSync(new URL("../index.html", import.meta.url), "utf8").match(/\.rs-tip \{[^}]*\}/)?.[0] ?? "";
+  assert.match(css, /border-radius: 50%/, "the frame draws the circle");
+  assert.match(css, /border: 1px solid currentColor/);
   tip.dispatchEvent(new Event("click"));
   const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
   assert.equal(shown.getAttribute("aria-hidden"), "true", "shown, and said by the live region");
