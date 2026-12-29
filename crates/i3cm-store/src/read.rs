@@ -1455,6 +1455,27 @@ impl Store {
         self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, None, lang).await
     }
 
+    /// As `query_in`, only objects placed in room `room` (of their own, by a rule or through a
+    /// whole; the filter key `room` of module code). The room itself must be readable to the
+    /// caller: an unknown or unreadable room answers like a room without such objects.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_in_room(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        t: &str,
+        expr: &str,
+        room: Uuid,
+        after: Option<Uuid>,
+        limit: i64,
+        lang: &str,
+    ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
+        if !self.readable_on(c, ctx, room).await? {
+            return Ok((vec![], None));
+        }
+        self.query_origin_in(c, ctx, t, expr, query_origin_of(expr), after, limit, None, Some(room), lang).await
+    }
+
     /// As `query_in`, for an expression from the signed catalog (a named filter of a lock):
     /// reference paths inside it are allowed.
     #[allow(clippy::too_many_arguments)]
@@ -1470,8 +1491,26 @@ impl Store {
         text: Option<&crate::search::TextMatch>,
         lang: &str,
     ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
+        self.query_origin_in(c, ctx, t, expr, origin, after, limit, text, None, lang).await
+    }
+
+    /// [`Store::query_origin`], with `room` only objects placed in that room.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_origin_in(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        t: &str,
+        expr: &str,
+        origin: i3cm_core::paths::Origin,
+        after: Option<Uuid>,
+        limit: i64,
+        text: Option<&crate::search::TextMatch>,
+        room: Option<Uuid>,
+        lang: &str,
+    ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
         let limit = limit.clamp(1, 500);
-        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit, text)? else {
+        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit, text, room)? else {
             return Ok((vec![], None));
         };
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
@@ -1501,7 +1540,7 @@ impl Store {
     /// diagnosis (`EXPLAIN`).
     #[doc(hidden)]
     pub fn query_sql(&self, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
-        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500), None)
+        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500), None, None)
     }
 
     /// The statement of [`Store::query_origin`]. Each rights branch walks the type in id order
@@ -1517,6 +1556,7 @@ impl Store {
         after: Option<Uuid>,
         limit: i64,
         text: Option<&crate::search::TextMatch>,
+        room: Option<Uuid>,
     ) -> Result<Option<(String, Vec<Param>)>> {
         let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
@@ -1538,6 +1578,15 @@ impl Store {
         }
         if let Some(m) = text {
             conds.push_str(&format!(" AND {}", self.text_match_cond(ctx, m, "x.object_id", &mut params)?));
+        }
+        // the objects placed in one room: from its placements (an index by room), so the rest
+        // of the room's content is not read
+        if let Some(r) = room {
+            params.push(Box::new(r));
+            conds.push_str(&format!(
+                " AND x.object_id IN (SELECT p.object_id FROM object_room p WHERE p.tenant_id=$1 AND p.room_id=${} AND p.valid_to IS NULL)",
+                params.len()
+            ));
         }
         let from = format!("FROM {} x", type_table(def));
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");

@@ -3916,10 +3916,10 @@ impl HostConnection for HostState {
             _ if filter.trim().is_empty() => Map::new(),
             _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
         };
-        // reserved keys page through a filter expression (no `where`: all readable objects);
-        // `equals` is equality over attributes (no paging, at most 200); a map of attributes
-        // only is the older form of `equals`
-        const PAGED: [&str; 4] = ["where", "after", "limit", "references"];
+        // reserved keys page through a filter expression (no `where`: all readable objects;
+        // `room`: only those placed in that room); `equals` is equality over attributes (no
+        // paging, at most 200); a map of attributes only is the older form of `equals`
+        const PAGED: [&str; 5] = ["where", "after", "limit", "references", "room"];
         let paged = f.keys().any(|k| PAGED.contains(&k.as_str()));
         let unknown: Vec<String> = f.keys().filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals").cloned().collect();
         let equals: Option<Map<String, Value>> = match f.get("equals") {
@@ -3930,7 +3930,7 @@ impl HostConnection for HostState {
         if equals.is_some() && (paged || !unknown.is_empty()) {
             return Ok(Err(err(BaseError::invalid(
                 "query.bad_filter",
-                "equals takes no other keys (no limit, after, where or references)",
+                "equals takes no other keys (no limit, after, where, room or references)",
             )
             .with("keys", f.keys().cloned().collect::<Vec<_>>()))));
         }
@@ -3966,7 +3966,22 @@ impl HostConnection for HostState {
                         }
                     },
                 };
-                let (items, next) = store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await.map_err(err)?;
+                let room = match f.get("room") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(r)) => match Uuid::parse_str(r) {
+                        Ok(u) => Some(u),
+                        Err(_) => {
+                            return Err(err(BaseError::invalid("query.bad_filter", "room must be a room id").with("room", r.clone())));
+                        }
+                    },
+                    Some(r) => {
+                        return Err(err(BaseError::invalid("query.bad_filter", "room must be a room id").with("room", r.to_string())));
+                    }
+                };
+                let (items, next) = match room {
+                    Some(r) => store.query_in_room(sess.client(), &ctx, &t, w, r, after, limit, "en").await.map_err(err)?,
+                    None => store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await.map_err(err)?,
+                };
                 let mut out = vec![];
                 for v in items {
                     let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);

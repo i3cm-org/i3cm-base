@@ -2812,6 +2812,54 @@ async fn perf_filter_rights_list() {
     assert!(p95.as_millis() <= 30, "empty result p95 <= 30 ms, got {p95:?}");
 }
 
+/// A query with a room (the filter key `room` of module code) finds only the objects placed in
+/// that room: the assignments at a room, paged and filtered like any query; an unknown room or
+/// one the caller cannot read finds nothing.
+#[tokio::test]
+async fn a_query_by_room_finds_the_assignments_at_the_room() {
+    let env = env().await;
+    let mut rooms = vec![];
+    for name in ["here", "there"] {
+        let mut o = Order::new();
+        o.create("r", None, json!({"base:Room": {"name": name}}));
+        rooms.push(env.admin.order(&o).await.unwrap().created["r"]);
+    }
+    let (here, there) = (rooms[0], rooms[1]);
+    let (a, _) = env.person(&format!("qa-{}", Uuid::new_v4().simple()), &[]).await;
+    let (b, reader) = env.person(&format!("qb-{}", Uuid::new_v4().simple()), &[]).await;
+    let stamp = env.admin.assign_in("t:read-stamp", b, here).await.unwrap();
+    let mut at_here = vec![env.admin.assign_in("t:read-receipt", a, here).await.unwrap(), stamp];
+    at_here.sort();
+    env.admin.assign_in("t:read-receipt", a, there).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let admin_ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let q = |room: Uuid, w: &'static str, after: Option<Uuid>, limit: i64| {
+        let (c, store, ctx) = (&c, &env.store, admin_ctx.clone());
+        async move { store.query_in_room(c, &ctx, "base:Assignment", w, room, after, limit, "en").await.unwrap() }
+    };
+    let (items, next) = q(here, "", None, 50).await;
+    assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), at_here);
+    assert_eq!(next, None);
+    let holder = items[0].parts.iter().find(|p| p.type_name == "base:Assignment").map(|p| p.attributes["profile"].clone());
+    assert!(holder.is_some(), "the profile is read with the assignment");
+    // paged by key
+    let (first, next) = q(here, "", None, 1).await;
+    assert_eq!((first.len(), next), (1, Some(at_here[0])));
+    let (second, _) = q(here, "", next, 1).await;
+    assert_eq!(second.iter().map(|v| v.id).collect::<Vec<_>>(), vec![at_here[1]]);
+    // with a filter expression
+    let (items, _) = q(here, "profile = 't:read-stamp'", None, 50).await;
+    assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![stamp]);
+    // an unknown room finds nothing
+    let (items, _) = q(Uuid::new_v4(), "", None, 50).await;
+    assert!(items.is_empty());
+    // a caller who cannot read the room finds nothing there, as for an unknown room
+    let _ = reader;
+    let bctx = env.store.ctx(env.init.tenant, b).await.unwrap();
+    let (items, _) = env.store.query_in_room(&c, &bctx, "base:Assignment", "", there, None, 50, "en").await.unwrap();
+    assert!(items.is_empty());
+}
+
 /// Free queries see content metadata only where the type part carrying the content is readable;
 /// a refused part link writes nothing even if the order goes on; point-in-time literals are
 /// checked and read as UTC.

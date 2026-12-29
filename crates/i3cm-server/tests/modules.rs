@@ -5427,6 +5427,34 @@ fn module_query_without_where_pages_and_equals_compares() {
         // the older form, attributes only, still compares (as equals)
         let (code, v) = q(json!({"title": "eq9"})).await;
         assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+        // `room`: only the objects placed in that room, paged as any query
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "types": {"base:Room": {"name": "notes here"}}},
+                    {"op": "create", "ref": "a", "room": "r", "types": {"example:Note": {"title": "here a", "status": "open"}}},
+                    {"op": "create", "ref": "b", "room": "r", "types": {"example:Note": {"title": "here b", "status": "done"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["created"]["r"].clone();
+        let mut want = vec![v["created"]["a"].clone(), v["created"]["b"].clone()];
+        want.sort_by_key(|x| x.as_str().unwrap_or_default().to_string());
+        let (code, v) = q(json!({"room": room})).await;
+        assert_eq!(code, 200, "{v}");
+        let got: Vec<Value> = v["result"]["items"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(got, want, "{v}");
+        let (_, v) = q(json!({"room": room, "where": "status = 'done'"})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(1), "{v}");
+        let (_, v) = q(json!({"room": room, "limit": 1})).await;
+        assert_eq!(v["result"]["next"], want[0], "{v}");
+        // an unknown room finds nothing; a room that is no id, or `room` beside `equals`, is refused
+        let (code, v) = q(json!({"room": uuid::Uuid::new_v4().to_string()})).await;
+        assert_eq!((code, v["result"]["items"].as_array().map(|a| a.len())), (200, Some(0)), "{v}");
+        let (code, v) = q(json!({"room": "nowhere"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        let (code, v) = q(json!({"room": room, "equals": {"status": "open"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
     });
 }
 

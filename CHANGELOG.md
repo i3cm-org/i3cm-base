@@ -199,6 +199,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   kernel's own, with the new kind `migration` in its version list; a frozen object keeps its
   content as it was. The sync report and the dry run of an install name the move as a change
   `types.supertype_added` (`changeEntries` of the sync). Feature `folder-supertype`.
+- **`query` by room.** `query` of module code takes the filter key `room`: only objects placed in
+  that room, paged and filtered like any query, read from the room's placements without the rest
+  of its content (`query("base:Assignment", {"room": r, "references": true})`: the assignments at
+  room `r` with holder, profile and origin). A room the caller cannot read, or an unknown one,
+  finds nothing; a `room` that is no id is `query.bad_filter`. An attribute named `room` is
+  compared only under `equals`. Feature `query-room`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

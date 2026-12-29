@@ -679,6 +679,7 @@ async fn version_names_the_features() {
         "link-replace",
         "seat-adopt",
         "folder-supertype",
+        "query-room",
         "weak-references",
         "get-with",
         "solo-http",
