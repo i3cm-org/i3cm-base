@@ -486,7 +486,8 @@ test("operator: the dry run per tenant shows withdrawals first, as notes; Instal
   assert.ok(all.indexOf("Withdrawals") < all.indexOf("It takes effect after the next start of the server."), "before the confirmation");
   assert.ok(!all.includes("I accept"), "nothing to tick");
   const heading = find(byClass(panel, "mc-withdrawals"), (x) => x.tagName?.toLowerCase?.() === "h4" || text(x) === "Withdrawals");
-  assert.equal(heading?.getAttribute("class") ?? null, null, "the heading is not in error colour");
+  assert.ok(heading, "the heading is there");
+  assert.equal(heading.getAttribute("class"), null, "the heading is not in error colour");
   assert.equal(byFocus(panel, "install-confirm").hasAttribute("disabled"), false);
   assert.ok(all.includes("Tenant beta") && all.includes("nothing to report"));
   await c.confirmReview();

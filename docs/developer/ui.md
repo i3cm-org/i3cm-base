@@ -569,7 +569,7 @@ administration tree. It keeps activating modules; there is no deactivation.
   ("room of the seat", "where the profile is assigned"); a right without a room only the server
   lists is marked by its profile (at no seat in the catalog: where it is assigned; otherwise, or
   unknown: the room of the seat). Differences are shown (a right only on the server, only in the preview, or
-  marked differently: within the module on one side, beyond it on the other) in a block set off by a neutral bar
+  marked differently: within the module on one side, beyond it on the other) in a block set off by a bar in the brand colour
   (`mc-diff`, inside the result's live region), not as an error; a different mark reads
   "beyond → within" or the other way round. An ok answer that cannot be read
   counts as done as well, and the console says so; there is then nothing to compare. After an
@@ -653,7 +653,7 @@ secret is valid for the whole instance and also opens the other operator endpoin
   [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so, and
   above the withdrawals a line names those tenants: "The update may withdraw something where a
   tenant's report could not be read: {tenants}". The withdrawals stand under the heading
-  "Withdrawals", set off by a neutral bar, not in the colour of errors: like the notes
+  "Withdrawals", set off by a bar in the brand colour, not in the colour of errors: like the notes
   of an activation they are hints, here for the operator, who decides whether to install. There
   is no checkbox and nothing to accept: "Install" is enabled once the dry run has answered
   (disabled only while it is checked and while an installation runs). Nothing is
