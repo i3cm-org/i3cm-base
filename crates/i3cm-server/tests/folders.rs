@@ -122,7 +122,11 @@ struct Env {
 }
 
 async fn env() -> Env {
-    let store = Store::connect(&db_url(), Model::new(catalog()).unwrap(), 8)
+    env_with(catalog()).await
+}
+
+async fn env_with(c: Catalog) -> Env {
+    let store = Store::connect(&db_url(), Model::new(c).unwrap(), 8)
         .await
         .unwrap()
         .with_files(&std::env::temp_dir().join(format!("i3cm-folders-{}", Uuid::new_v4())))
@@ -873,4 +877,84 @@ async fn a_folder_type_right_reaches_only_its_own_folders() {
     }
     let got = listed(&binders.list("base:Folder", &i3cm_client::ListQuery::default()).await.unwrap());
     assert!(got.contains(&kb) && !got.contains(&kc) && !got.contains(&sub), "{got:?}");
+}
+
+/// The kernel catalog plus a module `fp` with a room `fp`: projects with a project folder (a
+/// folder type, part of its project) and an administrator profile whose rights act in that room.
+fn project_catalog() -> Catalog {
+    let mut c = kernel_catalog();
+    for t in [ty("fp:Project", None), ty("fp:ProjectFolder", Some("base:Folder"))] {
+        c.types.push(serde_json::from_value(t).unwrap());
+    }
+    c.references.push(
+        serde_json::from_value(
+            json!({"name": "fp:ProjectFolder.project", "holder": {"type": "fp:ProjectFolder", "end": "project", "min": 0, "max": 1},
+            "target": {"type": "fp:Project", "end": "projectFolder", "min": 0, "max": 1}, "partOf": true, "ordered": false}),
+        )
+        .unwrap(),
+    );
+    let admin = |create_folder: bool| {
+        let folder_arts = if create_folder { json!(["read", "write", "create"]) } else { json!(["read", "write"]) };
+        json!([
+            {"sign": "+", "art": ["read", "write", "create"], "types": ["fp:Project"], "room": "fp"},
+            {"sign": "+", "art": folder_arts, "types": ["fp:ProjectFolder"], "room": "fp"},
+            {"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "fp"}
+        ])
+    };
+    c.modules.push(
+        serde_json::from_value(json!({"name": "fp", "requires": ["base"], "rooms": ["fp"], "i18n": {}, "mandatory": true,
+        "folderTypes": [{"type": "fp:ProjectFolder"}],
+        "profiles": [
+            {"name": "fp:admin", "rights": admin(false)},
+            {"name": "fp:admin2", "rights": admin(true)},
+            {"name": "fp:roomreader", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"}]}
+        ]}))
+        .unwrap(),
+    );
+    c
+}
+
+/// A clone creates the parts of its source with the caller's rights: a project with a project
+/// folder (a folder type) needs `create` on that folder type, also from an administrator whose
+/// rights act in the module room. Such rights act inside the room, which lies in the root: the
+/// room itself stays unreadable to them, and a refusal there is the answer for an unknown room.
+/// Who reads the room is told the right that is missing, with the folder type.
+#[tokio::test]
+async fn a_clone_with_a_folder_part_needs_create_on_its_folder_type() {
+    let env = env_with(project_catalog()).await;
+    let fp = env.admin.rooms().await.unwrap()["fp"];
+    let mut o = Order::new();
+    o.create("p", Some(fp), json!({"fp:Project": {"title": "p"}}));
+    o.create("f", Some(fp), json!({"fp:ProjectFolder": {}, "base:Folder": {"name": "pf"}}));
+    o.link("fp:ProjectFolder.project", "f", "p");
+    let p = env.admin.order(&o).await.unwrap().created["p"];
+    let bare = env.make(fp, json!({"fp:Project": {"title": "bare"}})).await;
+    let clone = |c: &Client, x: Uuid| {
+        let c = c.clone();
+        async move {
+            let mut o = Order::new();
+            o.clone_object("c", x, Some(fp));
+            c.order(&o).await
+        }
+    };
+
+    let admin = env.user("fp:admin", None).await;
+    let (s, _) = env.call(&admin, reqwest::Method::GET, &format!("/objects/{fp}"), None).await;
+    assert_eq!(s, 404, "rights acting in the room do not read the room itself");
+    clone(&admin, bare).await.expect("a project without a folder is cloned");
+    assert_eq!(err_id(clone(&admin, p).await.unwrap_err()), "room.unknown");
+
+    let reader = env.user_in(&[("fp:admin", env.root), ("fp:roomreader", env.root)]).await;
+    let (s, _) = env.call(&reader, reqwest::Method::GET, &format!("/objects/{fp}"), None).await;
+    assert_eq!(s, 200);
+    let e = clone(&reader, p).await.unwrap_err();
+    let params = match &e {
+        i3cm_client::ClientError::Api { params, .. } => params.clone(),
+        _ => Value::Null,
+    };
+    assert_eq!(err_id(e), "rights.denied");
+    assert_eq!((params["art"].as_str(), params["type"].as_str()), (Some("create"), Some("fp:ProjectFolder")), "{params}");
+
+    let admin2 = env.user("fp:admin2", None).await;
+    clone(&admin2, p).await.expect("with create on the folder type the project is cloned with its folder");
 }

@@ -1147,10 +1147,14 @@ impl Exec<'_> {
 
     /// The right `art` on type part `t` of an object carrying `types`, lying at `places`: the
     /// name of a structure follows its room or folder part, rights on a folder type cover the
-    /// folder part ([`Model::rights_types`]).
+    /// folder part ([`Model::rights_types`]). A refusal names the type a right would have to
+    /// name: the folder type of a folder of one (else `base:Folder`), `base:Room` at a room.
     fn check_part<'b>(&self, art: Art, t: &str, types: impl IntoIterator<Item = &'b String>, places: &Places) -> Result<()> {
-        if self.kernel_folders || self.ctx.subject.may_part(art, &self.m.rights_types(t, types), places) {
+        let cands = self.m.rights_types(t, types);
+        if self.kernel_folders || self.ctx.subject.may_part(art, &cands, places) {
             Ok(())
+        } else if t == i3cm_core::catalog::STRUCTURE || t == i3cm_core::catalog::FOLDER {
+            Err(denied(art, cands.last().map(String::as_str).unwrap_or(t)))
         } else {
             Err(denied(art, t))
         }

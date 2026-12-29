@@ -70,6 +70,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   below a parent drops its own placements where it then lies through the parent.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
+- **A refused right on the folder part names the folder type.** Creating or cloning an object
+  with a folder part of a module's folder type without the right answers `rights.denied` with
+  that folder type (`type`) instead of `base:Folder`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 
