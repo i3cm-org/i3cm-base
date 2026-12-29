@@ -1131,11 +1131,17 @@ impl Exec<'_> {
                 continue;
             };
             // the room is at the side of the reference that points at rooms
-            let col_room = if def.target.type_name == ROOM { "b_id" } else { "a_id" };
+            let (col_room, col_other) = if def.target.type_name == ROOM { ("b_id", "a_id") } else { ("a_id", "b_id") };
+            // only links whose other end still lives: a deleted holder keeps its links for its
+            // history, but no longer sets the end
             let linked = self
                 .tx
                 .query_opt(
-                    &format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {col_room}=$2 AND valid_to IS NULL LIMIT 1", ref_table(def)),
+                    &format!(
+                        "SELECT 1 FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{col_other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.{col_room}=$2 AND x.valid_to IS NULL LIMIT 1",
+                        ref_table(def)
+                    ),
                     &[&self.tenant(), &room],
                 )
                 .await

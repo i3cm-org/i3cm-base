@@ -1262,3 +1262,27 @@ fn upgrade_hooks_run_in_sections() {
         assert_eq!(code, 200, "the module answers again: {v}");
     });
 }
+
+/// A room whose room end belonged to an object deleted since is free again: the deleted holder
+/// keeps its link for its history, but deleting the room is no longer the carrier's alone.
+#[test]
+fn a_room_end_of_a_deleted_object_no_longer_holds_its_room() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let r = e.rooms_new(&[("left", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+                {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        refused(code, &v, "placement.end_reserved");
+        let (code, v) = e.order(json!([{"op": "delete", "id": p}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        assert_eq!(code, 200, "the room is free once its project is gone: {v}");
+    });
+}

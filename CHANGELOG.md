@@ -212,6 +212,9 @@ refusals over objects the caller cannot read are now generic errors that name no
   room `r` with holder, profile and origin). A room the caller cannot read, or an unknown one,
   finds nothing; a `room` that is no id is `query.bad_filter`. An attribute named `room` is
   compared only under `equals`. Feature `query-room`.
+- **A room end of a deleted object no longer holds its room.** Deleting a room that a placement
+  rule's room end pointed at was the module carrier's alone (`placement.end_reserved`), also after
+  the object holding that end was deleted. Now only links of live objects count.
 
 Upgrade notes:
 
