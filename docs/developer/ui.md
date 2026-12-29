@@ -466,9 +466,14 @@ administration tree. It keeps activating modules; there is no deactivation.
     the module's carriers hold, and that stands at no seat, counts as no profile of people;
   * a right without a sign counts as a plus right.
 
-  The colour comes from the server's dry run; the computation in the browser only follows it. A
-  red row of the dry run that names its own reasons (`reasons`, or `reason`) shows those; reasons
-  the console does not know are shown as the server names them. Without the features the console
+  The colour comes from the server's dry run; the computation in the browser follows it, with one
+  exception. A red row of the dry run that names its own reasons (`reasons`, or `reason`) shows
+  those; reasons the console does not know are shown as the server names them. The exception:
+  the reasons `reserved-art`, `rights.room_art_broad` and `rights.folder_broad` are judged only in
+  the browser for now. A row red for one of them stays red when the dry run answers it green, and
+  then shows only those reasons; a red row of the dry run shows them beside its own. A green
+  answer of the activation for a row the browser alone kept red is no difference; a row the dry
+  run answered red and the activation green is one. Without the features the console
   asks nothing more and shows the preview as before.
 * **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
   being a right in the server's answer: a profile with `guardian: true` (may do everything), an

@@ -66,6 +66,11 @@ export function rightsPreview(catalog, name, opts = {}) {
   return out;
 }
 
+/**
+ * Reasons only the browser judges (the server's dry run does not mark them yet): a row red for one
+ * of them stays red when the server answers it green, and that is no deviation of the answer.
+ */
+export const BROWSER_REASONS = ["reserved-art", "rights.room_art_broad", "rights.folder_broad"];
 /** Kinds of rights that stand without types for the whole room (a room right). */
 export const ROOM_ARTS = ["place", "remove", "delete", "freeze"];
 /** Kinds of rights reserved at seats: red in a profile of a seat. */
@@ -203,7 +208,10 @@ const rightKey = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [.
 /**
  * The rights of the catalog preview as the server's dry run answered them: rows the server lists
  * take its colour (sign, condition and reasons stay from the catalog, which the answer does not
- * carry), rows only the server lists are added, rows the server does not list are left out.
+ * carry), except that a row red in the catalog for a reason only the browser judges
+ * (`BROWSER_REASONS`) stays red with those reasons when the server answers green, marked
+ * `browserRed`; a red row of the server keeps those reasons beside its own. Rows only the server
+ * lists are added, rows the server does not list are left out.
  * Rows marked `extra` (not listed by the server) are kept as they are. Each row says where its
  * colour comes from (`source`: "server" or "catalog"). A right the server names with `room: ""`
  * counts as one without a room (`null`, the room of the seat for a seat profile).
@@ -216,8 +224,17 @@ export function mergeRights(preview, answered) {
   for (const r of preview ?? []) {
     if (r.extra) { out.push({ ...r, source: "catalog" }); continue; }
     const y = left.get(key(r))?.shift();
-    // red by the server's judgement: its own reasons, the catalog's, or that the server says so
-    if (y) out.push({ ...r, color: y.color === "red" ? "red" : "green", reasons: y.color === "red" ? (reasonsOf(y) ?? (r.reasons?.length ? r.reasons : ["server"])) : [], source: "server" });
+    if (!y) continue;
+    // the catalog's reasons the server does not judge
+    const own = r.color === "red" ? (r.reasons ?? []).filter((x) => BROWSER_REASONS.includes(x)) : [];
+    // red by the server's judgement: its own reasons (with the browser's), the catalog's, or that the server says so
+    if (y.color === "red") {
+      const named = reasonsOf(y);
+      out.push({ ...r, color: "red", reasons: named ? [...new Set([...named, ...own])] : (r.reasons?.length ? r.reasons : ["server"]), source: "server" });
+      continue;
+    }
+    // green by the server, but red in the catalog for a reason the server does not judge: stays red
+    out.push({ ...r, color: own.length ? "red" : "green", reasons: own, source: "server", ...(own.length ? { browserRed: true } : {}) });
   }
   // the catalog's profiles: those with a row at the seat, and all it knows (a right without a room
   // that only the server lists acts at the room of the seat, or, for a known profile at no seat,
@@ -248,10 +265,14 @@ export function versionOf(m) {
     pending: m?.latest?.version && (m.latest.version !== m.version || (m.latest.sha256 && m.sha256 && m.latest.sha256 !== m.sha256)) ? m.latest.version : null };
 }
 
+// red only by the browser: kept red over the server's green (merged rows), or a catalog row red for
+// such reasons alone; a row the server coloured red is the server's, and a green answer differs
+const browserOnlyRed = (x) => x.color === "red" && (x.browserRed || (x.source !== "server" && !!x.reasons?.length && x.reasons.every((r) => BROWSER_REASONS.includes(r))));
 /**
  * Differences between the preview and the rights the server reports after the activation
  * (`rights: [{profile, art, types, room, color}]`): entries only on one side, or with another
- * colour. Empty when the preview was right.
+ * colour. Empty when the preview was right. A row red only by the browser's own reasons that the
+ * answer lists green is no difference.
  */
 export function compareRights(preview, answered) {
   preview = (preview ?? []).filter((r) => !r.extra);
@@ -265,7 +286,7 @@ export function compareRights(preview, answered) {
       const x = xs[i], y = ys[i];
       if (!x) out.push({ kind: "server-only", right: y });
       else if (!y) out.push({ kind: "preview-only", right: x });
-      else if (x.color !== y.color) out.push({ kind: "color", right: y, preview: x.color, server: y.color });
+      else if (x.color !== y.color && !(browserOnlyRed(x) && y.color !== "red")) out.push({ kind: "color", right: y, preview: x.color, server: y.color });
     }
   }
   return out;
