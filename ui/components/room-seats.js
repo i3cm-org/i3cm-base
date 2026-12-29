@@ -267,7 +267,7 @@ export class BaseRoomSeats extends HTMLElement {
     const label = holder.label || holder.displayName || holder.title || holder.id;
     // said after reading again: named as the seats just read name the holder, else as in the picker
     const said = () => {
-      const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === holder.id);
+      const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === String(holder.id));
       return fill(this.#T("{holder} now holds {seat}."), { holder: h && h.name !== h.id ? h.name : label, seat: (s ?? seat).title });
     };
     const focus = `${name}|h|${holder.id}`;
