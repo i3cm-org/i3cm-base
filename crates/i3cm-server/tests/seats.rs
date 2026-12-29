@@ -1376,3 +1376,38 @@ async fn adopt_and_links_to_the_group_go_one_after_the_other() {
     let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
     assert_eq!(holder_ids(seat_of(&v, "reader")), [anna], "{v}");
 }
+
+/// An explicit transaction never holds a pending membership or assignment at a group: writing
+/// either inside one is refused (`tx.unsupported`), so `adopt`, which reads only valid rows, misses
+/// nothing an open transaction would make valid at its end. The group is adopted meanwhile.
+#[tokio::test]
+async fn open_transactions_link_no_membership_or_assignment_to_a_group() {
+    let env = env().await;
+    let (room, _) = env.mailbox("open").await;
+    let (anna, _) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    let (g, _) = env.group_in(room, "pending", &[anna], &[("sx:reader", room)]).await;
+    let admin = &env.admin;
+    let in_tx = |ops: Value| async move {
+        let t: Uuid = admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+        let r = admin.post_value("/orders", &json!({"transaction": t.to_string(), "ops": ops})).await.map(|_| ()).map_err(err_id);
+        (t, r)
+    };
+    let (t1, r) = in_tx(json!([
+        {"op": "create", "ref": "k", "room": room.to_string(), "types": {"base:GroupMembership": {}}},
+        {"op": "link", "reference": "base:GroupMembership.group", "from": "k", "to": g.to_string()},
+        {"op": "link", "reference": "base:GroupMembership.member", "from": "k", "to": bert.to_string()}]))
+    .await;
+    assert_eq!(r, Err("tx.unsupported".to_string()));
+    let (t2, r) = in_tx(json!([
+        {"op": "create", "ref": "a", "room": room.to_string(), "types": {"base:Assignment": {"profile": "sx:porter"}}},
+        {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": g.to_string()}]))
+    .await;
+    assert_eq!(r, Err("tx.unsupported".to_string()));
+    env.as_mover(vec![adopt(room, "reader", g)]).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "reader")), [anna], "{v}");
+    for t in [t1, t2] {
+        let _ = env.admin.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await;
+    }
+}

@@ -15,17 +15,19 @@
 //! running catalog (an activation takes the tenant's sync lock for it). A page that fails fails
 //! the module's sync; the next sync takes up the objects that still need the move. Whether the
 //! move is due is decided by the data, not by the module version the tenant recorded: an object of
-//! the type without a current `base:Folder` row, or with a value left in the old name column or a
-//! live link left in the old items table. An object that is a folder already through another type
+//! the type without a `base:Folder` row (current, or pending in an open transaction), or with a
+//! value left in the old name column or a live link left in the old items table. An object that is a folder already through another type
 //! is moved as well: the items are added to the ones it files (each object once), the name only
 //! where it has none. An open explicit transaction with rows of the type or of the old name
-//! column's table or the old items table (an object it created, a pending link or unlink) fails
-//! the module's sync with `folder.move_blocked`; the next sync, after the transaction ended, moves
+//! column's table or the old items table (an object it created, a pending link or unlink), or
+//! one that wrote or holds an object the move takes (`tx_object`), fails the module's sync with
+//! `folder.move_blocked`; the next sync, after the transaction ended, moves
 //! the objects. Every object moved gets a version; its kinds in the version
 //! list name `migration`. A frozen object is moved too: its content stays as it was, so the new
 //! rows and links keep the versions of the values they replace (a frozen object's datum ends are
-//! read as at its freezing). An object that is a room never becomes a folder this way
-//! (`folder.attach_room`, the module's sync fails).
+//! read as at its freezing). A room without the folder part never becomes a folder this way
+//! (`folder.attach_room`, the module's sync fails); a coincident room and folder is merged like
+//! any other folder.
 
 use crate::Store;
 use crate::context::{begin_sql, db};
@@ -113,7 +115,7 @@ impl Store {
     fn late_cond(&self, olds: &BTreeMap<String, Old>) -> Result<String> {
         let ftb = type_table(self.model.require_type(FOLDER)?);
         let mut why = vec![format!(
-            "NOT EXISTS (SELECT 1 FROM {ftb} f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.object_id AND f.valid_to IS NULL)"
+            "NOT EXISTS (SELECT 1 FROM {ftb} f WHERE f.tenant_id=o.tenant_id AND f.object_id=o.object_id AND (f.valid_to IS NULL OR f.pending_tx IS NOT NULL))"
         )];
         for old in olds.values() {
             if let Some(n) = &old.name {
@@ -146,12 +148,18 @@ impl Store {
 
     /// Whether an open explicit transaction holds rows the move would miss or take half: a
     /// pending or ending row of type `t` of an object that needs the move (one created in the
-    /// transaction included), a pending or ending link in an old items table, a pending or ending
-    /// row with a value in an old name column.
+    /// transaction included), an object that needs the move and that the transaction wrote or
+    /// holds (`tx_object`: pending rows of its folder or structure part, say, when it is a folder
+    /// already), a pending or ending link in an old items table, a pending or ending row with a
+    /// value in an old name column.
     async fn move_held<C: GenericClient>(&self, c: &C, tenant: Uuid, t: &str, olds: &BTreeMap<String, Old>) -> Result<bool> {
         const OPEN: &str = "(o.pending_tx IS NOT NULL OR o.closing_tx IS NOT NULL)";
         let ttb = type_table(self.model.require_type(t)?);
-        let sql = format!("SELECT 1 FROM {ttb} o WHERE o.tenant_id=$1 AND {OPEN} AND {} LIMIT 1", self.late_cond(olds)?);
+        let late = self.late_cond(olds)?;
+        let sql = format!(
+            "SELECT 1 FROM {ttb} o WHERE o.tenant_id=$1 AND ({OPEN} OR (o.valid_to IS NULL AND EXISTS \
+             (SELECT 1 FROM tx_object b WHERE b.tenant_id=o.tenant_id AND b.object_id=o.object_id))) AND {late} LIMIT 1"
+        );
         if c.query_opt(&sql, &[&tenant]).await.map_err(db)?.is_some() {
             return Ok(true);
         }
@@ -330,7 +338,23 @@ impl Store {
         {
             carried.entry(r.get(0)).or_default().insert(r.get(1));
         }
+        // a room that is a folder already (a coincident structure) gets the merge like any other
+        // folder; one without the folder part never becomes one this way
+        let ftb = type_table(m.require_type(FOLDER)?);
+        let folders: BTreeSet<Uuid> = c
+            .query(
+                &format!("SELECT object_id FROM {ftb} WHERE tenant_id=$1 AND object_id = ANY($2) AND valid_to IS NULL"),
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         for (id, ts) in &carried {
+            if folders.contains(id) {
+                continue;
+            }
             if let Some(t) = ts.iter().find(|t| m.is_a(t, ROOM)) {
                 let own = ts.iter().find(|x| types.contains(x)).unwrap_or(t);
                 return Err(attach_room(*id, own));
@@ -354,7 +378,6 @@ impl Store {
             .map(|r| (r.get(0), (r.get(1), r.get(2))))
             .collect();
         let stb = type_table(m.require_type(STRUCTURE)?);
-        let ftb = type_table(m.require_type(FOLDER)?);
         let items = m.ref_def(FOLDER_ITEMS).ok_or_else(|| BaseError::internal("catalog lacks base:Folder.items"))?;
         let ntb = ref_table(items);
         for id in &ids {

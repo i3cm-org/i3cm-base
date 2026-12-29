@@ -1296,18 +1296,19 @@ export const filters: Record<string, FilterDef> = {
   of its own (`function` `migration`, the kernel as the account) while the tenant is still
   syncing; a page that fails fails the module's sync, and the next sync goes on with the objects
   that still need the move. Whether it is due goes by the data, not by the version the tenant
-  recorded: an object of the type without the folder part, or with a value left in the old
-  column or a live link left in the old reference (a package built again under the same version
-  moves too). An object that carries `base:Folder` through another type already gets the old
-  links added to the ones it files (each object once) and the old name only where its
-  `base:Structure.name` is empty. An open explicit transaction with rows the move would miss or
-  take half (an object of the type it created, a pending or ending link of the old reference, a
-  pending or ending row with the old name) fails the module's sync with `folder.move_blocked`
-  (`module`, `type`); the next sync, after the transaction committed, was rolled back or
-  expired, moves the objects. Each object moved gets a version (kind `migration` in its
-  version list); a frozen one keeps its content as it was. An object of the type that is a room
-  fails the module's sync with `folder.attach_room` (the install refuses it already where it
-  finds one). The sync report names the move per type as a change `{"id":
+  recorded: an object of the type without the folder part (a pending one of an open transaction
+  counts as there), or with a value left in the old column or a live link left in the old
+  reference (a package built again under the same version moves too). An object that carries
+  `base:Folder` through another type already gets the old links added to the ones it files (each
+  object once) and the old name only where its `base:Structure.name` is empty. An open explicit
+  transaction with rows the move would miss or take half (an object of the type it created, a
+  pending or ending link of the old reference, a pending or ending row with the old name, an
+  object the move takes that it wrote or holds) fails the module's sync with
+  `folder.move_blocked` (`module`, `type`); the next sync, after the transaction committed, was
+  rolled back or expired, moves the objects. Each object moved gets a version (kind `migration`
+  in its version list); a frozen one keeps its content as it was. An object of the type that is
+  a room without the folder part fails the module's sync with `folder.attach_room` (the install
+  refuses it already where it finds one); a room that is a folder already is merged. The sync report names the move per type as a change `{"id":
   "types.supertype_added", "params": {"module", "type", "supertype", "objects", "frozen",
   "items", "names"}}` (`changeEntries` of the sync); a dry run of the install names the objects
   that would get the folder part (`objects`). Activating a module that was not active moves its

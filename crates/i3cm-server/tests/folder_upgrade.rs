@@ -241,8 +241,9 @@ async fn a_type_becomes_a_folder_type_with_its_items_and_name() {
 /// Whether the move is due goes by the data, not by the version the tenant recorded: a package
 /// built again under the same version moves too. A binder that is a folder already through
 /// another type keeps its name, and its old items join the ones it files (each once). An open
-/// transaction with a binder of its own blocks the move (`folder.move_blocked`, the module's sync
-/// fails) until it ends; the next sync moves.
+/// transaction with a binder of its own, or with a pending item of a binder that is a folder
+/// already, blocks the move (`folder.move_blocked`, the module's sync fails) until it ends; the
+/// next sync moves. One that creates new folders of the module's folder types blocks nothing.
 #[tokio::test]
 async fn the_move_goes_by_the_data_merges_and_waits_for_open_transactions() {
     let store = Store::connect(&db_url(), Model::new(catalog_as(false, "1.0.0")).unwrap(), 8).await.unwrap();
@@ -267,14 +268,29 @@ async fn the_move_goes_by_the_data_merges_and_waits_for_open_transactions() {
         )
         .await
         .unwrap();
+    // a transaction still open that files another item in the binder that is a folder already:
+    // the move holds the binder back as well (its pending link the move would not see)
+    let t2: Uuid = admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    admin
+        .post_value(
+            "/orders",
+            &json!({"transaction": t2.to_string(), "ops": [{"op": "link", "reference": "base:Folder.items", "from": b.to_string(), "to": d1.to_string()}]}),
+        )
+        .await
+        .unwrap();
 
     // version 2 under the number of version 1
     let upgraded = Store::connect(&db_url(), Model::new(catalog_as(true, "1.0.0")).unwrap(), 8).await.unwrap();
     let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
     let blocked = s.failed.iter().find(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")).unwrap_or_else(|| panic!("{s:?}"));
     assert_eq!((blocked.error_id.as_str(), &blocked.params["type"]), ("folder.move_blocked", &json!("fz:Binder")), "{blocked:?}");
-    // the transaction ends; the next sync moves
+    // the first transaction ends; the second one still holds the binder
     admin.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
+    let blocked = s.failed.iter().find(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")).unwrap_or_else(|| panic!("{s:?}"));
+    assert_eq!((blocked.error_id.as_str(), &blocked.params["type"]), ("folder.move_blocked", &json!("fz:Binder")), "{blocked:?}");
+    // both ended; the next sync moves
+    admin.post_value(&format!("/transactions/{t2}/rollback"), &json!({})).await.unwrap();
     let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
     assert!(!s.failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")), "{s:?}");
     let e = s.change_entries.iter().find(|e| e["params"]["type"] == "fz:Binder").unwrap_or_else(|| panic!("{s:?}"));
@@ -302,4 +318,20 @@ async fn the_move_goes_by_the_data_merges_and_waits_for_open_transactions() {
     // nothing left to move
     let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
     assert!(s.change_entries.is_empty(), "{s:?}");
+    // an open transaction that creates folders of the module's folder types (their folder part
+    // pending) holds nothing back: nothing of them needs the move
+    let t3: Uuid = admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    admin
+        .post_value(
+            "/orders",
+            &json!({"transaction": t3.to_string(), "ops": [
+                {"op": "create", "ref": "s", "room": room.to_string(), "types": {"fz:Shelf": {}, "base:Folder": {"name": "new shelf"}}},
+                {"op": "create", "ref": "b", "room": room.to_string(), "types": {"fz:Binder": {}, "base:Folder": {"name": "new binder"}}}]}),
+        )
+        .await
+        .unwrap();
+    let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
+    assert!(!s.failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")), "{s:?}");
+    assert!(s.change_entries.is_empty(), "{s:?}");
+    admin.post_value(&format!("/transactions/{t3}/rollback"), &json!({})).await.unwrap();
 }

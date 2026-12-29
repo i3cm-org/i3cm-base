@@ -371,9 +371,9 @@ before is not taken over, except at a frozen folder; an object is filed once), t
 then the old values show nowhere, as for any attribute the schema no longer names, and the old
 strong reference protects nothing. An object that is a folder already through another type gets
 the old links added to the ones it files and the old name only where it has none; an open
-explicit transaction with objects of the type or pending links of the old reference holds the
-move back (`folder.move_blocked`) until it ends. Frozen objects are moved too, with their content as it was;
-every object moved gets a version of the kernel's own, listed with the kind `migration`. See
+explicit transaction with objects of the type, pending links of the old reference or writes to
+an object the move takes holds the move back (`folder.move_blocked`) until it ends. Frozen
+objects are moved too, with their content as it was; every object moved gets a version of the kernel's own, listed with the kind `migration`. See
 [Modules](modules.md#late-folder-types) for the sync.
 
 A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at

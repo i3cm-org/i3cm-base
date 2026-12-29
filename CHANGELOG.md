@@ -213,10 +213,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   same version moves too. An object that is a folder already through another type gets the old
   items added to the ones it files (each object once) and the old name only where it has none. An
   open explicit transaction with rows the move would miss or take half (an object of the type it
-  created, a pending link or unlink in the old items table) fails the module's sync with the new
-  `folder.move_blocked` (`module`, `type`); the next sync, after the transaction ended, moves. An
-  activation moves under the tenant's sync lock, after checking that the instance is not
-  superseded (`module.stale`) and the module still inactive.
+  created, a pending link or unlink in the old items table, a write to an object the move takes)
+  fails the module's sync with the new `folder.move_blocked` (`module`, `type`); the next sync,
+  after the transaction ended, moves; a folder it creates with its folder part pending holds
+  nothing back. A room that is a folder already (coincident) is merged like any other folder;
+  only a room without the folder part is `folder.attach_room`. An activation moves under the
+  tenant's sync lock, after checking that the instance is not superseded (`module.stale`) and the
+  module still inactive.
 - **`query` by room.** `query` of module code takes the filter key `room`: only objects placed in
   that room, paged and filtered like any query, read from the room's placements without the rest
   of its content (`query("base:Assignment", {"room": r, "references": true})`: the assignments at
