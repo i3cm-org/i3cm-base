@@ -3538,6 +3538,142 @@ fn link_hooks_refuse_hidden_wholes_generically_and_name_the_new_end() {
     });
 }
 
+/// Catalog for deletes that take parts of another module along: a module `boxes` (no code) whose
+/// boxes hold example documents as parts, documents holding notes as parts, delete hooks of the
+/// example module on documents (`deleteGuard` before, `deleteLog` after) and notes (`deleteLog`
+/// after), and a profile that may delete boxes but reads no documents (a block: a part takes the
+/// rights on its whole otherwise).
+fn cascade_catalog() -> PathBuf {
+    catalog_variant("cascade", |cat| {
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "boxes", "requires": ["base", "example"], "rooms": [],
+            "profiles": [{"name": "boxes:boxer", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["boxes:Box"], "room": "root"},
+                {"sign": "block", "art": ["read"], "types": ["example:Doc"], "room": "root"}]}],
+            "i18n": {}, "mandatory": true}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "boxes:Box", "ns": "boxes", "local": "Box", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:Doc.box",
+            "holder": {"type": "example:Doc", "end": "box", "min": 0, "max": 1},
+            "target": {"type": "boxes:Box", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Note.doc",
+            "holder": {"type": "example:Note", "end": "doc", "min": 0, "max": 1},
+            "target": {"type": "example:Doc", "end": "noteParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let hooks = ex["hooks"].as_array_mut().unwrap();
+        hooks.push(json!({"type": "example:Doc", "on": "delete", "phase": "before", "op": "deleteGuard"}));
+        hooks.push(json!({"type": "example:Doc", "on": "delete", "phase": "after", "op": "deleteLog"}));
+        hooks.push(json!({"type": "example:Note", "on": "delete", "phase": "after", "op": "deleteLog"}));
+    })
+}
+
+/// A part deleted with its whole fires the delete hooks of its module when the object deleted
+/// carries no type of that module: a refusing `before` hook refuses the delete (generically for a
+/// part the caller cannot read), `after` hooks run for each such part. A cascade within one
+/// module fires no hooks for the parts. Kernel objects never become parts over a module's
+/// reference.
+#[test]
+fn delete_hooks_run_for_parts_of_other_modules() {
+    rt().block_on(async {
+        // `boxes` is mandatory and requires `example`: both are active
+        let e = Env::with_catalog(&cascade_catalog(), &db_named("cascade_hooks")).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "b1", "types": {"boxes:Box": {}}},
+            {"op": "create", "ref": "d1", "types": {"example:Doc": {"name": "keep me"}}},
+            {"op": "link", "reference": "example:Doc.box", "from": "d1", "to": "b1"},
+            {"op": "create", "ref": "b2", "types": {"boxes:Box": {}}},
+            {"op": "create", "ref": "d2", "types": {"example:Doc": {"name": "free"}}},
+            {"op": "link", "reference": "example:Doc.box", "from": "d2", "to": "b2"},
+            {"op": "create", "ref": "n2", "types": {"example:Note": {"title": "in a free doc"}}},
+            {"op": "link", "reference": "example:Note.doc", "from": "n2", "to": "d2"},
+            {"op": "create", "ref": "d3", "types": {"example:Doc": {"name": "own cascade"}}},
+            {"op": "create", "ref": "n3", "types": {"example:Note": {"title": "part one"}}},
+            {"op": "create", "ref": "n4", "types": {"example:Note": {"title": "part two"}}},
+            {"op": "link", "reference": "example:Note.doc", "from": "n3", "to": "d3"},
+            {"op": "link", "reference": "example:Note.doc", "from": "n4", "to": "d3"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (b1, d1, b2, d2, n2, d3, n3, n4) = (id("b1"), id("d1"), id("b2"), id("d2"), id("n2"), id("d3"), id("n3"), id("n4"));
+        let logged = |notes: &[String], x: &str| notes.iter().filter(|t| t.starts_with(&format!("deleted {x} "))).cloned().collect::<Vec<_>>();
+
+        // the box takes a document that must be kept: its module refuses the delete of the box
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": b1}]})).await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.keep")), "{x}");
+        let (code, _) = e.get(&format!("/v1/objects/{d1}")).await;
+        assert_eq!(code, 200, "the document stays");
+        // a free document goes with its box: the after hooks run for it and its note
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": b2}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert_eq!(logged(&notes, &d2), vec![format!("deleted {d2} with {b2}")], "{notes:?}");
+        assert_eq!(logged(&notes, &n2), vec![format!("deleted {n2} with {b2}")], "{notes:?}");
+        // a document of the module with its notes: only the document's own hook runs
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": d3}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert_eq!(logged(&notes, &d3), vec![format!("deleted {d3} with -")], "{notes:?}");
+        assert!(logged(&notes, &n3).is_empty() && logged(&notes, &n4).is_empty(), "no hook for the module's own parts: {notes:?}");
+
+        // a person who may delete boxes but reads no documents: the refusal names nothing
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [
+                {"op": "create", "ref": "u", "types": {"base:Person": {"firstName": "B", "lastName": "X"}, "base:PersonAccount": {"login": "boxer"}}},
+                {"op": "create", "ref": "b", "types": {"boxes:Box": {}}},
+                {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "keep hidden"}}},
+                {"op": "link", "reference": "example:Doc.box", "from": "d", "to": "b"}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (u, b, d) = (v["created"]["u"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "boxes:boxer", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, t) = e.post("/v1/tokens", json!({"account": u})).await;
+        let token = t["token"].as_str().unwrap().to_string();
+        let r = e.http.get(format!("{}/v1/objects/{d}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "the person reads no documents");
+        let r = e.http.post(format!("{}/v1/orders", e.base)).bearer_auth(&token).json(&json!({"ops": [{"op": "delete", "id": b}]})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let x: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("delete.part_refused")), "{x}");
+        assert!(!x.to_string().contains(&d), "the part is not named: {x}");
+        let (code, _) = e.get(&format!("/v1/objects/{d}")).await;
+        assert_eq!(code, 200, "the document stays");
+
+        // a room never becomes a part over a module's reference (its delete has rules of its own)
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let root = rooms["root"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [
+                {"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "a room as a part"}}},
+                {"op": "attach", "id": "r", "type": "example:Doc", "values": {"name": "room doc"}},
+                {"op": "create", "ref": "w", "types": {"boxes:Box": {}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (r, w) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["w"].as_str().unwrap().to_string());
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Doc.box", "from": r, "to": w}]})).await;
+        assert_eq!((code, x["error_id"].as_str(), x["params"]["type"].as_str()), (409, Some("partOf.kernel_object"), Some("base:Room")), "{x}");
+        // nor does a room that is a folder over the kernel's `base:Folder.of` (a coincident
+        // structure is a part of nothing)
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "f", "room": root, "types": {"base:Room": {"name": "a folder room"}, "base:Folder": {"name": "a folder room"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "base:Folder.of", "from": f, "to": w}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("folder.two_wholes")), "{x}");
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{x}");
+        for x in [&r, &f] {
+            let (code, _) = e.get(&format!("/v1/objects/{x}")).await;
+            assert_eq!(code, 200, "the room stays");
+        }
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {

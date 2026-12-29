@@ -647,15 +647,32 @@ pub(crate) struct Exec<'a> {
     /// The seats and their holders of rooms read for derived references, under the room's seat
     /// lock (see [`Exec::lock_seats`]); a room's entry goes when this order changes its seating.
     pub(crate) seat_holders: BTreeMap<Uuid, Vec<(String, Uuid, Vec<Uuid>)>>,
-    /// For the `create` with `sameWholeAs` this run applies: the id the session reserved for the
-    /// new object and the links to the wholes it planned (or why it could not), as the link
-    /// hooks saw them before (see [`crate::session::Session::reserve_create`]).
-    pub(crate) reserved: Option<Reserved>,
+    /// What the session laid out for the operation this run applies before its hooks ran: for a
+    /// `create` with `sameWholeAs` the id of the new object and its links to the wholes (see
+    /// [`crate::session::Session::reserve_create`]), for a `delete` the parts whose hooks ran
+    /// (see [`crate::session::Session::cascade_parts`]).
+    pub(crate) reserved: Option<Prepared>,
+}
+
+/// What the session laid out for an operation before its hooks ran.
+pub(crate) enum Prepared {
+    /// A `create` with `sameWholeAs`.
+    SameWhole(Reserved),
+    /// A `delete` whose parts the hooks of their modules were asked for: those parts. A part
+    /// that turns up under the delete's locks and is not among them refuses the delete.
+    DeleteParts(BTreeSet<Uuid>),
 }
 
 /// A `create` with `sameWholeAs` laid out before its hooks run: the id of the new object and its
 /// links to the model object's wholes (reference, whole), or the error making them would give.
 pub(crate) type Reserved = (Uuid, std::result::Result<Vec<(String, Uuid)>, BaseError>);
+
+/// `partOf.kernel_object`: an object of kernel type `t`, whose delete has rules of its own, is
+/// not a part of a whole over a module's reference (it would go with the whole without them).
+pub(crate) fn kernel_part(t: &str) -> BaseError {
+    BaseError::conflict("partOf.kernel_object", "an object of this kernel type is never a part of a whole over a module's reference")
+        .with("type", t.to_string())
+}
 
 /// What an order freezes at its end, and what that checks then.
 #[derive(Default, Clone)]
@@ -2225,6 +2242,24 @@ impl Exec<'_> {
         }
     }
 
+    /// Object `a` with types `ta` about to become a part over a module's reference: refused
+    /// (`partOf.kernel_object`) when it is a room, a save conflict, a group, membership or
+    /// assignment, an object the module sync manages, or a folder's compartment. Each of these is
+    /// deleted only under rules of its own that a delete of a whole would pass by.
+    async fn check_not_kernel_part(&self, a: Uuid, ta: &BTreeMap<String, bool>) -> Result<()> {
+        let kinds = [ROOM, i3cm_core::catalog::SAVE_CONFLICT].into_iter().chain(GRANT_TYPES);
+        if let Some(t) = kinds.into_iter().find(|k| self.m.set_is_a(ta.keys(), k)) {
+            return Err(kernel_part(t));
+        }
+        if let Some(t) = ta.keys().find(|t| i3cm_core::rights::MANAGED.contains(&t.as_str()) || crate::save_conflicts::is_case_type(t)) {
+            return Err(kernel_part(t));
+        }
+        if self.m.set_is_a(ta.keys(), i3cm_core::catalog::FOLDER) && self.compartment_of(a).await?.is_some() {
+            return Err(kernel_part(i3cm_core::catalog::FOLDER));
+        }
+        Ok(())
+    }
+
     /// Failure types (`base:Failure` and the types generated for processing types) are attached,
     /// changed and detached by the kernel alone: anyone else gets `failure.kernel_only`, so no
     /// account can keep objects from being frozen or hide a failure by hand.
@@ -3248,6 +3283,50 @@ impl Exec<'_> {
         Ok(Some((Uuid::new_v4(), links)))
     }
 
+    /// The parts a `delete` takes along (the object named not among them), with their types, read
+    /// in one batch: for the delete hooks of their modules, before the delete runs. Reads only.
+    pub(crate) async fn cascade_parts(&self, op: &Op) -> Result<Vec<(Uuid, Vec<String>)>> {
+        let Op::Delete { id } = op else { return Ok(vec![]) };
+        let Ok(id) = self.resolve(id) else { return Ok(vec![]) };
+        let parts: Vec<Uuid> = self.with_parts(id).await?.into_iter().filter(|x| *x != id).collect();
+        let mut types = crate::read::types_of_many(self.tx, self.tenant(), &parts).await?;
+        Ok(parts.into_iter().map(|p| (p, types.remove(&p).map(|t| t.into_keys().collect()).unwrap_or_default())).collect())
+    }
+
+    /// The parts of a delete (`all`, the object `id` named among them) that are kernel objects
+    /// with delete rules of their own: a group, membership or assignment (they end only with
+    /// `grant` or their room, group or account) is refused as a part (`partOf.kernel_object`),
+    /// and an account among the parts is held to the rules of deleting it by name (an approved or
+    /// running deployment, a host's controller account). Rooms, save conflicts, compartments and
+    /// objects the module sync manages never become parts over a module's reference (refused at
+    /// the link). One read of the parts' types.
+    async fn check_kernel_parts(&self, id: Uuid, all: &[Uuid]) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let parts: Vec<Uuid> = all.iter().copied().filter(|x| *x != id).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let types = crate::read::types_of_many(self.tx, tenant, &parts).await?;
+        for x in &parts {
+            let Some(t) = types.get(x) else { continue };
+            if let Some(g) = GRANT_TYPES.iter().find(|g| self.m.set_is_a(t.keys(), g)) {
+                return Err(kernel_part(g));
+            }
+            if self.m.set_is_a(t.keys(), "base:Account") && !self.new_objects.contains(x) {
+                if let Some(d) = self.store.active_deployment_of(self.tx, tenant, Some(*x)).await? {
+                    return Err(crate::hosts::deployment_active(d));
+                }
+                if crate::hosts::is_host_account(self.tx, self.m, tenant, *x).await? {
+                    return Err(kernel_part("base:Account"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Link `from` to `to` over `reference` (operation `link`).
     async fn link(&mut self, reference: &str, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
         let tenant = self.tenant();
@@ -3319,6 +3398,11 @@ impl Exec<'_> {
         }
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
             return Err(assignment_fixed());
+        }
+        // a kernel object with delete rules of its own never becomes a part over a module's
+        // reference: deleting the whole would delete it without them
+        if def.part_of && !def.name.starts_with("base:") && !self.ctx.subject.kernel() {
+            self.check_not_kernel_part(a, &ta).await?;
         }
         self.check_operator_holder(&def.name, a, b, &tb).await?;
         if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
@@ -3630,7 +3714,10 @@ impl Exec<'_> {
             Op::Unseat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, false)).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 // a `sameWholeAs` laid out before its hooks: the id and links they saw
-                let planned = same_whole_as.as_ref().and(self.reserved.take());
+                let planned = match (same_whole_as, self.reserved.take()) {
+                    (Some(_), Some(Prepared::SameWhole(r))) => Some(r),
+                    _ => None,
+                };
                 let id = planned.as_ref().map_or_else(Uuid::new_v4, |(id, _)| *id);
                 if let Some(l) = local
                     && self.local.insert(l.clone(), id).is_some()
@@ -4183,6 +4270,18 @@ impl Exec<'_> {
                 // and the targets of frozen references may be deleted
                 let tree = self.parts_tree(id).await?;
                 let all = tree.order.clone();
+                // the parts the hooks of their modules were asked for before: one more (linked
+                // meanwhile by another order) would go without them
+                if let Some(Prepared::DeleteParts(seen)) = self.reserved.take()
+                    && all.iter().any(|x| *x != id && !seen.contains(x))
+                {
+                    return Err(BaseError::conflict(
+                        "delete.parts_changed",
+                        "the parts of the object changed while the hooks of their modules ran",
+                    ));
+                }
+                // kernel objects among the parts keep their own rules (see `check_kernel_parts`)
+                self.check_kernel_parts(id, &all).await?;
                 self.delete_hits_frozen(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
                 // of the object and of each part (an account that is a part takes its assignments)

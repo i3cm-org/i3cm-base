@@ -543,6 +543,15 @@ pub const HINTS: &[(&str, &str)] = &[
     ("page.undeclared_template", "declare the page in the module's pages or remove its template"),
     ("page.unknown_field", "give a page only name, level, title, titleKey and requires"),
     ("page.unknown_level", "use one of the levels work, self, useradmin, moduleadmin, tenantadmin, operator"),
+    (
+        "partOf.kernel_object",
+        "rooms, groups, memberships, assignments, save conflicts, compartments and objects the kernel manages are never parts over a module's reference: link a module object instead",
+    ),
+    (
+        "delete.part_refused",
+        "a module refused deleting a part of the object: ask whoever may read the part, or detach it from the object first",
+    ),
+    ("delete.parts_changed", "the object got a part while the delete was prepared: send the delete again"),
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
     ("path.ambiguous", "name the type of the step explicitly"),

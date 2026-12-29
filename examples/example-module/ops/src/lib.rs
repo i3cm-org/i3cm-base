@@ -174,6 +174,26 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // delete hooks a test catalog binds: a document that says "keep" (or that the caller
+            // cannot read) is not deleted; each delete is noted, with the object deleted along with
+            "deleteGuard" => {
+                if args["op"]["op"] != "delete" {
+                    return Ok("{}".into());
+                }
+                let id = args["id"].as_str().unwrap_or_default();
+                if conn.get(id).map(|raw| raw.contains("keep")).unwrap_or(true) {
+                    return Err(json!({ "error_id": "example.keep", "description": format!("the document {id} is kept"), "params": { "id": id } }).to_string());
+                }
+                Ok("{}".into())
+            }
+            "deleteLog" => {
+                if args["op"]["op"] != "delete" {
+                    return Ok("{}".into());
+                }
+                let t = format!("deleted {} with {}", args["id"].as_str().unwrap_or_default(), args["deletedWith"].as_str().unwrap_or("-"));
+                conn.order(&json!([{ "op": "create", "types": { "example:Note": { "title": t } } }]).to_string())?;
+                Ok("{}".into())
+            }
             // 0.10: the settings of the person who asks, and what the module's carrier gets
             #[cfg(feature = "v10")]
             "mySettings" => {

@@ -97,6 +97,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   order ended. This applies alike to orders of clients and SDKs and to orders of module code
   (also from hooks). Upgrade note: to replace a link, end the old one first; an order that links
   the new one first is now refused, in module code as well.
+- **Parts deleted with a whole of another module run their module's delete hooks.** Deleting an
+  object deleted its parts with it, and only the hooks of the object named ran. An account that
+  may create a type of module A could attach it to an object of module B, link that object as a
+  part of a throwaway whole and delete the whole: B's delete guard never ran. Now a part deleted
+  with its whole runs the `delete` hooks (`before`, `after`, `commit`) of every module whose type
+  it carries when the object deleted carries no type of that module (`id` the part, `deletedWith`
+  the object deleted), and transaction hooks see it as deleted; a `before` hook refusing refuses
+  the delete, for a part the caller cannot read as the generic 409 `delete.part_refused`. A
+  cascade within one module runs no hooks for its parts and costs nothing extra: a module protects
+  its own whole-part structures with link hooks on its part references and the delete hook of the
+  whole. A part linked by another order while the hooks ran refuses the delete with 409
+  `delete.parts_changed`. Kernel objects with delete rules of their own (rooms, groups,
+  memberships, assignments, save conflicts, compartments, objects the module sync manages) are no
+  longer linked as parts over a module's reference (409 `partOf.kernel_object`); a delete refuses
+  a group, membership or assignment among its parts, and an account among its parts is held to
+  the rules of deleting it by name. Upgrade note: a module whose objects may be parts of another
+  module's wholes now gets `delete` hooks for them; check `deletedWith` if the hook should act
+  differently.
 - **The kernel's links of a new object fire link hooks.** The links a `create` with `sameWholeAs`
   makes to the wholes of the model object, and those a clone makes (to its wholes, the links it
   takes over, the links between its objects), fire the `before`, `after` and `commit` link hooks

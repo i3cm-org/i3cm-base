@@ -290,6 +290,24 @@ pub(crate) async fn note_op(
     Ok(())
 }
 
+/// The parts a delete took along whose modules' delete hooks ran for them (see
+/// `super::cascade_events`): deleted for transaction hooks as well, with the types of those
+/// modules only (the cascade within the module of the object named stays as before).
+pub(crate) fn note_parts_deleted(rt: &Inner, shared: &Shared, ctx: &Ctx, parts: &[super::PartEvent]) {
+    if parts.is_empty() || record(&rt.model, &ctx.inactive) == Record::Nothing {
+        return;
+    }
+    let me = ctx.me();
+    let mut g = shared.changes.lock().unwrap_or_else(|e| e.into_inner());
+    for p in parts {
+        let e = g.entry(p.id).or_default();
+        e.by.insert(me);
+        e.types.extend(p.types.iter().filter(|t| p.modules.contains(Model::module_of(t))).cloned());
+        e.kinds.insert("delete");
+        e.deleted = true;
+    }
+}
+
 /// The context a transaction hook of `module` reads with: its first carrier, in the order's
 /// transaction.
 async fn carrier_ctx(rt: &Inner, shared: &Shared, ctx: &Ctx, module: &str) -> IResult<Ctx> {

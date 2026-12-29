@@ -131,6 +131,11 @@ export const operations: OperationDef[] = [
    * cannot read (directly, or through a failing `call` for a new note titled "bycall"), and
    * reports what it got at an end for a new note titled "linkreport <end>". */
   { name: "guardWhole" },
+  /** Delete hooks where a test catalog binds them: `deleteGuard` (before) refuses deleting a
+   * document whose state says "keep" or that the caller cannot read; `deleteLog` (after) notes
+   * each delete with the object deleted along with (`deletedWith`). */
+  { name: "deleteGuard" },
+  { name: "deleteLog" },
   /** After-hook on deleting a note titled "release …": its children let go of it. */
   { name: "releaseChildren", hookOnly: true },
   /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call. */

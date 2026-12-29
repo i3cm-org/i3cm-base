@@ -92,6 +92,8 @@ enum ExecTask<'a> {
     ClonePlan(&'a Op, &'a mut Vec<crate::order::CloneStep>),
     /// Lay out the links of a `create` with `sameWholeAs`.
     PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
+    /// The parts a `delete` takes along, with their types.
+    CascadeParts(&'a Op, &'a mut Vec<(Uuid, Vec<String>)>),
     /// One page of the references in the way of what the order deleted (anchor, size, only
     /// those pointing at these targets, answer).
     Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
@@ -195,7 +197,7 @@ pub struct Session {
     /// The operations `create` with `sameWholeAs` (their addresses) that
     /// [`Session::reserve_create`] laid out and that did not run yet (hooks of module code
     /// between nest), with the id and links reserved for each: its `apply` makes exactly these.
-    reserved: Vec<(usize, crate::order::Reserved)>,
+    reserved: Vec<(usize, crate::order::Prepared)>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -916,8 +918,26 @@ impl Session {
         res?;
         let Some(r) = out else { return Ok(None) };
         let planned = r.1.as_ref().ok().map(|l| (r.0, l.clone()));
-        self.reserved.push((op as *const Op as usize, r));
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::SameWhole(r)));
         Ok(planned)
+    }
+
+    /// Before a `delete` runs with its hooks: the parts it takes along (not the object named),
+    /// with their types, so the delete hooks of their modules can run for them. The delete then
+    /// refuses a part that is not among these (linked meanwhile). Nothing is written.
+    pub async fn cascade_parts(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<(Uuid, Vec<String>)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Delete { .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::CascadeParts(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let seen: BTreeSet<Uuid> = out.iter().map(|(p, _)| *p).collect();
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::DeleteParts(seen)));
+        Ok(out)
     }
 
     /// Forget what [`Session::reserve_create`] reserved for `op` once it ran or failed (its
@@ -1143,6 +1163,7 @@ impl Session {
             ExecTask::Freeze => ex.freeze_marked().await,
             ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
             ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
+            ExecTask::CascadeParts(op, out) => ex.cascade_parts(op).await.map(|r| *out = r),
             ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
             ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
             ExecTask::Readable(ids, out) => {

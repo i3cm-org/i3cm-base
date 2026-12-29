@@ -1810,6 +1810,76 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
+/// A part a delete takes along whose modules' delete hooks run for it: the part, its types, and
+/// the modules among those of its types that the object named carries no type of.
+pub(crate) struct PartEvent {
+    pub(crate) id: Uuid,
+    pub(crate) types: Vec<String>,
+    pub(crate) modules: BTreeSet<String>,
+}
+
+/// The parts of a `delete` (event `ev`) that fire delete hooks: a part deleted with its whole
+/// fires the delete hooks of every module whose type it carries when the object named carries
+/// no type of that module (a cascade within one module fires nothing more, so a folder with
+/// thousands of documents of its module stays cheap). Read only when an active module other
+/// than those of the named object's types has a delete hook (or a transaction hook on deletes);
+/// then the session lays out the parts and their types in one read, and the delete refuses a
+/// part that turns up meanwhile. Kernel types have no module hooks.
+async fn cascade_events(rt: &Inner, shared: &Shared, ctx: &mut Ctx, op: &Op, ev: &Option<HookEvent>) -> IResult<Vec<PartEvent>> {
+    let (Op::Delete { .. }, Some(("delete", named_types, Some(_), _))) = (op, ev) else { return Ok(vec![]) };
+    let named: BTreeSet<&str> = named_types.iter().map(|t| Model::module_of(t)).collect();
+    let watching: BTreeSet<&str> = rt
+        .model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !ctx.inactive.contains(&m.name) && m.name != "base" && !named.contains(m.name.as_str()))
+        .filter(|m| {
+            m.hooks.iter().any(|h| {
+                h.filter.is_none()
+                    && if h.phase == i3cm_core::catalog::TRANSACTION_PHASE { h.wants_any(["delete"]) } else { h.on == "delete" }
+            })
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    if watching.is_empty() {
+        return Ok(vec![]);
+    }
+    let parts = {
+        let mut g = shared.session.lock().await;
+        let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.cascade_parts(&shared.store, ctx, op).await?
+    };
+    Ok(parts
+        .into_iter()
+        .filter_map(|(id, types)| {
+            let modules: BTreeSet<String> =
+                types.iter().map(|t| Model::module_of(t)).filter(|m| watching.contains(m)).map(str::to_string).collect();
+            (!modules.is_empty()).then_some(PartEvent { id, types, modules })
+        })
+        .collect())
+}
+
+/// The answer to a delete hook that failed with `e` for `part`, a part deleted with the object
+/// named: for a part the caller cannot read, one generic error (`delete.part_refused`) naming
+/// nothing of the part or the hook's error (it also stands for a failed `call` or `order` of the
+/// hook); otherwise the hook's own error.
+async fn part_refusal(shared: &Shared, ctx: &Ctx, e: BaseError, part: Uuid) -> BaseError {
+    let unreadable = {
+        let mut g = shared.session.lock().await;
+        match g.as_mut() {
+            Some(s) => s.unreadable(&shared.store, &mut ctx.clone(), &[part]).await.unwrap_or_else(|_| vec![part]),
+            None => vec![part],
+        }
+    };
+    if unreadable.is_empty() {
+        return shared.scrub(e);
+    }
+    let generic = BaseError::conflict("delete.part_refused", "a module refused the delete of a part of the object");
+    shared.replace_failure(&generic);
+    generic
+}
+
 /// Attaching or detaching a type as the object's own hooks see it (`on: "attach" | "detach"`):
 /// event, every type of the object (those it carries before the operation and the type named),
 /// object, the type attached or detached. Hooks on any of these types run, so a module sees a type
@@ -2089,6 +2159,12 @@ async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) 
     let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (module, op, _, params) in todo {
         if let Err(e) = hook_frame(rt, shared, ctx, &module, &op, 0, false, params.clone()).await {
+            // a part a delete took along (see `cascade_events`)
+            if !params["deletedWith"].is_null()
+                && let Some(part) = params["id"].as_str().and_then(|x| Uuid::parse_str(x).ok())
+            {
+                return Err(part_refusal(shared, ctx, e, part).await);
+            }
             return Err(hook_refusal(shared, ctx, e, &params).await);
         }
     }
@@ -2543,6 +2619,27 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
             hook_frame(rt, shared, ctx, module, &h.op, depth, *on == "freeze", params).await?;
         }
     }
+    // a delete takes its parts along: the delete hooks of the parts' other modules run for them
+    // (a refusal refuses the delete), before anything is deleted
+    let cascade = Box::pin(cascade_events(rt, shared, ctx, op, &ev)).await?;
+    let named = ev.as_ref().and_then(|(_, _, id, _)| *id);
+    let part_params = |phase: &str, h: &HookDef, p: &PartEvent| {
+        let mut v = json!({ "phase": phase, "on": "delete", "type": h.type_name, "id": p.id, "textType": null, "deleted": false, "deletedWith": named });
+        if phase != "commit" {
+            v["op"] = op_json.clone();
+        }
+        v
+    };
+    for p in &cascade {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "before", &p.types, None) {
+            if !p.modules.contains(module) {
+                continue;
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, false, part_params("before", h, p)).await {
+                return Err(part_refusal(shared, ctx, e, p.id).await);
+            }
+        }
+    }
     let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json });
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3, &le.5) {
@@ -2585,6 +2682,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         None => false,
     };
     Box::pin(transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes)).await?;
+    transaction::note_parts_deleted(rt, shared, ctx, &cascade);
     if !was_hidden.is_empty() {
         shown_again(rt, shared, ctx, &was_hidden).await?;
     }
@@ -2637,6 +2735,25 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
             }
             noted.push((module, &h.op, p.clone()));
             shared.note_commit(module, &h.op, Some(*id), p);
+        }
+    }
+    // the parts a delete took along: their other modules' after hooks, and commit hooks noted
+    for p in &cascade {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "after", &p.types, None) {
+            if !p.modules.contains(module) {
+                continue;
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, true, part_params("after", h, p)).await {
+                return Err(part_refusal(shared, ctx, e, p.id).await);
+            }
+        }
+        let mut noted: Vec<(&str, &str)> = vec![];
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "commit", &p.types, None) {
+            if !p.modules.contains(module) || noted.contains(&(module, h.op.as_str())) {
+                continue;
+            }
+            noted.push((module, &h.op));
+            shared.note_commit(module, &h.op, Some(p.id), part_params("commit", h, p));
         }
     }
     // each change of seating, for the `seat` hooks of the room kind (phase after)

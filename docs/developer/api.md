@@ -1796,7 +1796,15 @@ ends are data.
 * Group memberships need `grant` on the membership.
 * **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
   whole; the right to delete the whole suffices (see [Deleting, freezing and moving a
-  whole](#deleting-freezing-and-moving-a-whole)).
+  whole](#deleting-freezing-and-moving-a-whole)). A part of another module than the object deleted (it
+  carries a type of a module the object carries none of) runs the `delete` hooks of that module,
+  which may refuse the delete ([modules](modules.md)); for a part the caller cannot read such a
+  refusal is 409 `delete.part_refused`, naming no part. A part linked by another order while the
+  hooks ran refuses the delete with 409 `delete.parts_changed` (send it again). Rooms, groups,
+  memberships, assignments, save conflicts, compartments and objects the kernel manages are never
+  linked as parts over a module's reference (409 `partOf.kernel_object`), and a delete refuses a
+  group, membership or assignment among its parts the same way; an account among the parts is
+  held to the rules of deleting it by name (a running deployment, a host's account).
   The groups, memberships, assignments and settings
   that end with an object (its own rooms, the assignments and memberships of an account or group)
   are deleted with it, and only these kernel records of rights end their links. The rows of a
