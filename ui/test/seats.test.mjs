@@ -1155,7 +1155,7 @@ test("<base-room-seats>: picker options named by pickerLabel, the live text uses
   await b.openPicker("members", "fill");
   byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
   await settle(); await settle(); await settle();
-  assert.match(text(b), /ada now holds Members\./);
+  assert.match(text(b), /Ada now holds Members\./, "named from the seats read again, not the picker label");
 });
 
 test("<base-room-seats>: the rights of a profile as the kernel names them", async () => {

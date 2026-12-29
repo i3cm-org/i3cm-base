@@ -1175,7 +1175,8 @@ or once another node is shown), so the focus and the announcement stay. Renderin
 focus where it was, the caret of a text field included; a focus that a button disabled while
 loading drops comes back to it. A failed read waits for "Try again" (a block that is shown again
 does not read again by itself). The live region (`role="status"`) says "{holder} now holds
-{seat}." or "{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
+{seat}." (named as the seats read again name the holder, the picker's label otherwise) or
+"{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
 the button of the next holder, else to "Fill seat…", else to the row header. A question takes the
 focus itself (a group named by the question), not the button that takes rights away; cancelled,
 the focus returns to the button that asked. If the room is no longer readable after an own write

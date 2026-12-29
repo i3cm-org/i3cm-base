@@ -19,6 +19,8 @@ const STALE = Symbol("stale");
 const NO_KIND = Symbol("no kind");
 let seq = 0;
 const errorText = (e) => [e?.description || e?.message || String(e), e?.hint].filter(Boolean).join(" ");
+// a message to say, or a function that gives it once the seats were read again
+const spoken = (said) => (typeof said === "function" ? said() : said);
 // `alert`: a line inserted once (a section of its own); the block itself says its errors through
 // one alert region that stays, since it renders its rows anew
 const errorLine = (e, extra = null, alert = true) => el("div", { class: "error", role: alert ? "alert" : null }, e?.description || e?.message || String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null, extra);
@@ -263,7 +265,11 @@ export class BaseRoomSeats extends HTMLElement {
     const p = this.#rows.get(name), seat = this.#seat(name);
     if (p?.panel !== "pick" || p.busy || !seat || !holder?.id) return;
     const label = holder.label || holder.displayName || holder.title || holder.id;
-    const said = fill(this.#T("{holder} now holds {seat}."), { holder: label, seat: seat.title });
+    // said after reading again: the seats answer may name the holder where the picker had only an id
+    const said = () => {
+      const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === holder.id);
+      return fill(this.#T("{holder} now holds {seat}."), { holder: h?.name || label, seat: (s ?? seat).title });
+    };
     const focus = `${name}|h|${holder.id}`;
     if (p.mode === "replace") {
       const old = p.old?.id ?? seat.holders[0]?.id;
@@ -358,10 +364,10 @@ export class BaseRoomSeats extends HTMLElement {
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { room: this.room }, bubbles: true, composed: true }));
     if ((await this.load()) === "absent") {
       // written; the room has no seats any more (its kind gone): what was done, else not readable
-      this.#gone(this.#absentWhy === "kind" ? said : this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you."));
+      this.#gone(this.#absentWhy === "kind" ? spoken(said) : this.#T(self ? "You left the seat. The room is no longer readable for you." : "The room is no longer readable for you."));
       return true;
     }
-    this.#say(said);
+    this.#say(spoken(said));
     this.#focus = typeof focus === "function" ? focus() : focus;
     this.render();
     return true;
