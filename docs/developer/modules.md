@@ -198,9 +198,10 @@ export const placements = [
   on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the
   object and `remove` and `place` on `base:Room`. A missing right fails the order with
   `placement.denied` (`rule`, `art`, `room`).
-  Nothing crosses the park boundary (`room.park_boundary`), checked before the carrier's rights:
-  an object in a person's own room (settings) that a rule would put elsewhere refuses the order
-  with `room.park_boundary`, also where the carrier cannot read it; a room never hangs under itself
+  Nothing crosses the park boundary (`room.park_boundary`). A rule passes over an object in a
+  person's own room (settings), and a `reparent` rule a room there: it neither places nor moves
+  it, the object stays private, and the order goes on (also in the rules run of a module update).
+  Explicit `place` and `move` there still answer `room.park_boundary`. A room never hangs under itself
   (`room.cycle`). A target in a park room whose module does not keep the type fails with
   `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
   (409) leave out a `room` or `id` the caller may not read.

@@ -489,8 +489,8 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
 }
 
 /// A rule does not carry a person's settings out of the person's own room: a rule of `rules` that
-/// would file the settings of `example` into its archive refuses the person's write, and the
-/// settings stay where they were (here: nowhere, the first write is undone).
+/// would file the settings of `example` into its archive passes them over, the person's write
+/// goes through, and the settings stay in the person's room.
 #[test]
 fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
     rt().block_on(async {
@@ -521,16 +521,46 @@ fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
             }
         };
         let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "the rule may not file the settings: {code} {v}");
-        assert_eq!(v["error_id"], json!("room.park_boundary"), "the rule refuses the write, it does not pass the settings over: {v}");
-        let (code, v) = put(json!({"notify": false})).await;
-        assert_eq!(code, 200, "{v}");
+        assert_eq!(code, 200, "the rule passes the settings over, the write goes through: {v}");
         let settings = id(&v["id"]);
         let room = id(&v["room"]);
-        assert_eq!(e.rooms(settings).await, vec![(room, String::new())]);
-        let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "{code} {v}");
         assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+        let (code, v) = put(json!({"notify": false})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = put(json!({"notify": true})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+    });
+}
+
+/// An object in a person's own room that a rule would file once it is given to something over the
+/// rule's first end (here the person's settings, given a favourite label): the order goes through,
+/// and the object is not moved; it stays private.
+#[test]
+fn a_rule_passes_over_an_object_in_the_personal_room() {
+    rt().block_on(async {
+        let cat = variant("personal", |m| {
+            m["requires"].as_array_mut().unwrap().push(json!("example"));
+            m["placements"].as_array_mut().unwrap().push(json!({"name": "favouritesOut", "type": "example:Settings", "on": "favourite", "action": "place", "target": "@rules/archive", "fallback": "@rules"}));
+        });
+        let e = Env::new(&cat, &db_named("rules_personal")).await;
+        let (code, v) = e.order(json!([{"op": "create", "ref": "l", "types": {"example:Label": {"code": "F"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let label = id(&v["created"]["l"]);
+        let r = e
+            .http
+            .put(format!("{}/v1/settings/example", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"values": {"notify": true}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = r.json().await.unwrap();
+        let (settings, room) = (id(&v["id"]), id(&v["room"]));
+        let (code, v) = e.order(json!([{"op": "link", "reference": "example:Settings.favourite", "from": settings, "to": label}])).await;
+        assert_eq!(code, 200, "the rule passes the object over, the order goes on: {v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "not moved");
     });
 }
 

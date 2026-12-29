@@ -163,10 +163,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   time only reached objects carrying that type count; when objects are reached but none carries
   the type of `end2`, the rule counts as not holding (its placements go back, the last one to the
   fallback room) instead of failing the order with `placement.no_target`.
-- **Placement rules at the personal boundary.** A rule that would put an object lying in a
-  person's own room (settings) into another room refuses the order with `room.park_boundary`
-  before it looks at the carrier's rights; it answered `placement.denied` (`art` `read`) when the
-  carrier could not read the object.
+- **Placement rules at the personal boundary.** A `place` or `reparent` rule passes over an
+  object lying in a person's own room (settings): it does not place or move it, the object stays
+  private, and the order goes on, also in the rules run of a module update. Before, such an order
+  failed with `placement.denied` (`art` `read`) when the carrier could not read the object.
+  Explicit `place` and `move` by the caller still answer `room.park_boundary`.
 - **Groups become seats (`adopt`).** The new order operation `{"op": "adopt", "room", "seat",
   "group"}` turns an existing group lying in a room with a kind into the seat group of `seat`,
   for the step from groups to seats in existing tenants. Only module code of the kind's module as

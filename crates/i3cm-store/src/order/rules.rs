@@ -309,7 +309,8 @@ impl Exec<'_> {
     }
 
     /// A rule does not put object `id` into `room` across the boundary of park and personal
-    /// rooms (`room.park_boundary`): an object in a person's own room is refused, not passed over.
+    /// rooms (`room.park_boundary`). An object in a person's own room never gets here: the rule
+    /// passes it over (see [`Self::apply_rule`]).
     async fn rule_keeps_boundary(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
         let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
         if from != to {
@@ -331,6 +332,11 @@ impl Exec<'_> {
         match state_of(self.tx, self.tenant(), id, None).await? {
             Some(st) if st.deleted.is_none() => {}
             _ => return Ok(()),
+        }
+        // an object in a person's own room stays private: no rule places or moves it (nor the
+        // room at its end), and the order goes on
+        if !self.personal_of_objects(&[id]).await?.is_empty() {
+            return Ok(());
         }
         let types = types_of(self.tx, self.tenant(), id, None).await?;
         let carries = self.m.set_is_a(types.keys(), &rule.def.type_name);
@@ -370,11 +376,6 @@ impl Exec<'_> {
             return Ok(());
         }
         self.lock_placing(&[id]).await?;
-        // the boundary first: an object the carrier cannot read in a person's own room (settings)
-        // is refused for where the rule would put it, not for the carrier's rights
-        for room in &add {
-            self.rule_keeps_boundary(rule, id, *room).await?;
-        }
         if !add.is_empty() && !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, add[0]));
         }
@@ -448,6 +449,10 @@ impl Exec<'_> {
         let Some(room) = self.at_end(end, id).await?.into_iter().next() else {
             return Ok(());
         };
+        // a room in a person's own room stays there: passed over, as the object itself
+        if !self.personal_of_rooms(&[room]).await?.is_empty() {
+            return Ok(());
+        }
         let targets = match self.reached_rooms(rule, &rule.target, id).await {
             Ok(Some(t)) => t,
             // the step reaches no object of the second end's type: as without the link
