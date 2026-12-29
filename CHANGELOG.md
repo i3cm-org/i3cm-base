@@ -4,7 +4,12 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.4.1 (2026-12-29)
+
+Pre-release of milestone 0.13: 0.13.0-beta.4 with cheaper reads of module code, a cheaper
+`detach` and a time limit for the end of a transaction that counts module code only. The latest
+stable release stays 0.12.10. Nothing to do for the upgrade from 0.13.0-beta.4; read the entries
+below for what module code may now rely on.
 
 - **Module code reads cheaply within an order.** `get`, `ends` and `query` of module code read
   every object they touched on their own, several statements each (types, placements, object row,
