@@ -220,6 +220,7 @@ partOf-kernel_object = Räume, Gruppen, Mitgliedschaften, Zuweisungen, Speicherk
 delete-part_refused = ein Modul hat das Löschen eines Teils des Objekts abgelehnt: frage, wer den Teil lesen darf, oder löse ihn zuerst vom Objekt
 delete-parts_changed = das Objekt hat einen Teil bekommen, während das Löschen vorbereitet wurde: sende das Löschen erneut
 link-replace_refused = eine Verknüpfung, die die ersetzende Verknüpfung beenden würde, lässt sich nicht beenden: frage, wer ihr anderes Ende lesen darf, oder beende diese Verknüpfung zuerst
+link-replace_changed = die Verknüpfungen am vollen Ende haben sich geändert, während Modulcode lief: sende den Auftrag erneut
 unlink-refused = eine Verknüpfung an diesem Ende lässt sich nicht beenden: frage, wer ihr anderes Ende lesen darf, sie zu beenden
 partOf-too_deep = hänge den Teil an ein Ganzes weiter oben: Teile desselben Typs schachteln höchstens vier Ebenen tief
 partOf-too_many_wholes = eine Änderung an einem Teil versioniert jedes Ganze darüber; teile den Auftrag oder verbinde weniger Ganze über @partOf

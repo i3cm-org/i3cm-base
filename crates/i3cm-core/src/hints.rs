@@ -556,6 +556,7 @@ pub const HINTS: &[(&str, &str)] = &[
         "link.replace_refused",
         "a link the replacing link would end cannot be ended: ask whoever may read its other end, or end that link first",
     ),
+    ("link.replace_changed", "the links at the full end changed while module code ran: send the order again"),
     ("unlink.refused", "a link at this end cannot be ended: ask whoever may read its other end to end it"),
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
