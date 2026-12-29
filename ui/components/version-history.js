@@ -7,8 +7,8 @@ let instances = 0;
 const T_VALUE = new Set(["own", "implied"]);
 /** What changed in a version (`kinds` of the list), as shown. */
 const KIND = { created: "created", state: "deleted or restored", frozen: "frozen", attributes: "attributes", type: "types", content: "content", text: "texts", reference: "references", hidden: "not visible to you", seat: "seat changed", part: "a part changed", migration: "changed by the system" };
-// the first version may name `state` beside `created` (its first row of state comes in the same
-// order): nothing was deleted or restored, so it is not shown there
+// the server may list `state` for the first version too: nothing was deleted or restored there,
+// so it is not shown beside `created`
 const shownKinds = (kinds) => { const ks = Array.isArray(kinds) ? kinds : []; return ks.includes("created") ? ks.filter((k) => k !== "state") : ks; };
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const errLine = (e) => el("div", { class: "error" }, e?.message ?? String(e), e?.hint ? el("div", { class: "error-hint" }, e.hint) : null);
