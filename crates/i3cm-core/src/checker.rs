@@ -330,6 +330,18 @@ pub fn check(m: &Model) -> Result<()> {
             {
                 return Err(bad("upload names an operation of the module").with("upload", op.clone()));
             }
+            // the stored names of the type's own part before it became a folder type: names the
+            // type no longer declares itself (its own attributes and the ends it holds)
+            for (key, from) in [("itemsFrom", &f.items_from), ("nameFrom", &f.name_from)] {
+                let Some(from) = from else { continue };
+                let own = m.type_def(&f.type_name).is_some_and(|d| d.attributes.iter().any(|a| &a.name == from))
+                    || c.references.iter().any(|r| r.holder.type_name == f.type_name && &r.holder.end == from);
+                if from.is_empty() || own {
+                    return Err(
+                        bad("itemsFrom and nameFrom name what the type stored before and declares no longer").with(key, from.clone())
+                    );
+                }
+            }
             if let Some(t) = &f.children
                 && (m.type_def(t).is_none() || !m.is_a(t, crate::catalog::FOLDER))
             {

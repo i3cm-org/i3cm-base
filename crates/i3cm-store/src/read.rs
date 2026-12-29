@@ -2293,6 +2293,17 @@ impl Store {
             let rs = c.query(sql, &p).await.map_err(db)?;
             add(kind, &rs);
         }
+        // the versions the kernel wrote when the object's type became a folder type (its values
+        // moved to their new place in the schema, see `folder_move`)
+        let rs = c
+            .query(
+                "SELECT c.txn FROM object_change c JOIN txn t ON t.tenant_id=c.tenant_id AND t.id=c.txn \
+                 WHERE c.tenant_id=$1 AND c.object_id=$2 AND c.kind = 0 AND t.function = 'migration'",
+                &p,
+            )
+            .await
+            .map_err(db)?;
+        add("migration", &rs);
         for t in &tables {
             // a row that only carries the deletion mark of the object (its version is the delete,
             // the same `now()` as the state's mark) is no change of attributes
@@ -2359,6 +2370,7 @@ impl Store {
             let visible = match kind {
                 "created" | "state" | "frozen" => whole,
                 "content" => content_visible,
+                "migration" => !readable.is_empty(),
                 "type" | "attributes" => detail
                     .as_ref()
                     .map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x)))

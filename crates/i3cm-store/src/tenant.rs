@@ -804,6 +804,11 @@ impl Store {
         if self.has_lifecycle(name, "activate") && self.order_runner().is_none() {
             return Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", name));
         }
+        // objects of a type that became a folder type while the module was not active get the
+        // folder part first (see `folder_move`)
+        if !dry_run {
+            self.move_late_folders(tenant, &m).await?;
+        }
         // guardian context with the module visible, for creating its rooms and carriers
         let mut gctx = ctx.clone();
         gctx.subject.guardian = true;
@@ -1440,6 +1445,11 @@ pub struct ModuleSync {
     /// also named in `warnings`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdraws: Vec<Value>,
+    /// Changes with an id of their own, as entries `{"id", "params", "description"}`:
+    /// `types.supertype_added` (a type that became a folder type: its objects got the folder
+    /// part, their items and name moved). Each is also named in `changes`.
+    #[serde(rename = "changeEntries", default, skip_serializing_if = "Vec::is_empty")]
+    pub change_entries: Vec<Value>,
 }
 
 /// The tables of a catalog the running server has not loaded, brought about inside a transaction
@@ -1515,7 +1525,12 @@ impl ModuleSync {
             }
             warnings.push(x);
         }
-        json!({"changes": self.changes, "withdraws": self.withdraws, "warnings": warnings})
+        // changes with an id first, as entries; the texts they name are not repeated
+        let entered: std::collections::BTreeSet<&str> =
+            self.change_entries.iter().filter_map(|w| w.get("description").and_then(Value::as_str)).collect();
+        let mut changes: Vec<Value> = self.change_entries.clone();
+        changes.extend(self.changes.iter().filter(|c| !entered.contains(c.as_str())).map(|c| json!(c)));
+        json!({"changes": changes, "withdraws": self.withdraws, "warnings": warnings})
     }
 }
 
@@ -1621,7 +1636,21 @@ impl Store {
                         continue;
                     }
                 }
-                match self.sync_module(tenant, &m, root, &inactive, development, &mut out, None).await {
+                // a type that became a folder type: its objects get the folder part first, in
+                // pages of their own (the module's hooks may read them as folders)
+                let synced = match self.move_late_folders(tenant, &m).await {
+                    Ok(entries) => {
+                        for e in entries {
+                            if let Some(d) = e.get("description").and_then(Value::as_str) {
+                                out.changes.push(d.to_string());
+                            }
+                            out.change_entries.push(e);
+                        }
+                        self.sync_module(tenant, &m, root, &inactive, development, &mut out, None).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match synced {
                     Ok(c) => committed |= c,
                     // no connection in time, a fault of the database: the sync failed as a whole;
                     // the tenant stays closed and is tried again (modules committed so far stay),
@@ -1763,6 +1792,24 @@ impl Store {
         {
             sess.abort().await;
             return Err(e);
+        }
+        // a dry run names the objects that would become folders (the move itself runs before
+        // the module's sync, in pages of its own)
+        if dry.is_some() {
+            match self.late_folder_counts(sess.client(), tenant, m).await {
+                Ok(counts) => {
+                    for e in Self::late_folder_dry_entries(&name, &counts) {
+                        if let Some(d) = e.get("description").and_then(Value::as_str) {
+                            out.changes.push(d.to_string());
+                        }
+                        out.change_entries.push(e);
+                    }
+                }
+                Err(e) => {
+                    sess.abort().await;
+                    return Err(e);
+                }
+            }
         }
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an
         // earlier failure is released in its own transaction (back with a rollback), so its own

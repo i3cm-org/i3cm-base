@@ -419,7 +419,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.mandatory", "a mandatory module stays in every tenant"),
     (
         "install.supertype_changed",
-        "keep the supertypes (extends) of a type that has objects; for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
+        "keep the supertypes (extends) of a type that has objects (only base:Folder may be added on top); for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
     ),
     (
         "install.rate",
@@ -741,14 +741,17 @@ pub const HINTS: &[(&str, &str)] = &[
     ("folder.coincident", "place the object in the room or take it out of it; a room kind may offer folder operations"),
     ("folder.compartment_fixed", "a compartment goes with its folder; file into it or create a sub-folder in it"),
     ("folder.type_not_accepted", "file an object of a type the folder type accepts (GET /v1/folders/{id} lists accepts)"),
-    ("folder.attach_room", "create the coincident structure with base:Room and base:Folder in one create"),
+    (
+        "folder.attach_room",
+        "create the coincident structure with base:Room and base:Folder in one create; a type whose objects are rooms does not get base:Folder later",
+    ),
     ("folder.item_unknown", "list what the folder files with GET /v1/folders/{id}/items"),
     ("folder.not_a_folder_type", "name base:Folder or a module type that derives from it, or leave out type for the parent's folder type"),
     ("folder.bad_cursor", "start the list again without cursor, or pass the next of the previous page"),
     ("folder.coincident_fixed", "delete the coincident structure instead; it stays a room and a folder while it exists"),
     (
         "folderTypes.bad_definition",
-        "declare folderTypes as [{ type, compartments?, upload?, accepts?, itemsFrom?, children? }] with a subtype of base:Folder of the module",
+        "declare folderTypes as [{ type, compartments?, upload?, accepts?, itemsFrom?, nameFrom?, children? }] with a subtype of base:Folder of the module",
     ),
     (
         "roomKinds.bad_definition",

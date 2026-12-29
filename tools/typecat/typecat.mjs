@@ -944,15 +944,15 @@ export function buildCatalog(typesDir, opts = {}) {
 }
 
 // `folderTypes` in module.ts: [{ type, compartments?: [{ key, title: { de, en } }], upload?, accepts?,
-// itemsFrom? }], the types qualified with the module
+// itemsFrom?, nameFrom?, children? }], the types qualified with the module
 function folderTypesOf(mod, opNames, q) {
   const bad = (what, params = {}) => new CatError("folderTypes.bad_definition", `folderTypes: ${what}`, { module: mod.name, ...params });
-  if (!Array.isArray(mod.folderTypes)) throw bad("a list of { type, compartments?, upload?, accepts?, itemsFrom? }");
+  if (!Array.isArray(mod.folderTypes)) throw bad("a list of { type, compartments?, upload?, accepts?, itemsFrom?, nameFrom?, children? }");
   const seen = new Set();
   return mod.folderTypes.map((f) => {
     if (f === null || typeof f !== "object" || Array.isArray(f) || typeof f.type !== "string")
-      throw bad("each entry is { type, compartments?, upload?, accepts?, itemsFrom? }");
-    const extra = Object.keys(f).filter((k) => !["type", "compartments", "upload", "accepts", "itemsFrom", "children"].includes(k));
+      throw bad("each entry is { type, compartments?, upload?, accepts?, itemsFrom?, nameFrom?, children? }");
+    const extra = Object.keys(f).filter((k) => !["type", "compartments", "upload", "accepts", "itemsFrom", "nameFrom", "children"].includes(k));
     if (extra.length) throw bad(`unknown field ${extra[0]}`, { type: f.type });
     const type = q(f.type);
     if (seen.has(type)) throw bad("a folder type is declared once", { type });
@@ -984,6 +984,10 @@ function folderTypesOf(mod, opNames, q) {
     if (f.itemsFrom !== undefined) {
       if (typeof f.itemsFrom !== "string" || !f.itemsFrom) throw bad("itemsFrom names an attribute", { type });
       out.itemsFrom = f.itemsFrom;
+    }
+    if (f.nameFrom !== undefined) {
+      if (typeof f.nameFrom !== "string" || !f.nameFrom) throw bad("nameFrom names an attribute", { type });
+      out.nameFrom = f.nameFrom;
     }
     if (f.children !== undefined) {
       if (typeof f.children !== "string" || !f.children) throw bad("children names a folder type", { type });

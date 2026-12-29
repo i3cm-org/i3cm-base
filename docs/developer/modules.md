@@ -1282,7 +1282,28 @@ export const filters: Record<string, FilterDef> = {
   does not reach (frozen objects among them) the sync and the activation report per type as
   `requiresUnmet`, the count of objects that carry the type without what it requires once the
   hooks ran. A supertype cannot be added that way: an install that changes `extends` of a type
-  with objects is refused (`install.supertype_changed`).
+  with objects is refused (`install.supertype_changed`), except `base:Folder` added on top (next
+  point).
+* <a id="late-folder-types"></a>**A type becomes a folder type** (kernel feature
+  `folder-supertype`): a new version may declare `extends base:Folder` for a type that has
+  objects, drop the type's own `name` and `items` and name them in its `folderTypes` entry
+  (`itemsFrom`, `nameFrom`, see [Types](types.md#late-folder-types)). Before the module's own sync
+  in a tenant (and before its `upgrade` hook, which may read the objects as folders), the kernel
+  gives every object of the type, deleted and frozen ones included, the parts `base:Folder` and
+  `base:Structure` with the same id, takes over the links of the old reference into
+  `base:Folder.items` and the old value into `base:Structure.name`, and ends the old links and
+  empties the old column in the same step. It works in pages of 500 objects, each a transaction
+  of its own (`function` `migration`, the kernel as the account) while the tenant is still
+  syncing; a page that fails fails the module's sync, and the next sync goes on with the objects
+  that still lack the folder part. Each object moved gets a version (kind `migration` in its
+  version list); a frozen one keeps its content as it was. An object of the type that is a room
+  fails the module's sync with `folder.attach_room` (the install refuses it already where it
+  finds one). The sync report names the move per type as a change `{"id":
+  "types.supertype_added", "params": {"module", "type", "supertype", "objects", "frozen",
+  "items", "names"}}` (`changeEntries` of the sync); a dry run of the install names the objects
+  that would get the folder part (`objects`). Activating a module that was not active moves its
+  objects the same way first. New compartments of the folder type are not created in the moved
+  folders.
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
@@ -1984,8 +2005,10 @@ the closed versions only); links of a dropped reference are not shown, not follo
 filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
 (`attribute.type_changed`), give it a new name. The supertypes of a type that has objects cannot
-change either (`install.supertype_changed`, see [types](types.md)). Moving values from a dropped attribute or
-reference to a new one is the module's work, in an operation run after the update.
+change either (`install.supertype_changed`, see [types](types.md)), except that a type may become a
+folder type, whose items and name the kernel moves ([above](#late-folder-types)). Moving values
+from any other dropped attribute or reference to a new one is the module's work, in an operation
+run after the update.
 
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks

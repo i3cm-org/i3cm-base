@@ -1445,6 +1445,16 @@ fn placed_names(module: &str, files: &Files, signed: bool) -> Vec<String> {
     out
 }
 
+/// Whether the chain of supertypes `new` is `old` with `base:Folder` and its supertype
+/// `base:Structure` added on top: the one change of supertypes allowed for a type with objects.
+fn folder_added(old: &[String], new: &[String]) -> bool {
+    use i3cm_core::catalog::{FOLDER, STRUCTURE};
+    new.len() == old.len() + 2
+        && new[..old.len()] == *old
+        && new[old.len()..] == [FOLDER.to_string(), STRUCTURE.to_string()]
+        && !old.iter().any(|t| t == FOLDER || t == STRUCTURE)
+}
+
 /// Install a package given as bytes; with `dry` check everything and keep nothing, and give
 /// back the catalog with the package as well.
 #[allow(clippy::too_many_arguments)]
@@ -1542,6 +1552,33 @@ async fn install_bytes(
             .filter(|(_, old, new)| old != new)
             .collect();
         for (t, old, new) in changed {
+            // the one change allowed: `base:Folder` (with `base:Structure`) added on top of the
+            // chain; the module sync attaches both parts to the existing objects and moves their
+            // items and name (`itemsFrom`, `nameFrom`). Never to objects that are rooms
+            if folder_added(&old, &new) {
+                let rooms: Vec<String> = model
+                    .catalog
+                    .types
+                    .iter()
+                    .filter(|d| d.name == i3cm_core::catalog::ROOM || model.is_a(&d.name, i3cm_core::catalog::ROOM))
+                    .map(|d| d.name.clone())
+                    .collect();
+                let n: i64 = tx
+                    .query_one(
+                        "SELECT count(DISTINCT (o.tenant_id, o.object_id)) FROM object_type o WHERE o.type_name=$1 AND o.valid_to IS NULL \
+                         AND EXISTS (SELECT 1 FROM object_type r WHERE r.tenant_id=o.tenant_id AND r.object_id=o.object_id AND r.type_name = ANY($2) AND r.valid_to IS NULL)",
+                        &[&t, &rooms],
+                    )
+                    .await?
+                    .get(0);
+                if n > 0 {
+                    bail!(
+                        "folder.attach_room: the type {t} becomes a folder type ({} gets base:Folder), but {n} of its objects are rooms; a room becomes a folder only when it is created as one",
+                        old.last().unwrap_or(&t)
+                    );
+                }
+                continue;
+            }
             let n: i64 = tx
                 .query_one("SELECT count(DISTINCT (tenant_id, object_id)) FROM object_type WHERE type_name=$1 AND valid_to IS NULL", &[&t])
                 .await?

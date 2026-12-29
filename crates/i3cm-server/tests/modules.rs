@@ -3935,6 +3935,83 @@ fn a_changed_supertype_of_a_type_with_objects_is_refused_at_install() {
     })
 }
 
+/// The one change of supertypes allowed for a type with objects: `base:Folder` added on top of
+/// its chain (the module sync then moves its objects). Not for a type whose objects are rooms
+/// (`folder.attach_room`); any other change stays refused (`install.supertype_changed`).
+#[test]
+fn base_folder_may_be_added_on_top_of_a_type_with_objects() {
+    use i3cm_server::install::{Trust, install_with};
+    rt().block_on(async {
+        let db = db_named("supertype_folder_test");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-supertype-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let repo = work.join("test-module");
+        std::fs::create_dir_all(&work).unwrap();
+        let st = Command::new("cp").arg("-R").arg(root.join("tools/typecat/test/fixtures/test-module")).arg(&repo).status().unwrap();
+        assert!(st.success());
+        let pack = |version: &str| {
+            let st = Command::new("node")
+                .arg(root.join("tools/typecat/pack.mjs"))
+                .arg(root.join("types"))
+                .arg(&repo)
+                .args(["--version", version, "--out"])
+                .arg(work.join("dist"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            work.join(format!("dist/test-{version}.tar.gz"))
+        };
+        // `greeting` and `plaque`: the `extends` of each, if any
+        let types = |greeting: &str, plaque: &str| {
+            std::fs::write(
+                repo.join("i3cm/types/greeting.ts"),
+                format!(
+                    "import {{ ns, indexed }} from \"@i3cm/lib\";\nimport {{ Folder }} from \"@i3cm/base\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation {{\n  words?: string;\n}}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {greeting}{{\n  @indexed label!: string;\n}}\n\n/** A sign. */\n@ns(\"test\")\nexport class Plaque {plaque}{{\n  text?: string;\n}}\n"
+                ),
+            )
+            .unwrap()
+        };
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dev = Trust::build("", &[], "", None, true);
+        let cat = i3cm_server::default_catalog();
+        types("", "");
+        install_with(&db, &cat, &mods, &pack("0.1.0"), &dev).await.unwrap();
+        // a greeting, and a plaque that is a room as well (in some tenant)
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let tenant = uuid::Uuid::new_v4();
+        let plaque = uuid::Uuid::new_v4();
+        for (id, t) in [(uuid::Uuid::new_v4(), "test:Greeting"), (plaque, "test:Plaque"), (plaque, "base:Room")] {
+            c.execute(
+                "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,false,1)",
+                &[&tenant, &id, &t],
+            )
+            .await
+            .unwrap();
+        }
+        let version = || async { c.query_one("SELECT version FROM module_install WHERE name='test'", &[]).await.unwrap().get::<_, String>(0) };
+        // the plaque is a room: its type does not become a folder type
+        types("", "extends Folder ");
+        let e = install_with(&db, &cat, &mods, &pack("0.2.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("folder.attach_room:") && e.to_string().contains("test:Plaque"), "{e}");
+        assert_eq!(version().await, "0.1.0");
+        // the greeting becomes a folder type
+        types("extends Folder ", "");
+        install_with(&db, &cat, &mods, &pack("0.3.0"), &dev).await.unwrap();
+        assert_eq!(version().await, "0.3.0");
+        // taken back, or another supertype: refused as before
+        types("", "");
+        let e = install_with(&db, &cat, &mods, &pack("0.4.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Greeting"), "{e}");
+        types("extends Folder ", "extends Salutation ");
+        let e = install_with(&db, &cat, &mods, &pack("0.5.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Plaque"), "{e}");
+        assert_eq!(version().await, "0.3.0");
+    })
+}
+
 /// A package with one more file (listed in SHA256SUMS), as a foreign packer could build it.
 fn repack_with(pkg: &[u8], name: &str, data: &[u8]) -> Vec<u8> {
     use sha2::Digest;

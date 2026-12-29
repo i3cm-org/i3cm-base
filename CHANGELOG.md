@@ -186,6 +186,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   named. An `unlink` by link id refused at an end the caller cannot read answered
   `object.not_found` naming that end; it now answers as for an unknown link id
   (`reference.not_found` with the link `id`).
+- **A type becomes a folder type in an update.** A new version of a module may declare
+  `extends base:Folder` for a type that has objects (the one change of supertypes an install
+  accepts for such a type; a type whose objects are rooms is refused with `folder.attach_room`,
+  any other change stays `install.supertype_changed`). Its `folderTypes` entry names where the type
+  kept its items and its name before: `itemsFrom` (existing) and the new `nameFrom`. Before the
+  module's own sync in a tenant, the kernel gives every object of the type, frozen and deleted
+  ones included, the parts `base:Folder` and `base:Structure` with the same id, moves the old
+  links into `base:Folder.items` (now `@weak`) and the old value into `base:Structure.name`, and
+  ends or empties the old values in the same step; in pages of 500 objects, each a transaction of
+  its own, taken up again by the next sync if one fails. Each object moved gets a version of the
+  kernel's own, with the new kind `migration` in its version list; a frozen object keeps its
+  content as it was. The sync report and the dry run of an install name the move as a change
+  `types.supertype_added` (`changeEntries` of the sync). Feature `folder-supertype`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

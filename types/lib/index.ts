@@ -186,10 +186,12 @@ export interface ProfileDef { name: string; guardian?: boolean; includes?: strin
  *  per language; they are neither renamed, moved nor deleted on their own
  *  (`folder.compartment_fixed`). `accepts`: the types an object needs one of to be filed in such a
  *  folder or below it (`folder.type_not_accepted`; none: any). `upload`: an operation of the
- *  module that uploads into such a folder. `itemsFrom`: for existing data only, the attribute the
- *  folders kept their items in before. */
+ *  module that uploads into such a folder. `itemsFrom` and `nameFrom`: for a type that gets
+ *  `extends base:Folder` in an update, the names its own part stored the items (a reference)
+ *  and the name under before; the module sync moves them into `base:Folder.items` and
+ *  `base:Structure.name` of every existing object. */
 export interface CompartmentDef { key: string; title: Record<string, string> }
-export interface FolderTypeDef { type: string; compartments?: CompartmentDef[]; upload?: string; accepts?: string[]; itemsFrom?: string; children?: string }
+export interface FolderTypeDef { type: string; compartments?: CompartmentDef[]; upload?: string; accepts?: string[]; itemsFrom?: string; nameFrom?: string; children?: string }
 /** `export const roomKinds: RoomKindDef[]` in module.ts: templates of rooms with seats. A room
  *  carries a kind in `base:Room.kind` (`<module>:<name>`), set when it is created or once later in
  *  the module's `upgrade` hook, by a carrier of the module with `create` on `base:Room` at the

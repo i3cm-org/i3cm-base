@@ -279,9 +279,11 @@ pub struct SeatSource {
 /// A folder type of a module: a subtype of `base:Folder` the module defines. The kernel creates
 /// its compartments as sub-folders with each new folder of the type (not for a coincident
 /// structure), and files only objects of the types `accepts` names (`folder.type_not_accepted`;
-/// none: any). `upload` names the operation of the module that uploads into such a folder;
-/// `itemsFrom` the attribute the folders kept their items in before (for the move of existing
-/// data). Both are carried for later use.
+/// none: any). `upload` names the operation of the module that uploads into such a folder.
+/// `itemsFrom` and `nameFrom` name, for a type that became a folder type later (`extends
+/// base:Folder` added in an update), the stored names its items and its name had under the
+/// type's own part before: the module sync moves those values into `base:Folder.items` and
+/// `base:Structure.name` of each existing object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FolderTypeDef {
     #[serde(rename = "type")]
@@ -294,6 +296,8 @@ pub struct FolderTypeDef {
     pub accepts: Vec<String>,
     #[serde(rename = "itemsFrom", default, skip_serializing_if = "Option::is_none")]
     pub items_from: Option<String>,
+    #[serde(rename = "nameFrom", default, skip_serializing_if = "Option::is_none")]
+    pub name_from: Option<String>,
     /// The folder type a new sub-folder of such a folder takes when the route is given none
     /// (`children`); none: the folder's own type.
     #[serde(default, skip_serializing_if = "Option::is_none")]

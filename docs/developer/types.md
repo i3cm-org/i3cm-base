@@ -22,7 +22,11 @@ export class JournalLine {
   removes or changes `extends` anywhere in its chain is refused with `install.supertype_changed`.
   The existing objects would have no row in a new supertype, so writing its attributes would
   fail with `type.not_attached`. To give existing objects more data, declare a new type with
-  `@requires` and attach it to them in the module's `upgrade` hook.
+  `@requires` and attach it to them in the module's `upgrade` hook. The one exception is
+  `base:Folder` added on top of the chain (a type becomes a folder type, kernel feature
+  `folder-supertype`): the module sync gives the existing objects the folder part, see
+  [late folder types](#late-folder-types). Not for a type whose objects are rooms
+  (`folder.attach_room`).
 * `Ref<T, "end", "card">` references an object carrying type `T`; the second argument names the
   opposite end, the optional third one its cardinality (`"0..n"` by default, also `"1..n"`,
   `"0..1"`, `"1"`). Cardinality at this end follows the form: `Ref` = 1, `Ref?` = 0..1,
@@ -340,10 +344,34 @@ export const folderTypes: FolderTypeDef[] = [
 `type` is a type of the module that derives from `base:Folder`; `compartments` are sub-folders
 the kernel creates with every new folder of the type (named by the English title, shown in the
 caller's language); `accepts` limits what the folder and every folder below it file; `upload`
-names an operation of the module for uploads and `itemsFrom` a reference whose links a folder
-takes over (both used in a later release). A declaration that does not fit is
-`folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is reported
-as a warning (`rights.folder_broad`).
+names an operation of the module for uploads (used in a later release); `itemsFrom` and
+`nameFrom` serve a type that becomes a folder type in an update (below). A declaration that does
+not fit is `folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is
+reported as a warning (`rights.folder_broad`).
+
+<a id="late-folder-types"></a>**A type that becomes a folder type later.** A module whose type
+kept its own name and items (`class Binder { name!: string; items?: Ref<Doc, "binders">[] }`)
+makes it a folder type in a new version: `class Binder extends Folder {}` drops `name` and
+`items` (a subtype may not declare them again, `type.redefined_attribute`), and the folder type
+names what the type stored before:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [{ type: "Binder", itemsFrom: "items", nameFrom: "name" }];
+```
+
+`itemsFrom` is the end of the reference the type's own part held, `nameFrom` the attribute; both
+name what the type no longer declares (`folderTypes.bad_definition` otherwise). The install
+accepts `base:Folder` added on top of the chain of a type with objects, unless one of them is a
+room (`folder.attach_room`); any other change of supertypes stays refused. The module sync of
+each tenant then, before the module's own sync and its `upgrade` hook, gives every object of the
+type the parts `base:Folder` and `base:Structure` with the same id and moves the values: the
+links become links of `base:Folder.items` (`@weak` from then on: a link to an object deleted
+before is not taken over, except at a frozen folder; an object is filed once), the value becomes
+`base:Structure.name`, and the old links end and the old column is emptied in the same step. Until
+then the old values show nowhere, as for any attribute the schema no longer names, and the old
+strong reference protects nothing. Frozen objects are moved too, with their content as it was;
+every object moved gets a version of the kernel's own, listed with the kind `migration`. See
+[Modules](modules.md#late-folder-types) for the sync.
 
 A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
 the same time. It is created with both types in one `create`; see [folders](api.md#folders).

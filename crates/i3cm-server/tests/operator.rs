@@ -678,6 +678,7 @@ async fn version_names_the_features() {
         "install-dry-run",
         "link-replace",
         "seat-adopt",
+        "folder-supertype",
         "weak-references",
         "get-with",
         "solo-http",

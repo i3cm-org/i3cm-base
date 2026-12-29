@@ -277,7 +277,9 @@ struct Mods {
 /// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
 /// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
 /// list), `folders` (`base:Structure` and `base:Folder`, the routes under `/v1/folders`, folder
-/// types in `module.ts`), `host-trust-audit` (changed trusted
+/// types in `module.ts`), `folder-supertype` (`extends base:Folder` added to a type with objects
+/// in an update; the module sync gives them the folder part and moves `itemsFrom` and `nameFrom`,
+/// `types.supertype_added` in its report), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `link-replace` (`replace: true`
 /// on the order operation `link` and on `POST /v1/references`: the links at a full end end in the
@@ -312,6 +314,7 @@ pub const FEATURES: &[&str] = &[
     "db-url-file",
     "events",
     "failures",
+    "folder-supertype",
     "folders",
     "get-with",
     "host-objects",

@@ -17,6 +17,7 @@ pub mod development;
 pub mod drones;
 pub mod failures;
 pub mod files;
+pub mod folder_move;
 pub mod folders;
 pub mod fs;
 pub mod generators;

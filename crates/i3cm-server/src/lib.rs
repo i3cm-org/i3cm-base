@@ -488,6 +488,7 @@ pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router 
                             let id = [
                                 "attribute.type_changed",
                                 "install.supertype_changed",
+                                "folder.attach_room",
                                 "profile.guardian_not_allowed",
                                 i3cm_wasm::CODE_MISMATCH,
                                 i3cm_wasm::CODE_INVALID,
