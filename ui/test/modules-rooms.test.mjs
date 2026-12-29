@@ -247,6 +247,8 @@ test("the preview shows room kinds and seats on a server with seats, and none wi
   assert.ok(all.includes("a reserved right at a seat") && all.includes("a right in the whole room, without types"));
   assert.ok(all.includes("write on folders reaches every folder in the room"));
   assert.ok(all.includes("rights.something_new"), "a reason the console does not know is shown as named");
+  const scroll = find(c, (x) => x.getAttribute("class") === "rs-scroll" && !!byClass(x, "mc-rights"));
+  assert.deepEqual([scroll?.getAttribute("role"), scroll?.getAttribute("tabindex"), scroll?.getAttribute("aria-label")], ["region", "0", "Rights: table, scrolls sideways"]);
   const head = text(byClass(c, "mc-rights").children[1]);
   assert.ok(!head.includes("Sign") && !head.includes("Condition"), head);
 

@@ -555,13 +555,14 @@ export class BaseModuleConsole extends HTMLElement {
       return [r.art.includes("place") ? t("in the whole room, every readable object") : null,
         r.art.some((a) => a !== "place" && ROOM_ARTS.includes(a)) ? t("in the whole room, every object") : null].filter(Boolean).join("; ");
     };
-    return el("table", { class: "mc-rights" }, caption(t("Rights")),
+    // a wide table scrolls sideways in a region of its own (reachable by keyboard), not the page
+    return el("div", { class: "rs-scroll", role: "region", tabindex: "0", "aria-label": fill(t("{heading}: table, scrolls sideways"), { heading: t("Rights") }) }, el("table", { class: "mc-rights" }, caption(t("Rights")),
       el("thead", {}, el("tr", {}, ...cols.map(th))),
       el("tbody", {}, rights.map((r) => el("tr", { class: `mc-${r.color}`, "data-color": r.color },
         el("td", { class: "mc-mark" }, r.color === "red" ? `▲ ${t("beyond")}` : `● ${t("within")}`, r.color === "red" && r.reasons.length ? el("div", { class: "mc-why" }, r.reasons.map((x) => why.get(x) ?? x).join(", ")) : null),
         el("td", {}, r.profile), cond ? el("td", {}, r.sign ?? "—") : null, el("td", {}, r.art.map((a) => (["guardian", "includes", "assigned"].includes(a) ? t(a) : a)).join(", ")),
         el("td", {}, typesText(r)),
-        el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null))));
+        el("td", {}, this.#roomText(r)), cond ? el("td", {}, r.when ?? "") : null)))));
   }
 
   /** The room kinds of a module with their seats: profiles, how a seat is filled, single. */
