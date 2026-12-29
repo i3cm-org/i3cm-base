@@ -802,7 +802,9 @@ test("<base-room-seats>: the table is named by its heading; the description is n
   const desc = all(th).find((e) => e.getAttribute("id") === th.getAttribute("aria-describedby"));
   assert.equal(desc.hasAttribute("hidden"), true);
   assert.equal(text(desc), "Leads the project");
-  byFocus(b, "lead|tip").dispatchEvent(new Event("click"));
+  const tip = byFocus(b, "lead|tip");
+  assert.deepEqual([text(tip), tip.getAttribute("aria-label")], ["i", "About Lead"], "a plain letter (drawn as a circle by CSS), named by the seat");
+  tip.dispatchEvent(new Event("click"));
   const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
   assert.equal(shown.getAttribute("aria-hidden"), "true", "shown, and said by the live region");
   assert.match(text(b), /Leads the project$/);

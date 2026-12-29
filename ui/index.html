@@ -133,6 +133,9 @@
   .rs-scroll { overflow-x: auto; max-width: 100%; }
   .rs-holders, .rs-serves { list-style: none; margin: 0; padding: 0; }
   .rs-tip, .rs-more { background: none; border: 0; padding: 0 2px; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; }
+  /* the toggletip is a letter "i" in a circle drawn by CSS: a symbol like "ⓘ" is missing from many fonts */
+  .rs-tip { display: inline-flex; align-items: center; justify-content: center; width: 1.3em; height: 1.3em; padding: 0; margin-left: 4px;
+    border: 1px solid currentColor; border-radius: 50%; font-style: italic; font-weight: var(--fontWeightSemibold); line-height: 1; }
   .rs-desc { display: block; font-weight: normal; color: var(--colorNeutralForeground2); }
   .rs-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
   base-action { display: inline-flex; align-items: center; gap: 8px; }

@@ -1116,8 +1116,9 @@ for a person or `title` for a group or agent, `_may.unseat`, and `me: true` for 
 `hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). A holder of `type` `account` with a
 `displayName` shows as a person, one with a `title` as an account (an agent). The block is a table named by its
 heading: one row per seat with the title as row header (`th scope="row"`; the description in a
-toggletip "ⓘ" that opens with Enter and closes with Escape and is said by the live region, and as
-the header's `aria-describedby` from a hidden element, so it is not part of the header's name),
+toggletip "i" (a circle drawn by CSS) that opens with Enter and closes with Escape and is said
+by the live region, and as the header's `aria-describedby` from a hidden element, so it is not
+part of the header's name),
 the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
 it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
 right" or "all types"), the holders (person, account or

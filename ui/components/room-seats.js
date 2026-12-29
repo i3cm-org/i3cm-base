@@ -496,7 +496,7 @@ export class BaseRoomSeats extends HTMLElement {
     const tip = v.description ? el("button", { type: "button", class: "rs-tip", "aria-label": fill(T("About {seat}"), { seat: v.title }), "aria-expanded": f.tip ? "true" : "false",
       onclick: () => this.#toggle(seat.name, "tip"),
       onkeydown: (ev) => { if (ev.key === "Escape" && f.tip) { ev.preventDefault?.(); this.#toggle(seat.name, "tip"); } },
-      "data-focus": `${seat.name}|tip` }, "ⓘ") : null;
+      "data-focus": `${seat.name}|tip` }, "i") : null;
     // the description describes the row header from a hidden element (not part of the header's
     // name); opened, the toggletip shows it and the live region says it
     const headCell = el("th", { scope: "row", tabindex: "-1", "data-focus": `${seat.name}|head`, "aria-describedby": v.description ? `${rid}-desc` : null },
