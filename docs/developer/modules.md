@@ -499,10 +499,30 @@ directory against the kernel's WIT world `i3cm:module` (`wit/module.wit`): the m
 writes go in immediately, any error or trap aborts the whole order; every order has a deadline of
 10 s for its module code; a hook that runs into it answers `module.timeout` (400), as an
 operation does. At the end of an explicit transaction each hook gets the 10 s from its own start:
-applying the transaction is the kernel's work and does not count against them. All hooks of one
-end together have at most 5 min (`END_TIMEOUT`), and an end that module code calls does not run
-past that code's own deadline. Everything a handle reads or writes is checked against the rights
-of its identity.
+applying the transaction is the kernel's work and does not count against them. The module code
+of one end (all its hooks together, counting only the time they run) has at most 5 min
+(`END_TIMEOUT`), and an end that module code calls does not run past that code's own deadline.
+The kernel's own work of the end (applying the transaction, filter memberships, settling, the
+placement rules) may take the time that was left until the transaction's deadline when the end
+started, checked after each step (a running step is not interrupted); past it, the end stops and
+the transaction is aborted as expired (`tx.expired`, see
+[Explicit transactions](transactions.md#deadlines-and-rollback)).
+Everything a handle reads or writes is checked against the rights of its identity.
+
+Within one frame of module code (one operation, hook or call), the kernel keeps the raw rows that
+`get`, `get-with`, `ends` and `query` read (an object's types, placements, object row,
+attributes, texts, content details and hidden state; at most about 10,000 entries, an object
+counting once per type part, past that it starts anew) until the frame calls a host function
+other than these, `blockers` or `me`, or ends, and reads the targets of a page of `query`, of
+`ends` and of the references of `get` in a few statements for all of them; the rights of the
+handle are checked on every read as before, against the kept placements and hidden state.
+Reading the same objects again before writing is cheap, and a read after any other host call
+(`order`, `call`, `impersonate`, …) reads anew. Reads are no snapshot: a repeated `get`,
+`get-with` or `query` may answer an object's attributes, types, placements and texts as first
+read, while its `references`, `ends` and the objects a `query` finds are read anew, so another
+order's commit in between can show in one and not the other. A second `blockers` on the same
+handle with the same ids, with only `get`, `get-with`, `ends`, `query` or `me` in between,
+answers from the first.
 
 `i3cm scaffold ops --lang rust` writes a frame for `ops/` with one branch per operation declared
 in `i3cm/module.ts` (see tools.md, Scaffolds).
@@ -511,6 +531,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated`. An end name several types of the object declare is the module's own ([Names shared with other modules](#names-shared-with-other-modules)); one still ambiguous is left out and listed in `referencesAmbiguous`. An object the open order deleted (and that existed before it) answers as it was before the order, marked `"deleted": true`, with `references` as its links are now (see the hooks on `delete` below), for a module that names `minKernel` 0.13.0-beta.2 or later only; for other modules, and any other deleted object, it is `object.not_found` |
 | `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
+| `get-with(id, options)` | `get` with options as JSON `{"ends": ["<end>", …]}` (0.13.0, added after 0.13.0-beta.4; an empty string is `{}`): `references` names only those ends (each as `get` names it; a name the object does not have is left out), and an empty list gives no `references` at all; without `ends` it answers as `get`. Name only the ends you need: each end costs its targets' read checks. Options that are not such JSON (another key, `ends` not a list of strings) are `module.bad_get_options` |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call; also for an object the open order deleted, as `get` reads it (a module naming `minKernel` 0.13.0-beta.2 or later only; others get `object.not_found`) |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order (the object form `{"ops", "expectVersions", "transaction"}` names an explicit transaction instead, 0.13.0: see [Explicit transactions in module code](#explicit-transactions-in-module-code)); returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`); an order with a `clone` adds `"cloned": {local name: {"from", "parts", "omitted"}}` beside `conflicts` (as `cloned` of `POST /v1/orders`), and only there the local name `cloned` is refused with `order.bad_local`. A clone's own `ref` names the clone like the `ref` of a create. Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
 | `call(op, params)` | an operation of a module (`ns:op`), same order, same identity |
@@ -658,9 +679,10 @@ lock or end of an explicit transaction, or a failed `fail`, leaves the open orde
 
 The WIT package is `i3cm:module@0.13.0` (kernel 0.13): it adds explicit transactions
 (`begin-transaction`, `end-transaction`, `rollback-transaction`, `transaction-lock`, `transactions`,
-and `"transaction"` in the object form of `order`), `fail`, `may-with` and `blockers` (added after
-0.13.0-alpha.4: a component that imports it needs a kernel that has it); it changes no existing
-function. Components built against 0.12.0 keep running unchanged (`wit/compat/module-0.12.0.wit`). A
+and `"transaction"` in the object form of `order`), `fail`, `may-with`, `blockers` (added after
+0.13.0-alpha.4: a component that imports it needs a kernel that has it) and `get-with` (added after
+0.13.0-beta.4, feature `get-with`: a component that imports it needs a kernel that lists the
+feature); it changes no existing function. Components built against 0.12.0 keep running unchanged (`wit/compat/module-0.12.0.wit`). A
 component built against 0.13.0 needs kernel 0.13 or later (`GET /v1/version` lists the feature
 `module-transactions`). 0.12.0 (kernel 0.12.7) added `modules`, the loaded modules with their state
 in the tenant and their color start, and `tenant-time`, now and today in the tenant's time zone and
@@ -682,7 +704,7 @@ and a 0.7.0 worker input `upload` is a ticket. Move a module to 0.8.0 when it us
 `content-ticket`, to 0.9.0 when it uses `search`, to 0.10.0 when it uses `qr`, `person-settings`
 or the fallback room of `may`, to 0.11.0 when it makes agent accounts, to 0.12.0 when it reads
 the module list with `modules` or the tenant's time with `tenant-time`, to 0.13.0 when it uses
-explicit transactions, `fail`, `may-with` or `blockers`.
+explicit transactions, `fail`, `may-with`, `blockers` or `get-with`.
 Within 0.6, components built against earlier versions keep running too; use `0.6.2` or later for `rooms`, `content`, `text`,
 `upload` and `put-upload`, `0.6.3` for `generator`, `0.6.4` for `may(id, art)` (may this handle's
 identity read, write, remove or delete the object now; `false` for objects it cannot see), `0.6.5`
@@ -1116,7 +1138,11 @@ export const filters: Record<string, FilterDef> = {
   caller may read;
   a module with a transaction hook declares a carrier (`hook.no_carrier` when the catalog is loaded,
   `typecat.transaction_hook_carrier` in typecat). An object deleted in the order has `"deleted":
-  true` and cannot be read any more. The hooks run after the filter hooks, the placement rules and
+  true`; for a module that names `minKernel` 0.13.0-beta.2 or later, `get` reads it as it was
+  before the order (marked `"deleted": true`, its `references` as its links are now) and `ends`
+  reads its ends, if the carrier could read it before the order, as in `delete` hooks; this also
+  holds at the end of an explicit transaction, for an object any of its requests deleted. For other modules it is `object.not_found`, as is an object created and deleted in
+  the same order (it did not exist before). The hooks run after the filter hooks, the placement rules and
   the `commit` hooks, in the order of the module requirements (a required module first), within a
   module by type name; more than 100 objects come in pages of 100, one call each (`page` from 0,
   `pages` in all), within the order's time limit. Nothing is recorded for transaction hooks while

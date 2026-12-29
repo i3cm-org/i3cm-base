@@ -134,11 +134,47 @@ const TICK_MS: u64 = 10;
 pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The end of an explicit transaction gives each hook the whole [`ORDER_TIMEOUT`] from its start,
-/// but runs at most this many of them in all (5 min): `module.timeout` after that.
+/// and its module code at most this many of them in all (5 min, counted only while module code
+/// runs): `module.timeout` after that. The kernel's own work of the end is bounded by the
+/// transaction's deadline instead (see [`EndClock`]).
 pub const END_BUDGET_FACTOR: u64 = 30;
 
-/// The whole time of the end of an explicit transaction (`END_BUDGET_FACTOR` × `ORDER_TIMEOUT`).
+/// The whole time of module code at the end of an explicit transaction (`END_BUDGET_FACTOR` ×
+/// `ORDER_TIMEOUT`).
 pub const END_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The clocks of the end of an explicit transaction: the time of module code (its hooks), which
+/// the budget of module code bounds, and the time of the kernel's own work (everything else),
+/// which the transaction's deadline bounds.
+struct EndClock {
+    tx: Uuid,
+    tenant: Uuid,
+    /// A dry run of the end (the transaction stays open whatever happens).
+    dry: bool,
+    started: std::time::Instant,
+    /// How long the kernel's own work may take: until the transaction's deadline, as it stood at
+    /// the start of the end.
+    kernel_until: Duration,
+    /// Module code in all ([`END_BUDGET_FACTOR`] budgets).
+    module_total: Duration,
+    /// Module code of the hooks that returned.
+    module_done: Duration,
+    /// The start of the outermost hook running, and how many hooks run (hooks within hooks).
+    running: Option<std::time::Instant>,
+    depth: u32,
+}
+
+impl EndClock {
+    /// Module code so far.
+    fn module(&self) -> Duration {
+        self.module_done + self.running.map(|s| s.elapsed()).unwrap_or_default()
+    }
+
+    /// The kernel's own work so far.
+    fn kernel(&self) -> Duration {
+        self.started.elapsed().saturating_sub(self.module())
+    }
+}
 
 tokio::task_local! {
     /// While module code ends a transaction (`end-transaction`): the tick of that code's own
@@ -184,15 +220,16 @@ struct Shared {
     store: Store,
     session: Mutex<Option<Session>>,
     /// The tick at which module code of the order is interrupted (`module.timeout`); the end of
-    /// an explicit transaction sets it anew for each hook (see [`Shared::fresh_deadline`]).
+    /// an explicit transaction sets it anew for each hook (see [`Shared::hook_starts`]).
     deadline_tick: Arc<AtomicU64>,
     /// The budget of module code in ticks.
     budget_ticks: u64,
-    /// Each hook gets the whole budget, counted from its start: the end of an explicit
-    /// transaction, where applying the transaction is the kernel's work and must not eat it.
-    per_hook: std::sync::atomic::AtomicBool,
-    /// The tick no deadline of the order goes past (the end of an explicit transaction: at most
-    /// [`END_BUDGET_FACTOR`] budgets in all, and not past the module code that ended it).
+    /// The end of an explicit transaction: each hook gets the whole budget, counted from its
+    /// start, as long as module code has not used up [`END_BUDGET_FACTOR`] budgets in all;
+    /// applying the transaction is the kernel's work and does not count (see [`EndClock`]).
+    end: std::sync::Mutex<Option<EndClock>>,
+    /// The tick no deadline of the order goes past (the end of an explicit transaction that
+    /// module code called: not past that code's own deadline).
     cap_tick: AtomicU64,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
@@ -222,12 +259,73 @@ struct Shared {
 /// A hook in phase `commit` to run: module, operation, object, parameters.
 type CommitHook = (String, String, Option<Uuid>, Value);
 
+/// The kernel's own work at the end of a transaction is still within the transaction's deadline;
+/// past it, the end stops with `tx.expired` (the transaction is aborted as expired) and an error
+/// is logged with the transaction, the tenant, the phase and the times.
+fn kernel_within(clock: &EndClock, phase: &str) -> IResult<()> {
+    let kernel = clock.kernel();
+    if kernel <= clock.kernel_until {
+        return Ok(());
+    }
+    let elapsed = clock.started.elapsed();
+    tracing::error!(
+        tx = %clock.tx,
+        tenant = %clock.tenant,
+        phase,
+        elapsed_ms = elapsed.as_millis() as u64,
+        kernel_ms = kernel.as_millis() as u64,
+        module_ms = clock.module().as_millis() as u64,
+        allowed_ms = clock.kernel_until.as_millis() as u64,
+        dry_run = clock.dry,
+        "the kernel's own work at the end of a transaction passed the transaction's deadline; the end stops and the transaction is aborted (a dry run only answers)"
+    );
+    Err(BaseError::conflict("tx.expired", "the kernel's own work at the end of the transaction passed the transaction's deadline")
+        .with("transaction", clock.tx.to_string())
+        .with("phase", phase.to_string())
+        .with("kernelMs", kernel.as_millis() as u64)
+        .with("elapsedMs", elapsed.as_millis() as u64)
+        .hint("end the transaction well before its deadline, or open it with a longer `ttl`"))
+}
+
 impl Shared {
-    /// Module code gets its whole budget again from now on (the end of an explicit transaction:
-    /// the kernel's work before a hook does not count against the hook).
-    fn fresh_deadline(&self, rt: &Inner) {
-        let next = (rt.ticks.load(Ordering::SeqCst) + self.budget_ticks).min(self.cap_tick.load(Ordering::SeqCst));
+    /// At the end of an explicit transaction, before a hook: the kernel's work so far must be
+    /// within the transaction's deadline (`tx.expired` otherwise, logged), and the hook gets its
+    /// whole budget from now on, as far as the budget of module code in all reaches (the kernel's
+    /// work before a hook does not count against it). Nothing outside such an end.
+    fn hook_starts(&self, rt: &Inner) -> IResult<()> {
+        let mut g = self.end.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clock) = g.as_mut() else { return Ok(()) };
+        if clock.depth == 0 {
+            kernel_within(clock, "hooks")?;
+            clock.running = Some(std::time::Instant::now());
+        }
+        clock.depth += 1;
+        let left = clock.module_total.saturating_sub(clock.module());
+        let left_ticks = left.as_millis() as u64 / TICK_MS;
+        let next = (rt.ticks.load(Ordering::SeqCst) + self.budget_ticks.min(left_ticks)).min(self.cap_tick.load(Ordering::SeqCst));
         self.deadline_tick.store(next, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// After a hook at the end of an explicit transaction: its time counts as module code.
+    fn hook_ended(&self) {
+        let mut g = self.end.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clock) = g.as_mut() else { return };
+        clock.depth = clock.depth.saturating_sub(1);
+        if clock.depth == 0
+            && let Some(s) = clock.running.take()
+        {
+            clock.module_done += s.elapsed();
+        }
+    }
+
+    /// At the end of an explicit transaction, after a phase of the kernel's own work: within the
+    /// transaction's deadline, or `tx.expired` (logged).
+    fn kernel_check(&self, phase: &str) -> IResult<()> {
+        match self.end.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(clock) => kernel_within(clock, phase),
+            None => Ok(()),
+        }
     }
 
     /// Remember the first failed `order` or `call` of module code (see `failed`).
@@ -271,7 +369,18 @@ struct HostState {
     wasi: WasiCtx,
     rt: Arc<Inner>,
     order: Arc<Shared>,
+    /// The raw rows `get`, `ends` and `query` of this frame read, kept while no other host call
+    /// came in between (see [`i3cm_store::read::RawCache`]): every other host call may write and
+    /// clears them ([`HostState::conn`]), and a new frame starts with none.
+    raw: Arc<i3cm_store::read::RawCache>,
+    /// The last answer of `blockers` in this frame while no other host call came in between (its
+    /// trial deletes are undone, so asking again finds the same), for the handle that asked.
+    blockers_memo: std::sync::Mutex<Option<BlockersMemo>>,
 }
+
+/// An answer of `blockers`: (the handle, its module, its account, ids asked, answer). Another
+/// handle (another identity or other rights, also of the same account) asks anew.
+type BlockersMemo = (u32, String, Uuid, Vec<String>, String);
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -299,6 +408,11 @@ struct Inner {
     /// The deadline of module code in an order, in milliseconds ([`ORDER_TIMEOUT`]; tests set
     /// a shorter one with [`Runtime::set_order_timeout`]).
     order_timeout_ms: AtomicU64,
+    /// Tests ([`Runtime::set_end_kernel`]): the kernel's own work at the end of a transaction
+    /// may take at most this many milliseconds (`u64::MAX`: until the transaction's deadline),
+    /// and it pauses this long after applying the transaction (slow kernel work).
+    end_kernel_ms: AtomicU64,
+    end_pause_ms: AtomicU64,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -680,6 +794,8 @@ impl Runtime {
             synced: Default::default(),
             workers: workers.clone(),
             order_timeout_ms: AtomicU64::new(ORDER_TIMEOUT.as_millis() as u64),
+            end_kernel_ms: AtomicU64::new(u64::MAX),
+            end_pause_ms: AtomicU64::new(0),
         });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
@@ -693,6 +809,15 @@ impl Runtime {
     /// The deadline of module code in an order (10 s, [`ORDER_TIMEOUT`]); tests shorten it.
     pub fn set_order_timeout(&self, d: Duration) {
         self.inner.order_timeout_ms.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// Tests: the kernel's own work at the end of a transaction may take at most `limit` (as if
+    /// the transaction's deadline came then; `None`: the deadline itself), and it takes `pause`
+    /// longer after applying the transaction (as a large transaction would).
+    #[doc(hidden)]
+    pub fn set_end_kernel(&self, limit: Option<Duration>, pause: Duration) {
+        self.inner.end_kernel_ms.store(limit.map(|d| d.as_millis() as u64).unwrap_or(u64::MAX), Ordering::SeqCst);
+        self.inner.end_pause_ms.store(pause.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// The installed workers.
@@ -1058,7 +1183,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         session: Mutex::new(Some(session)),
         deadline_tick: Arc::new(AtomicU64::new(now + (budget.as_millis() as u64 / TICK_MS).max(1))),
         budget_ticks: (budget.as_millis() as u64 / TICK_MS).max(1),
-        per_hook: std::sync::atomic::AtomicBool::new(false),
+        end: std::sync::Mutex::new(None),
         cap_tick: AtomicU64::new(u64::MAX),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
@@ -1134,13 +1259,33 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
     // applying a large transaction takes the kernel a while: each hook of the end gets the whole
-    // budget of module code from its own start, all of them together at most END_BUDGET_FACTOR
-    // budgets, and an end that module code called not past that code's own deadline
-    shared.per_hook.store(true, Ordering::SeqCst);
-    let mut cap = inner.ticks.load(Ordering::SeqCst) + shared.budget_ticks * END_BUDGET_FACTOR;
-    if let Ok(caller) = END_CALLER.try_with(|t| *t) {
-        cap = cap.min(caller);
-    }
+    // budget of module code from its own start, the time of module code in all at most
+    // END_BUDGET_FACTOR budgets (the kernel's work does not count), and an end that module code
+    // called not past that code's own deadline; the kernel's own work is bounded by the
+    // transaction's deadline
+    let started = std::time::Instant::now();
+    let tx = ctx.order.transaction.unwrap_or_default();
+    let kernel_until = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        store.tx_time_left(s.client(), ctx.tenant, tx).await?
+    };
+    let kernel_until = match inner.end_kernel_ms.load(Ordering::SeqCst) {
+        u64::MAX => kernel_until,
+        ms => kernel_until.min(Duration::from_millis(ms)),
+    };
+    *shared.end.lock().unwrap_or_else(|e| e.into_inner()) = Some(EndClock {
+        tx,
+        tenant: ctx.tenant,
+        dry: ctx.order.tx_dry,
+        started,
+        kernel_until,
+        module_total: Duration::from_millis(shared.budget_ticks * TICK_MS * END_BUDGET_FACTOR),
+        module_done: Duration::ZERO,
+        running: None,
+        depth: 0,
+    });
+    let cap = END_CALLER.try_with(|t| *t).unwrap_or(u64::MAX);
     shared.cap_tick.store(cap, Ordering::SeqCst);
     shared.deadline_tick.fetch_min(cap, Ordering::SeqCst);
     // module code inside the end cannot end a transaction again (`tx.nested_end`)
@@ -1154,22 +1299,30 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
                 }
                 // what a request deleted leaves the filters it was in before that request
                 transaction::take_gone(inner, &shared).await?;
+                shared.kernel_check("memberships")?;
             }
             {
                 let mut g = shared.session.lock().await;
                 let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
                 s.tx_apply(store).await?;
             }
+            let pause = inner.end_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+            shared.kernel_check("apply")?;
             settle(inner, &shared, ctx).await.map_err(first)?;
             if let Some(e) = shared.failure() {
                 return Err(e);
             }
+            shared.kernel_check("settle")?;
             settle_rules(&shared, ctx).await.map_err(first)?;
+            shared.kernel_check("placement rules")?;
             // the transaction hooks: once per type, on the end state, over all its requests
             transaction::end_phase(inner, &shared, ctx).await.map_err(first)?;
             match shared.failure() {
                 Some(e) => Err(e),
-                None => Ok(()),
+                None => shared.kernel_check("transaction hooks"),
             }
         })
         .await;
@@ -1843,8 +1996,15 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
     let g = shared.session.lock().await;
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     let mut out = BTreeSet::new();
+    // the object's types (implied ones included) first, in one statement: a filter over a type
+    // it is not (itself, implied or through `extends`) is not asked
+    let types: BTreeSet<String> =
+        if rt.bound.len() > 1 { shared.store.types_in(s.client(), ctx.tenant, id).await?.into_iter().collect() } else { BTreeSet::new() };
     for (i, b) in rt.bound.iter().enumerate() {
         if !bound_active(b, &ctx.inactive) {
+            continue;
+        }
+        if rt.bound.len() > 1 && !shared.store.model.set_is_a(&types, &b.type_name) {
             continue;
         }
         if shared.store.object_matches(s.client(), ctx, &b.type_name, &b.filter, id).await? {
@@ -2395,10 +2555,8 @@ async fn hook_frame(
     let mut hctx = ctx.clone();
     hctx.order.requester = None;
     hctx.order.confirm.clear();
-    if shared.per_hook.load(Ordering::SeqCst) {
-        shared.fresh_deadline(rt);
-    }
-    match Box::pin(run_frame(
+    shared.hook_starts(rt)?;
+    let ran = Box::pin(run_frame(
         rt.clone(),
         shared.clone(),
         hctx,
@@ -2410,8 +2568,9 @@ async fn hook_frame(
         params.to_string(),
         Asked::default(),
     ))
-    .await
-    {
+    .await;
+    shared.hook_ended();
+    match ran {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         // the deadline ran out inside the hook: a timeout, as for an operation
@@ -2444,7 +2603,15 @@ async fn run_frame(
     };
     let mut store = wasmtime::Store::new(
         &rt.engine,
-        HostState { limits, table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() },
+        HostState {
+            limits,
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().build(),
+            rt: rt.clone(),
+            order: order.clone(),
+            raw: Default::default(),
+            blockers_memo: Default::default(),
+        },
     );
     if order.memory.is_some() {
         store.limiter(|s| &mut s.limits);
@@ -3074,9 +3241,86 @@ impl HostState {
         Ok(agent_done(&order, sess, &c, if active { "agent.activate" } else { "agent.deactivate" }, res).await)
     }
 
-    /// The handle.
+    /// The handle, for a host call that may write: what the frame's reads kept is forgotten
+    /// (every host function but the plain reads takes its handle here).
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
+        self.raw.clear();
+        *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(self.table.get(r)?.clone())
+    }
+
+    /// The handle, for `get`, `ends`, `query` and `blockers`, which change nothing: what the
+    /// frame's reads kept stays.
+    fn read_conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
+        Ok(self.table.get(r)?.clone())
+    }
+
+    /// `blockers` asked anew (see [`HostConnection::blockers`]).
+    async fn blockers_asked(&mut self, c: ConnRep, ids: &[String]) -> std::result::Result<String, String> {
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Err(err(BaseError::internal("order lost its session"))) };
+        let mut want = vec![];
+        for id in ids {
+            match sess.resolve_id(id) {
+                Some(u) => want.push(u),
+                None => return Err(err(BaseError::not_found("object.not_found", "object not found").with("id", id.clone()))),
+            }
+        }
+        let store = self.order.store.clone();
+        // asked by this module's code: a refusal reads as that of an order it would make
+        let mut ctx = c.ctx.clone();
+        ctx.order.module = Some(c.module.clone());
+        // in a request or at the end of an explicit transaction: asked against its state (its own
+        // links and locks are not someone else's)
+        if let Some((t, end)) = sess.tx_call() {
+            ctx.order.transaction = Some(t);
+            ctx.order.tx_end = end;
+        }
+        sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err)
+    }
+
+    /// `get` and `get-with`: the object, with `references` for the ends named in `only` (all
+    /// filled ends without it; none, and no `references`, for an empty set).
+    async fn get_ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        only: Option<BTreeSet<String>>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.read_conn(&s)?;
+        let reads_deleted = reads_deleted(&self.order.store, &c.module);
+        let mut ctx = c.ctx;
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            let v = match store.view_in(sess.client(), &ctx, uid, "en").await {
+                Ok(v) => v,
+                // an object this order deleted: as it was before the order, marked `deleted`, with
+                // its links as they are now
+                Err(e) if e.error_id == "object.not_found" && reads_deleted => match deleted_here(store, sess, &mut ctx, uid).await {
+                    Ok(Some(at)) => match store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
+                        // marked: the state is from before the order, the object is gone
+                        Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
+                        Err(e) => return Err(err(e)),
+                    },
+                    Ok(None) => return Err(err(e)),
+                    Err(e) => return Err(err(e)),
+                },
+                Err(e) => return Err(err(e)),
+            };
+            let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+            // an empty choice of ends: no `references` at all
+            if only.as_ref().is_none_or(|o| !o.is_empty()) {
+                let refs = store.references_of(sess.client(), &ctx, uid, REFS_PER_END, only.as_ref()).await.map_err(err)?;
+                if let Some(o) = out.as_object_mut() {
+                    refs.put(o);
+                }
+            }
+            Ok(out.to_string())
+        })
+        .await)
     }
 }
 
@@ -3111,41 +3355,40 @@ async fn deleted_here(store: &Store, sess: &Session, ctx: &mut Ctx, id: Uuid) ->
 
 impl HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
-        Ok(self.conn(&s)?.ctx.me().to_string())
+        Ok(self.read_conn(&s)?.ctx.me().to_string())
     }
 
     async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let c = self.conn(&s)?;
-        let reads_deleted = reads_deleted(&self.order.store, &c.module);
-        let mut ctx = c.ctx;
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
-        let g = self.order.session.lock().await;
-        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
-            Ok(v) => v,
-            // an object this order deleted: as it was before the order, marked `deleted`, with its
-            // links as they are now
-            Err(e) if e.error_id == "object.not_found" && reads_deleted => match deleted_here(&self.order.store, sess, &mut ctx, uid).await
-            {
-                Ok(Some(at)) => match self.order.store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
-                    // marked: the state is from before the order, the object is gone
-                    Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
-                    Err(e) => return Ok(Err(err(e))),
-                },
-                Ok(None) => return Ok(Err(err(e))),
-                Err(e) => return Ok(Err(err(e))),
-            },
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let refs = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
-            Ok(r) => r,
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-        if let Some(o) = out.as_object_mut() {
-            refs.put(o);
+        self.get_ends(s, id, None).await
+    }
+
+    async fn get_with(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        options: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct GetOptions {
+            #[serde(default)]
+            ends: Option<BTreeSet<String>>,
         }
-        Ok(Ok(out.to_string()))
+        let o: GetOptions = if options.trim().is_empty() {
+            GetOptions::default()
+        } else {
+            match serde_json::from_str(&options) {
+                Ok(o) => o,
+                Err(e) => {
+                    return Ok(Err(err(BaseError::invalid(
+                        "module.bad_get_options",
+                        "the options of get-with are JSON {\"ends\": [\"<end>\", ...]}",
+                    )
+                    .with("detail", e.to_string()))));
+                }
+            }
+        };
+        self.get_ends(s, id, o.ends).await
     }
 
     async fn ends(
@@ -3156,24 +3399,28 @@ impl HostConnection for HostState {
         offset: u32,
         limit: u32,
     ) -> wasmtime::Result<std::result::Result<String, String>> {
-        let c = self.conn(&s)?;
+        let c = self.read_conn(&s)?;
         let reads_deleted = reads_deleted(&self.order.store, &c.module);
         let mut ctx = c.ctx;
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        // an object this order deleted: its links as they are now, with the rights from before
-        if reads_deleted && let Err(e) = deleted_here(&self.order.store, sess, &mut ctx, uid).await {
-            return Ok(Err(err(e)));
-        }
-        Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
-            Ok(ids) => Ok(json!(ids).to_string()),
-            Err(e) => Err(err(e)),
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            // an object this order deleted: its links as they are now, with the rights from before
+            if reads_deleted && let Err(e) = deleted_here(store, sess, &mut ctx, uid).await {
+                return Err(err(e));
+            }
+            match store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
+                Ok(ids) => Ok(json!(ids).to_string()),
+                Err(e) => Err(err(e)),
+            }
         })
+        .await)
     }
 
     async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let ctx = self.read_conn(&s)?.ctx.clone();
         let f: Map<String, Value> = match serde_json::from_str(&filter) {
             Ok(Value::Object(m)) => m,
             _ if filter.trim().is_empty() => Map::new(),
@@ -3202,57 +3449,54 @@ impl HostConnection for HostState {
         }
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        if paged {
-            let w = match f.get("where") {
-                None | Some(Value::Null) => "",
-                Some(Value::String(w)) => w.as_str(),
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))),
-            };
-            let after = match f.get("after") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(a)) => match Uuid::parse_str(a) {
-                    Ok(u) => Some(u),
-                    Err(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-                },
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-            };
-            let limit = match f.get("limit") {
-                None | Some(Value::Null) => 100,
-                Some(l) => match l.as_i64() {
-                    Some(n) => n,
-                    None => {
-                        return Ok(Err(err(
-                            BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())
-                        )));
-                    }
-                },
-            };
-            let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(err(e))),
-            };
-            let mut out = vec![];
-            for v in items {
-                let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
-                if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
-                    match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
-                        Ok(refs) => {
-                            if let Some(m) = o.as_object_mut() {
-                                refs.put(m);
-                            }
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            if paged {
+                let w = match f.get("where") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(w)) => w.as_str(),
+                    Some(_) => return Err(err(BaseError::invalid("query.bad_filter", "where must be a string"))),
+                };
+                let after = match f.get("after") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(a)) => match Uuid::parse_str(a) {
+                        Ok(u) => Some(u),
+                        Err(_) => return Err(err(BaseError::invalid("query.bad_after", "after must be an object id"))),
+                    },
+                    Some(_) => return Err(err(BaseError::invalid("query.bad_after", "after must be an object id"))),
+                };
+                let limit = match f.get("limit") {
+                    None | Some(Value::Null) => 100,
+                    Some(l) => match l.as_i64() {
+                        Some(n) => n,
+                        None => {
+                            return Err(err(
+                                BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())
+                            ));
                         }
-                        Err(e) => return Ok(Err(err(e))),
+                    },
+                };
+                let (items, next) = store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await.map_err(err)?;
+                let mut out = vec![];
+                for v in items {
+                    let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
+                    if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
+                        let refs = store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await.map_err(err)?;
+                        if let Some(m) = o.as_object_mut() {
+                            refs.put(m);
+                        }
                     }
+                    out.push(o);
                 }
-                out.push(o);
+                return Ok(json!({ "items": out, "next": next }).to_string());
             }
-            return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
-        }
-        let eq = equals.unwrap_or(f);
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
-            Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
-            Err(e) => Err(err(e)),
+            let eq = equals.unwrap_or(f);
+            match store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
+                Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
+                Err(e) => Err(err(e)),
+            }
         })
+        .await)
     }
 
     async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -3714,27 +3958,24 @@ impl HostConnection for HostState {
     }
 
     async fn blockers(&mut self, s: Resource<ConnRep>, ids: Vec<String>) -> wasmtime::Result<std::result::Result<String, String>> {
-        let c = self.conn(&s)?;
-        let mut g = self.order.session.lock().await;
-        let Some(sess) = g.as_mut() else { return Ok(Err(err(BaseError::internal("order lost its session")))) };
-        let mut want = vec![];
-        for id in &ids {
-            match sess.resolve_id(id) {
-                Some(u) => want.push(u),
-                None => return Ok(Err(err(BaseError::not_found("object.not_found", "object not found").with("id", id.clone())))),
-            }
+        // asked again with nothing in between: the same answer (the trial deletes are undone)
+        let rep = s.rep();
+        let c = self.read_conn(&s)?;
+        let me = c.ctx.me();
+        if let Some((h, m, a, i, answer)) = self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *h == rep
+            && *m == c.module
+            && *a == me
+            && *i == ids
+        {
+            return Ok(Ok(answer.clone()));
         }
-        let store = self.order.store.clone();
-        // asked by this module's code: a refusal reads as that of an order it would make
-        let mut ctx = c.ctx.clone();
-        ctx.order.module = Some(c.module.clone());
-        // in a request or at the end of an explicit transaction: asked against its state (its own
-        // links and locks are not someone else's)
-        if let Some((t, end)) = sess.tx_call() {
-            ctx.order.transaction = Some(t);
-            ctx.order.tx_end = end;
+        let module = c.module.clone();
+        let out = self.blockers_asked(c, &ids).await;
+        if let Ok(answer) = &out {
+            *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((rep, module, me, ids, answer.clone()));
         }
-        Ok(sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err))
+        Ok(out)
     }
 
     async fn begin_transaction(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {

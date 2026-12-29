@@ -714,8 +714,14 @@ impl Guest for Example {
                     if has("txrefuse") {
                         return Err(json!({ "error_id": "example.tx_refused", "description": "the object refuses the transaction", "params": { "kinds": c["kinds"] } }).to_string());
                     }
+                    // an object the order deleted, read as it was before (a module with
+                    // `minKernel` 0.13.0-beta.2 or later)
+                    if has("txgone") && v["deleted"] == true {
+                        let params = json!({ "id": id, "kinds": c["kinds"], "deleted": v["deleted"], "parts": v["parts"], "references": v["references"] });
+                        return Err(json!({ "error_id": "example.tx_gone", "description": "the transaction hook read the deleted object", "params": params }).to_string());
+                    }
                     if has("txreport") {
-                        let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"] });
+                        let params = json!({ "type": args["type"], "changed": changed, "page": args["page"], "pages": args["pages"], "me": conn.me(), "frozen": v["frozen"], "deleted": v["deleted"] });
                         return Err(json!({ "error_id": "example.tx_report", "description": "what the transaction hook got", "params": params }).to_string());
                     }
                     // what stands in the way of deleting the object now, as the hook sees the
@@ -736,6 +742,176 @@ impl Guest for Example {
                     }
                 }
                 Ok("{}".into())
+            }
+            // a transaction hook that computes for 30 ms (it needs that much of its budget)
+            "txBusy" => {
+                let t = std::time::Instant::now();
+                let mut n: u64 = 0;
+                while t.elapsed() < std::time::Duration::from_millis(30) {
+                    n = n.wrapping_add(1);
+                }
+                Ok(json!({ "spun": n > 0 }).to_string())
+            }
+            // what one frame reads before and after it writes, and what the person reads after
+            // the carrier read the same (a test catalog declares it with `impersonates: system`):
+            // the reads of a frame are kept only until it writes, and the rights of each handle
+            // still hold on them
+            "cacheProbe" => {
+                let title = |r: Result<String, String>| -> Value {
+                    match r {
+                        Ok(raw) => serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                            v["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note")).map(|p| p["attributes"]["title"].clone())
+                        }).unwrap_or(Value::Null),
+                        Err(_) => Value::Null,
+                    }
+                };
+                let (a, b) = (args["visible"].as_str().unwrap_or_default(), args["hidden"].as_str().unwrap_or_default());
+                let ends = |c: &Connection| c.ends(a, "children", 0, 500).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or(Value::Null);
+                let before = title(conn.get(a));
+                let children_before = ends(conn);
+                let sys = conn.impersonate("system")?;
+                let system_reads = title(sys.get(b));
+                let person_reads = title(conn.get(b));
+                let person_queries = conn.query("example:Note", &json!({ "where": "title != ''", "limit": 500 }).to_string()).map(|r| r.contains(b)).unwrap_or(false);
+                let again = title(conn.get(a));
+                sys.order(&json!([
+                    { "op": "update", "id": a, "types": { "example:Note": { "title": "changed in the frame" } } },
+                    { "op": "create", "ref": "c", "room": "example", "types": { "example:Note": { "title": "child of the frame" } } },
+                    { "op": "link", "reference": "example:Note.parent", "from": "c", "to": a }
+                ]).to_string())?;
+                let after = title(conn.get(a));
+                let children_after = ends(conn);
+                // the carrier read the hidden note (a child of `a`): the person's `ends` and the
+                // references of its `get` still leave it out
+                let refs = |c: &Connection| {
+                    c.get(a).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).map(|v| v["references"]["children"].clone()).unwrap_or(Value::Null)
+                };
+                let system_children = sys.ends(a, "children", 0, 500).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or(Value::Null);
+                let system_refs = refs(&sys);
+                let person_children = ends(conn);
+                let person_refs = refs(conn);
+                // a write by an operation the frame calls, and one by a hook of an order (the
+                // test's after-create hook of labels writes the note the label's code names), are
+                // seen by the next read
+                let _ = title(sys.get(a));
+                sys.call("example:cacheWrite", &json!({ "id": a, "title": "changed by a call" }).to_string())?;
+                let after_call = title(sys.get(a));
+                sys.order(&json!([{ "op": "create", "room": "example", "types": { "example:Label": { "code": a } } }]).to_string())?;
+                let after_hook = title(sys.get(a));
+                // `blockers`, a write that changes the answer, `blockers` again
+                #[cfg(feature = "v13")]
+                let (blockers_before, blockers_after) = {
+                    let first = sys.blockers(&[a.to_string()])?;
+                    let kids: Value = serde_json::from_str(&sys.ends(a, "children", 0, 500)?).map_err(|e| e.to_string())?;
+                    let kid = kids.as_array().and_then(|k| k.iter().find(|x| x.as_str() != Some(b))).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                    sys.order(&json!([{ "op": "delete", "id": kid }]).to_string())?;
+                    (first, sys.blockers(&[a.to_string()])?)
+                };
+                #[cfg(not(feature = "v13"))]
+                let (blockers_before, blockers_after) = (String::new(), String::new());
+                Ok(json!({ "before": before, "again": again, "after": after, "systemReads": system_reads, "personReads": person_reads,
+                           "personQueries": person_queries, "childrenBefore": children_before, "childrenAfter": children_after,
+                           "systemChildren": system_children, "systemRefs": system_refs, "personChildren": person_children, "personRefs": person_refs,
+                           "afterCall": after_call, "afterHook": after_hook,
+                           "blockersBefore": blockers_before, "blockersAfter": blockers_after }).to_string())
+            }
+            // writes a note's title (called by `cacheProbe`)
+            // (or, as an after-create hook of a label, the note the label's code names)
+            "cacheWrite" => {
+                let (id, title) = if args["title"].is_string() {
+                    (args["id"].clone(), args["title"].clone())
+                } else {
+                    let label: Value = serde_json::from_str(&conn.get(args["id"].as_str().unwrap_or_default())?).map_err(|e| e.to_string())?;
+                    let code = label["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Label")).map(|p| p["attributes"]["code"].clone()).unwrap_or(Value::Null);
+                    (code, json!("changed by a hook"))
+                };
+                conn.order(&json!([{ "op": "update", "id": id, "types": { "example:Note": { "title": title } } }]).to_string())?;
+                Ok("{}".into())
+            }
+            // what hooks of a planning module read (a test catalog binds them, tests/hook_cost.rs):
+            // the object and every object its references name
+            // one `get` of the object a hook names (or of each object a transaction hook names)
+            // and one small query: what a hook of a working type reads
+            "costGet" => {
+                let mut ids: Vec<String> = args["changed"].as_array().cloned().unwrap_or_default().iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+                if let Some(id) = args["id"].as_str() {
+                    ids.push(id.to_string());
+                }
+                for id in &ids {
+                    conn.get(id)?;
+                }
+                conn.query("example:Pending", &json!({ "where": "title = 'none'", "limit": 10 }).to_string())?;
+                Ok(json!({ "read": ids.len() }).to_string())
+            }
+            "costRead" => {
+                let id = args["id"].as_str().unwrap_or_default();
+                let v: Value = match conn.get(id) {
+                    Ok(v) => serde_json::from_str(&v).map_err(|e| e.to_string())?,
+                    Err(e) if e.contains("object.not_found") => return Ok("{}".into()),
+                    Err(e) => return Err(e),
+                };
+                let mut read = 1;
+                for ids in v["references"].as_object().cloned().unwrap_or_default().values() {
+                    for t in ids.as_array().cloned().unwrap_or_default() {
+                        if conn.get(t.as_str().unwrap_or_default()).is_ok() {
+                            read += 1;
+                        }
+                    }
+                }
+                Ok(json!({ "read": read }).to_string())
+            }
+            // the whole plan of a dependency (`example:Dep`): its step, the step's plan, every
+            // step of the plan and every dependency of each step (`ends`, `get`), then all
+            // dependencies with their references again through `query`
+            "costPlan" => {
+                let from = |r: String| serde_json::from_str::<Value>(&r).map_err(|e| e.to_string());
+                let first = |v: &Value, end: &str| v["references"][end][0].as_str().unwrap_or_default().to_string();
+                let dep = from(conn.get(args["id"].as_str().unwrap_or_default())?)?;
+                let step = from(conn.get(&first(&dep, "step"))?)?;
+                let plan = first(&step, "plan");
+                let mut read = 0;
+                for s in from(conn.ends(&plan, "steps", 0, 500)?)?.as_array().cloned().unwrap_or_default() {
+                    for d in from(conn.ends(s.as_str().unwrap_or_default(), "deps", 0, 500)?)?.as_array().cloned().unwrap_or_default() {
+                        conn.get(d.as_str().unwrap_or_default())?;
+                        read += 1;
+                    }
+                }
+                let mut after = Value::Null;
+                let mut queried = 0;
+                loop {
+                    let f = json!({ "where": "title != ''", "after": after, "limit": 100, "references": true });
+                    let page = from(conn.query("example:Dep", &f.to_string())?)?;
+                    queried += page["items"].as_array().map(|a| a.len()).unwrap_or(0);
+                    if page["next"].is_null() {
+                        break;
+                    }
+                    after = page["next"].clone();
+                }
+                Ok(json!({ "read": read, "queried": queried }).to_string())
+            }
+            // a module's "remove step": asks twice what stands in the way of deleting `id`, then
+            // deletes what does (the dependencies that need it) and `id` in one order
+            #[cfg(feature = "v13")]
+            "costRemove" => {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                let first: Value = serde_json::from_str(&conn.blockers(std::slice::from_ref(&id))?).map_err(|e| e.to_string())?;
+                conn.blockers(std::slice::from_ref(&id))?;
+                let mut gone: Vec<String> = first["blockers"].as_array().cloned().unwrap_or_default().iter().filter_map(|b| b["object"].as_str().map(str::to_string)).collect();
+                gone.sort();
+                gone.dedup();
+                let mut ops: Vec<Value> = gone.iter().map(|o| json!({ "op": "delete", "id": o })).collect();
+                ops.push(json!({ "op": "delete", "id": id }));
+                conn.order(&Value::Array(ops).to_string())
+            }
+            // 0.13: `get` with options (`{"ends": [...]}`)
+            #[cfg(feature = "v13")]
+            "getWith" => {
+                // a string is passed on as it is (`""`), anything else as JSON
+                let options = match &args["options"] {
+                    Value::String(o) => o.clone(),
+                    o => o.to_string(),
+                };
+                conn.get_with(args["id"].as_str().unwrap_or_default(), &options)
             }
             // what lies in a room (only what this identity may read), page by page
             "children" => {

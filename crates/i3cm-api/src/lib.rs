@@ -299,6 +299,7 @@ pub const FEATURES: &[&str] = &[
     "db-url-file",
     "events",
     "failures",
+    "get-with",
     "host-objects",
     "host-trust-audit",
     "install-objects",

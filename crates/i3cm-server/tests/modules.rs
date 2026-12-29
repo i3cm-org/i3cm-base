@@ -10333,3 +10333,282 @@ fn a_hook_asks_for_blockers_of_what_its_order_deleted() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// The example component built against 0.13.0 with a catalog variant, activated.
+async fn v13_env_with(cat: &Path) -> Env {
+    let dir = std::env::temp_dir().join(format!("i3cm-v13-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+    let e = Env::with_dir(cat, &db_url(), &dir).await;
+    e.activate().await;
+    e
+}
+
+/// The title of the note part of an object as `get` answers it.
+fn note_title(v: &Value) -> Value {
+    v["parts"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note"))
+        .map(|p| p["attributes"]["title"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// A transaction hook reads an object its order deleted (the example module names `minKernel`
+/// 0.13.0-beta.2): as it was before the order, marked `deleted`, both in a single order and at
+/// the end of an explicit transaction whose earlier request deleted it.
+#[test]
+fn transaction_hooks_read_what_the_order_deleted() {
+    rt().block_on(async {
+        let cat = catalog_variant("txgone", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let e = v13_env_with(&cat).await;
+        // one order deletes the note: its transaction hook reads it
+        let n = e.note_in_room("txgone single", json!({})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": n}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_gone")), "the hook read the deleted note: {v}");
+        assert_eq!(v["params"]["id"], json!(n), "{v}");
+        assert_eq!(v["params"]["deleted"], json!(true), "{v}");
+        assert_eq!(note_title(&v["params"]), json!("txgone single"), "as it was before the order: {v}");
+        assert!(v["params"]["kinds"].as_array().unwrap().contains(&json!("delete")), "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{n}")).await.0, 200, "the hook refused: the note is still there");
+
+        // an explicit transaction: a request deletes the note, a later one changes another; the
+        // hook at the end reads the deleted note
+        let n2 = e.note_in_room("txgone in a transaction", json!({})).await;
+        let other = e.note_in_room("other", json!({})).await;
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": n2}]})).await;
+        assert_eq!(code, 200, "the request deletes: {v}");
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "update", "id": other, "types": {"example:Note": {"title": "touched"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "a later request: {v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("end: {code} {v}");
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_gone")), "the hook at the end read the deleted note: {v}");
+        assert_eq!(v["params"]["id"], json!(n2), "{v}");
+        assert_eq!(v["params"]["deleted"], json!(true), "{v}");
+        assert_eq!(note_title(&v["params"]), json!("txgone in a transaction"), "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{n2}")).await.0, 200, "the end was refused: the note is still there");
+    });
+}
+
+/// `get-with` (0.13.0): `{"ends": [...]}` reports only the ends named, an empty list no
+/// `references`; without options it answers as `get`; malformed options are refused.
+#[test]
+fn get_with_reports_the_ends_asked_for() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let a = e.note_in_room("get-with", json!({})).await;
+        let parent = e.note_in_room("get-with parent", json!({})).await;
+        let child = e.note_in_room("get-with child", json!({})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "link", "reference": "example:Note.parent", "from": a, "to": parent},
+                    {"op": "link", "reference": "example:Note.parent", "from": child, "to": a}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let get_with = |options: Value| {
+            let e = &e;
+            let a = a.clone();
+            async move {
+                let (code, v) = e.op("getWith", json!({"id": a, "options": options})).await;
+                (code, v)
+            }
+        };
+        let (code, all) = get_with(json!("")).await;
+        assert_eq!(code, 200, "{all}");
+        assert_eq!(all["references"]["parent"], json!([parent]), "{all}");
+        assert_eq!(all["references"]["children"], json!([child]), "{all}");
+        let (code, v) = e.op("refs", json!({"id": a})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"], all["references"], "without options as get");
+        let (code, v) = get_with(json!({"ends": ["children", "nosuchend"]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"], json!({"children": [child]}), "only the end asked for: {v}");
+        assert_eq!(note_title(&v), json!("get-with"), "{v}");
+        let (code, v) = get_with(json!({"ends": []})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("references").is_none(), "no references: {v}");
+        assert_eq!(v["_version"], all["_version"], "{v}");
+        let (code, v) = get_with(json!({"ends": "children"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_get_options")), "{v}");
+        let (code, v) = get_with(json!({"end": ["children"]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_get_options")), "{v}");
+    });
+}
+
+/// What one frame of module code reads is kept only until it writes, and the rights of each
+/// handle still hold on what was read: the person does not read a note the carrier read in the
+/// same frame, nor find it with `query`; after the carrier changed a note and linked a child to
+/// it, the next `get` and `ends` see the change.
+#[test]
+fn reads_of_a_frame_are_fresh_after_writes_and_keep_the_rights() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("cacheprobe", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheProbe", "impersonates": ["example:system"]}));
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheWrite", "impersonates": []}));
+            ex["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "example:Label", "on": "create", "phase": "after", "op": "cacheWrite"}));
+        });
+        let e = v13_env_with(&cat).await;
+        let visible = e.note_in_room("probe visible", json!({})).await;
+        // a note at the root, a child of the visible one: the room reader does not read it, the
+        // carrier does
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "probe hidden"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "n", "to": visible}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let hidden = v["created"]["n"].as_str().unwrap().to_string();
+        let (_, token) = person(&e, &format!("probe-{}", rand_u128()), &["example:roomReader"]).await;
+        let (code, v) =
+            call(&e, Method::POST, &token, "/v1/modules/example/ops/cacheProbe", Some(json!({"visible": visible, "hidden": hidden}))).await;
+        println!("cacheProbe: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["before"], json!("probe visible"), "{v}");
+        assert_eq!(v["again"], json!("probe visible"), "{v}");
+        assert_eq!(v["systemReads"], json!("probe hidden"), "the carrier reads it: {v}");
+        assert_eq!(v["personReads"], Value::Null, "the person still does not: {v}");
+        assert_eq!(v["personQueries"], json!(false), "nor finds it: {v}");
+        assert_eq!(v["after"], json!("changed in the frame"), "the read after the write sees it: {v}");
+        assert_eq!(v["childrenBefore"], json!([]), "{v}");
+        assert_eq!(v["childrenAfter"].as_array().map(|a| a.len()), Some(1), "the child linked in the frame: {v}");
+        // the carrier's reads of the hidden child give the person nothing (ends, references)
+        let has = |x: &Value| x.as_array().is_some_and(|a| a.contains(&json!(hidden)));
+        assert!(has(&v["systemChildren"]) && has(&v["systemRefs"]), "the carrier reads the hidden child: {v}");
+        assert!(!has(&v["personChildren"]), "the person's ends leave it out: {v}");
+        assert!(!has(&v["personRefs"]), "the person's references leave it out: {v}");
+        // writes by a called operation and by a hook of an order are seen by the next read
+        assert_eq!(v["afterCall"], json!("changed by a call"), "{v}");
+        assert_eq!(v["afterHook"], json!("changed by a hook"), "the hook's write is seen: {v}");
+        // `blockers` after a write that changes the answer asks anew
+        assert_ne!(v["blockersBefore"], v["blockersAfter"], "{v}");
+    });
+}
+
+/// The end of an explicit transaction: the budget of module code counts only the time of module
+/// code. The kernel's own work before a hook (applying many objects, slowed down here past the
+/// budget of module code in all) does not eat the hook's budget; kernel work past the
+/// transaction's deadline aborts the transaction as expired, with an error in the log naming the
+/// transaction, the tenant and the phase.
+#[test]
+fn end_budget_counts_module_code_and_the_deadline_bounds_the_kernel() {
+    use tracing::instrument::WithSubscriber;
+    rt().block_on(async {
+        let cat = catalog_variant("endbudget", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "txBusy", "impersonates": []}));
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Template", "phase": "transaction", "op": "txBusy"}));
+        });
+        let e = v13_env_with(&cat).await;
+        /// A transaction with 300 labels and three templates, written with the usual budget.
+        async fn open(e: &Env) -> String {
+            let (code, t) = e.post("/v1/transactions", json!({})).await;
+            assert_eq!(code, 200, "{t}");
+            let t = t["id"].as_str().unwrap().to_string();
+            for k in 0..3 {
+                let mut ops: Vec<Value> = (0..100)
+                    .map(
+                        |i| json!({"op": "create", "types": {"example:Label": {"code": format!("many {} {k}/{i}", uuid::Uuid::new_v4())}}}),
+                    )
+                    .collect();
+                ops.push(json!({"op": "create", "types": {"example:Template": {"purpose": format!("busy {k} {}", uuid::Uuid::new_v4()), "title": format!("busy {k}")}}}));
+                let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+                assert_eq!(code, 200, "{v}");
+            }
+            t
+        }
+        let t = open(&e).await;
+        // at the end, module code may run 60 ms per hook and 1.8 s in all; the kernel takes 2 s
+        // longer than it would after applying the transaction
+        e.rt.set_order_timeout(std::time::Duration::from_millis(60));
+        e.rt.set_end_kernel(None, std::time::Duration::from_millis(2000));
+        let began = std::time::Instant::now();
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("end after slow kernel work: {code} in {} ms: {v}", began.elapsed().as_millis());
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(code, 200, "the hook got its budget after the kernel's work: {v}");
+        let (_, info) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!(info["state"], "committed", "{info}");
+
+        // the kernel's own work may take no time at all: the end stops at its first check, the
+        // transaction is aborted as expired and the log names it
+        let t = open(&e).await;
+        e.rt.set_end_kernel(Some(std::time::Duration::ZERO), std::time::Duration::from_millis(20));
+        let (_, me) = e.get("/v1/me").await;
+        let admin = uuid::Uuid::parse_str(me["account"].as_str().or(me["id"].as_str()).unwrap()).unwrap();
+        let ctx = e.store.ctx(e.tenant, admin).await.unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(sink.clone()))
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+        let tid = uuid::Uuid::parse_str(&t).unwrap();
+        let r = e.store.end_transaction(&ctx, tid, &Default::default()).with_subscriber(sub).await;
+        e.rt.set_end_kernel(None, std::time::Duration::ZERO);
+        let err = r.expect_err("the end passed the deadline");
+        println!("end past the deadline: {err:?}");
+        assert_eq!(err.error_id, "tx.expired", "{err:?}");
+        let phase = err.params["phase"].as_str().expect("the phase").to_string();
+        let (_, info) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((info["state"].as_str(), info["cause"].as_str()), (Some("aborted"), Some("expired")), "{info}");
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        println!("log: {text}");
+        assert!(text.contains("ERROR") && text.contains("passed the transaction's deadline"), "{text}");
+        assert!(text.contains(&t) && text.contains(&e.tenant.to_string()) && text.contains(&phase), "{text}");
+    });
+}
+
+/// A filter bound on a type holds for objects of its subtypes too, also with several bound
+/// filters (the kernel asks a filter only for objects of its type, the subtypes included): a note
+/// of a type that extends `example:Note` enters and leaves `@done`.
+#[test]
+fn bound_filters_hold_for_subtypes() {
+    rt().block_on(async {
+        let cat = catalog_variant("subnote", |cat| {
+            cat["types"].as_array_mut().unwrap().push(
+                json!({"name": "example:SubNote", "ns": "example", "local": "SubNote", "abstract": false,
+                "extends": "example:Note", "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [],
+                "content": null, "textTypes": []}),
+            );
+        });
+        let e = Env::with_catalog(&cat, &db_named("bound_subtypes")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:SubNote": {"title": "sub", "status": "open"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the enter hook of @done ran for the subtype");
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the leave hook of @done ran for the subtype");
+    });
+}
