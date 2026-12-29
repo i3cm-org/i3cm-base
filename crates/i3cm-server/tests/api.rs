@@ -7520,6 +7520,58 @@ async fn create_like_a_model_object() {
     assert!(both(&actx, &lone, i3cm_store::CreateOn::Places).await, "create@A+B as before");
 }
 
+/// An end that takes one link at most is checked at the link itself: a second link to it is
+/// refused at once, even when a later operation of the order would end the first; ending the
+/// first link before making the new one replaces it.
+#[tokio::test]
+async fn a_full_end_refuses_a_second_link_at_once() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "b", "room": root, "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "s1", "room": root, "types": {"t:Sheet": {"n": 1}}},
+        {"op": "create", "ref": "s2", "room": root, "types": {"t:Sheet": {"n": 2}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s1", "to": "b"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (b, s1, s2) = (id("b"), id("s1"), id("s2"));
+    // link first, unlink after: refused at the link, though the end state would hold
+    let (code, e) = post(json!([
+        {"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b},
+        {"op": "unlink", "reference": "t:Sheet.binder", "id": s1, "end": "binder"}
+    ]))
+    .await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("integrity.violated")), "{e}");
+    let viol = &e["params"]["violations"][0];
+    assert_eq!(viol["error_id"], json!("cardinality.violated"), "{e}");
+    assert_eq!((viol["object"].as_str(), viol["end"].as_str(), viol["count"].as_i64()), (Some(b.as_str()), Some("sheets"), Some(2)), "{e}");
+    // the sheet side too: a sheet already in a binder takes no second binder
+    let (code, v) = post(json!([{"op": "create", "ref": "b2", "room": root, "types": {"t:Binder": {"label": "two"}}}])).await;
+    assert_eq!(code, 200, "{v}");
+    let b2 = v["created"]["b2"].as_str().unwrap().to_string();
+    let (code, e) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s1, "to": b2}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["end"].as_str()), (409, Some("binder")), "{e}");
+    // unlink first, then link: the replacement goes through
+    let (code, v) = post(json!([
+        {"op": "unlink", "reference": "t:Sheet.binder", "id": s1, "end": "binder"},
+        {"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+}
+
 /// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
 /// at the end of the order is reported without naming it.
 #[tokio::test]

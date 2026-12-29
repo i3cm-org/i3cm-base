@@ -1744,6 +1744,13 @@ ends are data.
   still checked on the end state of the order. Deleting an object keeps its links (see
   **Deleting** below); the objects at their other ends get no version, except the wholes of a
   deleted part.
+* **An end with a maximum is checked at the link:** a link that would give either end more links
+  than its maximum is refused at once with `integrity.violated` (`cardinality.violated`, with the
+  count the link would make), not only on the end state of the order. So nothing later in the
+  order, no hook and no module code, sees an end of at most one link holding two. To replace a
+  link, end the old one first and link the new one after it in the same order; the other way
+  round is refused. A whole taken from a model object (`sameWholeAs`) is not named, as on the end
+  state (`unnamed`). Minimums are checked on the end state only.
 * **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
   that link to or unlink from the same object run one after the other, as do orders that delete an
   object linked to it. Two links at once cannot both take the last free place: the second is

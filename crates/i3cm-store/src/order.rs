@@ -3301,6 +3301,25 @@ impl Exec<'_> {
         if def.is_datum(Side::Target) {
             self.not_frozen(b, None).await?;
         }
+        // an end with an upper bound is checked at once: a link past it is refused here, not
+        // only at the end of the order, so nothing later in the order (a hook that reads "the
+        // one target" of an end) sees more links than the end allows; to replace a link, end
+        // the old one first
+        for (side, end, x) in [(Side::Holder, &def.holder, a), (Side::Target, &def.target, b)] {
+            let Some(max) = end.max else { continue };
+            let n = self.count_end(&def, side, x).await?;
+            if n >= max as i64 {
+                // a whole taken from a model object is not named (as at the end of the order)
+                let e = BaseError::conflict("integrity.violated", "the end state violates integrity rules");
+                if self.unnamed.contains(&x) {
+                    return Err(e.with("unnamed", "1").with("violations", json!([])));
+                }
+                return Err(e.with(
+                    "violations",
+                    json!([{"error_id": "cardinality.violated", "object": x, "end": end.end, "reference": def.name, "count": n + 1, "min": end.min, "max": end.max}]),
+                ));
+            }
+        }
         // an existing object attached to a whole that gets frozen in this order is frozen
         // with it; whether it may be is checked at the end of the order (in any order of
         // link and freeze)
