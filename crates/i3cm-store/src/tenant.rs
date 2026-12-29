@@ -225,8 +225,20 @@ impl Store {
                 same_rooms_as: None,
                 same_whole_as: None,
             });
-            ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
-            ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
+            ops.push(Op::Link {
+                reference: "base:GroupMembership.group".into(),
+                from: "m".into(),
+                to: "admins".into(),
+                rank: None,
+                replace: false,
+            });
+            ops.push(Op::Link {
+                reference: "base:GroupMembership.member".into(),
+                from: "m".into(),
+                to: "admin".into(),
+                rank: None,
+                replace: false,
+            });
             let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
             let created: BTreeMap<String, Uuid> = res.created;
 

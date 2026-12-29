@@ -1848,9 +1848,9 @@ impl Store {
             for l in data.get("links").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let reference = l.get("reference").and_then(Value::as_str).unwrap_or_default().to_string();
                 if let Some(to) = l.get("to").and_then(Value::as_str) {
-                    ops.push(Op::Link { reference, from: local.clone(), to: to.to_string(), rank: None });
+                    ops.push(Op::Link { reference, from: local.clone(), to: to.to_string(), rank: None, replace: false });
                 } else if let Some(from) = l.get("from").and_then(Value::as_str) {
-                    ops.push(Op::Link { reference, from: from.to_string(), to: local.clone(), rank: None });
+                    ops.push(Op::Link { reference, from: from.to_string(), to: local.clone(), rank: None, replace: false });
                 }
             }
         }

@@ -3674,6 +3674,42 @@ fn delete_hooks_run_for_parts_of_other_modules() {
     });
 }
 
+/// A `link` with `replace: true` at a full end: the link it ends fires the unlink hooks (as an
+/// explicit unlink), the new one the link hooks.
+#[test]
+fn a_replacing_link_fires_unlink_and_link_hooks() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "linkhook replace a"}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "linkhook replace b"}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "linkhook replace c"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "b"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (a, b, c) = (id("a"), id("b"), id("c"));
+        // a note has one parent: the plain link is refused
+        let (code, x) =
+            e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": a, "to": c}]})).await;
+        assert_eq!(code, 409, "{x}");
+        let (code, x) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": a, "to": c, "replace": true}]}))
+            .await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("unlink children {b} {a}")), "the unlink hook at `children` of the old parent ran: {notes:?}");
+        assert!(notes.contains(&format!("link parent {a} {c}")), "the link hook at `parent` ran: {notes:?}");
+        let (_, ends) = e.get(&format!("/v1/objects/{a}/ends/parent")).await;
+        assert_eq!(ends.as_array().map(|l| l.iter().map(|o| o["id"].clone()).collect::<Vec<_>>()), Some(vec![json!(c)]), "{ends}");
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {

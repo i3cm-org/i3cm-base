@@ -130,6 +130,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   failing `call` or `order` of the hook) is answered with the generic 409 `create.link_refused`
   or `clone.link_refused`, without anything of the hook's error. A clone now lays out link events
   only for the ends a hook watches, reading their types in one batch per object.
+- **`link` with `replace: true`.** Since an end with a maximum is checked at the link, a part
+  whose only room comes from its single whole (a sub-folder under `base:Folder.parent`, a module
+  part with no room of its own) could not move to another whole at all: the plain link was
+  refused with `cardinality.violated`, and ending the old link first with `object.last_room`.
+  The order operation `link` (and `POST /v1/references`) now takes `"replace": true`: at each
+  full end the links counted there end as an explicit `unlink` would end them (rights, frozen
+  objects, versions, `unlinked`, unlink hooks of both ends in every phase), and the new link is
+  made in the same step; the rooms of parts follow the new whole before the last-room check runs.
+  Where no end is full it is a plain link; `base:Room.parent` ignores it, kernel-managed
+  references refuse it as before. Links watched by module code are laid out before the hooks run;
+  if they changed when the link runs, it is refused with 409 `link.replace_changed`. The Rust
+  client has `Order::link_replace`. Feature `link-replace`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

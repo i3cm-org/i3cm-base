@@ -736,6 +736,46 @@ async fn sub_folders_and_compartments_move_with_their_folder() {
     assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "folder.compartment_fixed");
 }
 
+/// A sub-folder lies only where its parent lies: it moves to another parent with one `link`
+/// `replace: true` (its own sub-folders with it). The plain link is refused at the full end, and
+/// ending the old parent link first leaves it in no room.
+#[tokio::test]
+async fn a_sub_folder_moves_to_another_parent_with_replace() {
+    let env = env().await;
+    let here = env.room("here").await;
+    let there = env.room("there").await;
+    let a = env.folder(here, "a").await;
+    let b = env.folder(there, "b").await;
+    let d = env.sub(here, a, "d").await;
+    let e = env.sub(here, d, "e").await;
+    assert_eq!(env.admin.get_object(d, None).await.unwrap().rooms, vec![here]);
+    let mut o = Order::new();
+    o.link("base:Folder.parent", d, b);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "integrity.violated");
+    let (s, v) = env
+        .call(
+            &env.admin,
+            reqwest::Method::POST,
+            "/orders",
+            Some(json!({"ops": [
+                {"op": "unlink", "reference": "base:Folder.parent", "id": d, "end": "parent"},
+                {"op": "link", "reference": "base:Folder.parent", "from": d, "to": b}
+            ]})),
+        )
+        .await;
+    assert_eq!((s, v["error_id"].as_str()), (409, Some("object.last_room")), "{v}");
+    let mut o = Order::new();
+    o.link_replace("base:Folder.parent", d, b);
+    env.admin.order(&o).await.unwrap();
+    for x in [d, e] {
+        assert_eq!(env.admin.get_object(x, None).await.unwrap().rooms, vec![there], "{x} lies where its new parent lies");
+    }
+    let v = env.get(&env.admin, &format!("/folders/{d}")).await;
+    assert_eq!(v["parent"].as_str(), Some(b.to_string().as_str()), "{v}");
+    let v = env.get(&env.admin, &format!("/folders/{a}")).await;
+    assert_eq!(v["hasChildren"], json!(false), "{v}");
+}
+
 /// An object is filed in a folder once, however often it is filed; taking it out ends the
 /// filing.
 #[tokio::test]

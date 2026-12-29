@@ -207,6 +207,9 @@ struct LinkBody {
     from: String,
     to: String,
     rank: Option<i32>,
+    /// End the links at a full end first (see the order operation `link`).
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -276,7 +279,9 @@ struct Mods {
 /// list), `folders` (`base:Structure` and `base:Folder`, the routes under `/v1/folders`, folder
 /// types in `module.ts`), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
-/// prefix), `keys-reload` (the key file read at every check), `clone` (the order operation
+/// prefix), `keys-reload` (the key file read at every check), `link-replace` (`replace: true`
+/// on the order operation `link` and on `POST /v1/references`: the links at a full end end in the
+/// same step), `clone` (the order operation
 /// `clone`, `_may.clone`, `cloned` in the answer of `order()`), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
@@ -314,6 +319,7 @@ pub const FEATURES: &[&str] = &[
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
+    "link-replace",
     "list-search",
     "module-agents",
     "module-list",
@@ -1491,7 +1497,7 @@ async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Jso
         &h,
         Order {
             dry_run: d.dry_run,
-            ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }],
+            ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank, replace: b.replace }],
             ..Default::default()
         },
     )
@@ -2674,7 +2680,13 @@ async fn folder_file(
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
     s.orthogonal_folder(&r.ctx, id).await?;
-    let op = Op::Link { reference: i3cm_core::catalog::FOLDER_ITEMS.into(), from: id.to_string(), to: b.object.to_string(), rank: None };
+    let op = Op::Link {
+        reference: i3cm_core::catalog::FOLDER_ITEMS.into(),
+        from: id.to_string(),
+        to: b.object.to_string(),
+        rank: None,
+        replace: false,
+    };
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
 }
 
@@ -2720,7 +2732,13 @@ async fn folder_mkdir(
         same_rooms_as: Some(i3cm_store::order::SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of: id.to_string(), fallback })),
         same_whole_as: None,
     };
-    let link = Op::Link { reference: i3cm_core::catalog::FOLDER_PARENT.into(), from: "folder".into(), to: id.to_string(), rank: None };
+    let link = Op::Link {
+        reference: i3cm_core::catalog::FOLDER_PARENT.into(),
+        from: "folder".into(),
+        to: id.to_string(),
+        rank: None,
+        replace: false,
+    };
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![create, link], ..Default::default() }).await
 }
 

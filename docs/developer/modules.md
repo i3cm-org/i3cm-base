@@ -1157,6 +1157,11 @@ export const filters: Record<string, FilterDef> = {
   the caller how the module sees a whole it cannot read. Within one explicit transaction this
   holds up to its end. Links the kernel keeps itself (`base:clonedFrom`, references derived from seats)
   fire no link hooks, as before.
+  A `link` with `"replace": true` (see [the API](api.md#references-rights-and-deletion)) that
+  ends the links at a full end fires, for each link it ends, the `unlink` hooks of both ends like
+  an explicit `unlink`, and then the `link` hooks of the new link, in every phase; the `before`
+  hooks run before anything changes, and `op` is the `link`. Module code sends it in `order` like
+  any other operation, to move a part whose only room comes from its whole.
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state

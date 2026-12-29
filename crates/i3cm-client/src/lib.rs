@@ -147,6 +147,13 @@ impl Order {
         self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref()}));
         self
     }
+    /// A link that first ends the links at a full end (an end whose maximum is reached), as
+    /// `unlink` would end them, in the same step: moves a part whose only room comes from its
+    /// whole to another whole.
+    pub fn link_replace(&mut self, reference: &str, from: impl IdRef, to: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref(), "replace": true}));
+        self
+    }
     pub fn unlink(&mut self, reference: &str, link: Uuid) -> &mut Self {
         self.ops.push(json!({"op": "unlink", "reference": reference, "id": link}));
         self

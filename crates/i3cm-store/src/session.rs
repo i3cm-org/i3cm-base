@@ -94,6 +94,8 @@ enum ExecTask<'a> {
     PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
     /// The parts a `delete` takes along, with their types.
     CascadeParts(&'a Op, &'a mut Vec<(Uuid, Vec<String>)>),
+    /// The links a `link` with `replace` ends.
+    ReplacePlan(&'a Op, &'a mut Vec<(String, Uuid, Uuid, Uuid)>),
     /// One page of the references in the way of what the order deleted (anchor, size, only
     /// those pointing at these targets, answer).
     Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
@@ -940,6 +942,24 @@ impl Session {
         Ok(out)
     }
 
+    /// Before a `link` with `replace` runs with its hooks: the links it ends (reference, link,
+    /// holder, target), so their unlink hooks can run. The link then refuses if the links at
+    /// its full ends are no longer these (`link.replace_changed`). Nothing is written.
+    pub async fn reserve_replace(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<(String, Uuid, Uuid, Uuid)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Link { replace: true, .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::ReplacePlan(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let ids: BTreeSet<Uuid> = out.iter().map(|(_, l, _, _)| *l).collect();
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::Replace(ids)));
+        Ok(out)
+    }
+
     /// Forget what [`Session::reserve_create`] reserved for `op` once it ran or failed (its
     /// address may be another operation's later).
     pub fn drop_reserved(&mut self, op: &Op) {
@@ -1164,6 +1184,7 @@ impl Session {
             ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
             ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
             ExecTask::CascadeParts(op, out) => ex.cascade_parts(op).await.map(|r| *out = r),
+            ExecTask::ReplacePlan(op, out) => ex.replace_plan(op).await.map(|r| *out = r),
             ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
             ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
             ExecTask::Readable(ids, out) => {

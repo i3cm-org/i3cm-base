@@ -854,7 +854,13 @@ pub fn assignment_ops(local: &str, profile: &str, holder: Uuid, room: Option<Uui
             same_rooms_as: None,
             same_whole_as: None,
         },
-        super::Op::Link { reference: ASSIGNMENT_HOLDER.into(), from: local.to_string(), to: holder.to_string(), rank: None },
+        super::Op::Link {
+            reference: ASSIGNMENT_HOLDER.into(),
+            from: local.to_string(),
+            to: holder.to_string(),
+            rank: None,
+            replace: false,
+        },
     ]
 }
 

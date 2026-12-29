@@ -175,6 +175,12 @@ pub enum Op {
         to: String,
         #[serde(default)]
         rank: Option<i32>,
+        /// At an end with a maximum that is reached (holder side at `from`, target side at
+        /// `to`), the links there end first, as `unlink` would end them, in the same step: a part
+        /// whose only room comes from its whole moves to another whole. Ignored for
+        /// `base:Room.parent` (a link there moves the room anyway).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
     },
     /// End a reference: by its link id (`reference` + `id`), or without link ids by the end of an
     /// object (`id` is the object, `end` the name of the end seen from it; `target` limits it to
@@ -661,6 +667,9 @@ pub(crate) enum Prepared {
     /// A `delete` whose parts the hooks of their modules were asked for: those parts. A part
     /// that turns up under the delete's locks and is not among them refuses the delete.
     DeleteParts(BTreeSet<Uuid>),
+    /// A `link` with `replace` whose ended links the hooks of module code were told: their ids.
+    /// Other links at the full ends under the link's locks refuse it (`link.replace_changed`).
+    Replace(BTreeSet<Uuid>),
 }
 
 /// A `create` with `sameWholeAs` laid out before its hooks run: the id of the new object and its
@@ -3327,8 +3336,65 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Link `from` to `to` over `reference` (operation `link`).
+    /// Link `from` to `to` over `reference` (operation `link` without `replace`).
     async fn link(&mut self, reference: &str, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
+        self.link_as(reference, from, to, rank, false, None).await
+    }
+
+    /// The links a `link` with `replace` ends: at each end of `def` with a maximum that is
+    /// reached (the holder side at `a`, the target side at `b`), the links counted there (to live
+    /// objects, as [`Exec::count_end`] counts them), as (link, holder, target) by link id. Reads
+    /// only.
+    pub(crate) async fn full_end_links(&self, def: &RefDef, a: Uuid, b: Uuid) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
+        let mut out: BTreeMap<Uuid, (Uuid, Uuid)> = BTreeMap::new();
+        for (side, end, x) in [(Side::Holder, &def.holder, a), (Side::Target, &def.target, b)] {
+            let Some(max) = end.max else { continue };
+            if self.count_end(def, side, x).await? < max as i64 {
+                continue;
+            }
+            let (this, other) = match side {
+                Side::Holder => ("a_id", "b_id"),
+                Side::Target => ("b_id", "a_id"),
+            };
+            let sql = format!(
+                "SELECT x.id, x.a_id, x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.{this}=$2 AND x.valid_to IS NULL",
+                ref_table(def)
+            );
+            for r in self.tx.query(&sql, &[&self.tenant(), &x]).await.map_err(db)? {
+                out.insert(r.get(0), (r.get(1), r.get(2)));
+            }
+        }
+        Ok(out.into_iter().map(|(l, (a, b))| (l, a, b)).collect())
+    }
+
+    /// The links a `link` with `replace` would end now (see [`Exec::full_end_links`]), as
+    /// (reference, link, holder, target), for its hooks before it runs; none for any other
+    /// operation, for `base:Room.parent`, and where the operation refuses anyway (an unknown
+    /// reference or object). Reads only.
+    pub(crate) async fn replace_plan(&self, op: &Op) -> Result<Vec<(String, Uuid, Uuid, Uuid)>> {
+        let Op::Link { reference, from, to, replace: true, .. } = op else { return Ok(vec![]) };
+        let Some(def) = self.m.ref_def(reference) else { return Ok(vec![]) };
+        if def.name == ROOM_PARENT || def.seat.is_some() {
+            return Ok(vec![]);
+        }
+        let (Ok(a), Ok(b)) = (self.resolve(from), self.resolve(to)) else { return Ok(vec![]) };
+        Ok(self.full_end_links(def, a, b).await?.into_iter().map(|(l, a, b)| (def.name.clone(), l, a, b)).collect())
+    }
+
+    /// Link `from` to `to` over `reference` (operation `link`). With `replace`, the links at a
+    /// full end are ended as by `unlink` once the new link is written (so a part that lies only
+    /// through its whole is never left without a room in between); `planned`: the links the
+    /// hooks of module code were told would end.
+    async fn link_as(
+        &mut self,
+        reference: &str,
+        from: &str,
+        to: &str,
+        rank: &Option<i32>,
+        replace: bool,
+        planned: Option<BTreeSet<Uuid>>,
+    ) -> Result<()> {
         let tenant = self.tenant();
         let def = self
             .m
@@ -3425,14 +3491,26 @@ impl Exec<'_> {
         if def.is_datum(Side::Target) {
             self.not_frozen(b, None).await?;
         }
+        // `replace`: the links at a full end are ended with this step (read under the locks of
+        // the link; the ones the hooks were told, or the link is refused)
+        let replaced = if replace { self.full_end_links(&def, a, b).await? } else { vec![] };
+        if let Some(told) = planned
+            && replaced.iter().map(|(l, _, _)| *l).collect::<BTreeSet<Uuid>>() != told
+        {
+            return Err(BaseError::conflict(
+                "link.replace_changed",
+                "the links a replacing link ends changed while the hooks of module code ran",
+            )
+            .with("reference", def.name.clone()));
+        }
         // an end with an upper bound is checked at once: a link past it is refused here, not
         // only at the end of the order, so nothing later in the order (a hook that reads "the
         // one target" of an end) sees more links than the end allows; to replace a link, end
-        // the old one first
+        // the old one first, or link with `replace`
         for (side, end, x) in [(Side::Holder, &def.holder, a), (Side::Target, &def.target, b)] {
             let Some(max) = end.max else { continue };
             let n = self.count_end(&def, side, x).await?;
-            if n >= max as i64 {
+            if n >= max as i64 && !replace {
                 // a whole taken from a model object is not named (as at the end of the order)
                 let e = BaseError::conflict("integrity.violated", "the end state violates integrity rules");
                 if self.unnamed.contains(&x) {
@@ -3517,6 +3595,16 @@ impl Exec<'_> {
             )
             .await
             .map_err(db)?;
+        // the links a replacing link ends, each as `unlink` ends it (rights, frozen objects,
+        // versions, the rooms of parts): after the new link is written, so a part that lies only
+        // through its whole follows the new whole's rooms instead of being left in none (the
+        // check for a part left without a room applies to that state)
+        for (lid, _, _) in &replaced {
+            // the object named is an end of each of them and was read above
+            self.pre_checked = true;
+            let end = Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None };
+            Box::pin(self.apply(&end)).await?;
+        }
         if def.part_of {
             // `b` has a part now
             self.leaves.remove(&b);
@@ -4484,14 +4572,19 @@ impl Exec<'_> {
                 let res = self.remove(id, r).await;
                 self.at_room(r, res).await?;
             }
-            Op::Link { reference, from, to, rank } => {
+            Op::Link { reference, from, to, rank, replace } => {
+                // the links ended by a replacing link that its hooks were told (if any ran)
+                let planned = match self.reserved.take() {
+                    Some(Prepared::Replace(ids)) => Some(ids),
+                    _ => None,
+                };
                 // the link of a clone to its source is the kernel's to make (`unlink` ends it)
                 if self.m.ref_def(reference).is_some_and(|d| d.name == CLONED_FROM) {
                     return Err(BaseError::invalid("reference.kernel_managed", "only a clone links an object to its source")
                         .with("reference", CLONED_FROM)
                         .hint("the operation `clone` makes this link; `unlink` ends it"));
                 }
-                self.link(reference, from, to, rank).await?;
+                self.link_as(reference, from, to, rank, *replace, planned).await?;
             }
             Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
                 (Some(t), None) => {

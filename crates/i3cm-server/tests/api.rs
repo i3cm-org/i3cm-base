@@ -7572,6 +7572,159 @@ async fn a_full_end_refuses_a_second_link_at_once() {
     assert_eq!(code, 200, "{v}");
 }
 
+/// `link` with `replace: true` at a full end of the target side: the link there ends (as an
+/// `unlink` would end it) and the new one is made, in one step; where no end is full it is a
+/// plain link.
+#[tokio::test]
+async fn a_replacing_link_ends_the_link_at_a_full_end() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let ends = |x: String, end: &'static str| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let v: Value =
+                http.get(format!("{base}/v1/objects/{x}/ends/{end}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+            v.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "b", "room": root, "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "b2", "room": root, "types": {"t:Binder": {"label": "two"}}},
+        {"op": "create", "ref": "s1", "room": root, "types": {"t:Sheet": {"n": 1}}},
+        {"op": "create", "ref": "s2", "room": root, "types": {"t:Sheet": {"n": 2}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s1", "to": "b"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (b, b2, s1, s2) = (id("b"), id("b2"), id("s1"), id("s2"));
+    // the binder takes one sheet: the plain link is refused at once
+    let (code, e) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["error_id"].as_str()), (409, Some("cardinality.violated")), "{e}");
+    // with `replace` the sheet in it lets go and the new one goes in
+    let (code, v) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(ends(b.clone(), "sheets").await, vec![s2.clone()]);
+    assert!(ends(s1.clone(), "binder").await.is_empty());
+    // no end full: a plain link
+    let (code, v) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s1, "to": b2, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len).unwrap_or(0), 0, "{v}");
+    assert_eq!(ends(b2.clone(), "sheets").await, vec![s1.clone()]);
+    // both ends full: s2 leaves b and s1 leaves b2, over the route as well
+    let r = http
+        .post(format!("{base}/v1/references"))
+        .bearer_auth(&tok)
+        .json(&json!({"reference": "t:Sheet.binder", "from": s2, "to": b2, "replace": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(ends(b2.clone(), "sheets").await, vec![s2.clone()]);
+    assert!(ends(b.clone(), "sheets").await.is_empty());
+    assert!(ends(s1.clone(), "binder").await.is_empty());
+}
+
+/// A part that lies only through its whole (no room of its own) moves to another whole with one
+/// `link` `replace: true`: the plain link is refused at the full end, and ending the old link
+/// first leaves the part in no room. A caller who may make the new link but not end the old one
+/// is refused.
+#[tokio::test]
+async fn a_replacing_link_moves_a_part_that_lies_only_through_its_whole() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let order = |tok: String, ops: Value| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let tok = env.init.token.clone();
+    let view = |x: String| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move { http.get(format!("{base}/v1/objects/{x}")).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let (code, v) = order(
+        tok.clone(),
+        json!([
+            {"op": "create", "ref": "ra", "room": root, "types": {"base:Room": {"name": "replace-a"}}},
+            {"op": "create", "ref": "rb", "room": root, "types": {"base:Room": {"name": "replace-b"}}},
+            {"op": "create", "ref": "s1", "room": "ra", "types": {"t:Scan": {"label": "first"}}},
+            {"op": "create", "ref": "s2", "room": "rb", "types": {"t:Scan": {"label": "second"}}},
+            {"op": "create", "ref": "p", "room": root, "types": {"t:Page": {"n": 1}}},
+            {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s1"},
+            {"op": "remove", "id": "p", "room": root}
+        ]),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (ra, rb, s1, s2, p) = (id("ra"), id("rb"), id("s1"), id("s2"), id("p"));
+    assert_eq!(view(p.clone()).await["placements"], json!([{"room": ra, "origin": "whole"}]));
+    // the page has one scan: a second is refused at once
+    let (code, e) = order(tok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s2}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["error_id"].as_str()), (409, Some("cardinality.violated")), "{e}");
+    // ending the link first leaves the page in no room
+    let (code, e) = order(
+        tok.clone(),
+        json!([
+            {"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"},
+            {"op": "link", "reference": "t:Page.scan", "from": p, "to": s2}
+        ]),
+    )
+    .await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("object.last_room")), "{e}");
+    // with `replace` the page moves to the other scan and lies where it lies, not in the old room
+    let (code, v) = order(tok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s2, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(view(p.clone()).await["placements"], json!([{"room": rb, "origin": "whole"}]));
+    let pages: Value = http.get(format!("{base}/v1/objects/{s1}/ends/pages")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pages, json!([]), "{pages}");
+    // a maker of pages and scans in rb only: may link the page to a scan in rb, but may not end
+    // its link to the scan in ra (the scan's end is a datum: write on it)
+    let (code, v) = order(tok.clone(), json!([{"op": "create", "ref": "s3", "room": rb, "types": {"t:Scan": {"label": "third"}}}])).await;
+    assert_eq!(code, 200, "{v}");
+    let s3 = v["created"]["s3"].as_str().unwrap().to_string();
+    // back to the first scan, and a room of its own in rb, where the maker writes the page
+    let (code, v) = order(
+        tok.clone(),
+        json!([
+            {"op": "link", "reference": "t:Page.scan", "from": p, "to": s1, "replace": true},
+            {"op": "place", "id": p, "room": rb}
+        ]),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let (u, _) = env.person(&format!("replacer{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign_in("t:page-maker", u, rb.parse().unwrap()).await.unwrap();
+    let utok = env.admin.create_token(u).await.unwrap();
+    let (code, e) = order(utok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s3, "replace": true}])).await;
+    assert!(code == 403 || code == 404, "{code} {e}");
+    let pl = view(p.clone()).await["placements"].clone();
+    assert!(pl.as_array().unwrap().contains(&json!({"room": ra, "origin": "whole"})), "{pl}");
+    // the new link alone it may make (no end full once the old link is gone)
+    let (code, v) = order(tok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = order(utok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s3, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+}
+
 /// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
 /// at the end of the order is reported without naming it.
 #[tokio::test]

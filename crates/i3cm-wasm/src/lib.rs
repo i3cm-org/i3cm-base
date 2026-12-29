@@ -1957,6 +1957,7 @@ async fn link_events(
     model: &Model,
     op: &Op,
     planned: Option<(Uuid, Vec<(String, Uuid)>)>,
+    replaced: Vec<(String, Uuid, Uuid, Uuid)>,
 ) -> IResult<LinkPlan> {
     let g = shared.session.lock().await;
     let Some(s) = g.as_ref() else { return Ok(LinkPlan::default()) };
@@ -2003,20 +2004,24 @@ async fn link_events(
         _ => return Ok(LinkPlan::default()),
     };
     let new = new_object.as_ref().map(|(n, _)| *n);
+    // a `link` with `replace`: the links it ends first (laid out by `Session::reserve_replace`)
+    // get unlink events before the link's own
+    let links: Vec<(&'static str, String, Uuid, Uuid)> =
+        replaced.into_iter().map(|(r, _, a, b)| ("unlink", r, a, b)).chain(links.into_iter().map(|(r, a, b)| (on, r, a, b))).collect();
     // the ends to lay out: of an explicit link or unlink both; of a link the kernel makes for a
     // new object only those a hook watches (a clone may take over thousands of links)
     let all = new.is_none() || transaction::hooks(model, &ctx.inactive).iter().any(|(_, h)| h.wants_any(["link", "part"]));
-    let mut ends: Vec<(String, Uuid, String, Uuid)> = vec![];
-    for (r, a, b) in links {
+    let mut ends: Vec<(&'static str, String, Uuid, String, Uuid)> = vec![];
+    for (on, r, a, b) in links {
         let Some(def) = model.ref_def(&r) else { continue };
         for (x, end, other) in [(a, &def.holder.end, b), (b, &def.target.end, a)] {
             if all || end_watched(model, &ctx.inactive, &r, end) {
-                ends.push((r.clone(), x, end.clone(), other));
+                ends.push((on, r.clone(), x, end.clone(), other));
             }
         }
     }
     // a deleted end gets no unlink hook: only the live object lets go (and is written)
-    let deleted = |x: Uuid| async move {
+    let deleted = |on: &'static str, x: Uuid| async move {
         if on != "unlink" {
             return Ok::<bool, BaseError>(false);
         }
@@ -2032,15 +2037,15 @@ async fn link_events(
     let mut types: std::collections::HashMap<Uuid, Vec<String>> = std::collections::HashMap::new();
     if let Some((n, t)) = &new_object {
         // the other ends of a new object's links: one read
-        let mut ids: Vec<Uuid> = ends.iter().map(|(_, x, _, _)| *x).filter(|x| x != n).collect();
+        let mut ids: Vec<Uuid> = ends.iter().map(|(_, _, x, _, _)| *x).filter(|x| x != n).collect();
         ids.sort();
         ids.dedup();
         types = shared.store.types_in_many(c, ctx.tenant, &ids).await?;
         types.insert(*n, t.clone());
     }
     let mut events = vec![];
-    for (r, x, end, other) in ends {
-        if deleted(x).await? {
+    for (on, r, x, end, other) in ends {
+        if deleted(on, x).await? {
             continue;
         }
         let t = match types.get(&x) {
@@ -2598,7 +2603,17 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
         _ => None,
     };
-    let LinkPlan { events: links, unnamed, new } = link_events(shared, ctx, &rt.model, op, planned).await?;
+    // a `link` with `replace`: the links it ends laid out now, so their unlink hooks run as for
+    // an explicit unlink (the link refuses if they change before it runs)
+    let replaced = match op {
+        Op::Link { replace: true, .. } => {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.reserve_replace(&shared.store, ctx, op).await?
+        }
+        _ => vec![],
+    };
+    let LinkPlan { events: links, unnamed, new } = link_events(shared, ctx, &rt.model, op, planned, replaced).await?;
     if !unnamed.is_empty() {
         shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).extend(unnamed.iter().copied());
     }

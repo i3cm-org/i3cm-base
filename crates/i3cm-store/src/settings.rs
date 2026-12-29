@@ -205,6 +205,7 @@ impl Store {
                         from: "settings".into(),
                         to: account.to_string(),
                         rank: None,
+                        replace: false,
                     });
                 }
             }

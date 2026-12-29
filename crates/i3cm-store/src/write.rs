@@ -268,7 +268,7 @@ impl Store {
                 filename: Some(name),
                 staged,
             },
-            Op::Link { reference: step.reference, from, to, rank: None },
+            Op::Link { reference: step.reference, from, to, rank: None, replace: false },
         ])
     }
 }

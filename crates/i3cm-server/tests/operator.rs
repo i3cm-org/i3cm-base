@@ -676,6 +676,7 @@ async fn version_names_the_features() {
     let f: Vec<&str> = v["features"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     for want in [
         "install-dry-run",
+        "link-replace",
         "weak-references",
         "get-with",
         "solo-http",

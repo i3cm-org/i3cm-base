@@ -328,6 +328,11 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 
 `clone` makes a new object like an existing one, with its parts (see [Cloning](#cloning)).
 
+`link` takes `"rank"` for an ordered reference and `"replace": true` to end the links at a full
+end in the same step (see **An end with a maximum is checked at the link** under
+[References, rights and deletion](#references-rights-and-deletion)); `POST /v1/references` takes
+both as well.
+
 `update` writes the attributes it names, per type: `"attr": null` empties the attribute (a list
 too), and an attribute the operation does not name keeps its value. Emptying a required
 attribute is refused when the operation runs, not at the end of the order: 400 `value.required`
@@ -726,7 +731,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
   conditional.
 * `DELETE /v1/objects/{id}`, `POST`/`DELETE /v1/objects/{id}/types/{type}` (body: the attributes),
   `POST /v1/objects/{id}/move {"room": "<id>", "from"?: "<id>"}`, `POST /v1/objects/{id}/freeze`,
-  `POST /v1/references {"reference", "from", "to"}`.
+  `POST /v1/references {"reference", "from", "to", "rank"?, "replace"?}`.
 
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
@@ -969,7 +974,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1755,6 +1760,25 @@ ends are data.
   round is refused. This holds for every order alike: one a client or an SDK sends, and one module
   code sends (`order`, also from a hook). A whole taken from a model object (`sameWholeAs`) is not
   named, as on the end state (`unnamed`). Minimums are checked on the end state only.
+  `link` with `"replace": true` replaces in one step: at each end of the reference with a maximum
+  that is reached (the holder's end at `from`, the target's end at `to`), the links counted there
+  (those to live objects) end, and then the new link is made. Each ended link is ended exactly as
+  an `unlink` of it: the same rights (write on a datum end), frozen objects refuse it, its ends
+  get versions, it is listed in `unlinked`, and its hooks are the unlink hooks of both ends
+  (`before` before anything changes, then `after` and `commit`), followed by the link hooks of the
+  new link. The one difference: the parts of a whole follow the new whole's rooms before the
+  check for a part left in no room (`object.last_room`) runs. So a part whose only room comes
+  from its whole (a sub-folder under `base:Folder.parent`, a part whose own placements were
+  removed) moves to another whole with `replace: true`; ending its link first is refused with
+  `object.last_room`, and the plain link with `cardinality.violated`. A part that lies only
+  through a whole and loses it to the new link (the target's end was full) is still refused with
+  `object.last_room`. Where no end is full, `replace: true` is a plain link. When module code
+  watches links, the links to end are read before the hooks run; if others are at the full ends
+  when the link runs, it is refused with 409 `link.replace_changed`. `replace` changes nothing
+  for `base:Room.parent` (linking a room moves it anyway, see [Moving a room](#moving-a-room)),
+  and kernel-managed references (derived from seats, memberships, the holder of an assignment,
+  the sponsor of an agent, `base:clonedFrom`) are refused as for a plain link. Feature
+  `link-replace`.
 * **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
   that link to or unlink from the same object run one after the other, as do orders that delete an
   object linked to it. Two links at once cannot both take the last free place: the second is
