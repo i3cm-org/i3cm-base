@@ -1092,14 +1092,28 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
             "{:?}",
             report.warnings
         );
+        // the server of this test keeps the old catalog: once its tenant is no longer seen open it
+        // answers `tenant.syncing` and syncs the tenant back; both answers below hold either way
         let (code, v) =
-            e.call("PATCH", &at, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "no longer"}}}))).await;
+            call_synced(&e, "PATCH", &at, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "no longer"}}})).await;
         assert_eq!(code, 404, "the profile gives the agent nothing, not even read: {v}");
-        let (code, v) = e
-            .call("PATCH", &pt, &format!("/v1/objects/{d}"), Some(json!({"types": {"agents:Doc": {"title": "the person still may"}}})))
-            .await;
+        let (code, v) =
+            call_synced(&e, "PATCH", &pt, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "the person still may"}}}))
+                .await;
         assert_eq!(code, 200, "{v}");
     });
+}
+
+/// `e.call`, repeated while the tenant answers `tenant.syncing` (at most 60 s).
+async fn call_synced(e: &Env, method: &str, token: &str, path: &str, body: Value) -> (u16, Value) {
+    for _ in 0..60 {
+        let (code, v) = e.call(method, token, path, Some(body.clone())).await;
+        if code != 503 || v["error_id"] != "tenant.syncing" {
+            return (code, v);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    panic!("{path}: the tenant stayed syncing");
 }
 
 async fn entry_wider(e: &Env, token: &str, inv: Uuid) -> Value {
