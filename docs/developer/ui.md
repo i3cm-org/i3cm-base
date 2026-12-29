@@ -426,11 +426,15 @@ administration tree. It keeps activating modules; there is no deactivation.
     `lastSync`, or with a `lastSync` of another form, there is no line.
 * **Preview of an activation:** per module that will be activated, the rooms, the profiles with
   their includes, the carriers with their profiles, the types that imprint themselves on existing
-  objects, and every right of the module's profiles. Rights are coloured as the server colours
-  them: **red** for a plus right outside the module's own rooms (the root room or a room of another
-  module) or on types of other modules or `*`, **green** otherwise; minus and block rights are
-  always green (only kernels and module states that still carry them have such rights). A red
-  right names its reason as text. Development-only modules are named in the
+  objects, and every right of the module's profiles. Rights are marked as the server judges
+  them: **beyond** the module (`"red"` as `color` in the data) for a plus right outside the
+  module's own rooms (the root room or a room of another module) or on types of other modules or
+  `*`, **within** it (`"green"`) otherwise; minus and block rights are always within (only
+  kernels and module states that still carry them have such rights). A right beyond the module is
+  shown as a note, not as an error: its row (class `mc-note`) has a pale yellow background, no
+  red, and the mark "ⓘ beyond" with its reasons as text. Notes are hints for the administrator,
+  who decides whether to activate; only a refusal of the server blocks. Red in the console
+  stands for errors alone (a refusal of the server). Development-only modules are named in the
   preview; the server refuses them outside a development tenant (`module.development_only`).
 * **Columns sign and condition:** shown only when at least one row of the table carries `-` or
   `block` as its sign or a condition (`when`). A plus sign, and no sign (rows only the server
@@ -451,41 +455,44 @@ administration tree. It keeps activating modules; there is no deactivation.
   * the rights of a profile at a seat (or of a profile of the module it includes) that name no
     room act at the room of the seat (a profile also assigned by hand is judged as at the seat,
     which errs on the safe side); the Room column says "room of the seat". Rights of such
-    profiles are red on `*`, on types of other modules and for the reserved kinds `grant`, `place`
-    and `remove`. A right of a seat profile that does name a room (the kernel refuses such
+    profiles are beyond the module on `*`, on types of other modules and for the reserved kinds
+    `grant`, `place` and `remove`. A right of a seat profile that does name a room (the kernel refuses such
     profiles) is judged by that room;
   * a right of any other profile that names no room has no fixed room: it acts only where its
     profile is assigned. The Room column says "where the profile is assigned", and the right is not
-    red for its room;
+    beyond the module for its room;
   * a right of the kinds `place`, `remove`, `delete` or `freeze` without types is a right in the
     whole room: the Types column says "in the whole room, every object" (for `place`, which needs
-    reading the object: "in the whole room, every readable object"), and the right is red with the
-    reason `rights.room_art_broad`;
-  * `write` on `base:Folder` in a profile of people is red with the reason `rights.folder_broad`
+    reading the object: "in the whole room, every readable object"), and the right is beyond the
+    module with the reason `rights.room_art_broad`;
+  * `write` on `base:Folder` in a profile of people is beyond the module with the reason
+    `rights.folder_broad`
     (it reaches every folder in the room, also folders of other folder types). A profile only
     the module's carriers hold, and that stands at no seat, counts as no profile of people;
   * a right without a sign counts as a plus right.
 
-  The colour comes from the server's dry run; the computation in the browser follows it, with one
-  exception. A red row of the dry run that names its own reasons (`reasons`, or `reason`) shows
-  those; reasons the console does not know are shown as the server names them. The exception:
-  the reasons `reserved-art`, `rights.room_art_broad` and `rights.folder_broad` are judged only in
-  the browser for now. A row red for one of them stays red when the dry run answers it green, and
-  then shows only those reasons; a red row of the dry run shows them beside its own. A green
-  answer of the activation for a row the browser alone kept red is no difference; a row the dry
-  run answered red and the activation green is one. Without the features the console
-  asks nothing more and shows the preview as before.
-* **Red beyond the rights:** the preview also marks as red what reaches beyond the module without
-  being a right in the server's answer: a profile with `guardian: true` (may do everything), an
-  included profile of another module, and a profile of another module given to one of the
-  module's carriers. Neither the dry run nor the answer of the activation lists these, so they
-  stay as the catalog gives them and are not compared with the answer.
-* **Accepting red rights:** if the preview has red entries, a checkbox must be ticked before
-  "Activate" sends anything. If a dry run brings red rights that were not shown, the acceptance
-  is reset and has to be given again; a reset in the preview is announced with "The server
-  reports red rights that were not shown before: accept them again." Red rights are counted per
-  right: the same right twice counts twice. In the preview this is checked per step as its
-  answer arrives, so red rights an earlier step's answer showed count as seen.
+  The mark comes from the server's dry run; the computation in the browser follows it, with one
+  exception. A row the dry run marks as beyond the module that names its own reasons (`reasons`,
+  or `reason`) shows those; reasons the console does not know are shown as the server names
+  them. The exception: the reasons `reserved-art`, `rights.room_art_broad` and
+  `rights.folder_broad` are judged only in the browser for now. A row marked for one of them
+  keeps its note when the dry run answers it as within the module, and then shows only those
+  reasons; a row the dry run marks as beyond shows them beside its own. An answer of the
+  activation that gives a row only the browser kept marked as within the module is no
+  difference; a row the dry run answered as beyond and the activation as within is one. Without
+  the features the console asks nothing more and shows the preview as before.
+* **Notes beyond the rights:** the preview also marks with a note what reaches beyond the module
+  without being a right in the server's answer: a profile with `guardian: true` (may do
+  everything), an included profile of another module, and a profile of another module given to
+  one of the module's carriers. Neither the dry run nor the answer of the activation lists
+  these, so they stay as the catalog gives them and are not compared with the answer.
+* **Notes are hints, nothing is accepted:** when a step has a right marked with a note, a line
+  above the buttons says "Rights marked with a note reach beyond the module's own rooms or
+  types. Activate the module only if you trust it with them." There is no checkbox and nothing
+  to accept: the administrator decides by pressing "Activate" or "Cancel". "Activate" is
+  disabled only while a check runs, while an activation runs, and when the activation is
+  blocked (a required module that is missing, a cycle, a module the catalog does not describe,
+  a refused dry run).
 * **Required modules:** inactive modules the chosen one requires are activated first, in
   dependency order, each with its own preview; the chosen module comes last. A required module
   that is not installed, a cycle (named with its members only) or a module the catalog does not
@@ -508,12 +515,12 @@ administration tree. It keeps activating modules; there is no deactivation.
   check runs.
 * **Rights after a dry run** (`mergeRights`): rows are matched by profile, rights, types and
   room; a room the server names as `""` counts as none (a seat profile's right at the room of
-  the seat), so it matches the catalog's row and keeps its reasons. A row the server lists takes the server's colour; sign and the reasons of a
-  red row stay from the catalog, because the answer does not carry them. A row the server marks
-  red for which the catalog gives no reason gets the reason "the server marks it as beyond the
-  module". A row only the server lists is added (its sign shown as "—", and the reason above if
-  it is red); a row the server does not list is left out (the entries marked red beyond the
-  rights stay as they are). If the dry run reports existing objects
+  the seat), so it matches the catalog's row and keeps its reasons. A row the server lists takes the server's mark; sign and the reasons of a
+  row beyond the module stay from the catalog, because the answer does not carry them. A row the
+  server marks as beyond for which the catalog gives no reason gets the reason "the server marks
+  it as beyond the module". A row only the server lists is added (its sign shown as "—", and the
+  reason above if it is beyond the module); a row the server does not list is left out (the
+  notes beyond the rights stay as they are). If the dry run reports existing objects
   that would receive imprinted types (`imprinted`), their number is shown. The server does not
   run the module's `activate` hooks in a dry run, so a hook that would refuse is not seen in it.
 * **Refused dry run:** if the server refuses the dry run, the step shows the server's error
@@ -528,12 +535,12 @@ administration tree. It keeps activating modules; there is no deactivation.
   the server's list says so.
 * **Checked again before each step:** right before a step is activated, the console asks the
   server for a dry run of it again and merges the rights as above. So the later steps of a
-  chain, catalog-only in the preview, are checked by the server before they are activated. If
-  the server now reports red rights that were not shown, the chain stops before that step: the
-  steps not done stay prepared with the rights the server reports now, the acceptance is reset,
-  and an error asks to check and accept again; the focus moves to the heading of the prepared
-  activation. A check answered with `module.active` counts the step as done ("was active
-  already"); a refused check stops the chain like a refused activation. A check answered as an
+  chain, catalog-only in the preview, are checked by the server before they are activated. The
+  step's rights become what the server reports now, and the answer of the activation is
+  compared with them. Rights beyond the module that were not shown before do not stop the
+  chain: they are notes like the others, and a difference to the answer is reported in the
+  result. A check answered with `module.active` counts the step as done ("was active
+  already"); only a refused check stops the chain, like a refused activation. A check answered as an
   activation (see above) stops the chain with the message to reload the page; the result lists
   the step as "{name} may be active", not as "not activated".
 * **Refusals at the action:** an error of the activation (or of its dry run) is shown in the
@@ -548,9 +555,8 @@ administration tree. It keeps activating modules; there is no deactivation.
   server's namespaces (`KERNEL_ERROR_NAMESPACES` in `ui/lib/modules.js`) is taken from the server's
   table of hints and can lag behind it, and a module named like one of them is not recognised by
   its namespace. The preview of an activation still names no hooks (see Known limits).
-* **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
-  `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
-  ignored as well.
+* **While an activation runs:** "Cancel" is disabled and `cancel()` is ignored, because what the
+  server did counts; `prepare()` is ignored as well.
 * **Wide rights tables:** every rights table (preview and result) scrolls sideways in a region
   of its own (`.rs-scroll`, focusable, named "Rights of {module}: table, scrolls sideways"), and
   the reason under "beyond" wraps, so on a narrow screen Profile and Room stay reachable.
@@ -562,10 +568,10 @@ administration tree. It keeps activating modules; there is no deactivation.
   ("room of the seat", "where the profile is assigned"); a right without a room only the server
   lists is marked by its profile (at no seat in the catalog: where it is assigned; otherwise, or
   unknown: the room of the seat). Differences are shown (a right only on the server, only in the preview, or
-  with another colour). An ok answer that cannot be read
+  marked differently: within the module on one side, beyond it on the other) in a status block
+  (`mc-diff`, `role="status"`), not as an error. An ok answer that cannot be read
   counts as done as well, and the console says so; there is then nothing to compare. After an
-  activation the focus moves to the result; no result is shown when no step was done and none
-  failed (a stop for new red rights at the first step). New views appear after reloading the
+  activation the focus moves to the result. New views appear after reloading the
   page.
 
 Properties: `api` (the frame's authenticated fetch; not used in operator mode), `operatorApi`
@@ -642,11 +648,11 @@ secret is valid for the whole instance and also opens the other operator endpoin
   start.". An answer `{"dry_run": true, "module", "version", "tenants": [{"tenant",
   "name", "report"}]}` is shown in a panel: the withdrawals of all tenants first, each named with
   its tenant, then per tenant its changes and warnings (see
-  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. When
-  anything is withdrawn, or a tenant's report cannot be read, a checkbox must be ticked before
-  "Install" is enabled, as for red rights: "I accept the withdrawals listed: each acts as its entry
-  says."; where a report could not be read it says that the update may withdraw something (more)
-  there. Nothing is
+  [Reports of a sync](#reports-of-a-sync)); a tenant whose report cannot be read says so. The
+  withdrawals stand under the heading "Withdrawals", not in the colour of errors: like the notes
+  of an activation they are hints, here for the operator, who decides whether to install. There
+  is no checkbox and nothing to accept: "Install" is enabled once the dry run has answered
+  (disabled only while it is checked and while an installation runs). Nothing is
   installed before "Install"; "Cancel" drops the panel and puts the focus back on the module's
   button. The panel says "Withdrawals only in the report after the start" when the server does
   not offer the dry run (404, 405), refuses it for this route only (401 other than

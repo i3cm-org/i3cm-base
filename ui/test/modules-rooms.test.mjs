@@ -379,28 +379,23 @@ test("the module list shows the last sync of a module, withdrawals first, open a
   assert.equal(byClass(row("projects"), "mc-last-sync").hasAttribute("open"), true, "stays open");
 });
 
-test("a dry run that answers the browser's own reasons green keeps them red: acceptance needed and kept, no difference after", async () => {
+test("a dry run that answers the browser's own reasons green keeps them as notes; the activation goes through, no difference after", async () => {
   const green = (a) => ({ ...a, rights: a.rights.map((r) => ({ ...r, color: "green" })) });
   const granted = rightsPreview(catalog, "projects", { rooms: true }).map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "green" }));
-  const gate = deferred();
-  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": () => gate.p.then(() => dry(green)),
+  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": dry(green),
     "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 8, rights: granted } } });
   document.connect(c);
   await settle(); await settle();
   const p = c.prepare("projects");
-  await settle();
-  assert.equal(await c.activate(), null, "red rights must be accepted first");
-  // accepted while the dry run is still out: its green answer brings no red the person had not seen
-  c.accept();
-  gate.resolve();
   await p.checked;
   const grant = p.steps[0].rights.find((r) => r.profile === "projects:manager" && r.art.join() === "grant");
   assert.deepEqual([grant.color, grant.browserRed], ["red", true]);
-  assert.deepEqual([p.accepted, p.reaccept ?? false], [true, false], "the acceptance stays");
+  const row = find(c, (x) => x.getAttribute("data-color") === "red");
+  assert.equal(row.getAttribute("class"), "mc-note", "a note, not a red warning");
   await c.activate();
   const res = byClass(c, "panel mc-result");
   assert.ok(text(res).includes("projects is active"));
-  assert.equal(byClass(res, "error mc-diff"), null, "no difference for rows only the browser kept red");
+  assert.equal(byClass(res, "mc-diff"), null, "no difference for rows only the browser kept as notes");
 });
 
 test("a refusal of the activation is shown at the action, a module's refusal named as such", async () => {
