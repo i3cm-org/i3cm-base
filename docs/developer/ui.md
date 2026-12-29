@@ -1138,7 +1138,7 @@ groups are not offered. A module's carrier account may be listed: the kernel has
 it will refuse such accounts as holders and leave them out of this list; until then the frame
 offers them like any account, and any refusal shows its text at the row. An option is named by its `displayName`;
 where that is missing or only a type name (the listed type or one of its `types`), by its title,
-name or login, else its id, and the announcement after choosing uses the same name; with a search slot where the server's lists take one (Arrow Down moves
+name or login, else its id; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in
 it; a text still being composed by an input method is filtered once it is done). Escape anywhere
 in the picker closes it. When "Load more" brings the end of the list, the button goes and its
@@ -1175,7 +1175,8 @@ or once another node is shown), so the focus and the announcement stay. Renderin
 focus where it was, the caret of a text field included; a focus that a button disabled while
 loading drops comes back to it. A failed read waits for "Try again" (a block that is shown again
 does not read again by itself). The live region (`role="status"`) says "{holder} now holds
-{seat}." or "{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
+{seat}." (the holder named as in the seats just read, else as in the picker) or
+"{holder} removed from {seat}."; the focus goes to the new holder, after "Remove" to
 the button of the next holder, else to "Fill seat…", else to the row header. A question takes the
 focus itself (a group named by the question), not the button that takes rights away; cancelled,
 the focus returns to the button that asked. If the room is no longer readable after an own write
