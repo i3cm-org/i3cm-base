@@ -160,6 +160,15 @@ and a failure only answers.
   hook runs for that end. A module that must react registers a `delete` hook on the target's
   type (a hook may name any type the catalog knows) or a `leave` hook of a filter the target is
   in.
+- Parts a delete takes along with their whole are in `changed` as deleted, and the links the
+  kernel makes for a new object (`sameWholeAs`, clone) count like explicit links. A transaction
+  hook that refuses over a part the caller cannot read is answered with the generic 409
+  `delete.part_refused`, also at the end; its refusal never names a whole taken from a model
+  object or a clone's source.
+- An end with a maximum is checked at each link within an order of the transaction as well,
+  against the pending state of the transaction: a link past the maximum is refused at once
+  (`integrity.violated`, `cardinality.violated`) and aborts the transaction. To replace a link,
+  end the old one first or link with `"replace": true`.
 
 ## Locks
 

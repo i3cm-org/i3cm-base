@@ -974,7 +974,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `query-room`, `redact`, `room-kinds`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `query-room`, `redact`, `room-kinds`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1763,13 +1763,14 @@ ends are data.
   than its maximum is refused at once with `integrity.violated` (`cardinality.violated`, with the
   count the link would make), not only on the end state of the order. So nothing later in the
   order, no hook and no module code, sees an end of at most one link holding two. To replace a
-  link, end the old one first and link the new one after it in the same order; the other way
-  round is refused. This holds for every order alike: one a client or an SDK sends, and one module
+  link, end the old one first and link the new one after it in the same order, or link with
+  `"replace": true` (below); linking the new one first is refused. This holds for every order alike: one a client or an SDK sends, and one module
   code sends (`order`, also from a hook). A whole taken from a model object (`sameWholeAs`) is not
   named, as on the end state (`unnamed`). Minimums are checked on the end state only.
   `link` with `"replace": true` replaces in one step: at each end of the reference with a maximum
   that is reached (the holder's end at `from`, the target's end at `to`), the links counted there
-  (those to live objects) end, and then the new link is made. Each ended link is ended exactly as
+  (those to live objects) end, and then the new link is made, all within this one `link`
+  operation. Each ended link is ended exactly as
   an `unlink` of it: the same rights (write on a datum end), frozen objects refuse it, its ends
   get versions, it is listed in `unlinked`, and its hooks are the unlink hooks of both ends
   (`before` before anything changes, then `after` and `commit`), followed by the link hooks of the
@@ -1846,7 +1847,8 @@ ends are data.
   memberships, assignments, save conflicts, compartments and objects the kernel manages are never
   linked as parts over a module's reference (409 `partOf.kernel_object`), and a delete refuses a
   group, membership or assignment among its parts the same way; an account among the parts is
-  held to the rules of deleting it by name (a running deployment, a host's account).
+  held to the rules of deleting it by name (409 `deployment.active` for an approved or running
+  deployment, `partOf.kernel_object` for a host's account).
   The groups, memberships, assignments and settings
   that end with an object (its own rooms, the assignments and memberships of an account or group)
   are deleted with it, and only these kernel records of rights end their links. The rows of a
@@ -3688,6 +3690,7 @@ tenant.
 | `install.other_host` | 409 | another host's controller serves the install |
 | `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible (also confirming an install that is not in work); a malformed body |
 | `install.not_found` | 404 | no such install |
+| `install.bad_dry_run` | 400 | `dry_run` with another value than `true` or `false` (the operator's install route answers the same; without a store for its dry run it answers 400 `install.dry_run_unsupported`) |
 
 `install.version_conflict` names only the version on the instance, never another tenant's install;
 that some tenant installs another version of a module is all it tells.

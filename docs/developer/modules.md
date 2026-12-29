@@ -1043,8 +1043,9 @@ export const filters: Record<string, FilterDef> = {
   in the operation only. Types attached or detached along with it (imprinted or implied by rules)
   run no hooks of their own; a check that must hold for them belongs on the named type.
   **Parts deleted with their whole:** a part deleted with its whole runs the `delete` hooks
-  (`before`, `after`, `commit`) of every module whose type it carries, as if it were deleted by
-  name: `id` is the part, `deletedWith` the object deleted, `op` the `delete` of it. A `before`
+  (`before`, `after`, `commit`) of each active module whose type it carries and that has such
+  hooks, as if it were deleted by name: `id` is the part, `deletedWith` the object deleted, `op`
+  the `delete` of it (phase `commit` gets no `op`, as for any `commit` hook). A `before`
   hook that refuses refuses the whole delete. The one exception: a part that hangs at its whole
   (the whole of the delete through which the delete reaches it) over part references of the
   module itself only runs no hooks of that module. Such a link the module guards with its own
@@ -1068,7 +1069,10 @@ export const filters: Record<string, FilterDef> = {
   type attached or detached, a link over another reference), refuses the delete (409
   `delete.parts_changed`, send it again). Kernel objects with delete rules of their own (rooms,
   groups, memberships, assignments, save conflicts, compartments, objects the module sync
-  manages) never become parts over a module's reference (409 `partOf.kernel_object`).
+  manages) never become parts over a module's reference (409 `partOf.kernel_object`); a delete
+  whose parts include a group, membership or assignment is refused the same way, and an account among the parts is held to the rules of deleting it by name
+  (`deployment.active` for an approved or running deployment, `partOf.kernel_object` for a host's
+  account).
   **Deleting and references:** a delete keeps the object's links, and live references from outside
   protect their target: the order is refused with `object.referenced` at its end, after the `delete`
   hooks (see [Deleting](api.md#references-rights-and-deletion)). A module whose objects point at
@@ -1163,8 +1167,11 @@ export const filters: Record<string, FilterDef> = {
   when it is the object at the hook's end, `"other"` when it is the object at the other end (for
   a clone this happens for a link held by an object of the clone made before the new one, say a
   whole's clone pointing at the clone of its part). The new object's types come from the
-  operation; read only the end that exists. `new` is absent for explicit links and in the phases
-  `after` and `commit`. Hooks fire for these links also when the caller cannot read the whole
+  operation; read only the end that exists. A clone creates its objects one at a time, a whole
+  before its parts, each as a step of its own with its own hooks. A link is made in the step that
+  creates its second end. So `new` names only the object created in that step; the other end,
+  even one from the same clone, exists already and can be read. `new` is absent for explicit
+  links and in the phases `after` and `commit`. Hooks fire for these links also when the caller cannot read the whole
   (the module protects its wholes first), before the link's own rights are checked. A whole taken
   from a model object or a clone's source is never named in the answer: a refusal of such a hook
   loses the parameters that name it, and its id in the description and hint. When the caller
@@ -1184,6 +1191,13 @@ export const filters: Record<string, FilterDef> = {
   over it is answered with the generic 409 `link.replace_refused` or `unlink.refused`. An `unlink`
   by `end` whose `target` the caller cannot read runs no link hook: it is answered as for a target
   not linked (`reference.not_found`).
+* Parameters some hooks get beside the ones above:
+
+  | Parameter | Hooks | Meaning |
+  |---|---|---|
+  | `new` | `link` hooks in phase `before`, for a link the kernel makes for a new object (`sameWholeAs`, clone) | `"id"` or `"other"`: the end that does not exist yet; absent for explicit links and in other phases |
+  | `deletedWith` | `delete` hooks (`before`, `after`, `commit`) of a part deleted with its whole | the id of the object the delete named; absent when the object itself is deleted |
+  | `clonedFrom` | `create` hooks of a clone (every phase) | the id of the object's own source |
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state

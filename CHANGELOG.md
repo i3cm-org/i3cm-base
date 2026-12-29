@@ -6,32 +6,47 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+Pre-release of milestone 0.13, the fifth beta. The latest stable release stays 0.12.10. It adds
+folders, room kinds and seats, groups that become seats (`adopt`), late folder types for existing
+types, a dry run of an installation, `link` with `replace: true`, and the module query filter
+`room`. Three checks are stricter: an end with a maximum is checked at each link, not only at the
+end of the order; rooms, groups, memberships, assignments and other kernel objects with delete
+rules of their own are no parts over a module's reference (`partOf.kernel_object`); and a part
+deleted with its whole runs the `delete` hooks of its modules. For an upgrade from
+0.13.0-beta.4.1 read the upgrade notes below: rooms keep their name in `base:Structure`, link
+hooks also fire for the links the kernel makes for `sameWholeAs` and clones, and several
+refusals over objects the caller cannot read are now generic errors that name no ids.
+
 - **Folders.** The new abstract kernel type `base:Structure` holds the `name` of rooms and of the
   new `base:Folder`. A folder files objects that lie elsewhere (`items`, `@weak`: deleting an
-  object ends its filing everywhere, a folder protects nothing), forms trees over `parent` without
-  a depth limit, and belongs to an object over `of`. A structure with `base:Room` and
-  `base:Folder` is coincident: created as one, its parent folder follows its room. Modules declare
-  folder types in `module.ts` (`folderTypes`: compartments, accepted types). New routes under
-  `/v1/folders` list, read, file, take out, create, rename and delete folders; the catalog lists
-  the folder types; feature `folders`. New error ids: `folder.cycle`, `folder.two_wholes`,
-  `folder.coincident_parent`, `folder.coincident_items`, `folder.coincident`,
-  `folder.compartment_fixed`, `folder.type_not_accepted`, `folder.attach_room`,
-  `folder.item_unknown`, `folderTypes.bad_definition`, `rights.structure_type`; warning
+  object ends its filing everywhere, a folder protects nothing; an object is filed once, and
+  taking it out ends every filing), forms trees over `parent` without a depth limit, and belongs
+  to an object over `of`; neither `parent` nor `of` forms a cycle (`folder.cycle`). A structure
+  with `base:Room` and `base:Folder` is coincident: created as one, its parent folder follows its
+  room. Modules declare folder types in `module.ts` (`folderTypes`: compartments, accepted types,
+  the type of sub-folders `children`). Attaching a folder type creates its compartments,
+  detaching it frees them. A compartment, and a sub-folder made in an order with its parent, lies
+  only where its folder lies and moves with it; a compartment is not placed or taken out on its
+  own. Folders with compartments can be cloned. New routes under `/v1/folders` list, read, file,
+  take out, create, rename and delete folders. A sub-folder needs write on its parent (a frozen
+  parent takes none); `POST /v1/folders/{id}/children` takes an optional `type` (default: the
+  parent's folder type), needs `create` on that type, and the new folder lands where its parent
+  lies of its own first. Hanging an existing folder below a parent drops its own placements where
+  it then lies through the parent. Folder answers carry `typeTitles`, `of` as `{id, title}`, and
+  `folder` and `type` on entries; `GET /v1/folders/{id}` names the room `kind` and the
+  `operations` of a coincident structure. Folder list cursors are opaque (name and id: a rename
+  between pages skips nothing). The dry run of a delete and `object.referenced` carry
+  `params.folders`. Lists and searches over `base:Structure` ask each object for the right on the
+  part it carries (rooms: `base:Room`, folders: `base:Folder`), so a right or a block on folders
+  does not reach rooms. A right on a module's folder type covers the `base:Folder` part of its
+  folders; creating or cloning an object with such a folder part without the right answers
+  `rights.denied` naming that folder type. The folder routes need read on the folder part. The
+  catalog lists the folder types; feature `folders`. New error ids: `folder.cycle`,
+  `folder.two_wholes`, `folder.coincident_parent`, `folder.coincident_items`,
+  `folder.coincident`, `folder.coincident_fixed`, `folder.compartment_fixed`,
+  `folder.type_not_accepted`, `folder.attach_room`, `folder.item_unknown`, `folder.bad_cursor`,
+  `folder.not_a_folder_type`, `folderTypes.bad_definition`, `rights.structure_type`; warning
   `rights.folder_broad`.
-- **Folders, after review.** Lists and searches over `base:Structure` ask each object for the
-  right on the part it carries (rooms: `base:Room`, folders: `base:Folder`), so a right on folders
-  no longer lists rooms and a block on folders no longer hides rooms or stops creating one. A
-  right on a module's folder type covers the `base:Folder` part of its folders. The folder routes
-  need read on the folder part. No cycle over `of` either (`folder.cycle`); a sub-folder needs
-  write on its parent, and a frozen parent takes none. Sub-folders made in an order with their
-  parent, and compartments, lie only where their folder lies and move with it; a compartment is
-  not placed or taken out on its own. An object is filed once; taking it out ends every filing.
-  Folders with compartments can be cloned; attaching a folder type creates its compartments,
-  detaching it frees them. Folder answers carry `typeTitles`, `of` as `{id, title}` and `folder`
-  on entries; the dry run of a delete and `object.referenced` carry `params.folders`. Folder list
-  cursors are opaque (name and id: a rename between pages skips nothing). `POST
-  /v1/folders/{id}/children` takes an optional `type` (default: the parent's folder type). New
-  error ids `folder.bad_cursor`, `folder.coincident_fixed`, `folder.not_a_folder_type`.
 - **Room kinds and seats.** Modules declare room kinds in `module.ts` (`roomKinds`): a room
   given a kind at its creation (`base:Room.kind`, fixed afterwards) serves an object of the module
   and has the kind's seats. A seat is a group of the kernel at the room with an assignment of each
@@ -50,29 +65,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   whoever may grant memberships at the room and the module's carrier unseat from any seat, and a
   holder leaves any seat on its own, also at a room it does not read. The derived references
   follow a served object linked to a room or let go of it, given the served type, or cloned.
-  Attaching `base:Group` (or cloning a seat group) cannot forge a seat group; only a kernel group
-  lying in its room counts. Naming the kind a room already has in an update writes nothing, and
+  Only a kernel group lying in its room counts as a seat group; no one else names or marks a group
+  like one. Naming the kind a room already has in an update writes nothing, and
   so does any update left with no value (`"types": {}`, empty types): no version, no right beyond
   reading. A change of seating and the derived references of an object being linked to the room
-  at the same time wait for each other (a seat lock per room), so the object no longer misses a
-  holder. A lock on a served object refuses a change of seating only where it changes that
-  object, and names the object and the lock's holder only to a caller who reads it.
+  at the same time wait for each other (a seat lock per room), so the object misses no holder.
+  A lock on a served object refuses a change of seating only where it changes that object, and
+  names the object and the lock's holder only to a caller who reads it.
   Features `room-kinds` and `seats`. New error ids `roomKinds.bad_definition`,
   `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
   `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,
   `seat.holder_invalid`, `seat.not_holder`, `seat.kernel_only`, `seat.retired`,
   `seat.foreign_profile`, `seat.profile_fixed_room`, `seat.bad_derived`, `group.name_reserved`,
   `attribute.derived`, `operation.kernel_only`; warning `seat.profile_broad`.
-- **Folders, continued.** `GET /v1/folders/{id}` names the room `kind` and the `operations` of a
-  coincident structure; folder entries carry `type`. A folder type names the type of its
-  sub-folders (`children`). A sub-folder made by `POST /v1/folders/{id}/children` needs `create`
-  on its actual type and lands where the folder lies of its own first; hanging an existing folder
-  below a parent drops its own placements where it then lies through the parent.
 - **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
   silently after 10,000 visited objects.
-- **A refused right on the folder part names the folder type.** Creating or cloning an object
-  with a folder part of a module's folder type without the right answers `rights.denied` with
-  that folder type (`type`) instead of `base:Folder`.
 - **Module timeouts and traps are logged.** An operation, hook or view provider that runs out of
   time (`module.timeout`) or traps (`module.trap`) now writes a warning with the module, the
   operation or hook and the trap to the kernel log; before, only the caller saw the error.
@@ -89,14 +96,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `install.bad_dry_run`. The sync reports withdrawals as entries: `profiles.retired` (a profile
   the module no longer defines) and `block_removed` (a block the profile's new version lacks); a
   module sync and the tenants of a sync job (`GET /v1/operator/modules/sync/{job}`) carry them
-  in `withdraws` and the whole as `report`. Feature `install-dry-run`.
+  in `withdraws` and the whole as `report`. The operator's dry run takes the tables' locks while
+  each tenant's check runs, as an installation does; a server started without a store for it
+  answers 400 `install.dry_run_unsupported`. Feature `install-dry-run`.
 - **An end with a maximum is checked at the link.** A link that would give an end more links than
   its maximum is refused at once with `integrity.violated` (`cardinality.violated`), not only at
   the end of the order. Before, an order could link a second target to an end of at most one,
   let a hook check the first and act on the second, and end the first link again before the
   order ended. This applies alike to orders of clients and SDKs and to orders of module code
-  (also from hooks). Upgrade note: to replace a link, end the old one first; an order that links
-  the new one first is now refused, in module code as well.
+  (also from hooks).
 - **Parts deleted with their whole run their module's delete hooks.** Deleting an object deleted
   its parts with it, and only the hooks of the object named ran. An account that may create a
   type of module A could attach it to an object of module B, link that object as a part of a
@@ -118,9 +126,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   memberships, assignments, save conflicts, compartments, objects the module sync manages) are
   no longer linked as parts over a module's reference (409 `partOf.kernel_object`); a delete
   refuses a group, membership or assignment among its parts, and an account among its parts is
-  held to the rules of deleting it by name. Upgrade note: a module whose objects may be parts of
-  other modules' wholes, or of kernel folders, now gets `delete` hooks for them; check
-  `deletedWith` if the hook should act differently.
+  held to the rules of deleting it by name.
 - **The kernel's links of a new object fire link hooks.** The links a `create` with `sameWholeAs`
   makes to the wholes of the model object, and those a clone makes (to its wholes, the links it
   takes over, the links between its objects), fire the `before`, `after` and `commit` link hooks
@@ -134,8 +140,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   failure of module code or a transaction hook in that order (also at the end of an explicit
   transaction). When the caller cannot read that whole, a link hook's refusal (also one through a
   failing `call` or `order` of the hook) is answered with the generic 409 `create.link_refused`
-  or `clone.link_refused`, without anything of the hook's error. A clone now lays out link events
-  only for the ends a hook watches, reading their types in one batch per object.
+  or `clone.link_refused`, without anything of the hook's error.
 - **`link` with `replace: true`.** Since an end with a maximum is checked at the link, a part
   whose only room comes from its single whole (a sub-folder under `base:Folder.parent`, a module
   part with no room of its own) could not move to another whole at all: the plain link was
@@ -152,7 +157,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   end the same way; an `unlink` by `end` refuses a link at an unreadable other end with the
   generic 409 `unlink.refused` (both named that end before, as `object.not_found`). The Rust
   client has `Order::link_replace`. Feature `link-replace`.
-
 - **Placement rules over attached types.** The second step of a placement target (`end.end2`)
   may name a data end on `base:Room` of a type of the rule's module that is attached to the object
   the first end reaches (joined to its type by `@requires`, `@requiresAll`, `@imprintsOn` or
@@ -226,6 +230,36 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   room `r` with holder, profile and origin). A room the caller cannot read, or an unknown one,
   finds nothing; a `room` that is no id is `query.bad_filter`. An attribute named `room` is
   compared only under `equals`. Feature `query-room`.
+
+Upgrade notes:
+
+- The `name` of rooms moves from the table of `base:Room` to that of `base:Structure`; the kernel
+  copies it once at the first start. Writing and reading `base:Room.name` through the API stays as
+  it was; an object view shows the name in the part `base:Structure`. Profiles must not name
+  `base:Structure` (the module is refused at load). The search index finds room names under
+  `base:Structure` after the first start; a restore of a backup of an earlier version moves the
+  names of rooms there as well.
+- An end with a maximum is checked at the link. To replace a link, end the old one first, or link
+  with `"replace": true`; an order that links the new one first is now refused, in module code as
+  well.
+- A room, save conflict, group, membership, assignment, object the module sync manages or folder
+  compartment is refused as a part over a module's reference (409 `partOf.kernel_object`). A
+  delete of a whole whose parts include a group, membership or assignment is refused the same
+  way; end those links first. An account among the parts is held to the rules of deleting it by
+  name (409 `deployment.active` for an approved or running deployment, `partOf.kernel_object` for
+  a host's account).
+- A module whose objects may be parts of other modules' wholes, or of kernel folders, now gets
+  `delete` hooks for them when the whole is deleted; check `deletedWith` if the hook should act
+  differently.
+- Link hooks now also fire for the links the kernel makes for `sameWholeAs` and clones. In phase
+  `before` one end of such a link does not exist yet: check the parameter `new` and read only the
+  end that exists.
+- Clients handle the generic 409 refusals that name no ids: `create.link_refused`,
+  `clone.link_refused`, `delete.part_refused`, `link.replace_refused` and `unlink.refused`. 409
+  `delete.parts_changed` and `link.replace_changed` mean: send the request again.
+- `unlink` by `end` with a `target` the caller cannot read answers 404 `reference.not_found`
+  whether a link exists or not, and an `unlink` by link id refused at an end the caller cannot
+  read answers as for an unknown link id.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 
@@ -363,15 +397,6 @@ before the upgrade.
   delete accounts handle 409 `account.open_save_conflicts` (repeat with the confirmation). For every
   save a lost lock is now answered before an outdated state: a save with both gets 409 with
   `X-WOPI-Lock`, not 1010.
-
-Upgrade notes:
-
-- The `name` of rooms moves from the table of `base:Room` to that of `base:Structure`; the kernel
-  copies it once at the first start. Writing and reading `base:Room.name` through the API stays as
-  it was; an object view shows the name in the part `base:Structure`. Profiles must not name
-  `base:Structure` (the module is refused at load). The search index finds room names under
-  `base:Structure` after the first start; a restore of a backup of an earlier version moves the
-  names of rooms there as well.
 
 ## 0.13.0-beta.3 (2026-12-26)
 

@@ -412,7 +412,12 @@ needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, 
 (`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
 (`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
 the kernel will start for the folder routes on it (operations marked `kernelOnly`; the routes
-come in a later release).
+come in a later release). A declaration that does not fit is `roomKinds.bad_definition` (with
+`module` and `kind`): a kind or seat name that is empty, repeated or holds `:` or `/`, a
+`serves.via` that is not a reference of the served type to one `base:Room`, unknown types in
+`folder`, `folderOperations` on a kind without `folder` or with other keys, an operation (of a
+folder operation or a seat) the module does not have, a `fill` other than `grant` or
+`operation`, or a seat without profiles.
 
 A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
 `<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
