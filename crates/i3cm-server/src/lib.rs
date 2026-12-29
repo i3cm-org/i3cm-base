@@ -340,8 +340,15 @@ impl Operator {
 }
 
 /// `GET /v1/operator/registry`, `POST /v1/operator/modules/install` (`{"name", "version"?}` from
-/// the registry); in force after the next start of the main container.
+/// the registry); in force after the next start of the main container. Without a store the
+/// install route refuses a dry run (`install.dry_run_unsupported`).
 pub fn operator_router(op: Operator) -> axum::Router {
+    operator_router_with(op, None)
+}
+
+/// [`operator_router`] with the store of this server: the install route then offers its dry run
+/// (`?dry_run=true`), which reports per tenant the sync the next start would run.
+pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router {
     use axum::Json;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -374,73 +381,134 @@ pub fn operator_router(op: Operator) -> axum::Router {
         )
         .route(
             "/v1/operator/modules/install",
-            post(|State(op): State<Operator>, h: HeaderMap, Json(b): Json<Value>| async move {
-                if !ok(&op, &h) {
-                    return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
-                }
-                let Some(src) = &op.registry else {
-                    return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
-                };
-                let Some(name) = b["name"].as_str() else {
-                    return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into());
-                };
-                // the key file as it is now (changed keys hold without a restart)
-                let trust = match op.trust_now() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        // the details (path, line) go to the log, not to the caller
-                        tracing::error!("trusted keys unreadable: {e:#}");
+            post(move |State(op): State<Operator>, h: HeaderMap, uri: axum::http::Uri, Json(b): Json<Value>| {
+                let store = store.clone();
+                async move {
+                    if !ok(&op, &h) {
+                        return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
+                    }
+                    let asked = uri.query().unwrap_or_default().split('&').find_map(|kv| match kv.split_once('=') {
+                        Some(("dry_run", v)) => Some(v.to_string()),
+                        None if kv == "dry_run" => Some(String::new()),
+                        _ => None,
+                    });
+                    let dry = match i3cm_api::dry_run_asked(asked.as_deref()) {
+                        Ok(d) => d,
+                        Err(e) => return fail(StatusCode::BAD_REQUEST, &e.error_id, e.description),
+                    };
+                    // the dry run reports per tenant: it needs the store of this server
+                    if dry && store.is_none() {
                         return fail(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "operator.trust_unreadable",
-                            "the trusted keys of this instance cannot be read; see the server log".into(),
+                            StatusCode::BAD_REQUEST,
+                            "install.dry_run_unsupported",
+                            "this server offers no dry run of an install".into(),
                         );
                     }
-                };
-                match install::install_from_registry_with(
-                    &op.db_url,
-                    &op.catalog,
-                    &op.modules_dir,
-                    src,
-                    name,
-                    b["version"].as_str(),
-                    &trust,
-                )
-                .await
-                {
-                    Ok(r) => {
-                        // the note in the caller's language (Accept-Language), English otherwise
-                        let lang =
-                            i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
-                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default())
-                            .unwrap_or_else(|| "the installation is in force after the next start of the server".into());
-                        (StatusCode::OK, Json(json!({"installed": r, "note": note})))
-                    }
-                    Err(e) => {
-                        // refusals with their own error id (`<id>: <text>`) keep it
-                        let msg = format!("{e:#}");
-                        let id = [
-                            "attribute.type_changed",
-                            "install.supertype_changed",
-                            "profile.guardian_not_allowed",
-                            i3cm_wasm::CODE_MISMATCH,
-                            i3cm_wasm::CODE_INVALID,
-                            install::KERNEL_FEATURE_MISSING,
-                            install::KERNEL_TOO_OLD,
-                        ]
-                        .into_iter()
-                        .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
-                        .unwrap_or("operator.install_failed");
-                        // a fault of the kernel (its engine), not of the package
-                        if msg.starts_with(&format!("{}:", install::INTERNAL)) {
-                            tracing::error!("module install failed: {msg}");
+                    let Some(src) = &op.registry else {
+                        return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
+                    };
+                    let Some(name) = b["name"].as_str() else {
+                        return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into());
+                    };
+                    // the key file as it is now (changed keys hold without a restart)
+                    let trust = match op.trust_now() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            // the details (path, line) go to the log, not to the caller
+                            tracing::error!("trusted keys unreadable: {e:#}");
                             return fail(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal",
-                                "the kernel could not check the module code; see the server log".into(),
+                                "operator.trust_unreadable",
+                                "the trusted keys of this instance cannot be read; see the server log".into(),
                             );
                         }
-                        fail(StatusCode::BAD_REQUEST, id, msg)
+                    };
+                    let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+                    let result = if let (true, Some(store)) = (dry, &store) {
+                        // everything the installation checks, then per tenant the sync the next
+                        // start would run, all rolled back
+                        match install::dry_install_from_registry_with(
+                            &op.db_url,
+                            &op.catalog,
+                            &op.modules_dir,
+                            src,
+                            name,
+                            b["version"].as_str(),
+                            &trust,
+                        )
+                        .await
+                        {
+                            Ok((version, d)) => {
+                                let module = d.installed.module.clone();
+                                match store.install_dry_run(d.model, &module).await {
+                                    Ok(tenants) => Ok(json!({"installed": d.installed, "dry_run": true, "module": module,
+                                        "version": version, "tenants": tenants})),
+                                    Err(e) => {
+                                        tracing::error!(error_id = %e.error_id, "dry run of an installation failed: {}", e.description);
+                                        let mut v = serde_json::to_value(&e).unwrap_or_default();
+                                        if v.get("hint").is_none_or(Value::is_null) {
+                                            v["hint"] = json!(i3cm_core::hints::hint_in(&e.error_id, lang, &e.params));
+                                        }
+                                        let code = match e.kind {
+                                            i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                                            i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
+                                            i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                                            i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                                            _ => StatusCode::BAD_REQUEST,
+                                        };
+                                        return (code, Json(v));
+                                    }
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        install::install_from_registry_with(
+                            &op.db_url,
+                            &op.catalog,
+                            &op.modules_dir,
+                            src,
+                            name,
+                            b["version"].as_str(),
+                            &trust,
+                        )
+                        .await
+                        .map(|r| {
+                            // the note in the caller's language (Accept-Language), English otherwise
+                            let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default())
+                                .unwrap_or_else(|| "the installation is in force after the next start of the server".into());
+                            json!({"installed": r, "note": note})
+                        })
+                    };
+                    match result {
+                        Ok(v) => (StatusCode::OK, Json(v)),
+                        Err(e) => {
+                            // refusals with their own error id (`<id>: <text>`) keep it
+                            let msg = format!("{e:#}");
+                            let id = [
+                                "attribute.type_changed",
+                                "install.supertype_changed",
+                                "folder.attach_room",
+                                "profile.guardian_not_allowed",
+                                i3cm_wasm::CODE_MISMATCH,
+                                i3cm_wasm::CODE_INVALID,
+                                install::KERNEL_FEATURE_MISSING,
+                                install::KERNEL_TOO_OLD,
+                            ]
+                            .into_iter()
+                            .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
+                            .unwrap_or("operator.install_failed");
+                            // a fault of the kernel (its engine), not of the package
+                            if msg.starts_with(&format!("{}:", install::INTERNAL)) {
+                                tracing::error!("module install failed: {msg}");
+                                return fail(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal",
+                                    "the kernel could not check the module code; see the server log".into(),
+                                );
+                            }
+                            fail(StatusCode::BAD_REQUEST, id, msg)
+                        }
                     }
                 }
             }),
@@ -554,7 +622,18 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                         None => store.sync_modules_all_with(true).await,
                     };
                     let v = match res {
-                        Ok(v) => json!({"job": id, "status": "done", "tenant": tenant, "tenants": v}),
+                        Ok(v) => {
+                            // each tenant's sync also as a report of the fixed form
+                            let tenants: Vec<Value> = v
+                                .iter()
+                                .map(|s| {
+                                    let mut t = serde_json::to_value(s).unwrap_or_default();
+                                    t["report"] = s.report();
+                                    t
+                                })
+                                .collect();
+                            json!({"job": id, "status": "done", "tenant": tenant, "tenants": tenants})
+                        }
                         Err(e) => json!({"job": id, "status": "failed", "tenant": tenant, "error": e}),
                     };
                     jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, v);
@@ -628,7 +707,7 @@ where
     let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));
     let stopping = store.clone();
     if let Some(op) = op {
-        app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
+        app = app.merge(purge_router(op.token.clone(), store.clone())).merge(operator_router_with(op, Some(store)));
     }
     let stop = async move {
         stop.await;

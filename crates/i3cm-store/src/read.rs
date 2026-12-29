@@ -575,9 +575,32 @@ pub struct ListQuery {
     /// With `q`: the last word also matches as the start of a word.
     #[serde(default)]
     pub prefix: bool,
+    /// `false`: groups that are seats of rooms (seat groups) are left out.
+    #[serde(default)]
+    pub seats: Option<bool>,
 }
 
 impl Store {
+    /// Whether a list of type `t` may hold groups (seat groups among them).
+    fn lists_groups(&self, t: &str) -> bool {
+        t == crate::order::GROUP || self.model.is_a(t, crate::order::GROUP) || self.model.is_a(crate::order::GROUP, t)
+    }
+
+    /// Whether object `id` is a seat group (`base:Group.seat` set).
+    async fn is_seat_group<C: GenericClient>(&self, c: &C, tenant: Uuid, id: Uuid) -> Result<bool> {
+        let gt = type_table(self.model.require_type(crate::order::GROUP)?);
+        Ok(c.query_opt(
+            &format!(
+                "SELECT 1 FROM {gt} WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND {} IS NOT NULL",
+                col(i3cm_core::catalog::GROUP_SEAT_ATTR)
+            ),
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .is_some())
+    }
+
     /// Unset attributes render as empty text in display templates.
     /// Whether an object shows as of type `t`: its own part or a supertype part is readable
     /// (`readable` by part type). The rule of the view, shared with set-based entry names.
@@ -1273,6 +1296,17 @@ impl Store {
         Ok(types_of(c, tenant, id, None).await?.into_keys().collect())
     }
 
+    /// The types of each of `ids` (live types, implied ones included), in one read; an object
+    /// without live types is missing from the answer.
+    pub async fn types_in_many(
+        &self,
+        c: &tokio_postgres::Client,
+        tenant: Uuid,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<String>>> {
+        Ok(types_of_many(c, tenant, ids).await?.into_iter().map(|(id, t)| (id, t.into_keys().collect())).collect())
+    }
+
     /// All tenant ids (scheduler).
     pub async fn tenant_ids(&self) -> Result<Vec<Uuid>> {
         let c = self.client().await?;
@@ -1421,6 +1455,27 @@ impl Store {
         self.query_origin(c, ctx, t, expr, query_origin_of(expr), after, limit, None, lang).await
     }
 
+    /// As `query_in`, only objects placed in room `room` (of their own, by a rule or through a
+    /// whole; the filter key `room` of module code). The room itself must be readable to the
+    /// caller: an unknown or unreadable room answers like a room without such objects.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_in_room(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        t: &str,
+        expr: &str,
+        room: Uuid,
+        after: Option<Uuid>,
+        limit: i64,
+        lang: &str,
+    ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
+        if !self.readable_on(c, ctx, room).await? {
+            return Ok((vec![], None));
+        }
+        self.query_origin_in(c, ctx, t, expr, query_origin_of(expr), after, limit, None, Some(room), lang).await
+    }
+
     /// As `query_in`, for an expression from the signed catalog (a named filter of a lock):
     /// reference paths inside it are allowed.
     #[allow(clippy::too_many_arguments)]
@@ -1436,8 +1491,26 @@ impl Store {
         text: Option<&crate::search::TextMatch>,
         lang: &str,
     ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
+        self.query_origin_in(c, ctx, t, expr, origin, after, limit, text, None, lang).await
+    }
+
+    /// [`Store::query_origin`], with `room` only objects placed in that room.
+    #[allow(clippy::too_many_arguments)]
+    async fn query_origin_in(
+        &self,
+        c: &tokio_postgres::Client,
+        ctx: &Ctx,
+        t: &str,
+        expr: &str,
+        origin: i3cm_core::paths::Origin,
+        after: Option<Uuid>,
+        limit: i64,
+        text: Option<&crate::search::TextMatch>,
+        room: Option<Uuid>,
+        lang: &str,
+    ) -> Result<(Vec<ObjectView>, Option<Uuid>)> {
         let limit = limit.clamp(1, 500);
-        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit, text)? else {
+        let Some((sql, params)) = self.query_origin_sql(ctx, t, expr, origin, after, limit, text, room)? else {
             return Ok((vec![], None));
         };
         let ids: Vec<Uuid> = c.query(&sql, &refs(&params)).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
@@ -1467,7 +1540,7 @@ impl Store {
     /// diagnosis (`EXPLAIN`).
     #[doc(hidden)]
     pub fn query_sql(&self, ctx: &Ctx, t: &str, expr: &str, after: Option<Uuid>, limit: i64) -> Result<Option<(String, Vec<Param>)>> {
-        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500), None)
+        self.query_origin_sql(ctx, t, expr, query_origin_of(expr), after, limit.clamp(1, 500), None, None)
     }
 
     /// The statement of [`Store::query_origin`]. Each rights branch walks the type in id order
@@ -1483,6 +1556,7 @@ impl Store {
         after: Option<Uuid>,
         limit: i64,
         text: Option<&crate::search::TextMatch>,
+        room: Option<Uuid>,
     ) -> Result<Option<(String, Vec<Param>)>> {
         let def = self.model.require_type(t)?;
         let access = self.access(ctx, Art::Read, t)?;
@@ -1504,6 +1578,15 @@ impl Store {
         }
         if let Some(m) = text {
             conds.push_str(&format!(" AND {}", self.text_match_cond(ctx, m, "x.object_id", &mut params)?));
+        }
+        // the objects placed in one room: from its placements (an index by room), so the rest
+        // of the room's content is not read
+        if let Some(r) = room {
+            params.push(Box::new(r));
+            conds.push_str(&format!(
+                " AND x.object_id IN (SELECT p.object_id FROM object_room p WHERE p.tenant_id=$1 AND p.room_id=${} AND p.valid_to IS NULL)",
+                params.len()
+            ));
         }
         let from = format!("FROM {} x", type_table(def));
         let wh = format!("WHERE x.tenant_id=$1 AND x.valid_to IS NULL AND x.deleted_at IS NULL AND {CURRENT_STATE}{conds}");
@@ -2259,6 +2342,17 @@ impl Store {
             let rs = c.query(sql, &p).await.map_err(db)?;
             add(kind, &rs);
         }
+        // the versions the kernel wrote when the object's type became a folder type (its values
+        // moved to their new place in the schema, see `folder_move`)
+        let rs = c
+            .query(
+                "SELECT c.txn FROM object_change c JOIN txn t ON t.tenant_id=c.tenant_id AND t.id=c.txn \
+                 WHERE c.tenant_id=$1 AND c.object_id=$2 AND c.kind = 0 AND t.function = 'migration'",
+                &p,
+            )
+            .await
+            .map_err(db)?;
+        add("migration", &rs);
         for t in &tables {
             // a row that only carries the deletion mark of the object (its version is the delete,
             // the same `now()` as the state's mark) is no change of attributes
@@ -2325,6 +2419,7 @@ impl Store {
             let visible = match kind {
                 "created" | "state" | "frozen" => whole,
                 "content" => content_visible,
+                "migration" => !readable.is_empty(),
                 "type" | "attributes" => detail
                     .as_ref()
                     .map(|t| self.model.table_types(&[t.clone()].into_iter().collect()).iter().any(|x| readable.contains(x)))
@@ -2611,9 +2706,18 @@ impl Store {
             let w = if combined.is_empty() { w } else { combined.as_str() };
             let (views, _) =
                 self.query_origin(&c, ctx, t, w, query_origin_of(w), q.after, q.limit.unwrap_or(100), text.as_ref(), lang).await?;
+            // without seat groups: left out of the page (which may then hold fewer)
+            let mut seat_groups = BTreeSet::new();
+            if q.seats == Some(false) && self.lists_groups(t) {
+                for v in &views {
+                    if self.is_seat_group(&**c, ctx.tenant, v.id).await? {
+                        seat_groups.insert(v.id);
+                    }
+                }
+            }
             return Ok(views
                 .into_iter()
-                .filter(|v| !v.deleted)
+                .filter(|v| !v.deleted && !seat_groups.contains(&v.id))
                 .map(|v| Summary {
                     id: v.id,
                     display_name: self.main_type(&v.types).map(|x| x.display_name.clone()).unwrap_or_default(),
@@ -2636,6 +2740,13 @@ impl Store {
         let mut conds = vec![];
         if let Some(m) = &text {
             conds.push(self.text_match_cond(ctx, m, "x.object_id", &mut params)?);
+        }
+        if q.seats == Some(false) && self.lists_groups(t) {
+            let gt = type_table(self.model.require_type(crate::order::GROUP)?);
+            conds.push(format!(
+                "NOT EXISTS (SELECT 1 FROM {gt} g WHERE g.tenant_id=x.tenant_id AND g.object_id=x.object_id AND g.valid_to IS NULL AND g.{} IS NOT NULL)",
+                col(i3cm_core::catalog::GROUP_SEAT_ATTR)
+            ));
         }
         let order_col = match &q.attr {
             Some(a) => {
@@ -3317,6 +3428,12 @@ pub(crate) fn end_step<'a>(
     // `Model::end_by_name`)
     if found.len() > 1 && found.iter().any(|f| f.reference == i3cm_core::catalog::CLONED_FROM) {
         found.retain(|f| f.reference != i3cm_core::catalog::CLONED_FROM);
+    }
+    // a room that is also a folder: `parent` and `children` stay the room's ends, as before rooms
+    // could be folders (the kernel keeps the folder's parent equal to the room's); the folder
+    // routes name the folder's reference themselves
+    if found.len() > 1 && found.iter().any(|f| f.reference == i3cm_core::catalog::ROOM_PARENT) {
+        found.retain(|f| f.reference != i3cm_core::catalog::FOLDER_PARENT);
     }
     if found.len() > 1
         && let Some(ns) = prefer

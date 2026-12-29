@@ -739,6 +739,14 @@ impl Store {
             .collect();
         files.sort();
         let maps: HashMap<String, BTreeMap<String, String>> = cols.iter().map(|(t, c)| (t.clone(), camel_map(c))).collect();
+        // the tables of rooms and of structures, when structures hold the names
+        let names: Option<(String, String)> =
+            match (self.model.type_def(i3cm_core::catalog::ROOM), self.model.type_def(i3cm_core::catalog::STRUCTURE)) {
+                (Some(r), Some(st)) if st.attributes.iter().any(|a| a.name == "name") => {
+                    Some((crate::schema::type_table(r), crate::schema::type_table(st)))
+                }
+                _ => None,
+            };
         let mut buf: Vec<Staged> = vec![];
         let mut later = vec![];
         let mut last: i64 = 0;
@@ -811,7 +819,25 @@ impl Store {
                     if !["opened", "closed", "object", "state", "purged", "redacted"].contains(&op) {
                         return Err(bad(format!("unknown op {op}")));
                     }
-                    let m: BTreeMap<String, Box<RawValue>> = serde_json::from_str(row.get()).map_err(|e| bad(format!("row: {e}")))?;
+                    let mut m: BTreeMap<String, Box<RawValue>> = serde_json::from_str(row.get()).map_err(|e| bad(format!("row: {e}")))?;
+                    // a backup of an earlier version holds the name of a room in the rows of
+                    // `base:Room`: it goes to those of `base:Structure`, which declares it now
+                    if let Some((room, structure)) = &names
+                        && table == room.as_str()
+                        && m.contains_key("name")
+                        && let Some(smap) = maps.get(structure)
+                    {
+                        let name = m.remove("name");
+                        let mut sm: BTreeMap<String, Box<RawValue>> =
+                            m.iter().filter(|(k, _)| *k != "name" && smap.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                        if let Some(n) = name {
+                            sm.insert("name".into(), n);
+                        }
+                        let sspec = spec_of(structure).ok_or_else(|| {
+                            invalid("restore.unknown_table", "no backup of the structures").with("table", structure.clone())
+                        })?;
+                        buf.push(staged(&maps, structure, op, seq, txn, sm, sspec.key)?);
+                    }
                     buf.push(staged(&maps, table, op, seq, txn, m, spec.key)?);
                 }
                 if buf.len() >= 1000 {

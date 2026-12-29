@@ -549,7 +549,13 @@ impl Store {
                 sess.apply(
                     self,
                     &mut ctx,
-                    &crate::order::Op::Link { reference: st.reference.clone(), from: from.to_string(), to: to.to_string(), rank: None },
+                    &crate::order::Op::Link {
+                        reference: st.reference.clone(),
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        rank: None,
+                        replace: false,
+                    },
                 )
                 .await?;
             }

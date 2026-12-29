@@ -148,9 +148,14 @@ impl Store {
             )
             .await
             .map_err(db)?;
+            // a room has a row of its own type and one of `base:Structure`, which holds its name
             let rt = type_table(self.model.require_type("base:Room")?);
+            tx.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)"), &[&tenant, &root, &txn])
+                .await
+                .map_err(db)?;
+            let st = type_table(self.model.require_type(i3cm_core::catalog::STRUCTURE)?);
             tx.execute(
-                &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"),
+                &format!("INSERT INTO {st} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'root')"),
                 &[&tenant, &root, &txn],
             )
             .await
@@ -220,8 +225,20 @@ impl Store {
                 same_rooms_as: None,
                 same_whole_as: None,
             });
-            ops.push(Op::Link { reference: "base:GroupMembership.group".into(), from: "m".into(), to: "admins".into(), rank: None });
-            ops.push(Op::Link { reference: "base:GroupMembership.member".into(), from: "m".into(), to: "admin".into(), rank: None });
+            ops.push(Op::Link {
+                reference: "base:GroupMembership.group".into(),
+                from: "m".into(),
+                to: "admins".into(),
+                rank: None,
+                replace: false,
+            });
+            ops.push(Op::Link {
+                reference: "base:GroupMembership.member".into(),
+                from: "m".into(),
+                to: "admin".into(),
+                rank: None,
+                replace: false,
+            });
             let res = self.execute(&mut ctx, &Order { dry_run: false, ops, ..Default::default() }).await?;
             let created: BTreeMap<String, Uuid> = res.created;
 
@@ -787,6 +804,29 @@ impl Store {
         if self.has_lifecycle(name, "activate") && self.order_runner().is_none() {
             return Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", name));
         }
+        // objects of a type that became a folder type while the module was not active get the
+        // folder part first (see `folder_move`): under the tenant's sync lock (no sync moves or
+        // changes the same objects meanwhile), not by an instance a later one superseded, and
+        // only for a module still inactive once the lock is held
+        if !dry_run && self.folder_move_due(&**self.client().await?, tenant, &m).await? {
+            let mut lc = self.client().await?;
+            let lock = lc.transaction().await.map_err(db)?;
+            self.take_sync_lock(&lock, tenant).await?;
+            let rows = self.sync_rows(&*lock, tenant).await?;
+            if self.is_superseded(&rows) {
+                return Err(BaseError::conflict(
+                    "module.stale",
+                    "this container runs an older module state than a live container; it serves the tenant as that one left it and changes no profiles",
+                )
+                .with("module", name));
+            }
+            if lock.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.is_some()
+            {
+                return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
+            }
+            self.move_late_folders(tenant, &m).await?;
+            lock.commit().await.map_err(db)?;
+        }
         // guardian context with the module visible, for creating its rooms and carriers
         let mut gctx = ctx.clone();
         gctx.subject.guardian = true;
@@ -1338,8 +1378,12 @@ impl Store {
         .await
         .map_err(db)?;
         let rt = type_table(self.model.require_type("base:Room")?);
+        c.execute(&format!("INSERT INTO {rt} (tenant_id, object_id, valid_from) VALUES ($1,$2,$3)"), &[&tenant, &id, &txn])
+            .await
+            .map_err(db)?;
+        let st = type_table(self.model.require_type(i3cm_core::catalog::STRUCTURE)?);
         c.execute(
-            &format!("INSERT INTO {rt} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"),
+            &format!("INSERT INTO {st} (tenant_id, object_id, valid_from, \"name\") VALUES ($1,$2,$3,'park')"),
             &[&tenant, &id, &txn],
         )
         .await
@@ -1413,6 +1457,99 @@ pub struct ModuleSync {
     /// `{"part", "end", "whole", "reference"}` each.
     #[serde(rename = "partsWidened", default, skip_serializing_if = "Vec::is_empty")]
     pub parts_widened: Vec<Value>,
+    /// What the sync takes away from people or opens to them, as entries `{"id", "params",
+    /// "description"}`: `profiles.retired` (a profile the module no longer defines; kept, its
+    /// assignments act on), `block_removed` (a block the profile's new version lacks). Each is
+    /// also named in `warnings`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdraws: Vec<Value>,
+    /// Changes with an id of their own, as entries `{"id", "params", "description"}`:
+    /// `types.supertype_added` (a type that became a folder type: its objects got the folder
+    /// part, their items and name moved). Each is also named in `changes`.
+    #[serde(rename = "changeEntries", default, skip_serializing_if = "Vec::is_empty")]
+    pub change_entries: Vec<Value>,
+}
+
+/// The tables of a catalog the running server has not loaded, brought about inside a transaction
+/// that is rolled back (a dry run of an installation): the statements as an installation runs
+/// them, a database of an earlier version taken over as the installation takes it over.
+pub(crate) struct DrySchema {
+    system: Vec<String>,
+    ddl: Vec<String>,
+    old: Vec<String>,
+    old_whole: String,
+}
+
+impl DrySchema {
+    /// From the running catalog to `new`.
+    pub(crate) fn new(running: &Model, new: &Model) -> DrySchema {
+        let system = crate::schema::statements(crate::schema::SYSTEM);
+        let old_ddl = crate::schema::catalog_ddl(running);
+        let old_whole = crate::schema_ensure::whole_hash(crate::schema::SYSTEM, &old_ddl);
+        let old = system.iter().chain(&old_ddl).cloned().collect();
+        DrySchema { ddl: crate::schema::catalog_ddl(new), system, old, old_whole }
+    }
+
+    /// Run the statements not applied yet in the open transaction of `c`.
+    pub(crate) async fn apply<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<()> {
+        use crate::schema_ensure::{self as ensure, Mode};
+        let all: Vec<String> = self.system.iter().chain(&self.ddl).cloned().collect();
+        if ensure::due(c, &all).await? {
+            ensure::lock_xact(c).await?;
+            if ensure::due(c, &self.old).await? {
+                ensure::adopt(c, &self.old_whole, &self.old).await?;
+            }
+            Box::pin(ensure::ensure(c, &self.system, Mode::Transaction)).await?;
+            Box::pin(ensure::ensure(c, &self.ddl, Mode::Transaction)).await?;
+        }
+        // the order's own wait for locks again (taking the lock of migrations resets it)
+        c.batch_execute(&format!("SET LOCAL lock_timeout = '{}s'", crate::session::LOCK_WAIT_SECS)).await.map_err(db)?;
+        Ok(())
+    }
+}
+
+/// What an activation did (or a dry run of it would do), as a module sync reports it.
+pub fn activation_sync(tenant: Uuid, a: &Activation, version: Option<&str>) -> ModuleSync {
+    let m = &a.module;
+    let mut changes: Vec<String> = a.rooms.iter().map(|r| format!("{m}: room {r} created")).collect();
+    changes.extend(a.profiles.iter().map(|p| format!("{m}: profile {p} created")));
+    changes.extend(a.carriers.iter().map(|c| format!("{m}: carrier {c} created")));
+    if a.imprinted > 0 {
+        changes.push(format!("{m}: {} objects imprinted", a.imprinted));
+    }
+    changes.push(format!("{m}: version {} recorded", version.unwrap_or("-")));
+    ModuleSync {
+        tenant,
+        changes,
+        warnings: a.warnings.clone(),
+        frozen_skipped: a.frozen_skipped.clone(),
+        requires_unmet: a.requires_unmet.clone(),
+        ..Default::default()
+    }
+}
+
+impl ModuleSync {
+    /// The sync as a report of the fixed form `{"changes", "withdraws", "warnings"}`: changes and
+    /// warnings as texts (a warning that a withdrawal names already is left out), the modules
+    /// that failed as entries `{"id", "params", "description", "hint"}` among the warnings.
+    pub fn report(&self) -> Value {
+        let named: std::collections::BTreeSet<&str> =
+            self.withdraws.iter().filter_map(|w| w.get("description").and_then(Value::as_str)).collect();
+        let mut warnings: Vec<Value> = self.warnings.iter().filter(|w| !named.contains(w.as_str())).map(|w| json!(w)).collect();
+        for e in &self.failed {
+            let mut x = json!({"id": e.error_id, "params": e.params, "description": e.description});
+            if let Some(h) = &e.hint {
+                x["hint"] = json!(h);
+            }
+            warnings.push(x);
+        }
+        // changes with an id first, as entries; the texts they name are not repeated
+        let entered: std::collections::BTreeSet<&str> =
+            self.change_entries.iter().filter_map(|w| w.get("description").and_then(Value::as_str)).collect();
+        let mut changes: Vec<Value> = self.change_entries.clone();
+        changes.extend(self.changes.iter().filter(|c| !entered.contains(c.as_str())).map(|c| json!(c)));
+        json!({"changes": changes, "withdraws": self.withdraws, "warnings": warnings})
+    }
 }
 
 /// Order of two module versions by semantic versioning (`MAJOR.MINOR.PATCH`, a pre-release
@@ -1517,7 +1654,21 @@ impl Store {
                         continue;
                     }
                 }
-                match self.sync_module(tenant, &m, root, &inactive, development, &mut out).await {
+                // a type that became a folder type: its objects get the folder part first, in
+                // pages of their own (the module's hooks may read them as folders)
+                let synced = match self.move_late_folders(tenant, &m).await {
+                    Ok(entries) => {
+                        for e in entries {
+                            if let Some(d) = e.get("description").and_then(Value::as_str) {
+                                out.changes.push(d.to_string());
+                            }
+                            out.change_entries.push(e);
+                        }
+                        self.sync_module(tenant, &m, root, &inactive, development, &mut out, None).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match synced {
                     Ok(c) => committed |= c,
                     // no connection in time, a fault of the database: the sync failed as a whole;
                     // the tenant stays closed and is tried again (modules committed so far stay),
@@ -1605,7 +1756,11 @@ impl Store {
     }
 
     /// Sync one module in a tenant, in a transaction of its own; `Ok(true)` when it changed
-    /// something (committed), `Err` when it failed (nothing of it changed).
+    /// something (committed), `Err` when it failed (nothing of it changed). With `dry` (a dry run
+    /// of an installation) the transaction first brings the tables to the catalog of this store
+    /// and is rolled back at the end: the same checks and the same report, nothing kept, no
+    /// lifecycle hook run.
+    #[allow(clippy::too_many_arguments)]
     async fn sync_module(
         &self,
         tenant: Uuid,
@@ -1614,6 +1769,7 @@ impl Store {
         inactive: &std::collections::BTreeSet<String>,
         development: bool,
         out: &mut ModuleSync,
+        dry: Option<&DrySchema>,
     ) -> Result<bool> {
         let name = m.name.clone();
         let mut gctx = Ctx {
@@ -1649,6 +1805,30 @@ impl Store {
         };
         let mut sess =
             self.begin(&gctx, &crate::session::Audit { module: Some(name.clone()), function: Some("sync".into()), tool: None }).await?;
+        if let Some(d) = dry
+            && let Err(e) = d.apply(sess.client()).await
+        {
+            sess.abort().await;
+            return Err(e);
+        }
+        // a dry run names the objects that would become folders (the move itself runs before
+        // the module's sync, in pages of its own)
+        if dry.is_some() {
+            match self.late_folder_counts(sess.client(), tenant, m).await {
+                Ok(counts) => {
+                    for e in Self::late_folder_dry_entries(&name, &counts) {
+                        if let Some(d) = e.get("description").and_then(Value::as_str) {
+                            out.changes.push(d.to_string());
+                        }
+                        out.change_entries.push(e);
+                    }
+                }
+                Err(e) => {
+                    sess.abort().await;
+                    return Err(e);
+                }
+            }
+        }
         // the tenant's sync lock is held by the caller for the whole sync; a module held after an
         // earlier failure is released in its own transaction (back with a rollback), so its own
         // lifecycle hooks are not refused as held, and the release alone is a change to commit
@@ -1681,9 +1861,12 @@ impl Store {
         };
         for p in &have_profiles {
             if !m.profiles.iter().any(|d| &d.name == p) {
-                out.warnings.push(format!("{name}: profile {p} is no longer defined by the module (kept)"));
+                let text = format!("{name}: profile {p} is no longer defined by the module (kept)");
+                out.withdraws.push(json!({"id": "profiles.retired", "params": {"module": name, "profile": p}, "description": text}));
+                out.warnings.push(text);
             }
         }
+        let mut withdraws: Vec<Value> = vec![];
         let mut warnings: Vec<String> = vec![];
         let res = async {
             let mut changes = vec![];
@@ -1744,6 +1927,10 @@ impl Store {
                             "{name}: profile {} had a condition, a minus right or a block its new version lacks; its assignments now act without it (upgrade-012 lists them)",
                             p.name
                         ));
+                        if block_removed {
+                            withdraws.push(json!({"id": "block_removed", "params": {"module": name, "profile": p.name},
+                                "description": format!("{name}: profile {}: a block its new version lacks no longer keeps others out", p.name)}));
+                        }
                     }
                     c.execute("UPDATE profile SET guardian=$3 WHERE tenant_id=$1 AND name=$2", &[&tenant, &p.name, &guardian_of(p)]).await.map_err(db)?;
                     c.execute("DELETE FROM profile_right WHERE tenant_id=$1 AND profile=$2", &[&tenant, &p.name]).await.map_err(db)?;
@@ -1850,7 +2037,7 @@ impl Store {
                 return Ok::<_, BaseError>((changes, life, false));
             }
             let life = match life {
-                Some((on, _)) if self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
+                Some((on, _)) if dry.is_none() && self.has_lifecycle(&name, on) && self.order_runner().is_none() => {
                     warnings.push(format!("{name}: {on}{WAIT_FOR_CODE}"));
                     None
                 }
@@ -1881,6 +2068,7 @@ impl Store {
         }
         .await;
         out.warnings.append(&mut warnings);
+        out.withdraws.append(&mut withdraws);
         // a module that fails is reported and left as it was; the other modules go on
         match res {
             Ok((changes, _, _)) if changes.is_empty() => {
@@ -1890,6 +2078,13 @@ impl Store {
             Ok((changes, life, widen)) => {
                 let widened = if widen { self.parts_widened(&name) } else { vec![] };
                 let sess = match life {
+                    // module code may reach beyond the transaction: not in a dry run
+                    Some((on, _)) if dry.is_some() => {
+                        if self.has_lifecycle(&name, on) {
+                            out.warnings.push(format!("{name}: {on} hooks are not run in a dry run"));
+                        }
+                        Ok(sess)
+                    }
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
                     None => Ok(sess),
                 };
@@ -1903,7 +2098,7 @@ impl Store {
                         return Err(e);
                     }
                 };
-                sess.finish(self, &mut gctx, true).await?;
+                sess.finish(self, &mut gctx, dry.is_none()).await?;
                 for (t, n) in skipped {
                     *out.frozen_skipped.entry(t).or_default() += n;
                 }
@@ -1911,7 +2106,9 @@ impl Store {
                 out.parts_widened.extend(widened);
                 out.changes.extend(changes);
                 // searchable attributes, display names or imprinted types may have changed
-                self.reindex_module(tenant, &name).await;
+                if dry.is_none() {
+                    self.reindex_module(tenant, &name).await;
+                }
                 Ok(true)
             }
             Err(e) => {
@@ -1919,6 +2116,54 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// The dry run of an installation that brings `model` (the catalog as the next start would
+    /// load it): per tenant in which the module `module` is active under that catalog (activated,
+    /// mandatory, or required by such a module), the module's sync as the next start would run
+    /// it, as `{"tenant", "name", "report"}` (see [`ModuleSync::report`]). Each tenant's sync runs
+    /// in a transaction of its own that first brings the tables to `model` and is rolled back:
+    /// nothing is kept. Module code does not run (no lifecycle hooks, no hooks of orders).
+    pub async fn install_dry_run(&self, model: Model, module: &str) -> Result<Vec<Value>> {
+        let schema = DrySchema::new(&self.model, &model);
+        let dry = self.for_dry_run(model)?;
+        let m = dry
+            .model
+            .catalog
+            .modules
+            .iter()
+            .find(|m| m.name == module)
+            .cloned()
+            .ok_or_else(|| BaseError::not_found("module.not_installed", "module is not installed").with("module", module))?;
+        let tenants: Vec<(Uuid, String, Uuid, bool)> = {
+            let c = self.client().await?;
+            c.query("SELECT id, name, root_room, development FROM tenant ORDER BY name", &[])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                .collect()
+        };
+        let mut out = vec![];
+        for (tenant, name, root, development) in tenants {
+            let inactive = {
+                let c = dry.client().await?;
+                dry.inactive_modules_in(&**c, tenant, development).await?
+            };
+            if inactive.contains(module) {
+                continue;
+            }
+            let mut s = ModuleSync { tenant, ..Default::default() };
+            if let Err(e) = Box::pin(dry.sync_module(tenant, &m, root, &inactive, development, &mut s, Some(&schema))).await {
+                // a fault of the database is the dry run's own, not the module's
+                if crate::sync_gate::whole_sync_failure(&e) {
+                    return Err(e);
+                }
+                s.failed.push(e.with("module", module.to_string()));
+            }
+            out.push(json!({"tenant": tenant, "name": name, "report": s.report()}));
+        }
+        Ok(out)
     }
 
     /// `sync_modules` for every tenant whose sync for the running catalog is not complete (server

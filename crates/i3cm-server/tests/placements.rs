@@ -355,6 +355,65 @@ fn place_rules_follow_their_trigger_and_fall_back() {
     });
 }
 
+/// A step whose second end belongs to a type of the module attached to the object reached: a task
+/// lies in the room of the tray attached to its assignee. An assignee without a tray reaches no
+/// room, and the rule counts as not holding (no error; the last placement falls back as without
+/// the link); a tray attached later files the task there.
+#[test]
+fn a_step_reads_the_room_end_of_an_attached_type() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_attached")).await;
+        let (root, home) = (e.root().await, e.module_room("rules").await);
+        let trays = e.rooms_new(&[("tray a", None), ("tray b", None)]).await;
+        let account = |n: &str| json!({"base:Person": {"lastName": n}, "base:PersonAccount": {"login": format!("{n}-{}", Uuid::new_v4())}});
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "a", "types": account("a")}, {"op": "create", "ref": "b", "types": account("b")}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (id(&v["created"]["a"]), id(&v["created"]["b"]));
+        let (code, v) = e.order(json!([{"op": "attach", "id": a, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": a, "to": trays[0]}])).await;
+        assert_eq!(code, 200, "{v}");
+        // given to the account with a tray: into the tray's room
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "t", "types": {"rules:Task": {"title": "t"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "t", "to": a}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let t = id(&v["created"]["t"]);
+        assert_eq!(e.rooms(t).await, sorted(vec![(root, String::new()), (trays[0], "rule:rules:tasksAtTray".into())]));
+        // given to the account without one: no room, and no error
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "u", "types": {"rules:Task": {"title": "u"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "u", "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(id(&v["created"]["u"])).await, vec![(root, String::new())]);
+        // the tray's room is the task's last: handed to the account without a tray, it falls back
+        let (code, v) = e.order(json!([{"op": "remove", "id": t, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .order(json!([
+                {"op": "unlink", "id": t, "end": "assignees", "target": a},
+                {"op": "link", "reference": "rules:Task.assignees", "from": t, "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, vec![(home, String::new())], "into the fallback room");
+        // a tray attached to that account later files the task there
+        let (code, v) = e.order(json!([{"op": "attach", "id": b, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": b, "to": trays[1]}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, sorted(vec![(home, String::new()), (trays[1], "rule:rules:tasksAtTray".into())]));
+    });
+}
+
 /// Deleting a whole counts every live placement, a rule's included: a pin that lies only where its
 /// rule put it is deleted by who may delete pins in that room.
 #[test]
@@ -430,8 +489,8 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
 }
 
 /// A rule does not carry a person's settings out of the person's own room: a rule of `rules` that
-/// would file the settings of `example` into its archive refuses the person's write, and the
-/// settings stay where they were (here: nowhere, the first write is undone).
+/// would file the settings of `example` into its archive passes them over, the person's write
+/// goes through, and the settings stay in the person's room.
 #[test]
 fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
     rt().block_on(async {
@@ -462,15 +521,46 @@ fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
             }
         };
         let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "the rule may not file the settings: {code} {v}");
-        let (code, v) = put(json!({"notify": false})).await;
-        assert_eq!(code, 200, "{v}");
+        assert_eq!(code, 200, "the rule passes the settings over, the write goes through: {v}");
         let settings = id(&v["id"]);
         let room = id(&v["room"]);
-        assert_eq!(e.rooms(settings).await, vec![(room, String::new())]);
-        let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "{code} {v}");
         assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+        let (code, v) = put(json!({"notify": false})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = put(json!({"notify": true})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+    });
+}
+
+/// An object in a person's own room that a rule would file once it is given to something over the
+/// rule's first end (here the person's settings, given a favourite label): the order goes through,
+/// and the object is not moved; it stays private.
+#[test]
+fn a_rule_passes_over_an_object_in_the_personal_room() {
+    rt().block_on(async {
+        let cat = variant("personal", |m| {
+            m["requires"].as_array_mut().unwrap().push(json!("example"));
+            m["placements"].as_array_mut().unwrap().push(json!({"name": "favouritesOut", "type": "example:Settings", "on": "favourite", "action": "place", "target": "@rules/archive", "fallback": "@rules"}));
+        });
+        let e = Env::new(&cat, &db_named("rules_personal")).await;
+        let (code, v) = e.order(json!([{"op": "create", "ref": "l", "types": {"example:Label": {"code": "F"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let label = id(&v["created"]["l"]);
+        let r = e
+            .http
+            .put(format!("{}/v1/settings/example", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"values": {"notify": true}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = r.json().await.unwrap();
+        let (settings, room) = (id(&v["id"]), id(&v["room"]));
+        let (code, v) = e.order(json!([{"op": "link", "reference": "example:Settings.favourite", "from": settings, "to": label}])).await;
+        assert_eq!(code, 200, "the rule passes the object over, the order goes on: {v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "not moved");
     });
 }
 
@@ -1170,5 +1260,29 @@ fn upgrade_hooks_run_in_sections() {
         assert_eq!(marker, None, "no section left open");
         let (code, v) = e.post("/v1/modules/example/ops/greet", json!({"name": "x"})).await;
         assert_eq!(code, 200, "the module answers again: {v}");
+    });
+}
+
+/// A room whose room end belonged to an object deleted since is free again: the deleted holder
+/// keeps its link for its history, but deleting the room is no longer the carrier's alone.
+#[test]
+fn a_room_end_of_a_deleted_object_no_longer_holds_its_room() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let r = e.rooms_new(&[("left", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+                {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        refused(code, &v, "placement.end_reserved");
+        let (code, v) = e.order(json!([{"op": "delete", "id": p}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        assert_eq!(code, 200, "the room is free once its project is gone: {v}");
     });
 }

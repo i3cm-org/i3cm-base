@@ -14,6 +14,8 @@ base-GroupMembership-name = Gruppenzugehörigkeit
 base-GroupMembership-description = Zugehörigkeit zu einer Gruppe
 base-Room-name = Raum { $name }
 base-Room-description = Raum
+base-Folder-name = { $name }
+base-Folder-description = Mappe
 base-PersonSettings-name = Einstellungen
 base-PersonSettings-description = Einstellungen einer Person für ein Modul
 base-ModuleConfig-name = Konfiguration
@@ -32,6 +34,7 @@ base-AgentAccount--view-description = Zugang eines Agenten
 base-DroneAccount--view-description = Zugang einer Drohne
 base-GroupMembership--view-description = Zugehörigkeit zu einer Gruppe
 base-Room--view-description = Raum **{ $name }**
+base-Folder--view-description = Mappe **{ $name }**
 
 ## Built-in views
 base--label-_id = Nach Kennung

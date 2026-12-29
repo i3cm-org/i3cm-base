@@ -207,6 +207,9 @@ struct LinkBody {
     from: String,
     to: String,
     rank: Option<i32>,
+    /// End the links at a full end first (see the order operation `link`).
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -264,16 +267,23 @@ struct Mods {
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
 /// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
-/// (the catalog and installs through objects), `operator-tenant` (operator tenant,
+/// (the catalog and installs through objects), `install-dry-run` (`?dry_run=true` on
+/// `POST /v1/installs` and `POST /v1/operator/modules/install`: every check, nothing kept, per
+/// tenant a report `{changes, withdraws, warnings}`), `operator-tenant` (operator tenant,
 /// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
 /// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
 /// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
 /// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
 /// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
 /// /v1/objects/{id}/fail` with `Idempotency-Key`, a lock by filter as the right, and the failure
-/// list), `host-trust-audit` (changed trusted
+/// list), `folders` (`base:Structure` and `base:Folder`, the routes under `/v1/folders`, folder
+/// types in `module.ts`), `folder-supertype` (`extends base:Folder` added to a type with objects
+/// in an update; the module sync gives them the folder part and moves `itemsFrom` and `nameFrom`,
+/// `types.supertype_added` in its report), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
-/// prefix), `keys-reload` (the key file read at every check), `clone` (the order operation
+/// prefix), `keys-reload` (the key file read at every check), `link-replace` (`replace: true`
+/// on the order operation `link` and on `POST /v1/references`: the links at a full end end in the
+/// same step), `clone` (the order operation
 /// `clone`, `_may.clone`, `cloned` in the answer of `order()`), `agent-invitations`
 /// (`/v1/agent-invitations`: agents a person invites with a copy of their rights),
 /// `module-agents` (WIT 0.11.0: agent accounts a module makes for the person who asks, and
@@ -282,8 +292,14 @@ struct Mods {
 /// explicit transactions, `fail` and `may-with` for module code, module operations by route inside a
 /// transaction with `?transaction=`), `pane-typed` (typing into an agent's pane needs `write` on
 /// the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
-/// length, never the text), `redact` (`i3cm-server redact` and
+/// length, never the text), `query-room` (the filter key `room` of `query` in module code: only
+/// objects placed in that room), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
+/// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
+/// /v1/rooms/{id}/path`), `seats` (seats of room kinds: the order operations `seat` and
+/// `unseat`, `/v1/rooms/{id}/seats`, `/v1/me/seats`, `/v1/carriers/{id}/seats`, the `seat`
+/// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`), `seat-adopt`
+/// (the order operation `adopt`: an existing group becomes a seat group),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code), `weak-references` (`@weak` references protect no target; deleting it ends
 /// their links).
@@ -299,19 +315,27 @@ pub const FEATURES: &[&str] = &[
     "db-url-file",
     "events",
     "failures",
+    "folder-supertype",
+    "folders",
     "get-with",
     "host-objects",
     "host-trust-audit",
+    "install-dry-run",
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
+    "link-replace",
     "list-search",
     "module-agents",
     "module-list",
     "module-transactions",
     "operator-tenant",
     "pane-typed",
+    "query-room",
     "redact",
+    "room-kinds",
+    "seat-adopt",
+    "seats",
     "solo-http",
     "tenant-time",
     "ui-pages",
@@ -585,6 +609,16 @@ fn base_router(store: Store) -> Router {
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
+        .route("/v1/rooms/{id}/seats", get(room_seats))
+        .route("/v1/rooms/{id}/seats/{seat}/holders", post(seat_holder))
+        .route("/v1/rooms/{id}/seats/{seat}/holders/{holder}", delete(unseat_holder))
+        .route("/v1/me/seats", get(my_seats))
+        .route("/v1/carriers/{id}/seats", get(carrier_seats))
+        .route("/v1/folders", get(folders))
+        .route("/v1/folders/{id}", get(folder).patch(folder_rename).delete(folder_delete))
+        .route("/v1/folders/{id}/children", get(folder_children).post(folder_mkdir))
+        .route("/v1/folders/{id}/items", get(folder_items).post(folder_file))
+        .route("/v1/folders/{id}/items/{object}", delete(folder_unfile))
         .route("/v1/park/{module}/objects", get(park_objects))
         .route("/v1/park/{module}/objects/{id}", get(park_object))
         .route("/v1/types", get(types))
@@ -1470,7 +1504,7 @@ async fn link(State(s): State<Store>, h: HeaderMap, Query(d): Query<DryRun>, Jso
         &h,
         Order {
             dry_run: d.dry_run,
-            ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank }],
+            ops: vec![Op::Link { reference: b.reference, from: b.from, to: b.to, rank: b.rank, replace: b.replace }],
             ..Default::default()
         },
     )
@@ -1861,10 +1895,28 @@ struct InstallBody {
     version: Option<String>,
 }
 
-/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
-async fn install_create(State(s): State<Store>, h: HeaderMap, Json(b): Json<InstallBody>) -> R<Json<Value>> {
+/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant; with
+/// `?dry_run=true` (or a bare `?dry_run`) the same checks, nothing kept, and the report of what
+/// the install would change in the tenant.
+async fn install_create(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Query(q): Query<BTreeMap<String, String>>,
+    Json(b): Json<InstallBody>,
+) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
+    let dry = dry_run_asked(q.get("dry_run").map(String::as_str))?;
+    Ok(Json(s.install_create_with(&r.ctx, &b.name, b.version.as_deref(), dry).await?))
+}
+
+/// Whether the query asks for a dry run: `dry_run` bare or `true`; `false` is none; another
+/// value is refused, so that a typo never installs for real.
+pub fn dry_run_asked(v: Option<&str>) -> Result<bool, BaseError> {
+    match v {
+        None | Some("false") => Ok(false),
+        Some("" | "true") => Ok(true),
+        Some(other) => Err(BaseError::invalid("install.bad_dry_run", "dry_run is true or false").with("dry_run", other.to_string())),
+    }
 }
 
 /// `GET /v1/installs`: the tenant's installs.
@@ -2572,9 +2624,213 @@ async fn park_object(State(s): State<Store>, h: HeaderMap, Path((module, id)): P
     Ok(Json(serde_json::to_value(s.park_object(&r.ctx, &module, id, &r.lang).await?).unwrap_or_default()))
 }
 
+#[derive(Deserialize, Default)]
+struct FolderQuery {
+    q: Option<String>,
+    of: Option<Uuid>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
+/// The top folders the caller reads (those without a parent folder), or with `of` the folders of
+/// one object; paged by `cursor` (the `next` of the previous page).
+async fn folders(State(s): State<Store>, h: HeaderMap, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    let p = s.folders(&r.ctx, f.q.as_deref(), f.of, f.cursor.as_deref(), limit, &r.lang).await?;
+    Ok(Json(json!({"folders": p.entries, "next": p.next, "typeTitles": p.type_titles})))
+}
+
+async fn folder(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.folder(&r.ctx, id, &r.lang).await?))
+}
+
+async fn folder_children(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    let p = s.folder_children(&r.ctx, id, f.cursor.as_deref(), limit, &r.lang).await?;
+    Ok(Json(json!({"children": p.entries, "next": p.next, "typeTitles": p.type_titles})))
+}
+
+async fn folder_items(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(f): Query<FolderQuery>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let limit = f.limit.unwrap_or(i3cm_store::folders::DEFAULT_PAGE);
+    Ok(Json(s.folder_items(&r.ctx, id, f.cursor.as_deref(), f.q.as_deref(), limit, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+struct FileBody {
+    object: Uuid,
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MkdirBody {
+    name: String,
+    /// The folder type of the new sub-folder (default: the parent's).
+    #[serde(rename = "type")]
+    type_name: Option<String>,
+}
+
+/// File an object in a folder: a link in `items` (write on the folder, read on the object).
+async fn folder_file(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<FileBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let op = Op::Link {
+        reference: i3cm_core::catalog::FOLDER_ITEMS.into(),
+        from: id.to_string(),
+        to: b.object.to_string(),
+        rank: None,
+        replace: false,
+    };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Take an object out of a folder (every link that files it there); an entry the caller cannot
+/// read answers as a missing one (`folder.item_unknown`).
+async fn folder_unfile(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, object)): Path<(Uuid, Uuid)>,
+    Query(d): Query<DryRun>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    let links = s.folder_item_links(&r.ctx, id, object).await?;
+    let ops = links
+        .into_iter()
+        .map(|l| Op::Unlink { reference: Some(i3cm_core::catalog::FOLDER_ITEMS.into()), id: l.to_string(), end: None, target: None })
+        .collect();
+    run(&s, &h, Order { dry_run: d.dry_run, ops, ..Default::default() }).await
+}
+
+/// A new sub-folder: in the rooms the folder lies in of its own, and a part of it.
+async fn folder_mkdir(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<MkdirBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let t = match b.type_name {
+        Some(t) => s.check_folder_type(&r.ctx, &t)?,
+        None => s.folder_type_of(&r.ctx, id).await?,
+    };
+    let mut values = Map::new();
+    values.insert("name".into(), Value::String(b.name));
+    let fallback = s.folder_room(&r.ctx, id, &t).await?.map(|r| r.to_string());
+    let create = Op::Create {
+        local: Some("folder".into()),
+        room: None,
+        types: [(t, values)].into(),
+        // where the folder lies of its own, else where it lies through its whole
+        same_rooms_as: Some(i3cm_store::order::SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of: id.to_string(), fallback })),
+        same_whole_as: None,
+    };
+    let link = Op::Link {
+        reference: i3cm_core::catalog::FOLDER_PARENT.into(),
+        from: "folder".into(),
+        to: id.to_string(),
+        rank: None,
+        replace: false,
+    };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![create, link], ..Default::default() }).await
+}
+
+async fn folder_rename(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<NameBody>,
+) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    let mut values = Map::new();
+    values.insert("name".into(), Value::String(b.name));
+    let op = Op::Update { id: id.to_string(), types: [(i3cm_core::catalog::FOLDER.to_string(), values)].into() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Delete a folder: its sub-folders and compartments go with it, what it files stays.
+async fn folder_delete(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    s.orthogonal_folder(&r.ctx, id).await?;
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], ..Default::default() }).await
+}
+
 async fn room_path(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(serde_json::to_value(s.room_path(&r.ctx, id, &r.lang).await?).unwrap_or_default()))
+    let path = s.room_path(&r.ctx, id, &r.lang).await?;
+    // each room with its kind (null without one)
+    let kinds = s.room_kinds_of(&r.ctx, &path.iter().map(|x| x.id).collect::<Vec<_>>()).await?;
+    let mut out = vec![];
+    for (x, k) in path.into_iter().zip(kinds) {
+        let mut v = serde_json::to_value(x).unwrap_or_default();
+        v["kind"] = json!(k);
+        out.push(v);
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+/// The seats of a room with their holders (`GET /v1/rooms/{id}/seats`).
+async fn room_seats(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.room_seats(&r.ctx, id, &r.lang).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HolderBody {
+    holder: Uuid,
+}
+
+/// Seat a holder (`POST /v1/rooms/{id}/seats/{seat}/holders {"holder"}`): the order op `seat`.
+async fn seat_holder(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, seat)): Path<(Uuid, String)>,
+    Query(d): Query<DryRun>,
+    Json(b): Json<HolderBody>,
+) -> R<Json<Value>> {
+    let op = Op::Seat { room: id.to_string(), seat, holder: b.holder.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Take a holder off a seat (`DELETE /v1/rooms/{id}/seats/{seat}/holders/{holder}`): the order
+/// op `unseat`.
+async fn unseat_holder(
+    State(s): State<Store>,
+    h: HeaderMap,
+    Path((id, seat, holder)): Path<(Uuid, String, Uuid)>,
+    Query(d): Query<DryRun>,
+) -> R<Json<Value>> {
+    let op = Op::Unseat { room: id.to_string(), seat, holder: holder.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// The seats the caller holds, itself or through its groups (`GET /v1/me/seats`).
+async fn my_seats(State(s): State<Store>, h: HeaderMap) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.my_seats(&r.ctx, &r.lang).await?))
+}
+
+/// The seats a carrier holds in the rooms the caller reads (`GET /v1/carriers/{id}/seats`).
+async fn carrier_seats(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.carrier_seats(&r.ctx, id, &r.lang).await?))
 }
 
 /// The types of the modules active in the tenant, in short: what a newcomer needs to write a first
@@ -2622,6 +2878,19 @@ async fn type_info(State(s): State<Store>, h: HeaderMap, Path(t): Path<String>) 
     // whether objects of the type can be cloned, and whether a clone leaves the type out
     let clonable = !s.model.not_clonable(&t);
     let drops = s.model.drops_on_clone(&t);
+    // a reference the kernel derives from seats names them (`derived.seat`; a list for several)
+    let refs: Vec<Value> = refs
+        .into_iter()
+        .map(|x| {
+            let mut v = serde_json::to_value(x).unwrap_or_default();
+            if let Some(src) = &x.seat {
+                let names: Vec<String> = src.seats.iter().map(|n| format!("{}/{n}", src.kind)).collect();
+                let seat = if names.len() == 1 { json!(names[0]) } else { json!(names) };
+                v["derived"] = json!({"seat": seat});
+            }
+            v
+        })
+        .collect();
     Ok(Json(json!({"type": def, "references": refs, "clonable": clonable, "leftOutOnClone": drops})))
 }
 

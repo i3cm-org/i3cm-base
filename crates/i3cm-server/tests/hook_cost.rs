@@ -350,13 +350,14 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             .await;
         check("remove", r.map(|_| ()).map_err(|e| format!("{e:?}")));
 
-        // 2. clone a step with 20 dependencies, an after-create hook on each new object
+        // 2. clone a step with 20 dependencies, an after-create hook on each new object; the clone links
+        // fire the link hooks too, so the after-link hook on `needs` reads the plan once per dependency
         let e = Env::new().await;
         let (_, _, steps) = e.plan(3).await;
         e.deps(steps[0], steps[1], 20).await;
         let mut ctx = e.ctx(e.user).await;
         let o = order(vec![json!({"op": "clone", "id": steps[0].to_string(), "ref": "c"})]);
-        let (clone, r) = e.measure("clone a step with 20 dependencies (21 create hooks)", false, e.rt.execute(&mut ctx, &o)).await;
+        let (clone, r) = e.measure("clone a step with 20 dependencies (21 create hooks, 20 link hooks reading the plan)", false, e.rt.execute(&mut ctx, &o)).await;
         check("clone", r.map(|_| ()).map_err(|e| format!("{e:?}")));
 
         // 3. the n-th dependency of a plan of 10 steps, its link hook reads the whole plan
@@ -413,7 +414,9 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
         // statements and module.timeout after 10.1 s; clone 7,659 (4.2 s); dependency #1 413,
         // #40 2,628 (56.8 more per existing dependency); detach 8,230 (4.3 s). After: remove
         // 6,921 (8.9 s), clone 2,242 (1.8 s), dependency #1 171, #40 286 (2.9 more per
-        // existing dependency), detach 167 (0.15 s). A bound is the count after, plus 5 % and 10.
+        // existing dependency), detach 167 (0.15 s). Since clone links fire link hooks (0.13), clone
+        // 4,266 (5.6 s): the 20 link hooks read the plan, about 99 statements each, as dependency #1.
+        // A bound is the count after, plus 5 % and 10.
         let within = |what: &str, n: i64, measured: i64| {
             assert!(n <= measured + measured / 20 + 10, "{what}: {n} statements, measured {measured}");
         };
@@ -436,4 +439,4 @@ struct Bounds {
     detach: i64,
 }
 
-const BOUNDS: Bounds = Bounds { remove: 6921, clone: 2242, first: 171, last: 286, per_dep: 5.0, detach: 167 };
+const BOUNDS: Bounds = Bounds { remove: 6921, clone: 4266, first: 171, last: 286, per_dep: 5.0, detach: 167 };

@@ -146,7 +146,7 @@ fn copy_ops(local: &str, profile: &str, room: Uuid, profile_rooms: bool, mask: b
             same_rooms_as: None,
             same_whole_as: None,
         },
-        Op::Link { reference: crate::order::ASSIGNMENT_HOLDER.into(), from: local.into(), to: agent.into(), rank: None },
+        Op::Link { reference: crate::order::ASSIGNMENT_HOLDER.into(), from: local.into(), to: agent.into(), rank: None, replace: false },
     ]
 }
 
@@ -398,10 +398,10 @@ impl Store {
             let login = format!("agent:{}", &Uuid::new_v4().simple().to_string()[..12]);
             let mut ops = vec![
                 Op::Create { local: Some("agent".into()), room: Some(park.to_string()), types: [("base:AgentAccount".to_string(), json!({"login": login, "purpose": label}).as_object().cloned().unwrap_or_default())].into(), same_rooms_as: None, same_whole_as: None },
-                Op::Link { reference: SPONSOR.into(), from: "agent".into(), to: person.to_string(), rank: None },
+                Op::Link { reference: SPONSOR.into(), from: "agent".into(), to: person.to_string(), rank: None, replace: false },
                 Op::Create { local: Some("delegation".into()), room: Some(park.to_string()), types: [(DELEGATION.to_string(), json!({"mode": mode, "state": STATE_ACTIVE, "label": label}).as_object().cloned().unwrap_or_default())].into(), same_rooms_as: None, same_whole_as: None },
-                Op::Link { reference: DELEGATION_PERSON.into(), from: "delegation".into(), to: person.to_string(), rank: None },
-                Op::Link { reference: DELEGATION_AGENT.into(), from: "delegation".into(), to: "agent".into(), rank: None },
+                Op::Link { reference: DELEGATION_PERSON.into(), from: "delegation".into(), to: person.to_string(), rank: None, replace: false },
+                Op::Link { reference: DELEGATION_AGENT.into(), from: "delegation".into(), to: "agent".into(), rank: None, replace: false },
             ];
             for (i, (profile, room, profile_rooms, masked)) in pairs.iter().enumerate() {
                 ops.extend(copy_ops(&format!("a{i}"), profile, *room, *profile_rooms, mode == MODE_READ || *masked, "agent"));

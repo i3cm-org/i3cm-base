@@ -1,4 +1,4 @@
-import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef } from "@i3cm/lib";
+import type { ProfileDef, OperationDef, HookDef, ScheduleDef, CarrierDef, FilterDef, RoomKindDef } from "@i3cm/lib";
 
 export const module = { name: "example", requires: ["base"], version: "1.1.0", minKernel: "0.13.0-beta.2" };
 export const rooms: string[] = ["example"];
@@ -12,6 +12,22 @@ export const profiles: ProfileDef[] = [
   /** Writes the module's configuration, which lies in the room `example`. */
   { name: "configurator", rights: [
     { sign: "+", art: ["read", "write", "create"], types: ["example:Config", "base:ModuleConfig"], room: "example" } ] },
+  /** The seat `keeper` of a desk room: reads notes there (a seat profile names no room). */
+  { name: "deskReader", rights: [ { sign: "+", art: ["read"], types: ["example:Note"] } ] },
+  /** The carrier `desk`: makes desk rooms and seats their keepers. */
+  { name: "deskAdmin", assign: "account", rights: [
+    { sign: "+", art: ["grant"], types: ["base:GroupMembership"], room: "root" },
+    { sign: "+", art: ["read", "write", "create"], types: ["base:Room"], room: "root" },
+    { sign: "+", art: ["read"], types: ["example:Note", "base:Account", "base:Group"], room: "root" } ] },
+];
+/** 0.13 (kernel feature `seats`): a desk room has a single keeper, seated only by the module's
+ * operation `seats` (which asks the caller's rights with `may-caller` first), and helpers anyone
+ * who may grant seats; the hook `onSeat` notes every change of seating and refuses helpers. */
+export const roomKinds: RoomKindDef[] = [
+  { name: "desk", title: { en: "Desk", de: "Schreibtisch" },
+    seats: [ { name: "keeper", title: { en: "Keeper", de: "Verwahrer" }, profiles: ["deskReader"], single: true,
+      fill: "operation", operation: "seats", operationTitle: { en: "Choose the keeper" } },
+      { name: "helper", title: { en: "Helper", de: "Gehilfe" }, profiles: ["deskReader"], fill: "grant" } ] },
 ];
 /** Where the module starts in the color scheme. */
 export const color = { start: 7 };
@@ -20,6 +36,7 @@ export const color = { start: 7 };
 export const carriers: CarrierDef[] = [
   { name: "system", profiles: ["writer"] },
   { name: "routine", profiles: ["writer"], forTenantGenerators: true },
+  { name: "desk", profiles: ["deskAdmin"] },
 ];
 export const operations: OperationDef[] = [
   { name: "greet" },
@@ -110,8 +127,23 @@ export const operations: OperationDef[] = [
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */
   { name: "checkScheme", hookOnly: true },
+  /** Before-hook on links to a whole where a test catalog binds one: refuses a whole the caller
+   * cannot read (directly, or through a failing `call` for a new note titled "bycall"), and
+   * reports what it got at an end for a new note titled "linkreport <end>". */
+  { name: "guardWhole" },
+  /** Delete hooks where a test catalog binds them: `deleteGuard` (before) refuses deleting a
+   * document whose state says "keep" or that the caller cannot read; `deleteLog` (after) notes
+   * each delete with the object deleted along with (`deletedWith`). */
+  { name: "deleteGuard" },
+  { name: "deleteLog" },
   /** After-hook on deleting a note titled "release …": its children let go of it. */
   { name: "releaseChildren", hookOnly: true },
+  /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call. */
+  { name: "seats", impersonates: ["desk"] },
+  /** The `seat` hook of desk rooms: a note for every change of seating; refuses helpers. */
+  { name: "onSeat", hookOnly: true, impersonates: ["system"] },
+  /** Only the kernel starts it (as it will for the folder routes): no request runs it. */
+  { name: "deskFile", kernelOnly: true },
 ];
 /** State filter for hooks: notes that are done (no %me, no time, no paths). */
 export const filters: Record<string, FilterDef> = {
@@ -153,5 +185,7 @@ export const hooks: HookDef[] = [
   { type: "example:Config", on: "link", end: "colorScheme", phase: "before", op: "checkScheme" },
   /** Tries an upload handle that reached the hook in its parameters (refused: hooks get no grant). */
   { type: "example:Label", on: "create", phase: "after", op: "grabUpload" },
+  /** Every change of seating at a desk room. */
+  { kind: "desk", on: "seat", phase: "after", op: "onSeat" },
 ];
 export const schedules: ScheduleDef[] = [ { op: "tick", rrule: "FREQ=MINUTELY" } ];

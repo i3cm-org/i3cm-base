@@ -1,5 +1,5 @@
-import { ns, min, Ref } from "@i3cm/lib";
-import { Room } from "@i3cm/base";
+import { ns, min, requires, Ref } from "@i3cm/lib";
+import { Room, Carrier, Account, Group } from "@i3cm/base";
 
 /** A project with its room and a room for its contracts. */
 @ns("rules")
@@ -33,4 +33,18 @@ export class Card {
 export class Pin {
   title!: string;
   @min(1) at!: Ref<Room, "rulesPins">[];
+}
+
+/** A task given to accounts or groups. */
+@ns("rules")
+export class Task {
+  title!: string;
+  assignees?: Ref<Carrier, "rulesTasks">[];
+}
+
+/** A tray attached to an account or a group: the room its tasks lie in. */
+@ns("rules")
+@requires(Account, Group)
+export class Tray {
+  taskRoom?: Ref<Room, "rulesTrays">;
 }

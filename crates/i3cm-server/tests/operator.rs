@@ -675,6 +675,11 @@ async fn version_names_the_features() {
     let v: Value = reqwest::get(format!("http://{addr}/v1/version")).await.unwrap().json().await.unwrap();
     let f: Vec<&str> = v["features"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     for want in [
+        "install-dry-run",
+        "link-replace",
+        "seat-adopt",
+        "folder-supertype",
+        "query-room",
         "weak-references",
         "get-with",
         "solo-http",

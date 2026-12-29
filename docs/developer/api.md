@@ -54,6 +54,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | size of an icon of a default view (`MAX_ICON_BYTES`, typecat and server) | 32 KiB | icons are small vector drawings, carried in the catalog | `icon.too_large` (typecat) |
 | matching index rows ranked per configuration (`RANK_CAP`) | 10 000 | a word in every object still answers fast | — (`totalAtLeast`, `"ranked": "partial"`) |
 | hits per page of the search | 1 to 100, default 20 | | `value.out_of_range` |
+| entries per page of the folder lists (`MAX_PAGE`) | 500, default 100; a larger `limit` counts as 500 | one answer stays small | — (`next` names the next page) |
 | text of a QR code (`MAX_QR_TEXT_BYTES`) | 2048 bytes (UTF-8); at level Q at most 1663, at H at most 1273 bytes of arbitrary text (texts of digits or upper case letters only fit more) | readable symbols | `qr.too_large` (with `ecLevel`, `maxBytes`) |
 | request for a QR code (`MAX_QR_REQUEST_BYTES`) | 16 KiB | | 413 `request.too_large` (`POST /v1/qr`), `qr.too_large` (module code) |
 | payload of a transfer (EPC QR code, GiroCode) (`MAX_EPC_PAYLOAD_BYTES`) | 331 bytes (UTF-8), as EPC069-12 sets | readers of banking apps | `qr.too_large` |
@@ -327,12 +328,19 @@ belongs together goes into one order, or into an [explicit transaction](#explici
 
 `clone` makes a new object like an existing one, with its parts (see [Cloning](#cloning)).
 
+`link` takes `"rank"` for an ordered reference and `"replace": true` to end the links at a full
+end in the same step (see **An end with a maximum is checked at the link** under
+[References, rights and deletion](#references-rights-and-deletion)); `POST /v1/references` takes
+both as well.
+
 `update` writes the attributes it names, per type: `"attr": null` empties the attribute (a list
 too), and an attribute the operation does not name keeps its value. Emptying a required
 attribute is refused when the operation runs, not at the end of the order: 400 `value.required`
 (`params.attribute`, `params.type`), the whole order is refused, also when a later operation of
 it would fill the attribute again. This also holds for an `update` of a clone made in the same
 order, although the required values a clone itself leaves empty are checked only at the end.
+An `update` that names no value (`"types": {}`, only empty types, or only the kind a room has
+already) changes nothing: it writes no version and needs no right beyond reading the object.
 `PATCH /v1/objects/{id}` and the settings take values the same way.
 
 `attach` writes the values given and leaves every other attribute of the type empty, also when
@@ -350,7 +358,10 @@ rule that holds for it places it again on its own). A model object with no room 
 `create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
 of the model object (`@partOf`), over the same reference, or over the one part reference that fits
 the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
-`link`; a model object without a whole gives a new object without one. `sameWholeAs` goes with
+`link`; a model object without a whole gives a new object without one. These links fire the link
+hooks of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding the whole may
+refuse the `create`. When the caller cannot read that whole, such a refusal is 409
+`create.link_refused`, naming nothing of the whole or of the hook's error. `sameWholeAs` goes with
 `sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
 (the root room), and lies in its whole's rooms as every part does. Both need read on the model
 object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
@@ -720,7 +731,7 @@ The single-operation shortcuts take the same fields as the operations of an orde
   conditional.
 * `DELETE /v1/objects/{id}`, `POST`/`DELETE /v1/objects/{id}/types/{type}` (body: the attributes),
   `POST /v1/objects/{id}/move {"room": "<id>", "from"?: "<id>"}`, `POST /v1/objects/{id}/freeze`,
-  `POST /v1/references {"reference", "from", "to"}`.
+  `POST /v1/references {"reference", "from", "to", "rank"?, "replace"?}`.
 
 `GET /v1/objects/{id}` answers the current state with the readable parts only:
 
@@ -926,7 +937,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `POST /v1/objects/default-views` | `{"ids": [...], "all"?: true, "aspect"?: "ns:aspect"}` (at most 200): the [default views](#default-views) of the objects, `{"objects": [{"id", "entries"}], "missing": [...]}`; reads only |
 | `GET /v1/objects/{id}/default-views?all=&aspect=` | the [default views](#default-views) of one object, `{"id", "entries"}` |
 | `POST /v1/objects/batch` | `{"ids": [...], "references"?: true}` (at most 200, with `references` at most 50, `objects.too_many`): `{"objects": [...], "missing": [...]}`, each object with `_version`; ids that do not exist or are not readable are in `missing`. With `references: true` each object carries `references` (end → ids of readable objects, at most 100 per end, as `query` in module code) and `referencesTruncated`: the ends with more readable objects than returned (ends the caller cannot read are skipped; an end with more than 500 links may be listed after scanning those). An end name that several references of the object have is left out of `references` and listed in `referencesAmbiguous` (see [modules](modules.md#names-shared-with-other-modules)) |
-| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted, and restored once deleted objects can be restored; a delete counts as `state` only, not as `attributes`, though the rows of the object's types carry the mark), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; an other end deleted since counts as readable for a caller who could read it where it lay: one who may read a type it carried when it was deleted, in a room it lay in (of its own or through its whole), checked as a read of the live object there (a hidden object counts only for a caller who may hide it). A type detached before the order that deleted the object does not count; a type that the deleting order itself detached does. So a link made or ended before that delete, or ended by it (`@weak`), shows as `reference` with its account. Versions name no other end. Every link shows as `hidden` while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
+| `GET /v1/objects/{id}/versions` | needs `history` on a part the caller reads (otherwise `rights.denied`; only parts with `history` count below). Every version the object had, up to its `_version`: `{"version", "at", "account", "kinds"}`, oldest first. `kinds` names what changed in it: `created`, `state` (deleted, and restored once deleted objects can be restored; a delete counts as `state` only, not as `attributes`, though the rows of the object's types carry the mark), `frozen` (the version that froze it), `attributes`, `type` (attached or detached, also later detached types), `content`, `text`, `reference` (a link made or ended), `part` (nothing of the object itself changed: a part of it did, see [References](#references-rights-and-deletion)), `migration` (a version the kernel wrote when the object's type became a folder type and moved its items and name, see [Types](types.md#late-folder-types); shown to a caller who reads any part of the object). Each kind only for the parts the caller may read; a version whose changes the caller may not read in detail stays in the list as `{"version", "at", "kinds": ["hidden"]}`, without account. `created`, `state` and `frozen` count as detail of the whole object: only a caller who reads every type it carries sees them, and only such a caller sees the account of the first version (the creation), also when it shows through a readable part. Types of modules inactive in the tenant do not count. A link whose other end the caller cannot read shows as `hidden`; an other end deleted since counts as readable for a caller who could read it where it lay: one who may read a type it carried when it was deleted, in a room it lay in (of its own or through its whole), checked as a read of the live object there (a hidden object counts only for a caller who may hide it). A type detached before the order that deleted the object does not count; a type that the deleting order itself detached does. So a link made or ended before that delete, or ended by it (`@weak`), shows as `reference` with its account. Versions name no other end. Every link shows as `hidden` while the caller lacks `history` on a part it reads; per page at most 200 other ends are checked, links to further ones show as `hidden` as well. Paged: `?limit=` (1 to 1000, default 1000), `?after=<version>` for the next page, its value in the header `I3cm-Next` (absent at the end); `?newest=true` lists newest first |
 | `GET /v1/objects/{id}/blockers` | the references that stand in the way of deleting the object (needs the right to delete the whole, see [Deleting, freezing and moving a whole](#deleting-freezing-and-moving-a-whole); `limit`, `after`, next anchor in `I3cm-Next`; the anchor is a position, so references that change between two pages may shift one entry of the same holder and field; one request looks at no more than 10,000 references per reference table and 2,000 holders, beyond that `total_capped` and no next page), see [References, rights and deletion](#references-rights-and-deletion) |
 | `GET /v1/objects/{id}/ends/{end}` | objects at a named reference end (`limit`, `offset`); the header `I3cm-Next` carries the offset of the next page and is absent at the real end. Unreadable objects are left out after paging, so a short or empty page is not the end: page on with `I3cm-Next`. Paging this way counts the links at the end, unreadable ones included (how many there are, not who they are). `?at=<version>` lists a datum end as it was in that version of the object (`ends.at_unsupported`, 400, for a lookup end); a datum end of a frozen object always lists its objects as they were when it was frozen. Such entries carry `at` (see [Earlier versions](#earlier-versions)). `q` and `prefix`: the [search slot](#search-slot-of-lists). An end name that several references of the object have is 400 `path.ambiguous` (params `end`, `references`) |
 | `GET /v1/objects/{id}/content` | binary content, streamed (`?at=`, `?at=&via=&end=` as for the object); `?tenant=<id>` only for backup readers (see [Backup readers](#backup-readers)), for anyone else only the caller's own tenant (otherwise `object.not_found`). While a restored tenant waits for its contents, the answer is `503 content.not_restored` with `Retry-After`: the contents are loaded after the rows have been restored; repeat later. A content missing for good (not in the backup a tenant was restored from) answers `404 content.lost`. `Range: bytes=…` gives 206 with `Content-Range`; `ETag` is the SHA-256; `Content-Disposition` carries the file name, for names beyond ASCII as `filename*=UTF-8''…` (RFC 5987) with an ASCII stand-in in `filename`. Stored content is never run as a page: it is served with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, as are texts, view files and view indexes ([0020](../decisions/0020-stored-content-is-never-run-as-a-page.md)) |
@@ -943,6 +954,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
 | `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree; `/objects` pages with `limit` and `offset` (the next offset in `I3cm-Next`) and takes the [search slot](#search-slot-of-lists) `q` and `prefix` |
+| `GET /v1/folders`, `GET`/`PATCH`/`DELETE /v1/folders/{id}`, `GET`/`POST /v1/folders/{id}/children`, `GET`/`POST /v1/folders/{id}/items`, `DELETE /v1/folders/{id}/items/{object}` | folders, see [Folders](#folders) |
 | `GET /v1/types` | types of the active modules: `[{"type", "abstract", "extends", "required": [...], "attributes": {"name": "kind"}}]` |
 | `GET /v1/types/{type}` | one type in full and the references that end at it (`type.unknown` for a type of no active module) |
 | `GET /v1/locks` | the caller's locks (see [Locks](#locks)) |
@@ -962,7 +974,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `get-with`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `query-room`, `redact`, `room-kinds`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1615,6 +1627,106 @@ right at room R covers every object with a placement in R or in a room below R.
 
 The details are in [Profiles, rooms and rights](../tenant-admin/profiles-and-rights.md).
 
+## Folders
+
+A folder (`base:Folder`) files objects that lie elsewhere; a room decides who may do what, a
+folder only orders. Rooms and folders share `base:Structure`, which holds their `name`. The types
+are described in [type notation](types.md#structures-and-folders).
+
+* **Rights.** The folder part of an object (`base:Folder`, with its name) is covered by a right on
+  `base:Folder` and by a right on the folder type the object carries (a module type deriving from
+  `base:Folder`), and one level down by a right on the folder type of the parent folder (the
+  compartments and sub-folders of a binder, not those of another module's folder); a block on
+  either stops it. The folder routes need read on that part (for a
+  coincident structure: on its room); a right on another type of the object is not enough.
+* Folders form trees over `base:Folder.parent` (`@partOf`): a sub-folder lies where its top folder
+  lies and goes with it when it is deleted or moved. There is no depth limit for folders in
+  folders. A folder is no part of itself, over any part reference (`folder.cycle`, also for `of`),
+  and has one whole only: its parent folder, or as a top folder the object it belongs to over `of`
+  or a narrower reference of its folder type (`folder.two_wholes`). Hanging a folder below
+  another changes that one: it needs write on the parent folder, and a frozen parent takes no
+  sub-folder (`object.frozen`). A sub-folder created in an order and linked to its parent there
+  lies only where the parent lies (a placement of its own in a room the parent lies in is
+  dropped), so it moves with the parent; one in another room keeps that placement.
+* What a folder files is `base:Folder.items` (`@weak`, reverse end `_folders` on every object):
+  filing needs write on the folder and read on the object. An object is filed once: filing it
+  again changes nothing, taking it out ends its filing. Filing protects nothing: deleting an
+  object ends its filing in every folder, also in folders the deleting caller cannot read; the
+  dry run of such a delete and the refusal `object.referenced` name in `params.folders` how many
+  folders the caller reads file what it deletes.
+* A **coincident structure** carries `base:Room` and `base:Folder` and is created as one
+  (attaching a folder type to an existing room is `folder.attach_room`). Its content is what lies
+  in its room, never `items` (`folder.coincident_items`); its parent folder is the kernel's and
+  follows the room's parent when the room moves (linking it is `folder.coincident_parent`, and so
+  is hanging an orthogonal folder below a coincident one). The folder routes that change something
+  refuse a coincident structure with `folder.coincident`: it changes through its room.
+* A module declares **folder types** in `module.ts` (`folderTypes`): compartments the kernel
+  creates with every new folder of the type, and the types the folder and every folder below it
+  accept (`folder.type_not_accepted`). A compartment is neither renamed, moved, placed, taken out
+  of a room nor deleted on its own (`folder.compartment_fixed`); it lies where its folder lies and
+  goes with it. Attaching a folder type to a folder creates the compartments it lacks; detaching it
+  makes the compartments free sub-folders (their content stays). A clone of a folder takes its
+  compartments along; `base:Folder` is not detached from a compartment (`folder.compartment_fixed`)
+  or a coincident structure (`folder.coincident_fixed`).
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/folders?q=&of=&cursor=&limit=` | `{folders, next, typeTitles}`: the readable folders without a parent folder, by name; `q` keeps names that contain it (ignoring case), `of` the folders of one object; `next` is the `cursor` of the next page (`null` on the last); a cursor that belongs to no list is `folder.bad_cursor`. Each entry: `id`, `name`, `title`, `displayName`, `types`, `type` (the first type attached of its own that the caller reads), `coincident`, `compartment`, `folder` (`true`), `of`, `hasChildren`, `_may` `{rename, delete, mkdir}` |
+| `GET /v1/folders/{id}` | `id`, `name`, `title` (a compartment's title in the caller's language), `displayName`, `types`, `type` (the first type of its own the caller reads), `coincident`, `room` (the structure itself when coincident), `kind` (the room kind of a coincident structure, else `null`), `compartment`, `compartments` `[{id, key, title, name}]`, `parent`, `path` `[{id, title}]` from the top (readable steps only), `of`, `accepts`, `typeTitles`, `frozen`, `hasChildren`, `operations` (the folder operations of its room kind by key, each `{title}`; `{}` without), `_may` `{file, unfile, upload, mkdir, rename, delete}` |
+| `GET /v1/folders/{id}/children?cursor=&limit=` | `{children, next, typeTitles}`: readable sub-folders by name, entries as in the list of top folders |
+| `GET /v1/folders/{id}/items?cursor=&q=&limit=` | `{items, hidden, next, typeTitles}`: readable entries by id, each `{id, title, types, type, folder, _may: {unfile, delete}}`; `types` are the readable type parts, supertypes included (a binder shows `base:Folder` too); `type` the first of them attached of its own (for an entry deleted since, the first type it had); `folder` is `true` for every folder, of any folder type; entries of objects deleted since (a frozen folder keeps them) carry `deleted: true`; `hidden` counts every entry the caller cannot read, whatever `q` says |
+| `POST /v1/folders/{id}/items` `{"object": "<id>"}` | files the object (an order answer) |
+| `DELETE /v1/folders/{id}/items/{object}` | takes it out; an object not filed there or unreadable is `folder.item_unknown` (404) |
+| `POST /v1/folders/{id}/children` `{"name": "…", "type"?: "…"}` | a new sub-folder where the folder lies (write on the folder), `created.folder`; `type` is `base:Folder` or a folder type the caller may create (another type is `folder.not_a_folder_type`), by default the type its folder type names in `children`, else the folder's own most specific folder type (a binder's sub-folder is a binder, with its compartments), else `base:Folder`; it needs `create` on that type in the room it lands in (where the folder lies of its own first, then where it lies through its whole); the new folder lies only through its parent; the create hooks of its types run as for any `create` |
+| `PATCH /v1/folders/{id}` `{"name": "…"}` | renames the folder |
+| `DELETE /v1/folders/{id}` | deletes the folder with its sub-folders; what it files stays |
+
+`of` is `{id, title}` (the title only when the caller reads the object, else `{id}` alone; `null`
+for a folder of no object). `typeTitles` maps every type name in `accepts` and in the entries'
+`types` to its title in the caller's language. Every changing route takes `?dry_run=true`. A
+folder the caller cannot read is `object.not_found`.
+Folder operations of a coincident structure (`folderOperations` of its room kind) are listed under
+`operations`; routes that run them are not part of this release. Hanging an existing folder below a
+parent folder drops its own placements in the rooms where it then lies through the parent (those
+in other rooms stay).
+
+## Seats
+
+A room of a [room kind](types.md#room-kinds-and-seats) has the seats of its kind. `GET
+/v1/rooms/{id}/path` names the `kind` of each room (`null` without one).
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/rooms/{id}/seats` | `{room, kind, kindTitle, module, retired, serves, seats}` for a room the caller reads (else `object.not_found`); `serves` `[{id, title}]` the objects the room serves that the caller reads; `seats` every seat of the kind, empty ones included, each `{name, title, description, profiles: [{name, title, rights, assign}], single, fill, operation: {name, title} \| null, retired, holders, hiddenHolders, _may: {seat, unseat, operation}}`; `holders` the holders the caller reads, `{id, type: "account" \| "group", displayName (a person) \| title (a group or agent), me?: true, _may: {unseat}}`, `hiddenHolders` how many others. `_may.seat` needs `grant` on memberships at the room and a seat filled by grant (or the caller a carrier of the kind's module running its code); `_may.unseat` of a seat needs that `grant` whatever fills the seat; a holder's `_may.unseat` is also true for the holder itself. A room without a kind answers `kind: null, seats: []`; a room whose kind belongs to a module not active in the tenant answers `kind`, `module`, `kindTitle: null`, `seats: []` and `unknownKind: true` (its seat groups stay; the seats show again when the module is active) |
+| `POST /v1/rooms/{id}/seats/{seat}/holders` `{"holder": "<id>"}` | the order operation `seat` (an order answer) |
+| `DELETE /v1/rooms/{id}/seats/{seat}/holders/{holder}` | the order operation `unseat` |
+| `GET /v1/me/seats` | `{seats}`: the seats the caller holds, itself or through its groups, each `{room, roomTitle?, serves?, seat, seatTitle, kind, kindTitle, module, via?: {id, title}, holder, _may: {unseat}}`; `roomTitle` and `serves` only for a room the caller reads; `via` the group of its own it holds the seat through (`title` only where the caller reads it); `_may.unseat` for a seat held directly, whatever fills it, also at a room the caller does not read |
+| `GET /v1/carriers/{id}/seats` | the same for a carrier the caller reads, in the rooms the caller reads; `via` only for a group the caller reads |
+
+The order operations: `{"op": "seat", "room", "seat", "holder"}` seats an account or a group
+(seating it again changes nothing); `{"op": "unseat", "room", "seat", "holder"}` takes it off
+(`seat.not_holder` otherwise). `fill` governs seating only: a holder takes itself off any seat,
+also at a room it does not read (there every refusal is `object.not_found`, as for an unknown
+room). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
+`seat.single_taken` (names the holder when the caller reads it; unseat and seat in one order hand
+the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
+`assign` for a group on a seat with profiles for accounts, `delegated` for an account an agent
+acts for that the caller reads), `object.not_found` for a holder the caller does not read (an
+invited agent's account lies in the park room of `base`, which tenant administrators and the
+inviting person do not read: such an agent cannot be seated), `seat.operation_only`
+(`params.operation`), `rights.denied` without `grant` on `base:GroupMembership` at the room,
+`grant.beyond_own` beyond the caller's own rights. `_may` in the seats route asks the rights
+alone; the order also checks the limits of granting and can still refuse.
+`{"op": "adopt", "room", "seat", "group"}` (feature `seat-adopt`, module code of the kind's module
+as its carrier only) makes a group lying in the room the seat group of `seat`, its members the
+holders; errors `seat.adopt_mismatch` (`reason`, and `missing`/`extra`/`hidden` for the
+assignments; `members` when a member is not visible to the caller, naming none),
+`seat.adopt_exists`, and `seat.operation_only` (`room`, `seat`) when the caller is not the
+carrier of the kind's module, see [modules](modules.md#groups-become-seats). The group is locked before
+its assignments and members are read; a link to it made meanwhile waits and is then refused as
+one to a seat group.
+`GET /v1/types/{t}/objects?seats=false` leaves seat groups out of a list of groups.
+
 ## References, rights and deletion
 
 References are directed: each end is a **datum** of its object or a **lookup** (`kind` per end in
@@ -1648,6 +1760,37 @@ ends are data.
   still checked on the end state of the order. Deleting an object keeps its links (see
   **Deleting** below); the objects at their other ends get no version, except the wholes of a
   deleted part.
+* **An end with a maximum is checked at the link:** a link that would give either end more links
+  than its maximum is refused at once with `integrity.violated` (`cardinality.violated`, with the
+  count the link would make), not only on the end state of the order. So nothing later in the
+  order, no hook and no module code, sees an end of at most one link holding two. To replace a
+  link, end the old one first and link the new one after it in the same order, or link with
+  `"replace": true` (below); linking the new one first is refused. This holds for every order alike: one a client or an SDK sends, and one module
+  code sends (`order`, also from a hook). A whole taken from a model object (`sameWholeAs`) is not
+  named, as on the end state (`unnamed`). Minimums are checked on the end state only.
+  `link` with `"replace": true` replaces in one step: at each end of the reference with a maximum
+  that is reached (the holder's end at `from`, the target's end at `to`), the links counted there
+  (those to live objects) end, and then the new link is made, all within this one `link`
+  operation. Each ended link is ended exactly as
+  an `unlink` of it: the same rights (write on a datum end), frozen objects refuse it, its ends
+  get versions, it is listed in `unlinked`, and its hooks are the unlink hooks of both ends
+  (`before` before anything changes, then `after` and `commit`), followed by the link hooks of the
+  new link. The one difference: the parts of a whole follow the new whole's rooms before the
+  check for a part left in no room (`object.last_room`) runs. So a part whose only room comes
+  from its whole (a sub-folder under `base:Folder.parent`, a part whose own placements were
+  removed) moves to another whole with `replace: true`; ending its link first is refused with
+  `object.last_room`, and the plain link with `cardinality.violated`. A part that lies only
+  through a whole and loses it to the new link (the target's end was full) is still refused with
+  `object.last_room`. Where no end is full, `replace: true` is a plain link. When module code
+  watches links, the links to end are read before the hooks run, with the rights of ending them;
+  if others are at the full ends when the link runs, it is refused with 409
+  `link.replace_changed`. A link to end that the caller may not end, at an other end it cannot
+  read, is refused with the generic 409 `link.replace_refused`, which names nothing of that end
+  (an `object.not_found` or `object.frozen` there would name it). `replace` changes nothing
+  for `base:Room.parent` (linking a room moves it anyway, see [Moving a room](#moving-a-room)),
+  and kernel-managed references (derived from seats, memberships, the holder of an assignment,
+  the sponsor of an agent, `base:clonedFrom`) are refused as for a plain link. Feature
+  `link-replace`.
 * **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
   that link to or unlink from the same object run one after the other, as do orders that delete an
   object linked to it. Two links at once cannot both take the last free place: the second is
@@ -1662,8 +1805,14 @@ ends are data.
   the rights of each link it ends; without read the answer is `object.not_found`, as for a missing
   object, also for an unknown end name. At an end without links it needs the rights of ending a link
   there (write at a datum end, read at a lookup end) and changes nothing: the object gets no new
-  version. The form with `reference` and the link `id` stays; it needs read on one of the link's
-  ends (`reference.not_found`).
+  version. A link it may not end whose other end the caller cannot read is refused with the
+  generic 409 `unlink.refused`, which names nothing of that end. A `target` the caller cannot read
+  is answered as a target not linked (404 `reference.not_found`), whether a link to it exists or
+  not, and nothing changes (the caller's own account and groups need no read right, as for
+  `link`); `unlink.refused` comes only where the caller named no `target`. The
+  form with `reference` and the link `id` stays; it needs read on one of the link's ends
+  (`reference.not_found`), and a refusal at an end the caller cannot read is answered as for an
+  unknown link id (404 `reference.not_found` with the `id`).
 * **Unique per room:** an attribute with `@uniqueIn("room")` is unique among the current objects of
   the type in each room the object lies in, checked on the end state of the order
   (`integrity.not_unique` with `existing`, the id of the other object, if the caller may read it).
@@ -1689,7 +1838,18 @@ ends are data.
 * Group memberships need `grant` on the membership.
 * **Deleting** puts a mark on the object; its links stay. Parts (`@partOf`) are deleted with their
   whole; the right to delete the whole suffices (see [Deleting, freezing and moving a
-  whole](#deleting-freezing-and-moving-a-whole)).
+  whole](#deleting-freezing-and-moving-a-whole)). A part that carries a type of a module runs the
+  `delete` hooks of that module, which may refuse the delete ([modules](modules.md#hooks)), unless it
+  hangs at its whole over part references of that module only (the kernel's references and those
+  of other modules count as foreign); for a part the caller cannot read such a refusal is 409
+  `delete.part_refused`, naming no part. A part linked by another order while the
+  hooks ran, or whose hooks would be others now, refuses the delete with 409
+  `delete.parts_changed` (send it again). Rooms, groups,
+  memberships, assignments, save conflicts, compartments and objects the kernel manages are never
+  linked as parts over a module's reference (409 `partOf.kernel_object`), and a delete refuses a
+  group, membership or assignment among its parts the same way; an account among the parts is
+  held to the rules of deleting it by name (409 `deployment.active` for an approved or running
+  deployment, `partOf.kernel_object` for a host's account).
   The groups, memberships, assignments and settings
   that end with an object (its own rooms, the assignments and memberships of an account or group)
   are deleted with it, and only these kernel records of rights end their links. The rows of a
@@ -1857,7 +2017,10 @@ holds are not; of a `@mutual` reference too, only the links the object holds), a
 (`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
 (over two part references) is cloned once and hangs at both their clones. A link between two objects
 of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
-that points to the next page points to the clone of that page in the clone. A link to an object
+that points to the next page points to the clone of that page in the clone. Each of these links (a
+clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
+of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding a whole may refuse
+the clone (409 `clone.link_refused`, naming nothing of the whole, when the caller cannot read it). A link to an object
 outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
 alone to another part of its whole. Where the target takes only one such link (an end with at most
 one link, or a `@mutual` reference), the clone then fails on the end state with the cardinality
@@ -3374,7 +3537,7 @@ park room of `base` in the operator tenant are the catalog (`kind` `package` or 
 | `DELETE /v1/operator/registry/{source}` | `base:operator` | reset a source: its list version is forgotten, its entries withdrawn |
 | `PATCH /v1/operator/registry/{source}/{name}/{version}` | `base:operator` | `{"offered": true \| false}` |
 | `GET /v1/registry` | every signed-in caller of every tenant | what is offered |
-| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}` |
+| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}`; `?dry_run=true` checks and keeps nothing (below) |
 | `GET /v1/installs`, `GET /v1/installs/{id}` | the same | the tenant's installs |
 | `DELETE /v1/installs/{id}` | the same | take an install back |
 | `GET /v1/operator/installs[?state=]` | `base:operator` | every tenant's installs, with `tenant`, `tenantName` and `host` |
@@ -3443,6 +3606,29 @@ version counts as no version. Otherwise `next` says what the install waits for: 
 it out", "waits for the operator's restart window", or "waits for the controller of a host".
 Activating a module with drone forms requests its deployments (see above).
 
+**Dry run.** `POST /v1/installs?dry_run=true` (also a bare `?dry_run`; `false` is no dry run,
+another value 400 `install.bad_dry_run`) makes the same checks and the same writes as the
+install and rolls them back: no install is kept, no request counts against the limit of new
+packages, nothing is activated. A refusal is the same as without dry run. The answer is the
+install as it would be, without `id`, with `"dry_run": true` and `tenants`, which holds the
+caller's tenant with a report of what the install changes in it now:
+
+```json
+{"name": "crm", "version": "1.2.0", "source": "main", "state": "active", "newPackage": false,
+ "confirmed": false, "requestedBy": "…", "dry_run": true,
+ "tenants": [{"tenant": "…", "name": "acme", "report": {
+   "changes": ["crm: room crm created", "crm: profile crm:user created", "crm: version 1.2.0 recorded"],
+   "withdraws": [], "warnings": []}}]}
+```
+
+For a package on the instance the activation is computed as `POST
+/v1/modules/{name}/activate?dry_run=true` computes it (its `activate` hooks do not run, a warning
+says so); an activation that would fail gives `"state": "failed"` with `error` and `next`, and the
+error among the report's `warnings`. For a new package the state is `requested` and nothing
+changes in the tenant until the package is on the instance (a warning says so). The report has
+the fixed form the operator's dry run of an installation gives for every tenant the module
+reaches (see [Installing modules](../operator/tenants-and-modules.md#installing-modules)).
+
 **A new package stops every tenant.** In 0.12 a new package needs a restart of the kernel, which
 interrupts the whole instance; no tenant decides that alone. The controller may fetch and check the
 package at any time; only the step that leads to the restart is held:
@@ -3505,6 +3691,7 @@ tenant.
 | `install.other_host` | 409 | another host's controller serves the install |
 | `install.bad_state`, `install.bad_request` | 409, 400 | a change of state that is not possible (also confirming an install that is not in work); a malformed body |
 | `install.not_found` | 404 | no such install |
+| `install.bad_dry_run` | 400 | `dry_run` with another value than `true` or `false` (the operator's install route answers the same; without a store for its dry run it answers 400 `install.dry_run_unsupported`) |
 
 `install.version_conflict` names only the version on the instance, never another tenant's install;
 that some tenant installs another version of a module is all it tells.

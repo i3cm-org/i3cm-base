@@ -281,7 +281,7 @@ impl Store {
                 same_rooms_as: None,
                 same_whole_as: None,
             },
-            Op::Link { reference: SPONSOR.into(), from: local.clone(), to: req.account.to_string(), rank: None },
+            Op::Link { reference: SPONSOR.into(), from: local.clone(), to: req.account.to_string(), rank: None, replace: false },
         ];
         let mut kctx = kernel_of(h);
         for op in &ops {
@@ -553,7 +553,7 @@ impl Store {
         if current.is_some() {
             ops.push(Op::Unlink { reference: Some(SPONSOR.into()), id: account.to_string(), end: Some("sponsor".into()), target: None });
         }
-        ops.push(Op::Link { reference: SPONSOR.into(), from: account.to_string(), to: sponsor.to_string(), rank: None });
+        ops.push(Op::Link { reference: SPONSOR.into(), from: account.to_string(), to: sponsor.to_string(), rank: None, replace: false });
         let mut kctx = kernel_of(h);
         for op in &ops {
             sess.apply(self, &mut kctx, op).await?;

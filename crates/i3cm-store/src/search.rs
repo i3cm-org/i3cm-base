@@ -993,7 +993,7 @@ impl Store {
             if a.is_empty() {
                 continue;
             }
-            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+            match groups.iter_mut().find(|(g, _)| g.same_rights(&a)) {
                 Some((_, ts)) => ts.push(t.clone()),
                 None => groups.push((a, vec![t.clone()])),
             }
@@ -1201,7 +1201,7 @@ impl Store {
             if a.is_empty() {
                 continue;
             }
-            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+            match groups.iter_mut().find(|(g, _)| g.same_rights(&a)) {
                 Some((_, ts)) => ts.push(t.clone()),
                 None => groups.push((a, vec![t.clone()])),
             }

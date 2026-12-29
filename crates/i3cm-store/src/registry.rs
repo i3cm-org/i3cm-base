@@ -140,8 +140,12 @@ impl Store {
             )
             .await?;
         }
-        sess.apply(self, kctx, &Op::Link { reference: reference.into(), from: holder.to_string(), to: target.to_string(), rank: None })
-            .await?;
+        sess.apply(
+            self,
+            kctx,
+            &Op::Link { reference: reference.into(), from: holder.to_string(), to: target.to_string(), rank: None, replace: false },
+        )
+        .await?;
         Ok(true)
     }
 
@@ -373,6 +377,7 @@ impl Store {
                             from: acc.to_string(),
                             to: module.to_string(),
                             rank: None,
+                            replace: false,
                         });
                     }
                 }

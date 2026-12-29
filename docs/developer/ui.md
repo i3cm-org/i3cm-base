@@ -702,7 +702,10 @@ with its id, its tenant where several tenants are shown together, the text and h
 `rooms.retired`, `rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`,
 `folders.compartment_added`, `folders.compartment_released`, `types.supertype_added`; other ids
 after them as the server names them, in the order they came; texts last. A report of another form
-is not read.
+is not read. The server gives such reports from the feature `install-dry-run` on, in its dry runs
+of an installation and in the tenants of a sync job; of the withdrawals it names
+`profiles.retired` and `block_removed`, of the changes `types.supertype_added` (see
+[Installing modules](../operator/tenants-and-modules.md#installing-modules)).
 
 ### Version history
 
@@ -1307,14 +1310,14 @@ Properties: `api`, `t` (default: the frame's texts), `rows` and `unavailable` (r
 (resolves to `"ok"`, `"error"` or `"unavailable"`), `focusHeading()`. Events: `my-seats-loaded`
 (`detail`: the normalized rows), `i3cm-changed` after leaving a seat.
 
+The list comes from `GET /v1/me/seats` (feature `seats`). A holder leaves any seat it holds
+directly on its own, also one filled by an operation of its module (`fill` governs seating only)
+and one at a room it does not read; the server sets `_may.unseat` to `false` for a seat held
+through a group and for an agent a person invited.
+
 Known limits:
 
-* The kernel's route for "My seats" is described, not yet built; the block follows that
-  description and its tests run against a fake api.
 * The tab has no address of its own.
-* A seat filled by an operation of its module: "Leave seat" is offered by `_may.unseat` like any
-  other; when the kernel refuses (`seat.operation_only`) the tab shows the server's text and does
-  not offer the operation.
 
 ## Actions
 

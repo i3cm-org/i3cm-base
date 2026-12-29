@@ -300,6 +300,82 @@ async fn catalog() {
     assert_eq!((st, err(&v)), (409, "operator.no_tenant"), "{v}");
 }
 
+/// The dry run of an install (`?dry_run=true`, also bare `?dry_run`): the same checks and the
+/// same refusals, the install as it would be (without an id) and the tenant's report; nothing is
+/// kept (no install, no request counted, the module not active), and the real install after it
+/// does what the dry run said.
+#[tokio::test]
+async fn install_dry_run() {
+    let (e, _) = env("installs_dry", true).await;
+    let (_h, t1) = e.host("h1", None).await;
+    let entries = vec![pkg("extra", "1.0.0"), pkg("newmod", "1.0.0")];
+    e.ok("PUT", "/v1/operator/registry/main", Some(json!({"listVersion": 1, "entries": entries})), &t1).await;
+    e.offer("main", "extra", "1.0.0").await;
+    e.offer("main", "newmod", "1.0.0").await;
+    let plain = e.store.init_tenant("dry", "dry-admin").await.unwrap();
+    let dry = |q: &'static str, name: &'static str| {
+        let tok = plain.token.clone();
+        let e = &e;
+        async move { e.req("POST", &format!("/v1/installs{q}"), Some(json!({"name": name})), &tok).await }
+    };
+    let audit_before = e.audit(plain.tenant).await;
+    // a package on the instance: it would be active at once; the report names the activation
+    for q in ["?dry_run=true", "?dry_run"] {
+        let (st, v) = dry(q, "extra").await;
+        assert_eq!(st, 200, "{q}: {v}");
+        assert_eq!(
+            (v["dry_run"].as_bool(), v["state"].as_str(), v["version"].as_str()),
+            (Some(true), Some("active"), Some("1.0.0")),
+            "{v}"
+        );
+        assert!(v.get("id").is_none(), "{v}");
+        let t = &v["tenants"];
+        assert_eq!((t.as_array().map(Vec::len), t[0]["tenant"].as_str()), (Some(1), Some(plain.tenant.to_string().as_str())), "{v}");
+        assert_eq!(t[0]["name"], "dry", "{v}");
+        let r = &t[0]["report"];
+        assert_eq!(r["changes"], json!(["extra: version 1.0.0 recorded"]), "{v}");
+        assert_eq!((r["withdraws"].clone(), r["warnings"].clone()), (json!([]), json!([])), "{v}");
+    }
+    // a new package waits for the operator: nothing changes in the tenant now
+    let (st, v) = dry("?dry_run=true", "newmod").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["state"].as_str(), v["newPackage"].as_bool()), (Some("requested"), Some(true)), "{v}");
+    let r = &v["tenants"][0]["report"];
+    assert_eq!(r["changes"], json!([]), "{v}");
+    assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("not on the instance")), "{v}");
+    // a value other than true or false is refused, so that a typo never installs
+    let (st, v) = dry("?dry_run=yes", "extra").await;
+    assert_eq!((st, err(&v)), (400, "install.bad_dry_run"), "{v}");
+    // the refusals are the same as without dry run
+    for name in ["nothing", "kern"] {
+        let (st_dry, v_dry) = dry("?dry_run=true", name).await;
+        let (st, v) = e.install(&plain.token, name, None).await;
+        assert_eq!((st_dry, err(&v_dry)), (st, err(&v)), "{name}: {v_dry} / {v}");
+        assert_ne!(st, 200, "{v}");
+    }
+    // nothing was kept: no install, the module not active, no audit line, no request counted
+    assert_eq!(e.ok("GET", "/v1/installs", None, &plain.token).await, json!([]));
+    assert!(!e.store.module_active(plain.tenant, "extra").await.unwrap());
+    assert_eq!(e.audit(plain.tenant).await, audit_before);
+    let c = e.store.client().await.unwrap();
+    let n: i64 = c.query_one("SELECT count(*) FROM install_request WHERE tenant_id=$1", &[&plain.tenant]).await.unwrap().get(0);
+    assert_eq!(n, 0);
+    let n: i64 =
+        c.query_one("SELECT count(*) FROM module_version WHERE tenant_id=$1 AND name='extra'", &[&plain.tenant]).await.unwrap().get(0);
+    assert_eq!(n, 0);
+    // the real install does what the dry run said
+    let (st, v) = e.install(&plain.token, "extra", None).await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("active")), "{v}");
+    assert!(v.get("dry_run").is_none() && v.get("tenants").is_none(), "{v}");
+    assert!(e.store.module_active(plain.tenant, "extra").await.unwrap());
+    let ver: String =
+        c.query_one("SELECT version FROM module_version WHERE tenant_id=$1 AND name='extra'", &[&plain.tenant]).await.unwrap().get(0);
+    assert_eq!(ver, "1.0.0");
+    // and now the dry run gives the refusal the install gives
+    let (st, v) = dry("?dry_run=true", "extra").await;
+    assert_eq!((st, err(&v)), (409, "install.exists"), "{v}");
+}
+
 /// Installs. The tenant's administrator and an agent holding `base:installer` install,
 /// a person without the right does not; a package on the instance becomes active at once, without
 /// a host; a new package waits for the window or the operator's confirmation, and the controller

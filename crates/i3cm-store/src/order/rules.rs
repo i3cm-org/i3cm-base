@@ -192,27 +192,40 @@ impl Exec<'_> {
 
     /// The rooms an expression of `rule` names for object `id`.
     async fn rooms_of(&self, rule: &Rule, e: &RoomExpr, id: Uuid) -> Result<BTreeSet<Uuid>> {
-        Ok(match e {
+        Ok(self.reached_rooms(rule, e, id).await?.unwrap_or_default())
+    }
+
+    /// Like [`Self::rooms_of`], but `None` for a step whose first end reaches objects of which
+    /// none carries the type of the second end (an attached type declaring it, say): the rule
+    /// then counts as not holding, as without the link.
+    async fn reached_rooms(&self, rule: &Rule, e: &RoomExpr, id: Uuid) -> Result<Option<BTreeSet<Uuid>>> {
+        Ok(Some(match e {
             RoomExpr::Room(p) => [self.module_room(&rule.module, p).await?].into(),
             RoomExpr::End(x) => self.at_end(x, id).await?.into_iter().collect(),
             RoomExpr::Step(a, via, b) => {
                 let mut out = BTreeSet::new();
-                for x in self.at_end(a, id).await? {
+                let mut carried = false;
+                let reached = self.at_end(a, id).await?;
+                for &x in &reached {
                     // a reached object without the type of the second end is passed over; one
                     // with it but without a room there stops the order
                     let ts = types_of(self.tx, self.tenant(), x, None).await?;
                     if !self.m.set_is_a(ts.keys(), via) {
                         continue;
                     }
+                    carried = true;
                     let rooms = self.at_end(b, x).await?;
                     if rooms.is_empty() {
                         return Err(no_target(rule, id).with("via", x.to_string()));
                     }
                     out.extend(rooms);
                 }
+                if !carried && !reached.is_empty() {
+                    return Ok(None);
+                }
                 out
             }
-        })
+        }))
     }
 
     /// Does the rule's trigger hold for object `id`?
@@ -268,12 +281,7 @@ impl Exec<'_> {
         if !alive {
             return Err(no_target(rule, id).with("room", room.to_string()));
         }
-        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
-        if from != to {
-            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
-                .with("id", id.to_string())
-                .with("rule", rule.qualified()));
-        }
+        self.rule_keeps_boundary(rule, id, room).await?;
         self.check_settings_personal(&[room], types.keys()).await?;
         let to = self.parks_of_rooms(&[room]).await?;
         for module in &to {
@@ -300,6 +308,19 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// A rule does not put object `id` into `room` across the boundary of park and personal
+    /// rooms (`room.park_boundary`). An object in a person's own room never gets here: the rule
+    /// passes it over (see [`Self::apply_rule`]).
+    async fn rule_keeps_boundary(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
+        if from != to {
+            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
+                .with("id", id.to_string())
+                .with("rule", rule.qualified()));
+        }
+        Ok(())
+    }
+
     /// How an object stands to this order when a rule's carrier moves it: one created in it
     /// carries only types of its first version, but `create` never serves the carrier as `place`.
     fn fresh_for_rule(&self, id: Uuid) -> crate::drones::Fresh {
@@ -312,9 +333,14 @@ impl Exec<'_> {
             Some(st) if st.deleted.is_none() => {}
             _ => return Ok(()),
         }
+        // an object in a person's own room stays private: no rule places or moves it (nor the
+        // room at its end), and the order goes on
+        if !self.personal_of_objects(&[id]).await?.is_empty() {
+            return Ok(());
+        }
         let types = types_of(self.tx, self.tenant(), id, None).await?;
         let carries = self.m.set_is_a(types.keys(), &rule.def.type_name);
-        let holds = carries && self.rule_holds(rule, id).await?;
+        let mut holds = carries && self.rule_holds(rule, id).await?;
         if rule.reparent {
             if mode == Mode::Withdraw || !carries {
                 return Ok(());
@@ -322,8 +348,13 @@ impl Exec<'_> {
             return self.apply_reparent(rule, id, holds, carrier).await;
         }
         let want: BTreeSet<Uuid> = if holds {
-            match self.rooms_of(rule, &rule.target, id).await {
-                Ok(w) if !w.is_empty() => w,
+            match self.reached_rooms(rule, &rule.target, id).await {
+                // the step reaches no object of the second end's type: as without the link
+                Ok(None) => {
+                    holds = false;
+                    BTreeSet::new()
+                }
+                Ok(Some(w)) if !w.is_empty() => w,
                 Ok(_) | Err(_) if mode == Mode::Withdraw => return Ok(()),
                 Ok(_) => return Err(no_target(rule, id)),
                 Err(e) => return Err(e),
@@ -413,13 +444,22 @@ impl Exec<'_> {
 
     /// A rule `reparent` for object `id`: while it holds, the room at the end `room` hangs under
     /// the target; once it no longer holds, a room still hanging there goes to the fallback.
-    async fn apply_reparent(&mut self, rule: &Rule, id: Uuid, holds: bool, carrier: &Ctx) -> Result<()> {
+    async fn apply_reparent(&mut self, rule: &Rule, id: Uuid, mut holds: bool, carrier: &Ctx) -> Result<()> {
         let Some(end) = &rule.room else { return Ok(()) };
         let Some(room) = self.at_end(end, id).await?.into_iter().next() else {
             return Ok(());
         };
-        let targets = match self.rooms_of(rule, &rule.target, id).await {
-            Ok(t) => t,
+        // a room in a person's own room stays there: passed over, as the object itself
+        if !self.personal_of_rooms(&[room]).await?.is_empty() {
+            return Ok(());
+        }
+        let targets = match self.reached_rooms(rule, &rule.target, id).await {
+            Ok(Some(t)) => t,
+            // the step reaches no object of the second end's type: as without the link
+            Ok(None) => {
+                holds = false;
+                BTreeSet::new()
+            }
             Err(e) if holds => return Err(e),
             Err(_) => BTreeSet::new(),
         };
@@ -1091,11 +1131,17 @@ impl Exec<'_> {
                 continue;
             };
             // the room is at the side of the reference that points at rooms
-            let col_room = if def.target.type_name == ROOM { "b_id" } else { "a_id" };
+            let (col_room, col_other) = if def.target.type_name == ROOM { ("b_id", "a_id") } else { ("a_id", "b_id") };
+            // only links whose other end still lives: a deleted holder keeps its links for its
+            // history, but no longer sets the end
             let linked = self
                 .tx
                 .query_opt(
-                    &format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {col_room}=$2 AND valid_to IS NULL LIMIT 1", ref_table(def)),
+                    &format!(
+                        "SELECT 1 FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{col_other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.{col_room}=$2 AND x.valid_to IS NULL LIMIT 1",
+                        ref_table(def)
+                    ),
                     &[&self.tenant(), &room],
                 )
                 .await

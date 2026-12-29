@@ -1393,6 +1393,82 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         Err(_) if trust.allow_unsigned => None,
         Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}; {UNSIGNED_HINT}", sig_path.display())),
     };
+    let file_name = pkg_path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+    Ok(Box::pin(install_bytes(db_url, base, dir, &pkg, sig, file_name, trust, false)).await?.0)
+}
+
+/// What a dry run of an installation found: what the installation would do (`files` it would
+/// place, `tables` its statements) and the catalog the next start would load with it.
+pub struct DryInstall {
+    pub installed: Installed,
+    pub model: Model,
+}
+
+/// A dry run of [`install_with`] for a package given as bytes (`file_name` as the package file
+/// would be named, `<module>-<version>.tar.gz`): every check of the installation, the tables
+/// created in a transaction that is rolled back; no file is written but the lock of the modules
+/// directory. Retried as the installation is when a table lock is not had in time.
+pub async fn dry_install_with(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg: &[u8],
+    sig: Option<String>,
+    file_name: &str,
+    trust: &Trust,
+) -> Result<DryInstall> {
+    use i3cm_store::schema_ensure::{ATTEMPTS, is_retryable};
+    let mut attempt = 1;
+    loop {
+        match Box::pin(install_bytes(db_url, base, dir, pkg, sig.clone(), file_name, trust, true)).await {
+            Err(e) if attempt < ATTEMPTS && e.downcast_ref::<i3cm_core::BaseError>().is_some_and(is_retryable) => {
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Ok((installed, model)) => return Ok(DryInstall { installed, model: model.context("dry run without its catalog")? }),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The files an installation of `module` places, as paths relative to the modules directory.
+fn placed_names(module: &str, files: &Files, signed: bool) -> Vec<String> {
+    let mut out = vec![format!("{module}.json"), format!(".packages/{module}.tar.gz")];
+    if signed {
+        out.push(format!(".packages/{module}.tar.gz.sig"));
+    }
+    if files.contains_key("module.wasm") {
+        out.push(format!("{module}.wasm"));
+    }
+    out.extend(files.keys().filter(|n| n.starts_with("ui/")).cloned());
+    out.extend(files.keys().filter_map(|n| n.strip_prefix("src/")).map(|r| format!("src/{module}/i3cm/{r}")));
+    out
+}
+
+/// Whether the chain of supertypes `new` is `old` with `base:Folder` and its supertype
+/// `base:Structure` added on top: the one change of supertypes allowed for a type with objects.
+fn folder_added(old: &[String], new: &[String]) -> bool {
+    use i3cm_core::catalog::{FOLDER, STRUCTURE};
+    new.len() == old.len() + 2
+        && new[..old.len()] == *old
+        && new[old.len()..] == [FOLDER.to_string(), STRUCTURE.to_string()]
+        && !old.iter().any(|t| t == FOLDER || t == STRUCTURE)
+}
+
+/// Install a package given as bytes; with `dry` check everything and keep nothing, and give
+/// back the catalog with the package as well.
+#[allow(clippy::too_many_arguments)]
+async fn install_bytes(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg: &[u8],
+    sig: Option<String>,
+    file_name: &str,
+    trust: &Trust,
+    dry: bool,
+) -> Result<(Installed, Option<Model>)> {
+    let pkg = pkg.to_vec();
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     let (module, part) = package_part(&files)?;
     // code that the kernel could not load at its next start is refused before anything is written
@@ -1436,15 +1512,13 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     Box::pin(ensure::ensure(&tx, &system, Mode::Transaction)).await.map_err(be)?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
-    let version = pkg_path
-        .file_name()
-        .and_then(|f| f.to_str())
+    let version = Some(file_name)
         .and_then(|f| f.strip_prefix(&format!("{module}-")))
         .and_then(|f| f.strip_suffix(".tar.gz"))
         .unwrap_or("0.0.0")
         .to_string();
     if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
-        return Ok(Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true });
+        return Ok((Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true }, dry.then_some(model)));
     }
     // an existing column of another type (an attribute dropped by an earlier version and now
     // declared again differently) is refused: the new type would silently get the old column
@@ -1478,6 +1552,33 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
             .filter(|(_, old, new)| old != new)
             .collect();
         for (t, old, new) in changed {
+            // the one change allowed: `base:Folder` (with `base:Structure`) added on top of the
+            // chain; the module sync attaches both parts to the existing objects and moves their
+            // items and name (`itemsFrom`, `nameFrom`). Never to objects that are rooms
+            if folder_added(&old, &new) {
+                let rooms: Vec<String> = model
+                    .catalog
+                    .types
+                    .iter()
+                    .filter(|d| d.name == i3cm_core::catalog::ROOM || model.is_a(&d.name, i3cm_core::catalog::ROOM))
+                    .map(|d| d.name.clone())
+                    .collect();
+                let n: i64 = tx
+                    .query_one(
+                        "SELECT count(DISTINCT (o.tenant_id, o.object_id)) FROM object_type o WHERE o.type_name=$1 AND o.valid_to IS NULL \
+                         AND EXISTS (SELECT 1 FROM object_type r WHERE r.tenant_id=o.tenant_id AND r.object_id=o.object_id AND r.type_name = ANY($2) AND r.valid_to IS NULL)",
+                        &[&t, &rooms],
+                    )
+                    .await?
+                    .get(0);
+                if n > 0 {
+                    bail!(
+                        "folder.attach_room: the type {t} becomes a folder type ({} gets base:Folder), but {n} of its objects are rooms; a room becomes a folder only when it is created as one",
+                        old.last().unwrap_or(&t)
+                    );
+                }
+                continue;
+            }
             let n: i64 = tx
                 .query_one("SELECT count(DISTINCT (tenant_id, object_id)) FROM object_type WHERE type_name=$1 AND valid_to IS NULL", &[&t])
                 .await?
@@ -1493,6 +1594,12 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         }
     }
     Box::pin(ensure::ensure(&tx, &ddl, Mode::Transaction)).await.map_err(be)?;
+    if dry {
+        // everything is checked: the transaction is rolled back, no file is placed
+        tx.rollback().await?;
+        let files = placed_names(&module, &files, sig.is_some());
+        return Ok((Installed { module, sha256: sha, tables: ddl.len(), files, warnings, unchanged: false }, Some(model)));
+    }
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],
@@ -1593,7 +1700,7 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     // files of the previous version that the new package no longer carries: browser code would
     // stay publicly served (/v1/ui/modules/), sources would stay in checks
     remove_stale(dir, &module, &placed);
-    Ok(Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings, unchanged: false })
+    Ok((Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings, unchanged: false }, None))
 }
 
 /// Whether package `sha` of `module` is installed already with every file it would place, byte
@@ -1788,6 +1895,36 @@ pub async fn install_from_registry_with(
     std::fs::write(&file, &pkg)?;
     std::fs::write(PathBuf::from(format!("{}.sig", file.display())), &sig)?;
     install_with(db_url, base, dir, &file, trust).await
+}
+
+/// A dry run of [`install_from_registry_with`]: the same entry, fetched and checked the same way,
+/// kept in memory only (see [`dry_install_with`]). Gives the version of the entry as well.
+pub async fn dry_install_from_registry_with(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    registry_src: &str,
+    name: &str,
+    version: Option<&str>,
+    trust: &Trust,
+) -> Result<(String, DryInstall)> {
+    let entries = registry(registry_src).await?;
+    let e = entries
+        .iter()
+        .filter(|e| e.name == name && version.is_none_or(|v| e.version == v))
+        .max_by(|a, b| a.version.cmp(&b.version))
+        .with_context(|| format!("{name}{} not in the registry", version.map(|v| format!("@{v}")).unwrap_or_default()))?
+        .clone();
+    let pkg = fetch_from(&e.package, registry_src).await?;
+    if hex_sha(&pkg) != e.sha256 {
+        bail!("package checksum differs from the registry entry");
+    }
+    let sig = fetch_from(&e.signature, registry_src).await?;
+    // the signature as the installation reads it from its file
+    let sig = String::from_utf8(sig).context("the signature is not text")?;
+    let file_name = format!("{}-{}.tar.gz", e.name, e.version);
+    let dry = dry_install_with(db_url, base, dir, &pkg, Some(sig), &file_name, trust).await?;
+    Ok((e.version, dry))
 }
 
 /// Fail unless `dir` exists (or can be created) and is writable; the message says what to do.

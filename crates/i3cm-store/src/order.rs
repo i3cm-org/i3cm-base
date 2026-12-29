@@ -20,16 +20,20 @@ use tokio_postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 mod clone;
+mod folders;
 mod grants;
 mod referenced;
 mod rules;
+mod seats;
 pub use clone::{CloneStep, MAX_CLONE_LINKS, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
-pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
+pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, GROUP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
 pub(crate) use grants::{profile_info, rebuild_room_grant_on};
 pub use referenced::NAMED_MAX as REFERENCED_NAMED_MAX;
 pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
 pub use rules::{movements_total, rules_hash};
+pub use seats::SeatChange;
+pub(crate) use seats::{seat_group_cond, seats_of_room};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Order {
@@ -171,6 +175,12 @@ pub enum Op {
         to: String,
         #[serde(default)]
         rank: Option<i32>,
+        /// At an end with a maximum that is reached (holder side at `from`, target side at
+        /// `to`), the links there end first, as `unlink` would end them, in the same step: a part
+        /// whose only room comes from its whole moves to another whole. Ignored for
+        /// `base:Room.parent` (a link there moves the room anyway).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
     },
     /// End a reference: by its link id (`reference` + `id`), or without link ids by the end of an
     /// object (`id` is the object, `end` the name of the end seen from it; `target` limits it to
@@ -228,6 +238,28 @@ pub enum Op {
         text_type: String,
         content: String,
     },
+    /// Seat `holder` (an account or a group) on seat `seat` of room `room` (a room with a kind):
+    /// a membership in the room's seat group, which the kernel makes with the first holder.
+    /// Seating a holder already seated changes nothing.
+    Seat {
+        room: String,
+        seat: String,
+        holder: String,
+    },
+    /// Take `holder` off seat `seat` of room `room` (`seat.not_holder` when it is not seated).
+    Unseat {
+        room: String,
+        seat: String,
+        holder: String,
+    },
+    /// Make group `group`, lying in room `room` (a room with a kind), the seat group of seat
+    /// `seat`: its live assignments are exactly the seat's profiles at the room, its members
+    /// become the seat's holders. Only a carrier of the kind's module, with the rights to seat.
+    Adopt {
+        room: String,
+        seat: String,
+        group: String,
+    },
     /// A new object like object `id`: its types, values, content, texts, the links it holds and
     /// its parts, in room `room` (or the rooms of `sameRoomsAs`); a clone of a part hangs at the
     /// same whole. `ref` names the clone in the operations after it; `types` gives values of
@@ -271,6 +303,10 @@ pub struct OrderResult {
     /// out (none without a clone in the order).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cloned: BTreeMap<String, Value>,
+    /// The dry run of an order that deletes: `folders`, how many folders the caller reads file
+    /// what it deletes (filing protects nothing, the delete ends it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Map<String, Value>>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -463,6 +499,7 @@ pub(crate) async fn written_report(
 pub(crate) const GROUP_MEMBERSHIP: &str = "base:GroupMembership";
 const ROOM: &str = "base:Room";
 const ROOM_PARENT: &str = "base:Room.parent";
+const FOLDER_PARENT: &str = i3cm_core::catalog::FOLDER_PARENT;
 /// The type that marks a drone account.
 pub(crate) const DRONE_ACCOUNT: &str = "base:DroneAccount";
 
@@ -536,6 +573,13 @@ fn is_membership_end(reference: &str) -> bool {
     reference == MEMBERSHIP_GROUP || reference == MEMBERSHIP_MEMBER
 }
 
+/// `attribute.derived`: the kernel writes the links of a reference derived from seats.
+fn derived_error(reference: &str) -> BaseError {
+    BaseError::conflict("attribute.derived", "the kernel derives this reference from the holders of seats")
+        .with("reference", reference)
+        .hint("seat or unseat the holders instead; GET /v1/types/{type} names the seats under derived")
+}
+
 fn membership_fixed() -> BaseError {
     BaseError::conflict("membership.fixed", "group and member of a membership never change")
         .hint("delete the membership and create a new one")
@@ -572,6 +616,9 @@ pub(crate) struct Exec<'a> {
     /// it locks for that are no write of the caller's (no park-room check), and a refusal on one
     /// the caller may not read names nothing of it.
     pub(crate) kernel_ends: bool,
+    /// The kernel writes folders of its own (the compartments of a new folder): no rights of the
+    /// caller asked, no folder rules for callers.
+    pub(crate) kernel_folders: bool,
     /// What the kernel's ends of `@weak` links left in this order.
     pub(crate) weak: WeakEnded,
     pub(crate) links: Vec<Uuid>,
@@ -606,6 +653,113 @@ pub(crate) struct Exec<'a> {
     /// Objects this order created that no part was linked to yet: they have no parts, and
     /// looking for them asks nothing.
     pub(crate) leaves: BTreeSet<Uuid>,
+    /// Changes of seating for the `seat` hooks, handed out by the session.
+    pub(crate) seat_changes: Vec<SeatChange>,
+    /// The order runs lifecycle hooks (`activate`, `upgrade`): only there does a carrier give an
+    /// existing room its kind.
+    pub(crate) lifecycle: bool,
+    /// The seats and their holders of rooms read for derived references, under the room's seat
+    /// lock (see [`Exec::lock_seats`]); a room's entry goes when this order changes its seating.
+    pub(crate) seat_holders: BTreeMap<Uuid, Vec<(String, Uuid, Vec<Uuid>)>>,
+    /// What the session laid out for the operation this run applies before its hooks ran: for a
+    /// `create` with `sameWholeAs` the id of the new object and its links to the wholes (see
+    /// [`crate::session::Session::reserve_create`]), for a `delete` the parts whose hooks ran
+    /// (see [`crate::session::Session::cascade_parts`]).
+    pub(crate) reserved: Option<Prepared>,
+}
+
+/// What the session laid out for an operation before its hooks ran.
+pub(crate) enum Prepared {
+    /// A `create` with `sameWholeAs`.
+    SameWhole(Reserved),
+    /// A `delete` whose parts the hooks of their modules were asked for: every part it took
+    /// along then, the modules watching parts, and the parts whose hooks ran with the types of
+    /// the modules that ran them (see [`cascade_fires`]). A part that turns up under the delete's
+    /// locks and is not among them, or a part whose hooks would now be others, refuses the delete.
+    DeleteParts { seen: BTreeSet<Uuid>, watching: BTreeSet<String>, fired: BTreeMap<Uuid, BTreeSet<String>> },
+    /// A `link` with `replace` whose ended links the hooks of module code were told: their ids.
+    /// Other links at the full ends under the link's locks refuse it (`link.replace_changed`).
+    Replace(BTreeSet<Uuid>),
+}
+
+/// A part a `delete` takes along that runs the delete hooks of some modules: the part, all its
+/// types, and those modules (see [`cascade_fires`]).
+#[derive(Debug, Clone)]
+pub struct CascadePart {
+    pub id: Uuid,
+    pub types: Vec<String>,
+    pub modules: BTreeSet<String>,
+}
+
+/// The modules among `watching` whose `delete` hooks a part with these types runs when it is
+/// deleted with its whole, `via` the modules of the part references over which it hangs at the
+/// wholes the delete takes along: each module whose type the part carries, unless the part hangs
+/// there over references of that module only (its own whole-part structure, whose links the
+/// module guards with its own link hooks). A kernel reference (`base`) is foreign to every
+/// module, and so is another module's reference, also when the deleted object carries a type
+/// of the module.
+pub fn cascade_fires<'a>(
+    types: impl IntoIterator<Item = &'a String>,
+    via: &BTreeSet<&str>,
+    watching: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    types
+        .into_iter()
+        .map(|t| Model::module_of(t))
+        .filter(|m| watching.contains(*m) && (via.is_empty() || via.iter().any(|v| v != m)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a part reached over references of the modules `via` could run the delete hooks of
+/// a module of `watching` at all (before its types are read): some module of `watching` is not
+/// the module of every one of these references.
+fn cascade_may_fire(via: &BTreeSet<&str>, watching: &BTreeSet<String>) -> bool {
+    via.is_empty() || watching.iter().any(|w| via.iter().any(|v| v != w))
+}
+
+/// The refusal for an object the caller cannot read that caused `e`: `generic`, which names
+/// nothing; a refusal that only asks to repeat the request (`order.retry`, `tenant.busy`,
+/// `lock.held`, `value.reserved`) stays that, without its parameters; a fault of the kernel
+/// stays as it is.
+pub fn generic_refusal(e: BaseError, generic: BaseError) -> BaseError {
+    if e.kind == i3cm_core::ErrorKind::Internal {
+        return e;
+    }
+    if crate::transactions::is_transient(&e) {
+        let mut e = e;
+        e.params.clear();
+        return e;
+    }
+    generic
+}
+
+/// The parts whose delete hooks run, each with the types of the modules running them.
+pub(crate) fn fired_types(parts: &[CascadePart]) -> BTreeMap<Uuid, BTreeSet<String>> {
+    parts.iter().map(|p| (p.id, p.types.iter().filter(|t| p.modules.contains(Model::module_of(t))).cloned().collect())).collect()
+}
+
+/// `link.replace_refused`: a link a `link` with `replace` would end cannot be ended, and its
+/// other end is an object the caller cannot read (named nowhere).
+pub fn replace_refused() -> BaseError {
+    BaseError::conflict("link.replace_refused", "a link the replacing link would end cannot be ended")
+}
+
+/// `unlink.refused`: a link at the end of an object cannot be ended, and its other end is an
+/// object the caller cannot read (named nowhere).
+pub fn unlink_refused() -> BaseError {
+    BaseError::conflict("unlink.refused", "a link at this end cannot be ended")
+}
+
+/// A `create` with `sameWholeAs` laid out before its hooks run: the id of the new object and its
+/// links to the model object's wholes (reference, whole), or the error making them would give.
+pub(crate) type Reserved = (Uuid, std::result::Result<Vec<(String, Uuid)>, BaseError>);
+
+/// `partOf.kernel_object`: an object of kernel type `t`, whose delete has rules of its own, is
+/// not a part of a whole over a module's reference (it would go with the whole without them).
+pub(crate) fn kernel_part(t: &str) -> BaseError {
+    BaseError::conflict("partOf.kernel_object", "an object of this kernel type is never a part of a whole over a module's reference")
+        .with("type", t.to_string())
 }
 
 /// What an order freezes at its end, and what that checks then.
@@ -656,6 +810,7 @@ fn changes_visibility(m: &Model, op: &Op) -> bool {
         }
         Op::Create { types, .. } => types.keys().any(|t| grant(t)),
         Op::Attach { type_name, .. } | Op::Detach { type_name, .. } => grant(type_name),
+        Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } => true,
         _ => false,
     }
 }
@@ -727,6 +882,18 @@ pub(crate) async fn check_visible(
         | Op::SetText { id, .. }
         | Op::Unlink { id, end: Some(_), .. }
         | Op::Clone { id, .. } => must.extend(resolve(id)),
+        // the room; a holder the caller cannot read is not seated by it (its own account and
+        // groups need no read right). A holder takes itself off a seat also at a room it cannot
+        // read: the operation answers for an unknown room unless it holds the seat.
+        Op::Unseat { holder, .. } if resolve(holder) == Some(me) => {}
+        Op::Seat { room, holder, .. } | Op::Unseat { room, holder, .. } => {
+            must.extend(resolve(room));
+            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h)));
+        }
+        Op::Adopt { room, group, .. } => {
+            must.extend(resolve(room));
+            must.extend(resolve(group));
+        }
         Op::Link { reference, from, to, .. } => {
             must.extend(resolve(from));
             let name = store.model.ref_def(reference).map(|d| d.name.as_str());
@@ -821,7 +988,31 @@ pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
             }
         }
     }
+    // the names of seat groups and their mark are the kernel's, whether given when a group is
+    // created, updated or attached
+    if !kernel {
+        let given: Vec<(&String, &Map<String, Value>)> = match op {
+            Op::Create { types, .. } | Op::Update { types, .. } => types.iter().collect(),
+            Op::Attach { type_name, values, .. } => vec![(type_name, values)],
+            _ => vec![],
+        };
+        for (t, v) in given.into_iter().filter(|(t, _)| m.is_a(t, GROUP) || t.as_str() == GROUP) {
+            if v.get(i3cm_core::catalog::GROUP_SEAT_ATTR).is_some_and(|x| !x.is_null()) {
+                return Err(BaseError::conflict("seat.kernel_only", "only the kernel marks a group as a seat")
+                    .with("type", t.clone())
+                    .with("attribute", i3cm_core::catalog::GROUP_SEAT_ATTR));
+            }
+            if v.get("name").and_then(Value::as_str).is_some_and(|n| n.starts_with(i3cm_core::catalog::SEAT_PREFIX)) {
+                return Err(BaseError::invalid("group.name_reserved", "group names starting with seat: are reserved for seats")
+                    .with("name", v.get("name").cloned().unwrap_or(Value::Null).to_string()));
+            }
+        }
+    }
     match op {
+        // an order of an agent a person invited seats and unseats nobody, whatever the room
+        Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } if ctx.delegated.is_some() && !kernel => {
+            return Err(refused(GROUP_MEMBERSHIP));
+        }
         Op::Create { types, .. } => {
             if let Some(t) = types.keys().find(|t| grant_type(t)).filter(|_| ctx.delegated.is_some()) {
                 return Err(refused(t));
@@ -1071,11 +1262,22 @@ impl Exec<'_> {
         Uuid::parse_str(s).map_err(|_| BaseError::invalid("order.unknown_ref", "neither a UUID nor a local reference").with("id", s))
     }
 
-    fn check(&self, art: Art, t: &str, places: &Places) -> Result<()> {
-        if self.ctx.subject.may(art, t, places) { Ok(()) } else { Err(denied(art, t)) }
+    /// The right `art` on type part `t` of an object carrying `types`, lying at `places`: the
+    /// name of a structure follows its room or folder part, rights on a folder type cover the
+    /// folder part ([`Model::rights_types`]). A refusal names the type a right would have to
+    /// name: the folder type of a folder of one (else `base:Folder`), `base:Room` at a room.
+    fn check_part<'b>(&self, art: Art, t: &str, types: impl IntoIterator<Item = &'b String>, places: &Places) -> Result<()> {
+        let cands = self.m.rights_types(t, types);
+        if self.kernel_folders || self.ctx.subject.may_part(art, &cands, places) {
+            Ok(())
+        } else if t == i3cm_core::catalog::STRUCTURE || t == i3cm_core::catalog::FOLDER {
+            Err(denied(art, cands.last().map(String::as_str).unwrap_or(t)))
+        } else {
+            Err(denied(art, t))
+        }
     }
 
-    /// Like `check`, for an existing object (rights inherited from a whole count too).
+    /// Like `check_part`, for an existing object (rights inherited from a whole count too).
     async fn allowed_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         self.store.may_obj(self.tx, self.ctx, art, t, places, id).await
     }
@@ -1226,8 +1428,10 @@ impl Exec<'_> {
         let mut moved = 0;
         let mut todo = vec![start];
         let mut seen = BTreeSet::new();
+        // every part, however many (a large tree of folders included): none is left where its
+        // whole no longer lies
         while let Some(x) = todo.pop() {
-            if !seen.insert(x) || seen.len() > 10_000 {
+            if !seen.insert(x) {
                 continue;
             }
             // per room and part reference: the lowest level over the live wholes of x
@@ -1235,8 +1439,15 @@ impl Exec<'_> {
             // the live wholes of x over every part reference in one statement
             let refs = crate::parts::part_refs(self.m);
             let wholes = crate::parts::links(self.tx, self.m, tenant, By::Part, &[x], Other::Live, Valid::Current).await?;
+            // a room lies in its parent only: the parent folder of a coincident structure (which
+            // the kernel keeps equal to the room's parent) places it nowhere else
+            let is_room =
+                wholes.iter().any(|l| refs[l.r].name == FOLDER_PARENT) && types_of(self.tx, tenant, x, None).await?.contains_key(ROOM);
             for l in wholes {
                 let r = refs[l.r];
+                if is_room && r.name == FOLDER_PARENT {
+                    continue;
+                }
                 for (room, origin) in self.placements(l.whole).await? {
                     // capped: a cycle of parts must not count up for ever
                     let lv = (origin_level(&origin) + 1).min(MAX_WHOLE_LEVEL);
@@ -1314,7 +1525,8 @@ impl Exec<'_> {
             .map_err(db)?;
         self.set_parent_link(id, parent).await?;
         self.touched.insert(id);
-        Ok(())
+        // a coincident structure: its parent folder follows
+        self.sync_coincident_parent(id).await
     }
 
     /// The id of the current parent link from room `id` to `parent`.
@@ -2120,6 +2332,24 @@ impl Exec<'_> {
             Some(t) => Err(managed(t)),
             None => Ok(()),
         }
+    }
+
+    /// Object `a` with types `ta` about to become a part over a module's reference: refused
+    /// (`partOf.kernel_object`) when it is a room, a save conflict, a group, membership or
+    /// assignment, an object the module sync manages, or a folder's compartment. Each of these is
+    /// deleted only under rules of its own that a delete of a whole would pass by.
+    async fn check_not_kernel_part(&self, a: Uuid, ta: &BTreeMap<String, bool>) -> Result<()> {
+        let kinds = [ROOM, i3cm_core::catalog::SAVE_CONFLICT].into_iter().chain(GRANT_TYPES);
+        if let Some(t) = kinds.into_iter().find(|k| self.m.set_is_a(ta.keys(), k)) {
+            return Err(kernel_part(t));
+        }
+        if let Some(t) = ta.keys().find(|t| i3cm_core::rights::MANAGED.contains(&t.as_str()) || crate::save_conflicts::is_case_type(t)) {
+            return Err(kernel_part(t));
+        }
+        if self.m.set_is_a(ta.keys(), i3cm_core::catalog::FOLDER) && self.compartment_of(a).await?.is_some() {
+            return Err(kernel_part(i3cm_core::catalog::FOLDER));
+        }
+        Ok(())
     }
 
     /// Failure types (`base:Failure` and the types generated for processing types) are attached,
@@ -3053,11 +3283,30 @@ impl Exec<'_> {
         }
     }
 
-    /// `sameWholeAs`: link the new object `id` to each whole of the model object, over the same
-    /// reference if the object can be a part over it, else over the one part reference that
-    /// fits both; with the caller's rights, the whole never named in an answer.
-    async fn same_whole(&mut self, id: Uuid, m: &str) -> Result<()> {
-        let m = self.model_object(m).await?;
+    /// `sameWholeAs`: link the new object `id` to each whole of the model object, with the
+    /// caller's rights, the whole never named in an answer. `planned`: the links laid out before
+    /// the hooks ran ([`Exec::same_whole_links`]), made as the link hooks saw them.
+    async fn same_whole(&mut self, id: Uuid, m: &str, planned: Option<std::result::Result<Vec<(String, Uuid)>, BaseError>>) -> Result<()> {
+        let links = match planned {
+            Some(p) => p?,
+            None => {
+                let m = self.model_object(m).await?;
+                let mine: BTreeSet<String> = types_of(self.tx, self.tenant(), id, None).await?.into_keys().collect();
+                self.same_whole_links(&mine, m).await?
+            }
+        };
+        for (reference, w) in links {
+            self.unnamed.insert(w);
+            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
+            hide_ids(r, &[w])?;
+        }
+        Ok(())
+    }
+
+    /// The links `sameWholeAs` makes for a new object of types `mine` (with those they imply)
+    /// after model object `m`: to each whole of `m`, over the same reference if the object can be
+    /// a part over it, else over the one part reference that fits both. Reads only.
+    pub(crate) async fn same_whole_links(&self, mine: &BTreeSet<String>, m: Uuid) -> Result<Vec<(String, Uuid)>> {
         let tenant = self.tenant();
         let refs = crate::parts::part_refs(self.m);
         let wholes: Vec<(String, Uuid)> = crate::parts::links(self.tx, self.m, tenant, By::Part, &[m], Other::Live, Valid::Current)
@@ -3065,10 +3314,7 @@ impl Exec<'_> {
             .into_iter()
             .map(|l| (refs[l.r].name.clone(), l.whole))
             .collect();
-        if wholes.is_empty() {
-            return Ok(());
-        }
-        let mine: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
+        let mut out = vec![];
         for (name, w) in wholes {
             let fits = self.m.ref_def(&name).is_some_and(|d| self.m.set_is_a(mine.iter(), &d.holder.type_name));
             let reference = if fits {
@@ -3099,15 +3345,201 @@ impl Exec<'_> {
                     }
                 }
             };
-            self.unnamed.insert(w);
-            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
-            hide_ids(r, &[w])?;
+            out.push((reference, w));
+        }
+        Ok(out)
+    }
+
+    /// Before a `create` with `sameWholeAs` runs with its hooks: the id the new object will get
+    /// and the links to the model object's wholes it will make (or the error that would give,
+    /// raised when the operation reaches its wholes; also when the model object cannot be resolved
+    /// or read). `None` for any other operation.
+    pub(crate) async fn plan_same_whole(&self, op: &Op) -> Result<Option<Reserved>> {
+        let Op::Create { types, same_whole_as: Some(m), .. } = op else { return Ok(None) };
+        // a model object that cannot be resolved or read: the error is reserved as well, so the
+        // operation raises it and never recomputes links without the hooks that watch them
+        let m = match self.model_object(m).await {
+            Ok(m) => m,
+            Err(e) if e.kind == i3cm_core::ErrorKind::Internal => return Err(e),
+            Err(e) => return Ok(Some((Uuid::new_v4(), Err(e)))),
+        };
+        let explicit: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+        let mine = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+        let links = self.same_whole_links(&mine, m).await;
+        // a failure to read is the order's own: not deferred
+        if let Err(e) = &links
+            && e.kind == i3cm_core::ErrorKind::Internal
+        {
+            return Err(e.clone());
+        }
+        Ok(Some((Uuid::new_v4(), links)))
+    }
+
+    /// The parts a `delete` takes along (the object named not among them), and those that run
+    /// the delete hooks of modules of `watching` ([`cascade_fires`]), for those hooks before the
+    /// delete runs. Reads only.
+    pub(crate) async fn cascade_parts(&self, op: &Op, watching: &BTreeSet<String>) -> Result<(BTreeSet<Uuid>, Vec<CascadePart>)> {
+        let Op::Delete { id } = op else { return Ok(Default::default()) };
+        let Ok(id) = self.resolve(id) else { return Ok(Default::default()) };
+        let tree = self.parts_tree(id).await?;
+        let fired = self.cascade_plan(id, &tree, watching).await?;
+        Ok((tree.order.iter().copied().filter(|x| *x != id).collect(), fired))
+    }
+
+    /// The parts of `tree` (not `id`, the object deleted) that run delete hooks of modules of
+    /// `watching` ([`cascade_fires`]): the types are read in one batch, only of parts that hang
+    /// at their wholes over a reference foreign to some watching module (a cascade within one
+    /// module reads nothing more).
+    async fn cascade_plan(&self, id: Uuid, tree: &crate::parts::Tree, watching: &BTreeSet<String>) -> Result<Vec<CascadePart>> {
+        if watching.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut seen = BTreeSet::new();
+        let ask: Vec<Uuid> = tree
+            .order
+            .iter()
+            .copied()
+            .filter(|x| *x != id && seen.insert(*x) && cascade_may_fire(&tree.via(*x).collect(), watching))
+            .collect();
+        if ask.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut types = crate::read::types_of_many(self.tx, self.tenant(), &ask).await?;
+        Ok(ask
+            .into_iter()
+            .filter_map(|p| {
+                let types: Vec<String> = types.remove(&p).map(|t| t.into_keys().collect()).unwrap_or_default();
+                let modules = cascade_fires(&types, &tree.via(p).collect(), watching);
+                (!modules.is_empty()).then_some(CascadePart { id: p, types, modules })
+            })
+            .collect())
+    }
+
+    /// The parts of a delete (`all`, the object `id` named among them) that are kernel objects
+    /// with delete rules of their own: a group, membership or assignment (they end only with
+    /// `grant` or their room, group or account) is refused as a part (`partOf.kernel_object`),
+    /// and an account among the parts is held to the rules of deleting it by name (an approved or
+    /// running deployment, a host's controller account). Rooms, save conflicts, compartments and
+    /// objects the module sync manages never become parts over a module's reference (refused at
+    /// the link). One read of the parts' types.
+    async fn check_kernel_parts(&self, id: Uuid, all: &[Uuid]) -> Result<()> {
+        if self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let parts: Vec<Uuid> = all.iter().copied().filter(|x| *x != id).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let types = crate::read::types_of_many(self.tx, tenant, &parts).await?;
+        for x in &parts {
+            let Some(t) = types.get(x) else { continue };
+            if let Some(g) = GRANT_TYPES.iter().find(|g| self.m.set_is_a(t.keys(), g)) {
+                return Err(kernel_part(g));
+            }
+            if self.m.set_is_a(t.keys(), "base:Account") && !self.new_objects.contains(x) {
+                if let Some(d) = self.store.active_deployment_of(self.tx, tenant, Some(*x)).await? {
+                    return Err(crate::hosts::deployment_active(d));
+                }
+                if crate::hosts::is_host_account(self.tx, self.m, tenant, *x).await? {
+                    return Err(kernel_part("base:Account"));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Link `from` to `to` over `reference` (operation `link`).
+    /// Link `from` to `to` over `reference` (operation `link` without `replace`).
     async fn link(&mut self, reference: &str, from: &str, to: &str, rank: &Option<i32>) -> Result<()> {
+        self.link_as(reference, from, to, rank, false, None).await
+    }
+
+    /// The links a `link` with `replace` ends: at each end of `def` with a maximum that is
+    /// reached (the holder side at `a`, the target side at `b`), the links counted there (to live
+    /// objects, as [`Exec::count_end`] counts them), as (link, holder, target) by link id. Reads
+    /// only.
+    pub(crate) async fn full_end_links(&self, def: &RefDef, a: Uuid, b: Uuid) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
+        let mut out: BTreeMap<Uuid, (Uuid, Uuid)> = BTreeMap::new();
+        for (side, end, x) in [(Side::Holder, &def.holder, a), (Side::Target, &def.target, b)] {
+            let Some(max) = end.max else { continue };
+            if self.count_end(def, side, x).await? < max as i64 {
+                continue;
+            }
+            let (this, other) = match side {
+                Side::Holder => ("a_id", "b_id"),
+                Side::Target => ("b_id", "a_id"),
+            };
+            let sql = format!(
+                "SELECT x.id, x.a_id, x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.{this}=$2 AND x.valid_to IS NULL",
+                ref_table(def)
+            );
+            for r in self.tx.query(&sql, &[&self.tenant(), &x]).await.map_err(db)? {
+                out.insert(r.get(0), (r.get(1), r.get(2)));
+            }
+        }
+        Ok(out.into_iter().map(|(l, (a, b))| (l, a, b)).collect())
+    }
+
+    /// The links a `link` with `replace` would end now (see [`Exec::full_end_links`]), as
+    /// (reference, link, holder, target), for its hooks before it runs; none for any other
+    /// operation, for `base:Room.parent`, and where the operation refuses anyway (an unknown
+    /// reference or object). Reads only.
+    pub(crate) async fn replace_plan(&self, op: &Op) -> Result<Vec<(String, Uuid, Uuid, Uuid)>> {
+        let Op::Link { reference, from, to, replace: true, .. } = op else { return Ok(vec![]) };
+        let Some(def) = self.m.ref_def(reference) else { return Ok(vec![]) };
+        if def.name == ROOM_PARENT || def.seat.is_some() {
+            return Ok(vec![]);
+        }
+        let (Ok(a), Ok(b)) = (self.resolve(from), self.resolve(to)) else { return Ok(vec![]) };
+        let links = self.full_end_links(def, a, b).await?;
+        // the rights of ending each of them, before any hook hears of it: a link the caller may
+        // not end is refused here, at an other end it cannot read as `link.replace_refused`
+        let tenant = self.tenant();
+        for (_, ha, hb) in &links {
+            let (Ok((_, pa)), Ok((_, pb))) = (self.live(*ha).await, self.live(*hb).await) else { continue };
+            let ta = types_of(self.tx, tenant, *ha, None).await?;
+            let tb = types_of(self.tx, tenant, *hb, None).await?;
+            if let Err(e) = self.check_link_rights(def, (*ha, &pa, &ta), (*hb, &pb, &tb), true).await {
+                let other = if *ha == a { *hb } else { *ha };
+                return Err(self.at_other_end(other, e, replace_refused()).await);
+            }
+        }
+        Ok(links.into_iter().map(|(l, a, b)| (def.name.clone(), l, a, b)).collect())
+    }
+
+    /// `e`, a refusal of ending a link whose other end (not named by the operation) is `other`:
+    /// when the caller cannot read `other`, `generic` instead, which names nothing (see
+    /// [`generic_refusal`]); otherwise `e`.
+    async fn at_other_end(&self, other: Uuid, e: BaseError, generic: BaseError) -> BaseError {
+        // a fault of the kernel, or a collision with another order (the database transaction
+        // may be aborted: nothing more is asked), stays as it is; nothing to hide at a new object
+        if e.kind == i3cm_core::ErrorKind::Internal || self.new_objects.contains(&other) {
+            return e;
+        }
+        if crate::transactions::is_transient(&e) {
+            return generic_refusal(e, generic);
+        }
+        match self.store.readable_on(self.tx, self.ctx, other).await {
+            Ok(true) => e,
+            // unreadable, or not to be asked (the database transaction failed): named nowhere
+            Ok(false) | Err(_) => generic_refusal(e, generic),
+        }
+    }
+
+    /// Link `from` to `to` over `reference` (operation `link`). With `replace`, the links at a
+    /// full end are ended as by `unlink` once the new link is written (so a part that lies only
+    /// through its whole is never left without a room in between); `planned`: the links the
+    /// hooks of module code were told would end.
+    async fn link_as(
+        &mut self,
+        reference: &str,
+        from: &str,
+        to: &str,
+        rank: &Option<i32>,
+        replace: bool,
+        planned: Option<BTreeSet<Uuid>>,
+    ) -> Result<()> {
         let tenant = self.tenant();
         let def = self
             .m
@@ -3117,6 +3549,13 @@ impl Exec<'_> {
         self.check_managed([&def.holder.type_name])?;
         let a = self.resolve(from)?;
         let b = self.resolve(to)?;
+        // a reference derived from seats is the kernel's; seat groups are the kernel's
+        if def.seat.is_some() && !self.ctx.subject.kernel() {
+            return Err(derived_error(&def.name));
+        }
+        if [MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ASSIGNMENT_HOLDER].contains(&def.name.as_str()) {
+            self.check_seat_link(&def.name, b).await?;
+        }
         if def.name == ROOM_PARENT {
             // a room a module registered is moved by the module sync only
             self.check_managed_object(a).await?;
@@ -3147,6 +3586,11 @@ impl Exec<'_> {
         } else {
             self.lock_link(&def, a, b).await?;
         }
+        // again under the lock of the target: a group adopted as a seat by an order this one
+        // waited for is a seat group now
+        if [MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ASSIGNMENT_HOLDER].contains(&def.name.as_str()) {
+            self.check_seat_link(&def.name, b).await?;
+        }
         // nothing new points at a deleted object (read under the lock: a delete that committed
         // meanwhile is seen)
         self.not_deleted_target(b).await?;
@@ -3171,14 +3615,12 @@ impl Exec<'_> {
         if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
             return Err(assignment_fixed());
         }
-        self.check_operator_holder(&def.name, a, b, &tb).await?;
-        // one holder: a second link would give the assignment rights twice over
-        if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
-            return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
-                "violations",
-                json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
-            ));
+        // a kernel object with delete rules of its own never becomes a part over a module's
+        // reference: deleting the whole would delete it without them
+        if def.part_of && !def.name.starts_with("base:") && !self.ctx.subject.kernel() {
+            self.check_not_kernel_part(a, &ta).await?;
         }
+        self.check_operator_holder(&def.name, a, b, &tb).await?;
         if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
             return Err(membership_fixed());
         }
@@ -3186,17 +3628,49 @@ impl Exec<'_> {
         let r = self.hidden(a, r).await;
         let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
         r?;
+        self.check_folder_link(&def, a, b, &ta, &tb).await?;
         // a room end of a placement rule or assurance: only the module's carrier (also a link
         // `sameWholeAs` makes)
         self.check_room_end(&def.name).await?;
         // adding a member to a group: the limits of granting for what the group gives
         if def.name == MEMBERSHIP_GROUP && !self.limits_checked.contains(&b) {
-            self.check_membership_limits(b).await?;
+            self.check_membership_limits(b, false).await?;
             self.limits_checked.insert(b);
         }
         self.not_frozen(a, None).await?;
         if def.is_datum(Side::Target) {
             self.not_frozen(b, None).await?;
+        }
+        // `replace`: the links at a full end are ended with this step (read under the locks of
+        // the link; the ones the hooks were told, or the link is refused)
+        let replaced = if replace { self.full_end_links(&def, a, b).await? } else { vec![] };
+        if let Some(told) = planned
+            && replaced.iter().map(|(l, _, _)| *l).collect::<BTreeSet<Uuid>>() != told
+        {
+            return Err(BaseError::conflict(
+                "link.replace_changed",
+                "the links a replacing link ends changed while the hooks of module code ran",
+            )
+            .with("reference", def.name.clone()));
+        }
+        // an end with an upper bound is checked at once: a link past it is refused here, not
+        // only at the end of the order, so nothing later in the order (a hook that reads "the
+        // one target" of an end) sees more links than the end allows; to replace a link, end
+        // the old one first, or link with `replace`
+        for (side, end, x) in [(Side::Holder, &def.holder, a), (Side::Target, &def.target, b)] {
+            let Some(max) = end.max else { continue };
+            let n = self.count_end(&def, side, x).await?;
+            if n >= max as i64 && !replace {
+                // a whole taken from a model object is not named (as at the end of the order)
+                let e = BaseError::conflict("integrity.violated", "the end state violates integrity rules");
+                if self.unnamed.contains(&x) {
+                    return Err(e.with("unnamed", "1").with("violations", json!([])));
+                }
+                return Err(e.with(
+                    "violations",
+                    json!([{"error_id": "cardinality.violated", "object": x, "end": end.end, "reference": def.name, "count": n + 1, "min": end.min, "max": end.max}]),
+                ));
+            }
         }
         // an existing object attached to a whole that gets frozen in this order is frozen
         // with it; whether it may be is checked at the end of the order (in any order of
@@ -3248,6 +3722,21 @@ impl Exec<'_> {
         if def.part_of && !self.store.part_depth_ok(self.tx, tenant, &def, part, b).await? {
             return Err(part_too_deep(&def));
         }
+        // an object is filed in a folder once: filing it again changes nothing (under the lock
+        // of the link)
+        if def.name == i3cm_core::catalog::FOLDER_ITEMS
+            && let Some(row) = self
+                .tx
+                .query_opt(
+                    &format!("SELECT id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND b_id=$3 AND valid_to IS NULL LIMIT 1", ref_table(&def)),
+                    &[&tenant, &a, &b],
+                )
+                .await
+                .map_err(db)?
+        {
+            self.links.push(row.get(0));
+            return Ok(());
+        }
         let rid = Uuid::new_v4();
         self.tx
             .execute(
@@ -3256,10 +3745,30 @@ impl Exec<'_> {
             )
             .await
             .map_err(db)?;
+        // the links a replacing link ends, each as `unlink` ends it (rights, frozen objects,
+        // versions, the rooms of parts): after the new link is written, so a part that lies only
+        // through its whole follows the new whole's rooms instead of being left in none (the
+        // check for a part left without a room applies to that state)
+        for (lid, ha, hb) in &replaced {
+            // the object named is an end of each of them and was read above; a refusal at the
+            // other end, which the caller may not be able to read, names nothing of it
+            self.pre_checked = true;
+            let end = Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None };
+            if let Err(e) = Box::pin(self.apply(&end)).await {
+                let other = if *ha == a { *hb } else { *ha };
+                return Err(self.at_other_end(other, e, replace_refused()).await);
+            }
+        }
         if def.part_of {
             // `b` has a part now
             self.leaves.remove(&b);
             self.sync_whole(a).await?;
+        }
+        // a sub-folder lies where its parent folder lies, and moves with it: a new one, and an
+        // existing one hung under a parent (its own placements where it now lies through the
+        // parent end; those in other rooms stay)
+        if def.name == FOLDER_PARENT && !ta.contains_key(ROOM) {
+            self.drop_own_placements_below(a).await?;
         }
         self.links.push(rid);
         self.touched.insert(a);
@@ -3268,7 +3777,8 @@ impl Exec<'_> {
         } else {
             self.ends.insert(b)
         };
-        Ok(())
+        // an object linked to the room that serves it: the references derived from its seats
+        Box::pin(self.served_changed(a, Some(&def.name), None)).await
     }
 
     /// Create object `id` with `types` in `rooms` (each needs create there), the first room
@@ -3339,11 +3849,17 @@ impl Exec<'_> {
         let closure = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
         let tables = self.m.table_types(&closure);
         let values = self.distribute(types, &tables)?;
+        self.check_seat_values(&values)?;
+        // a clone takes `compartment` over from its source (what the operation gives is checked
+        // when the clone is laid out)
+        if !clone {
+            self.check_folder_values(id, &values, true).await?;
+        }
         let mut need: BTreeSet<&String> = explicit.iter().collect();
         need.extend(values.keys());
         for path in &paths {
             for t in &need {
-                self.check(create_art(t), t, path)?;
+                self.check_part(create_art(t), t, &closure, path)?;
             }
         }
         if self.m.set_is_a(&closure, ASSIGNMENT) {
@@ -3401,6 +3917,9 @@ impl Exec<'_> {
             self.lock_room_tree().await?;
             self.anc_insert(id, room).await?;
             self.set_parent_link(id, room).await?;
+            if self.m.set_is_a(&closure, i3cm_core::catalog::FOLDER) {
+                self.sync_coincident_parent(id).await?;
+            }
         }
         Ok(())
     }
@@ -3433,8 +3952,16 @@ impl Exec<'_> {
                 }
             }
             Op::CloneOne { step } => self.clone_one(step).await?,
+            Op::Seat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, true)).await?,
+            Op::Unseat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, false)).await?,
+            Op::Adopt { room, seat, group } => Box::pin(self.adopt_op(room, seat, group)).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
-                let id = Uuid::new_v4();
+                // a `sameWholeAs` laid out before its hooks: the id and links they saw
+                let planned = match (same_whole_as, self.reserved.take()) {
+                    (Some(_), Some(Prepared::SameWhole(r))) => Some(r),
+                    _ => None,
+                };
+                let id = planned.as_ref().map_or_else(Uuid::new_v4, |(id, _)| *id);
                 if let Some(l) = local
                     && self.local.insert(l.clone(), id).is_some()
                 {
@@ -3450,29 +3977,110 @@ impl Exec<'_> {
                     (None, None) => (vec![self.ctx.root], vec![]),
                 };
                 self.unnamed.extend(hidden.iter().copied());
+                if let Some(k) = types
+                    .get(ROOM)
+                    .and_then(|v| v.get(i3cm_core::catalog::ROOM_KIND_ATTR))
+                    .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                {
+                    let folder = self.m.set_is_a(
+                        &self.m.implied_closure_in(&types.keys().cloned().collect(), &self.ctx.inactive),
+                        i3cm_core::catalog::FOLDER,
+                    );
+                    self.check_room_kind(id, k, folder, true).await?;
+                }
                 let mut r = self.create_in(id, &rooms, types).await;
                 if room.is_some() {
                     r = self.at_room(rooms[0], r).await;
                 }
                 hide_ids(r, &hidden)?;
+                if types.keys().any(|t| self.m.folder_type(t).is_some()) {
+                    self.create_compartments(id).await?;
+                }
                 self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
-                    self.same_whole(id, m).await?;
+                    self.same_whole(id, m, planned.map(|(_, l)| l)).await?;
                 }
             }
             Op::Update { id, types } => {
                 let id = self.resolve(id)?;
                 self.check_managed(types.keys())?;
                 self.check_failure_types(types.keys())?;
+                // the kind a room has already (or none for a room without one) changes nothing:
+                // dropped; an update that is left with no value (none given, empty types, only
+                // the kind the room has) writes no version and needs no right beyond reading the
+                // object (checked before the operation)
+                let kind_given = |v: &Value| v.as_str().filter(|k| !k.is_empty()).map(str::to_string);
+                // (a value refused is refused below, after the object is found live)
+                let set = types_of(self.tx, tenant, id, None).await?;
+                if let Ok(mut values) = self.distribute(types, &self.m.table_types(&set.keys().cloned().collect())) {
+                    if let Some(k) = values.get(ROOM).and_then(|c| c.get(i3cm_core::catalog::ROOM_KIND_ATTR)).map(kind_given)
+                        && set.contains_key(ROOM)
+                        && self.room_kind_of(id).await? == k
+                        && let Some(c) = values.get_mut(ROOM)
+                    {
+                        c.remove(i3cm_core::catalog::ROOM_KIND_ATTR);
+                        if c.is_empty() {
+                            values.remove(ROOM);
+                        }
+                    }
+                    if values.is_empty() {
+                        self.live(id).await?;
+                        return Ok(());
+                    }
+                }
                 self.lock(&[id]).await?;
                 let (_, path) = self.live(id).await?;
                 let set = types_of(self.tx, tenant, id, None).await?;
                 let tables = self.m.table_types(&set.keys().cloned().collect());
-                let values = self.distribute(types, &tables)?;
+                let mut values = self.distribute(types, &tables)?;
+                if let Some(k) = values.get(ROOM).and_then(|c| c.get(i3cm_core::catalog::ROOM_KIND_ATTR)).map(kind_given)
+                    && set.contains_key(ROOM)
+                    && self.room_kind_of(id).await? == k
+                    && let Some(c) = values.get_mut(ROOM)
+                {
+                    c.remove(i3cm_core::catalog::ROOM_KIND_ATTR);
+                    if c.is_empty() {
+                        values.remove(ROOM);
+                    }
+                }
+                self.check_folder_values(id, &values, self.new_objects.contains(&id)).await?;
+                if values.keys().any(|t| GRANT_TYPES.iter().any(|g| self.m.is_a(t, g) || t == g)) {
+                    let r = self.check_seat_object(id, &set).await;
+                    self.hidden(id, r).await?;
+                }
+                // giving a room its kind needs what creating the room there needs (`create` on
+                // base:Room in its parent), not `write`
+                let kind_set = values.get(ROOM).and_then(|c| c.get(i3cm_core::catalog::ROOM_KIND_ATTR)).cloned();
+                let kind_only = kind_set.is_some() && values.get(ROOM).is_some_and(|c| c.len() == 1);
                 if !self.new_objects.contains(&id) {
                     for t in values.keys() {
+                        if kind_only && t == ROOM {
+                            continue;
+                        }
                         let r = self.check_on(write_art(t), t, &path, id).await;
                         self.hidden(id, r).await?;
+                    }
+                }
+                let mut new_kind = None;
+                if let Some(k) = &kind_set {
+                    let k = k.as_str().filter(|k| !k.is_empty());
+                    match (self.room_kind_of(id).await?, k) {
+                        (Some(cur), Some(k)) if cur == k => {}
+                        (None, None) => {}
+                        (Some(_), _) => return Err(seats::room_kind_fixed(id)),
+                        (None, Some(k)) => {
+                            if !self.new_objects.contains(&id)
+                                && !self.ctx.subject.kernel()
+                                && !self.ctx.subject.may(Art::Create, ROOM, &path)
+                            {
+                                let r = Err(denied(Art::Create, ROOM).with("reason", "kind"));
+                                self.hidden(id, r).await?;
+                            }
+                            let folder = set.contains_key(i3cm_core::catalog::FOLDER);
+                            self.check_room_kind(id, k, folder, self.new_objects.contains(&id)).await?;
+                            new_kind = Some(k.to_string());
+                        }
                     }
                 }
                 // after the rights: the person, who reads a case and writes nothing of it, is
@@ -3492,6 +4100,9 @@ impl Exec<'_> {
                     self.searched.insert(id);
                 }
                 self.touched.insert(id);
+                if let Some(k) = new_kind {
+                    self.kind_given(id, &k).await?;
+                }
             }
             Op::Attach { id, type_name, values } => {
                 self.active(type_name)?;
@@ -3503,6 +4114,20 @@ impl Exec<'_> {
                 }
                 if self.m.is_a(type_name, ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
+                }
+                // a room becomes a folder only when it is created as one (a coincident structure),
+                // also through a type that brings `base:Folder`
+                if !self.ctx.subject.kernel()
+                    && self
+                        .m
+                        .set_is_a(&self.m.implied_closure_in(&[type_name.clone()].into(), &self.ctx.inactive), i3cm_core::catalog::FOLDER)
+                    && let Ok(rid) = self.resolve(id)
+                    && types_of(self.tx, tenant, rid, None).await?.contains_key(ROOM)
+                {
+                    return Err(BaseError::conflict("folder.attach_room", "a room becomes a folder only when it is created as one")
+                        .with("id", rid.to_string())
+                        .with("type", type_name.clone())
+                        .hint("create the coincident structure with base:Room and base:Folder in one create"));
                 }
                 self.check_managed([type_name])?;
                 self.check_failure_types([type_name])?;
@@ -3523,6 +4148,7 @@ impl Exec<'_> {
                     return Err(BaseError::invalid("type.abstract", "abstract types cannot be attached").with("type", type_name.clone()));
                 }
                 let cur = types_of(self.tx, tenant, id, None).await?;
+                self.check_seat_object(id, &cur).await?;
                 if cur.get(type_name) == Some(&false) {
                     return Err(BaseError::conflict("type.already_attached", "type already attached").with("type", type_name.clone()));
                 }
@@ -3541,11 +4167,17 @@ impl Exec<'_> {
                 let new_tables = self.m.table_types(&closure);
                 let given: BTreeMap<String, Map<String, Value>> = [(type_name.clone(), values.clone())].into();
                 let vals = self.distribute(&given, &new_tables)?;
+                // a group becomes a seat group only as the kernel makes it: neither by the values
+                // given now nor by those an earlier attachment left
+                self.check_seat_values(&vals)?;
+                if !self.ctx.subject.kernel() && self.m.set_is_a(&closure, GROUP) && self.seat_of_group(id).await?.is_some() {
+                    return Err(seats::kernel_only(id));
+                }
                 // a conditional create decides on the end state of the order, as for a new object
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
-                    let r = self.check(create_art(t), t, &path);
+                    let r = self.check_part(create_art(t), t, &closure, &path);
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
@@ -3597,6 +4229,14 @@ impl Exec<'_> {
                 self.touched.insert(id);
                 self.attached.insert(id);
                 self.searched.insert(id);
+                // a folder type attached to a folder: its compartments, always there
+                if self.m.folder_type(type_name).is_some() {
+                    self.create_compartments(id).await?;
+                }
+                // an object that becomes one a room kind serves: the references derived from the
+                // seats of the rooms it is linked to
+                let added: BTreeSet<String> = closure.iter().filter(|t| !cur.contains_key(*t)).cloned().collect();
+                Box::pin(self.served_changed(id, None, Some(&added))).await?;
             }
             Op::Detach { id, type_name } => {
                 if self.m.is_a(type_name, ROOM) || type_name == ROOM {
@@ -3617,6 +4257,7 @@ impl Exec<'_> {
                 if self.m.set_is_a(cur.keys(), ASSIGNMENT) {
                     return Err(assignment_fixed().with("type", type_name.clone()));
                 }
+                self.check_seat_object(id, &cur).await?;
                 match cur.get(type_name) {
                     Some(false) => {}
                     Some(true) => {
@@ -3643,6 +4284,7 @@ impl Exec<'_> {
                     return Err(self.delegated_refusal(t).with("id", id.to_string()));
                 }
                 self.check_pending_targets(id, &cur.keys().cloned().collect(), &closure).await?;
+                self.check_folder_detach(id, &cur, &closure).await?;
                 self.check_managed(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_failure_types(cur.keys().filter(|t| !closure.contains(*t)))?;
                 self.check_case_types(cur.keys().filter(|t| !closure.contains(*t)))?;
@@ -3678,6 +4320,7 @@ impl Exec<'_> {
                 for t in old_tables.difference(&new_tables) {
                     self.version_type_row(id, t, &Map::new(), Some(true)).await?;
                 }
+                self.release_compartments(id, &cur, &closure).await?;
                 self.touched.insert(id);
                 self.detached.insert(id);
                 self.searched.insert(id);
@@ -3731,6 +4374,21 @@ impl Exec<'_> {
                         return Err(not_found(id));
                     }
                     return Err(crate::save_conflicts::use_discard(id));
+                }
+                // seat groups, their assignments and memberships end with `unseat`, their room or
+                // their holder
+                self.check_seat_object(id, &first_types).await?;
+                // a compartment goes only with its folder
+                if !self.kernel_folders
+                    && self.m.set_is_a(first_types.keys(), i3cm_core::catalog::FOLDER)
+                    && self.compartment_of(id).await?.is_some()
+                    && let Some(p) = self.folder_parent_of(id).await?
+                    && state_of(self.tx, tenant, p, None).await?.is_some_and(|s| s.deleted.is_none())
+                {
+                    if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+                        return Err(not_found(id));
+                    }
+                    return Err(folders::compartment_fixed(id));
                 }
                 // a drone account with an approved or running deployment stays until an operator
                 // stops the deployment
@@ -3791,7 +4449,7 @@ impl Exec<'_> {
                             && let Some(g) = self.group_of_membership(id).await?
                             && !self.limits_checked.contains(&g)
                         {
-                            let r = self.check_membership_limits(g).await;
+                            let r = self.check_membership_limits(g, true).await;
                             self.hidden(id, r).await?;
                             self.limits_checked.insert(g);
                         }
@@ -3855,6 +4513,22 @@ impl Exec<'_> {
                 // and the targets of frozen references may be deleted
                 let tree = self.parts_tree(id).await?;
                 let all = tree.order.clone();
+                // the parts the hooks of their modules were asked for before: one more (linked
+                // meanwhile by another order) would go without them
+                // (or a part whose hooks are others now: a type attached or detached, a link
+                // over another reference)
+                if let Some(Prepared::DeleteParts { seen, watching, fired }) = self.reserved.take() {
+                    let changed = all.iter().any(|x| *x != id && !seen.contains(x))
+                        || fired_types(&self.cascade_plan(id, &tree, &watching).await?) != fired;
+                    if changed {
+                        return Err(BaseError::conflict(
+                            "delete.parts_changed",
+                            "the parts of the object changed while the hooks of their modules ran",
+                        ));
+                    }
+                }
+                // kernel objects among the parts keep their own rules (see `check_kernel_parts`)
+                self.check_kernel_parts(id, &all).await?;
                 self.delete_hits_frozen(&all).await?;
                 // groups, memberships and assignments that end with it (room, group, account)
                 // of the object and of each part (an account that is a part takes its assignments)
@@ -3880,8 +4554,10 @@ impl Exec<'_> {
                 let r = self.check_delegated_ending(&ending).await;
                 self.hidden(id, r).await?;
                 if !cascade.is_empty() {
-                    self.check_cascade(&cascade).await?;
+                    self.check_cascade(&cascade, &all).await?;
                 }
+                // holders taken off seats with their memberships (not where the seat goes too)
+                let seats_ended = self.cascaded_seats(&cascade, &all).await?;
                 let mut todo = vec![id];
                 // everything this delete removes: weak links to it end once all of it is marked
                 let mut gone: Vec<Uuid> = vec![];
@@ -3916,6 +4592,9 @@ impl Exec<'_> {
                 // boxed: the future of a delete is part of every operation's (debug builds run
                 // tight on the stack of module code)
                 Box::pin(self.end_weak_links(&gone)).await?;
+                if !seats_ended.is_empty() {
+                    Box::pin(self.seats_ended(seats_ended)).await?;
+                }
             }
             Op::Freeze { id } => {
                 let id = self.resolve(id)?;
@@ -4001,6 +4680,7 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 // an object the caller cannot read does not exist for it (whatever it is)
                 if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
                     return Err(BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
@@ -4039,6 +4719,7 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let target = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 let r = self.place(id, target).await;
                 self.at_room(target, r).await?;
             }
@@ -4046,17 +4727,23 @@ impl Exec<'_> {
                 let id = self.resolve(id)?;
                 let r = self.resolve(room)?;
                 self.check_managed_object(id).await?;
+                self.check_placing_folder(id).await?;
                 let res = self.remove(id, r).await;
                 self.at_room(r, res).await?;
             }
-            Op::Link { reference, from, to, rank } => {
+            Op::Link { reference, from, to, rank, replace } => {
+                // the links ended by a replacing link that its hooks were told (if any ran)
+                let planned = match self.reserved.take() {
+                    Some(Prepared::Replace(ids)) => Some(ids),
+                    _ => None,
+                };
                 // the link of a clone to its source is the kernel's to make (`unlink` ends it)
                 if self.m.ref_def(reference).is_some_and(|d| d.name == CLONED_FROM) {
                     return Err(BaseError::invalid("reference.kernel_managed", "only a clone links an object to its source")
                         .with("reference", CLONED_FROM)
                         .hint("the operation `clone` makes this link; `unlink` ends it"));
                 }
-                self.link(reference, from, to, rank).await?;
+                self.link_as(reference, from, to, rank, *replace, planned).await?;
             }
             Op::Content { id, media_type, filename, ticket, upload, base64 } => match (ticket.as_ref().or(upload.as_ref()), base64) {
                 (Some(t), None) => {
@@ -4219,6 +4906,16 @@ impl Exec<'_> {
                 self.check_managed([&def.holder.type_name])?;
                 let (this, other) = if st.from_holder { ("a_id", "b_id") } else { ("b_id", "a_id") };
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
+                // a target the caller named but cannot see (nor could, before it was deleted)
+                // answers as one not linked, whether a link to it exists or not: nothing of it is
+                // locked, read or ended. The caller's own account and groups need no read right
+                // (as for `link`)
+                let blind = match want {
+                    Some(t) if !self.new_objects.contains(&t) && !self.ctx.subject.carriers.contains(&t) => {
+                        !self.store.sees(self.tx, self.ctx, t).await?
+                    }
+                    _ => false,
+                };
                 // the object and every other end in one sorted batch (no crosswise waiting); with
                 // the object locked no link can be added at it, so the links read afterwards are
                 // exactly the ones ended (and the ones the hooks saw)
@@ -4226,8 +4923,11 @@ impl Exec<'_> {
                     "SELECT {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL",
                     ref_table(&def)
                 );
-                let others: Vec<Uuid> =
-                    self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect();
+                let others: Vec<Uuid> = if blind {
+                    vec![]
+                } else {
+                    self.tx.query(&others_sql, &[&tenant, &obj, &want]).await.map_err(db)?.iter().map(|r| r.get(0)).collect()
+                };
                 let mut all = others.clone();
                 all.push(obj);
                 // ends of the other side are data when the object holds the reference and the
@@ -4251,14 +4951,17 @@ impl Exec<'_> {
                 self.lock_placing(&lock).await?;
                 self.hold(&hold, strict).await?;
                 let (_, places) = self.live(obj).await?;
-                let rows = self
-                    .tx
-                    .query(
-                        &format!("SELECT id, {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
-                        &[&tenant, &obj, &want],
-                    )
-                    .await
-                    .map_err(db)?;
+                let rows = if blind {
+                    vec![]
+                } else {
+                    self.tx
+                        .query(
+                            &format!("SELECT id, {other} FROM {} WHERE tenant_id=$1 AND {this}=$2 AND ($3::uuid IS NULL OR {other}=$3) AND valid_to IS NULL ORDER BY id", ref_table(&def)),
+                            &[&tenant, &obj, &want],
+                        )
+                        .await
+                        .map_err(db)?
+                };
                 if rows.is_empty() {
                     // the rights of ending a link at this end, so that an empty end answers as a
                     // populated one would: write where the object's end is a datum, read at a
@@ -4284,151 +4987,189 @@ impl Exec<'_> {
                     self.hold(&late, strict).await?
                 }
                 for r in rows {
-                    let lid: Uuid = r.get(0);
-                    // the object named is one end of each of its links: read once, above
+                    let (lid, other): (Uuid, Uuid) = (r.get(0), r.get(1));
+                    // the object named is one end of each of its links: read once, above; a
+                    // refusal at the other end, which the caller may not be able to read, names
+                    // nothing of it
                     self.pre_checked = true;
-                    Box::pin(self.apply(&Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None }))
-                        .await?;
+                    let end = Op::Unlink { reference: Some(def.name.clone()), id: lid.to_string(), end: None, target: None };
+                    if let Err(e) = Box::pin(self.apply(&end)).await {
+                        return Err(self.at_other_end(other, e, unlink_refused()).await);
+                    }
                 }
             }
             Op::Unlink { reference, id, end: None, .. } => {
                 let reference = reference.as_ref().ok_or_else(|| {
                     BaseError::invalid("order.unlink_form", "unlink names a link by `reference` and `id`, or an end by `id` and `end`")
                 })?;
-                let id = &Uuid::parse_str(id).map_err(|_| {
-                    BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`")
-                })?;
-                let def = self
-                    .m
-                    .ref_def(reference)
-                    .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference.clone()))?
-                    .clone();
-                self.check_managed([&def.holder.type_name])?;
-                let tb = ref_table(&def);
-                let row = self
-                    .tx
-                    .query_opt(&format!("SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
-                    .await
-                    .map_err(db)?
-                    .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
-                let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
-                if def.name == ROOM_PARENT {
-                    self.check_managed_object(a).await?;
-                    // a room always lies in its parent: ending the link alone moves nothing (the
-                    // room stays where it is until a new parent is linked in the same order, and
-                    // the link is restored at the end otherwise); it needs `remove` on rooms in
-                    // the parent, like moving the room
-                    self.lock_room_tree().await?;
-                    if a != self.ctx.root && !self.new_objects.contains(&a) {
-                        let (_, places) = self.live(a).await?;
-                        if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
-                            return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
-                        }
-                    }
-                    self.tx
-                        .execute(
-                            &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                            &[&tenant, id, &self.txn],
-                        )
-                        .await
-                        .map_err(db)?;
-                    self.unlinked.push(*id);
-                    self.touched.insert(a);
-                    return Ok(());
-                }
-                // the live end lets go of a deleted one (what a `delete` hook does to release a
-                // reference), whichever side holds, at a lookup or a datum end: only the live
-                // object is written; the deleted one is held and gets no version
-                let tx = self.tx;
-                let deleted =
-                    |x: Uuid| async move { state_of(tx, tenant, x, None).await.map(|st| st.is_some_and(|st| st.deleted.is_some())) };
-                let (a_gone, b_gone) = (deleted(a).await?, deleted(b).await?);
-                let dead = match (a_gone, b_gone) {
-                    (true, false) => Some((a, b)),
-                    (false, true) => Some((b, a)),
-                    _ => None,
-                };
-                match dead {
-                    // in id order, as `lock` takes several objects
-                    Some((d, l)) if d < l => {
-                        self.hold(&[d], false).await?;
-                        self.lock(&[l]).await?;
-                    }
-                    Some((d, l)) => {
-                        self.lock(&[l]).await?;
-                        self.hold(&[d], false).await?;
-                    }
-                    None => self.lock_link(&def, a, b).await?,
-                }
-                let (a_gone, b_gone) = (dead.is_some() && a_gone, dead.is_some() && b_gone);
-                // the reference may have ended while this order waited for its ends
-                if self
-                    .tx
-                    .query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
-                    .await
-                    .map_err(db)?
-                    .is_none()
-                {
-                    return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
-                }
-                if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
-                    return Err(assignment_fixed());
-                }
-                if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
-                    return Err(membership_fixed());
-                }
-                let (_, pa) = if a_gone { self.live_or_deleted(a).await? } else { self.live(a).await? };
-                let (_, pb) = self.live_or_deleted(b).await?;
-                let ta = types_of(self.tx, tenant, a, None).await?;
-                let tb_types = types_of(self.tx, tenant, b, None).await?;
-                self.check_operator_holder(&def.name, a, b, &tb_types).await?;
-                if a_gone || b_gone {
-                    // the rights of the live end alone: write where its end is a datum, read at
-                    // a lookup end
-                    let (l, places, types, need, write) = if a_gone {
-                        (b, &pb, &tb_types, &def.target.type_name, def.is_datum(Side::Target))
-                    } else {
-                        (a, &pa, &ta, &def.holder.type_name, true)
-                    };
-                    let end3: End3<'_> = (l, places, types);
-                    let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
-                    let r = if ok { Ok(()) } else { Err(denied(if write { Art::Write } else { Art::Read }, need)) };
-                    self.hidden(l, r).await?;
-                } else {
-                    let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
-                    let r = self.hidden(a, r).await;
-                    let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
-                    r?;
-                }
-                self.check_room_end(&def.name).await?;
-                if !a_gone {
-                    self.not_frozen(a, None).await?;
-                }
-                if def.is_datum(Side::Target) && !b_gone {
-                    self.not_frozen(b, None).await?;
-                }
-                self.tx
-                    .execute(
-                        &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
-                        &[&tenant, id, &self.txn],
-                    )
-                    .await
-                    .map_err(db)?;
-                if def.part_of && !a_gone {
-                    self.sync_whole(a).await?;
-                }
-                self.unlinked.push(*id);
-                if a_gone {
-                    self.ends.insert(a);
-                } else {
-                    self.touched.insert(a);
-                }
-                if def.is_datum(Side::Target) && !b_gone {
-                    self.touched.insert(b)
-                } else {
-                    self.ends.insert(b)
-                };
+                Box::pin(self.unlink_by_id(reference, id)).await?;
             }
+        }
+        Ok(())
+    }
+
+    /// `unlink` of link `id` over `reference`. An answer that would name an end of the link the
+    /// caller cannot see (`object.not_found` for it, from a check at that end) is the answer for
+    /// an unknown link id: whether a link to an object the caller cannot see exists, and which
+    /// object that is, shows nowhere.
+    async fn unlink_by_id(&mut self, reference: &str, id: &str) -> Result<()> {
+        let r = self.unlink_by_id_inner(reference, id).await;
+        let Err(e) = r else { return Ok(()) };
+        let (Ok(lid), Some(def)) = (Uuid::parse_str(id), self.m.ref_def(reference)) else { return Err(e) };
+        let named = e.params.get("id").and_then(Value::as_str).and_then(|x| Uuid::parse_str(x).ok());
+        let Some(named) = named.filter(|_| e.error_id == "object.not_found") else { return Err(e) };
+        let ends = self
+            .tx
+            .query_opt(&format!("SELECT a_id, b_id FROM {} WHERE tenant_id=$1 AND id=$2 LIMIT 1", ref_table(def)), &[&self.tenant(), &lid])
+            .await
+            .map_err(db)?;
+        match ends {
+            Some(row) if row.get::<_, Uuid>(0) == named || row.get::<_, Uuid>(1) == named => {
+                Err(BaseError::not_found("reference.not_found", "reference not found").with("id", lid.to_string()))
+            }
+            _ => Err(e),
+        }
+    }
+
+    async fn unlink_by_id_inner(&mut self, reference: &str, id: &str) -> Result<()> {
+        let tenant = self.tenant();
+        let id = &Uuid::parse_str(id).map_err(|_| {
+            BaseError::invalid("reference.bad_id", "a link id is a UUID").hint("to end links without their ids, give `end`")
+        })?;
+        let def = self
+            .m
+            .ref_def(reference)
+            .ok_or_else(|| BaseError::invalid("reference.unknown", "unknown reference").with("reference", reference))?
+            .clone();
+        self.check_managed([&def.holder.type_name])?;
+        if def.seat.is_some() && !self.ctx.subject.kernel() {
+            return Err(derived_error(&def.name));
+        }
+        let tb = ref_table(&def);
+        let row = self
+            .tx
+            .query_opt(&format!("SELECT a_id, b_id FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
+            .await
+            .map_err(db)?
+            .ok_or_else(|| BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()))?;
+        let (a, b): (Uuid, Uuid) = (row.get(0), row.get(1));
+        self.check_folder_unlink(&def, a).await?;
+        if def.name == ROOM_PARENT {
+            self.check_managed_object(a).await?;
+            // a room always lies in its parent: ending the link alone moves nothing (the
+            // room stays where it is until a new parent is linked in the same order, and
+            // the link is restored at the end otherwise); it needs `remove` on rooms in
+            // the parent, like moving the room
+            self.lock_room_tree().await?;
+            if a != self.ctx.root && !self.new_objects.contains(&a) {
+                let (_, places) = self.live(a).await?;
+                if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
+                    return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
+                }
+            }
+            self.tx
+                .execute(
+                    &format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"),
+                    &[&tenant, id, &self.txn],
+                )
+                .await
+                .map_err(db)?;
+            self.unlinked.push(*id);
+            self.touched.insert(a);
+            return Ok(());
+        }
+        // the live end lets go of a deleted one (what a `delete` hook does to release a
+        // reference), whichever side holds, at a lookup or a datum end: only the live
+        // object is written; the deleted one is held and gets no version
+        let tx = self.tx;
+        let deleted = |x: Uuid| async move { state_of(tx, tenant, x, None).await.map(|st| st.is_some_and(|st| st.deleted.is_some())) };
+        let (a_gone, b_gone) = (deleted(a).await?, deleted(b).await?);
+        let dead = match (a_gone, b_gone) {
+            (true, false) => Some((a, b)),
+            (false, true) => Some((b, a)),
+            _ => None,
+        };
+        match dead {
+            // in id order, as `lock` takes several objects
+            Some((d, l)) if d < l => {
+                self.hold(&[d], false).await?;
+                self.lock(&[l]).await?;
+            }
+            Some((d, l)) => {
+                self.lock(&[l]).await?;
+                self.hold(&[d], false).await?;
+            }
+            None => self.lock_link(&def, a, b).await?,
+        }
+        let (a_gone, b_gone) = (dead.is_some() && a_gone, dead.is_some() && b_gone);
+        // the reference may have ended while this order waited for its ends
+        if self
+            .tx
+            .query_opt(&format!("SELECT 1 FROM {tb} WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id])
+            .await
+            .map_err(db)?
+            .is_none()
+        {
+            return Err(BaseError::not_found("reference.not_found", "reference not found").with("id", id.to_string()));
+        }
+        if def.name == ASSIGNMENT_HOLDER && !self.new_objects.contains(&a) {
+            return Err(assignment_fixed());
+        }
+        if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
+            return Err(membership_fixed());
+        }
+        let (_, pa) = if a_gone { self.live_or_deleted(a).await? } else { self.live(a).await? };
+        let (_, pb) = self.live_or_deleted(b).await?;
+        let ta = types_of(self.tx, tenant, a, None).await?;
+        let tb_types = types_of(self.tx, tenant, b, None).await?;
+        self.check_operator_holder(&def.name, a, b, &tb_types).await?;
+        if a_gone || b_gone {
+            // the rights of the live end alone: write where its end is a datum, read at
+            // a lookup end
+            let (l, places, types, need, write) = if a_gone {
+                (b, &pb, &tb_types, &def.target.type_name, def.is_datum(Side::Target))
+            } else {
+                (a, &pa, &ta, &def.holder.type_name, true)
+            };
+            let end3: End3<'_> = (l, places, types);
+            let ok = if write { self.may_write_end(need, end3).await? } else { self.may_read_end(need, end3).await? };
+            let r = if ok { Ok(()) } else { Err(denied(if write { Art::Write } else { Art::Read }, need)) };
+            self.hidden(l, r).await?;
+        } else {
+            let r = self.check_link_rights(&def, (a, &pa, &ta), (b, &pb, &tb_types), true).await;
+            let r = self.hidden(a, r).await;
+            let r = if def.is_datum(Side::Target) { self.hidden(b, r).await } else { r };
+            r?;
+        }
+        self.check_room_end(&def.name).await?;
+        if !a_gone {
+            self.not_frozen(a, None).await?;
+        }
+        if def.is_datum(Side::Target) && !b_gone {
+            self.not_frozen(b, None).await?;
+        }
+        self.tx
+            .execute(&format!("UPDATE {tb} SET valid_to=$3 WHERE tenant_id=$1 AND id=$2 AND valid_to IS NULL"), &[&tenant, id, &self.txn])
+            .await
+            .map_err(db)?;
+        if def.part_of && !a_gone {
+            self.sync_whole(a).await?;
+        }
+        self.unlinked.push(*id);
+        if a_gone {
+            self.ends.insert(a);
+        } else {
+            self.touched.insert(a);
+        }
+        if def.is_datum(Side::Target) && !b_gone {
+            self.touched.insert(b)
+        } else {
+            self.ends.insert(b)
+        };
+        // an object let go of the room that served it: the references derived from that
+        // room's seats go
+        if !a_gone {
+            Box::pin(self.served_changed(a, Some(&def.name), None)).await?;
         }
         Ok(())
     }
@@ -4714,9 +5455,13 @@ impl Exec<'_> {
 
     /// May the caller write (create, for an object of this order) the object at this end?
     async fn may_write_end(&self, need: &str, (id, path, types): End3<'_>) -> Result<bool> {
+        if self.kernel_folders {
+            return Ok(true);
+        }
         for t in self.end_candidates(need, types) {
             let ok = if self.new_objects.contains(&id) {
-                self.ctx.subject.may(Art::Create, &t, path) || self.ctx.subject.may(Art::Write, &t, path)
+                let cands = self.m.rights_types(&t, types.keys());
+                self.ctx.subject.may_part(Art::Create, &cands, path) || self.ctx.subject.may_part(Art::Write, &cands, path)
             } else {
                 self.allowed_on(Art::Write, &t, path, id).await?
             };
@@ -5196,6 +5941,23 @@ pub async fn unique_conflicts<C: GenericClient>(store: &crate::Store, tx: &C, ct
 mod seen_tests {
     use super::*;
     use serde_json::json;
+
+    /// A part runs the delete hooks of a module whose type it carries unless it hangs at the
+    /// wholes of the delete over that module's own references only.
+    #[test]
+    fn cascade_fires_unless_over_the_modules_own_references() {
+        let watching: BTreeSet<String> = ["m".to_string(), "x".to_string()].into();
+        let types = vec!["m:Doc".to_string(), "x:Item".to_string(), "base:Object".to_string()];
+        let set = |v: &[&'static str]| v.iter().copied().collect::<BTreeSet<&str>>();
+        let fires = |via: &[&'static str]| cascade_fires(&types, &set(via), &watching).into_iter().collect::<Vec<_>>();
+        assert_eq!(fires(&["m"]), vec!["x"], "over m's own reference only x runs");
+        assert_eq!(fires(&["x"]), vec!["m"], "over x's reference m runs");
+        assert_eq!(fires(&["base"]), vec!["m", "x"], "the kernel's references are foreign to every module");
+        assert_eq!(fires(&["m", "x"]), vec!["m", "x"], "one foreign link suffices");
+        assert!(cascade_fires(&types, &set(&["m"]), &["m".to_string()].into()).is_empty());
+        assert!(!cascade_may_fire(&set(&["m"]), &["m".to_string()].into()), "a cascade within one module reads no types");
+        assert!(cascade_may_fire(&set(&["base"]), &["m".to_string()].into()));
+    }
 
     fn model() -> Model {
         Model::new(

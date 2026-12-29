@@ -22,7 +22,11 @@ export class JournalLine {
   removes or changes `extends` anywhere in its chain is refused with `install.supertype_changed`.
   The existing objects would have no row in a new supertype, so writing its attributes would
   fail with `type.not_attached`. To give existing objects more data, declare a new type with
-  `@requires` and attach it to them in the module's `upgrade` hook.
+  `@requires` and attach it to them in the module's `upgrade` hook. The one exception is
+  `base:Folder` added on top of the chain (a type becomes a folder type, kernel feature
+  `folder-supertype`): the module sync gives the existing objects the folder part, see
+  [late folder types](#late-folder-types). Not for a type any of whose objects is a room,
+  coincident ones included (`folder.attach_room`).
 * `Ref<T, "end", "card">` references an object carrying type `T`; the second argument names the
   opposite end, the optional third one its cardinality (`"0..n"` by default, also `"1..n"`,
   `"0..1"`, `"1"`). Cardinality at this end follows the form: `Ref` = 1, `Ref?` = 0..1,
@@ -307,6 +311,181 @@ mail-Mail--field-sender = Sender
   (`{ $hasSender -> [yes] … *[other] … }`, as above).
 * The example module's `example:Note` names `describeNote`: the title of the note above it and
   the number of notes below it.
+
+## Structures and folders
+
+`base:Structure` is the abstract kernel type of rooms and folders; it holds their `name`. Rights
+never name it (`rights.structure_type`): a right on `base:Room` covers the name of a room, one on
+`base:Folder` (or on the folder's folder type) the name of a folder; lists over `base:Structure`
+ask each object for the part it carries. A module type does not derive from `base:Structure`
+(`type.structural_subtype`); a module's folder type derives from `base:Folder`:
+
+```ts
+/** @ns acme */
+export interface Binder extends Folder {}
+```
+
+`base:Folder` has `parent` (`@partOf`, the parent folder), `of` (`@partOf`, the object a top folder
+belongs to, reverse end `_ownFolders`), `items` (`@weak`, what it files, reverse end `_folders`)
+and `compartment` (set by the kernel). `of` points to any type and so passes no rights; a folder
+type that wants the rights of its object declares its own narrower `@partOf` reference. Folders
+nest without a depth limit; rights reach parts over four levels, as everywhere.
+
+A module names its folder types in `module.ts`:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [
+  { type: "Binder",
+    compartments: [{ key: "contracts", title: { en: "Contracts", de: "Verträge" } }],
+    accepts: ["Contract"] },
+];
+```
+
+`type` is a type of the module that derives from `base:Folder`; `compartments` are sub-folders
+the kernel creates with every new folder of the type (named by the English title, shown in the
+caller's language); `accepts` limits what the folder and every folder below it file; `upload`
+names an operation of the module for uploads (no route uses it in this release); `itemsFrom`
+and `nameFrom` serve a type that becomes a folder type in an update (below). A declaration that does
+not fit is `folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is
+reported as a warning (`rights.folder_broad`).
+
+<a id="late-folder-types"></a>**A type that becomes a folder type later.** A module whose type
+kept its own name and items (`class Binder { name!: string; items?: Ref<Doc, "binders">[] }`)
+makes it a folder type in a new version: `class Binder extends Folder {}` drops `name` and
+`items` (a subtype may not declare them again, `type.redefined_attribute`), and the folder type
+names what the type stored before:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [{ type: "Binder", itemsFrom: "items", nameFrom: "name" }];
+```
+
+`itemsFrom` is the end of the reference the type's own part held, `nameFrom` the attribute; both
+name what the type no longer declares (`folderTypes.bad_definition` otherwise). The install
+accepts `base:Folder` added on top of the chain of a type with objects, unless one of them is a
+room (`folder.attach_room`, coincident ones included); any other change of supertypes stays
+refused. The module sync of each tenant then, before the module's own sync and its `upgrade` hook, gives every object of the
+type the parts `base:Folder` and `base:Structure` with the same id and moves the values: the
+links become links of `base:Folder.items` (`@weak` from then on: a link to an object deleted
+before is not taken over, except at a frozen folder; an object is filed once), the value becomes
+`base:Structure.name`, and the old links end and the old column is emptied in the same step. Until
+then the old values show nowhere, as for any attribute the schema no longer names, and the old
+strong reference protects nothing. An object that is a folder already through another type gets
+the old links added to the ones it files and the old name only where it has none; an open
+explicit transaction with objects of the type, pending links of the old reference or writes to
+an object the move takes holds the move back (`folder.move_blocked`) until it ends. In the sync,
+which also covers objects made after the install's check, a coincident room is merged like any
+other folder, and a room without the folder part fails the module's sync with
+`folder.attach_room`. Frozen
+objects are moved too, with their content as it was; every object moved gets a version of the kernel's own, listed with the kind `migration`. See
+[Modules](modules.md#late-folder-types) for the sync.
+
+A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
+the same time. It is created with both types in one `create`; see [folders](api.md#folders).
+Both types have an end `parent` and an end `children`; on a coincident structure the bare names
+(in `get`, `ends`, `GET /v1/objects/{id}/ends/{end}` and paths) are the room's, as on any room;
+the folder's parent is the room's parent anyway, and the folder routes read its sub-folders.
+
+A folder type may name the type of its sub-folders with `children: "<type>"` (a subtype of
+`base:Folder`); `POST /v1/folders/{id}/children` without `type` creates one of it.
+
+## Room kinds and seats
+
+A module declares **room kinds** in `module.ts`: templates of rooms that serve an object of the
+module and come with **seats**, the roles people (or groups) hold at such a room.
+
+```ts
+export const roomKinds: RoomKindDef[] = [{
+  name: "mailbox", title: { en: "Mailbox", de: "Postfach" },
+  serves: { type: "Mailbox", via: "room" },   // the object the room serves, over a reference to it
+  seats: [
+    { name: "owner", title: { en: "Owner" }, profiles: ["owner"], single: true, fill: "grant" },
+    { name: "deputy", title: { en: "Deputy" }, profiles: ["reader"], fill: "operation", operation: "pickDeputy" },
+  ],
+}];
+```
+
+A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created, and only from
+a carrier of the module that declares the kind, not from anyone else, not even a guardian
+(`room.kind_foreign`); the kind is fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
+give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
+module made before it declared the kind. An update that names the kind a room has (or no kind for
+a room without one) and nothing else (empty types aside) changes nothing: it writes no version and
+needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
+`room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
+(`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
+(`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
+the kernel will start for the folder routes on it (operations marked `kernelOnly`; those routes
+are not part of this release). A declaration that does not fit is `roomKinds.bad_definition` (with
+`module` and `kind`): a kind or seat name that is empty, repeated or holds `:` or `/`, a
+`serves.via` that is not a reference of the served type to one `base:Room`, unknown types in
+`folder`, `folderOperations` on a kind without `folder` or with other keys, an operation (of a
+folder operation or a seat) the module does not have, a `fill` other than `grant` or
+`operation`, or a seat without profiles.
+
+A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
+`<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
+assignment of each of the seat's profiles there. Seating someone is a membership in that group;
+only the kernel writes seat groups, their assignments and memberships (`seat.kernel_only`), no one
+else names or marks a group like one, whether creating, updating or attaching `base:Group`
+(`group.name_reserved`, `seat.kernel_only`; groups are not cloned, `object.no_clone`), and a seat group is a member or holder
+nowhere else (`seat.holder_invalid`, reason `seat`). Only a group of the kernel's that lies in its
+room counts as a seat.
+
+- `profiles`: profiles of the module itself (`seat.foreign_profile`), without rights for a fixed
+  room and not `assign: "data"` (`seat.profile_fixed_room`). A profile with `*` or foreign types
+  is reported as a warning (`seat.profile_broad`).
+- `single: true`: one holder, an account (`seat.single_taken` when taken).
+- `fill: "grant"` (default): whoever may grant memberships at the room (`grant` on
+  `base:GroupMembership`) and holds the rights of the seat's profiles there seats.
+  `fill: "operation"`: only the module's code running as its carrier seats
+  (`seat.operation_only`, naming `operation`). The browser frame offers such a seat with a button
+  that calls the operation (`POST /v1/modules/{module}/ops/{operation}`) with `{"room", "seat",
+  "holder", "change": "seat" | "unseat"}` (`holder` the account or group the person picked, absent
+  when the operation picks it itself); the operation checks the caller (`may-caller`) and seats as
+  the carrier. Unseating such a seat also works without it, through the holders routes. `fill` governs seating only: on any seat, whoever
+  may grant memberships at the room (within the limits of granting) and the module's carrier
+  unseat, and every holder leaves on their own, also at a room it does not read.
+- A carrier of the kind's module takes its own module's assignments and seats back without the
+  limit of its own rights (`grant.beyond_own` does not apply to ending them).
+- An agent a person invited seats and unseats nobody (`rights.denied`, reason `delegated`;
+  through module code `grant.reserved`, reason `delegated`).
+- Deleting a room ends its seat groups, their memberships and assignments as the kernel: the
+  right to delete the room is enough (other groups and assignments in the room still need
+  `grant`); it runs no `seat` hook. Deleting a holder takes it off its seats as the kernel: the
+  right to delete the holder is enough, and a frozen object's derived reference to it does not
+  stand in the way.
+
+**Derived references.** A reference of the served type may derive from seats:
+
+```ts
+@seat("mailbox", "owner") owner?: Ref<Account, "ownedMailboxes", 1>;
+@seat("mailbox", ["owner", "deputy"]) staff?: Ref<Carrier, "staffedMailboxes">[];
+```
+
+The kernel writes it at every change of seating, in the same order, from the holders of the seats
+at the room the object serves (the union for several seats), and whenever the object is linked to
+such a room or let go of it, gets the served type, or is cloned (a clone gets it from its room,
+never from its source); a frozen object keeps its value. A change of seating at a room and a write
+of the derived references of an object linked to it wait for each other, so neither misses what
+the other writes. The kernel writes an object only where a derived reference changes: a lock
+(`/v1/locks`) of someone else on a served object refuses a change of seating only when it changes
+that object (`lock.held`, naming the object and the lock only to a caller who reads the object).
+Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats under
+`derived.seat`. `@seat` belongs to an optional, not part-of reference of the served type, to
+`base:Carrier` (to an account where every seat is `single`); a single reference only for one
+`single` seat (`seat.bad_derived`).
+
+**The `seat` hook.** `{ kind: "mailbox", on: "seat", phase: "after", op: "seated" }` runs after
+every change of seating at a room of the kind, with `{room, kind, seat, holder, change: "add" |
+"remove"}`.
+
+**Groups become seats (`adopt`, kernel feature `seat-adopt`).** For existing stock, the order
+operation `{"op": "adopt", "room", "seat", "group"}` turns a group that lies in a room of the kind
+into the seat group of `seat`, see [modules](modules.md#groups-become-seats).
+
+Not part of this release: synchronising kinds and rooms on a module update (rooms of a kind a
+module drops, rooms named in `rooms` with a kind), the folder operations of a room kind, uploads
+into folders.
 
 ## Profiles
 

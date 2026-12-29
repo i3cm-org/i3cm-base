@@ -17,6 +17,8 @@ pub mod development;
 pub mod drones;
 pub mod failures;
 pub mod files;
+pub mod folder_move;
+pub mod folders;
 pub mod fs;
 pub mod generators;
 pub mod hosts;
@@ -41,6 +43,7 @@ pub mod save_conflicts;
 pub mod schema;
 pub mod schema_ensure;
 pub mod search;
+pub mod seats;
 pub mod session;
 pub mod settings;
 pub mod sql;
@@ -405,6 +408,19 @@ impl Store {
 
     pub fn set_order_runner(&self, runner: Arc<dyn OrderRunner>) {
         *self.runner.write().unwrap_or_else(|e| e.into_inner()) = Some(runner);
+    }
+
+    /// A copy of this store over the same database that works with `model` (a catalog this
+    /// server has not loaded) and without module code: for dry runs whose transactions are
+    /// rolled back. It shares the pool and the write turns of the tenants.
+    pub(crate) fn for_dry_run(&self, model: Model) -> Result<Store> {
+        let i18n = I18n::new(&model)?;
+        let mut s = self.clone();
+        s.name_vars = Arc::new(i18n.name_vars());
+        s.i18n = Arc::new(i18n);
+        s.model = Arc::new(model);
+        s.runner = Default::default();
+        Ok(s)
     }
 
     pub(crate) fn order_runner(&self) -> Option<Arc<dyn OrderRunner>> {

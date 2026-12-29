@@ -70,6 +70,11 @@ fn model() -> Model {
             "target": {"type": "r:Topic", "end": "partners", "min": 0, "max": null}, "partOf": false, "ordered": false, "mutual": true}))
         .unwrap(),
     );
+    c.references.push(
+        serde_json::from_value(json!({"name": "r:Doc.watchers", "holder": {"type": "r:Doc", "end": "watchers", "min": 0, "max": null},
+            "target": {"type": "base:Carrier", "end": "watchedDocs", "min": 0, "max": null}, "partOf": false, "ordered": false}))
+        .unwrap(),
+    );
     c.modules.push(
         serde_json::from_value(json!({"name": "r", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": [
             {"name": "r:doc-writer", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["r:Doc"], "room": "root"},
@@ -323,4 +328,28 @@ async fn concurrent_links_respect_the_lookup_end_cardinality() {
         assert!(id == "integrity.violated" || id == "order.retry", "unexpected refusal: {id}");
     }
     assert_eq!(ok, 2, "the lookup end takes two links");
+}
+
+/// The caller's own groups (and account) need no read right as the target of an unlink by end,
+/// as for a link: a writer of the document who cannot read its group takes it off.
+#[tokio::test]
+async fn unlink_by_end_takes_the_own_group_without_reading_it() {
+    let env = env().await;
+    let doc = env.make("r:Doc", "watched").await;
+    let dw = env.user("r:blind-doc-writer").await;
+    let me = dw.me().await.unwrap().id;
+    let mut o = Order::new();
+    o.create("g", None, json!({"base:Group": {"name": "watchers"}}));
+    o.create("k", None, json!({"base:GroupMembership": {}}));
+    o.link("base:GroupMembership.group", "k", "g");
+    o.link("base:GroupMembership.member", "k", me);
+    let group = env.admin.order(&o).await.unwrap().created["g"];
+    assert_eq!(err_id(dw.get_object(group, None).await.unwrap_err()), "object.not_found", "the own group is not readable");
+    let mut o = Order::new();
+    o.link("r:Doc.watchers", doc, group);
+    dw.order(&o).await.unwrap();
+    let unlink = Order { ops: vec![json!({"op": "unlink", "id": doc, "end": "watchers", "target": group})], ..Default::default() };
+    dw.order(&unlink).await.unwrap();
+    let e = env.admin.order(&unlink).await.unwrap_err();
+    assert_eq!(err_id(e), "reference.not_found", "the link is gone");
 }

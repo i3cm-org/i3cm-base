@@ -477,7 +477,10 @@ impl Exec<'_> {
                         .with("type", t.clone())
                         .hint("give values only for types the clone carries; attach further types in a later operation"));
                 }
-                for (t, m) in self.distribute(given, &tables)? {
+                let given = self.distribute(given, &tables)?;
+                // `compartment` is the kernel's: taken over from the source, never given
+                self.check_folder_values(src, &given, true).await?;
+                for (t, m) in given {
                     values.entry(t).or_default().extend(m);
                 }
             }
@@ -511,7 +514,14 @@ impl Exec<'_> {
                     .with("max", max_links)
             };
             for r in &self.m.catalog.references {
-                if r.part_of || r.no_clone || r.name == CLONED_FROM || !self.m.set_is_a(closure.iter(), &r.holder.type_name) {
+                // a reference derived from seats is the kernel's: the clone gets it from the
+                // seats of the room it is linked to
+                if r.part_of
+                    || r.no_clone
+                    || r.seat.is_some()
+                    || r.name == CLONED_FROM
+                    || !self.m.set_is_a(closure.iter(), &r.holder.type_name)
+                {
                     continue;
                 }
                 if r.holder.type_name != ANY && !readable.contains_key(r.holder.type_name.as_str()) {

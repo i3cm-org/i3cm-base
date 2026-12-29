@@ -4,7 +4,7 @@
 //! Names are resolved statically against the catalog; the result is a chain of steps that
 //! the store translates into joins over the reference tables.
 
-use crate::catalog::{ANY, CLONED_FROM, Model};
+use crate::catalog::{ANY, CLONED_FROM, FOLDER_PARENT, Model, ROOM_PARENT};
 use crate::error::{BaseError, Result};
 use crate::fhirpath::{self, Expr};
 use std::collections::BTreeSet;
@@ -86,6 +86,10 @@ pub fn step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Resul
             pick.retain(|(s, _)| s.reference == CLONED_FROM);
         }
     }
+    // a room that is a folder too: `parent` and `children` are the room's ends
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference == ROOM_PARENT) {
+        pick.retain(|(s, _)| s.reference != FOLDER_PARENT);
+    }
     if pick.len() > 1
         && let Some(ns) = prefer
     {
@@ -101,7 +105,7 @@ pub fn step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Resul
 /// Can one object carry both types? Yes if one is a subtype of the other, or one requires,
 /// brings or imprints on the other (or on one of its supertypes). Names are only resolved
 /// against such types, never against unrelated ones.
-fn can_share(m: &Model, a: &str, b: &str) -> bool {
+pub(crate) fn can_share(m: &Model, a: &str, b: &str) -> bool {
     if a == ANY || b == ANY || m.is_a(a, b) || m.is_a(b, a) {
         return true;
     }

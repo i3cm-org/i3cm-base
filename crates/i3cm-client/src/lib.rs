@@ -147,6 +147,13 @@ impl Order {
         self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref()}));
         self
     }
+    /// A link that first ends the links at a full end (an end whose maximum is reached), as
+    /// `unlink` would end them, in the same step: moves a part whose only room comes from its
+    /// whole to another whole.
+    pub fn link_replace(&mut self, reference: &str, from: impl IdRef, to: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref(), "replace": true}));
+        self
+    }
     pub fn unlink(&mut self, reference: &str, link: Uuid) -> &mut Self {
         self.ops.push(json!({"op": "unlink", "reference": reference, "id": link}));
         self
@@ -192,6 +199,22 @@ impl Order {
     /// Freeze the object with its parts at the end of the order.
     pub fn freeze(&mut self, id: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
+        self
+    }
+    /// Seat `holder` (an account or a group) on seat `seat` of room `room`.
+    pub fn seat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "seat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
+    /// Take `holder` off seat `seat` of room `room`.
+    pub fn unseat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unseat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
+    /// Make group `group`, lying in room `room`, the seat group of seat `seat` (module code of the
+    /// room kind's module only).
+    pub fn adopt(&mut self, room: impl IdRef, seat: &str, group: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "adopt", "room": room.id_ref(), "seat": seat, "group": group.id_ref()}));
         self
     }
     /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
@@ -386,6 +409,9 @@ pub struct ListQuery {
     /// With `q`: the last word also matches as the start of a word.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefix: bool,
+    /// `Some(false)`: seat groups are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seats: Option<bool>,
 }
 
 /// A node of an aspect tree.

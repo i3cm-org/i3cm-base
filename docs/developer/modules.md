@@ -89,6 +89,16 @@ generic user administration is to offer only `person` profiles); the kernel does
 when a profile is assigned. A module's profile does not include `base:self`, the person's own
 profile, and its carriers do not hold it (`profile.reserved`).
 
+Rights on rooms and folders: a right never names `base:Structure` (`rights.structure_type`); the
+name of a room follows the right on `base:Room`, the name of a folder the right on its folder part.
+A right on one of the module's folder types (a type that derives from `base:Folder`, see
+[folder types](types.md#structures-and-folders)) covers the `base:Folder` part of its folders as
+well: reading and writing `items` and `parent`, renaming, and one level down the folder part of
+the compartments and sub-folders of folders that carry the type (never of another module's
+folders in the same room); deeper levels need a right on `base:Folder` or the folder type there. A profile that opens the module's binders therefore
+names the folder type alone; `base:Folder` reaches every folder in the room, whatever its type. A
+block on `base:Folder` or on the folder type stops either.
+
 ### Settings, configuration and color
 
 A module declares at most one subtype of `base:PersonSettings` (what each person sets for the
@@ -158,7 +168,7 @@ export const placements = [
 | `on` | the trigger: an attribute or a data end of the type |
 | `is` | only with an attribute: the values at which the rule holds; without `is` it holds once the attribute is set |
 | `action` | `place` (put the object into the target room) or `reparent` (hang the room at the end `room` under the target room) |
-| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`) |
+| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`; `end2` belongs to the type `end` reaches or a supertype, or else to a type of the rule's module attached to the object reached: one joined to that type by `@requires`, `@requiresAll`, `@imprintsOn` or `@brings`, or a subtype of it, any type of the module when `end` reaches `AnyObject`. Several such types with an end of that name are refused with reason `path.ambiguous`) |
 | `room` | only `reparent`: the data end of the object on the room to hang |
 | `leave` | only `place`: an expression like `target`. While the rule holds, the kernel ends the object's ordinary placement in that room (not one from a rule or a whole); it does not put it back when the rule stops holding. The carrier needs `remove` there |
 | `fallback` | `@path`: where the object goes when the rule's placement would be its last one, and where a `reparent` room goes when the rule no longer holds; required unless `on` is a reference with a minimum of 1 (an attribute trigger always needs one) |
@@ -173,8 +183,14 @@ export const placements = [
   last placement of an object goes to the fallback room as an ordinary placement (not the rule's:
   it stays when the rule holds again, and whoever has `remove` there may end it); without a
   fallback the order fails with `placement.last_room`.
-* A reached object without the type of `end2` is passed over; one with it but without a room
-  there fails the order with `placement.no_target`.
+* A reached object without the type of `end2` (for an end of an attached type: an object that
+  does not carry that type) is passed over; one with it but without a room there fails the order
+  with `placement.no_target`. If objects are reached but none carries the type, the rule counts
+  as not holding, as without the link: it takes back its placements and the last one goes to the
+  fallback room. Example: `{ type: "tasks:Task", on: "assignees", target: "assignees.taskRoom",
+  fallback: "@tasks" }` with `taskRoom` on `tasks:Tray`, a type of the module attached to accounts
+  and groups (`@requires(Account, Group)`); a task given to an account without a tray stays where
+  it lies or falls back.
 * The carrier needs `place` in the target room on `*` or on one original type of the object it may
   read (a type the object has carried since its creation; types another module attached later,
   facets and failure types go along without a right, see
@@ -182,7 +198,10 @@ export const placements = [
   on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the
   object and `remove` and `place` on `base:Room`. A missing right fails the order with
   `placement.denied` (`rule`, `art`, `room`).
-  Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
+  Nothing crosses the park boundary (`room.park_boundary`). A rule passes over an object in a
+  person's own room (settings), and a `reparent` rule a room there: it neither places nor moves
+  it, the object stays private, and the order goes on (also in the rules run of a module update).
+  Explicit `place` and `move` there still answer `room.park_boundary`. A room never hangs under itself
   (`room.cycle`). A target in a park room whose module does not keep the type fails with
   `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
   (409) leave out a `room` or `id` the caller may not read.
@@ -530,7 +549,7 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | Function | What it does |
 |---|---|
 | `get(id)` | the object as JSON (readable parts only), with `references`: `{<end>: [id, …]}` for the filled reference ends, readable targets only, at most 100 per end; ends with more are listed in `referencesTruncated`. An end name several types of the object declare is the module's own ([Names shared with other modules](#names-shared-with-other-modules)); one still ambiguous is left out and listed in `referencesAmbiguous`. An object the open order deleted (and that existed before it) answers as it was before the order, marked `"deleted": true`, with `references` as its links are now (see the hooks on `delete` below), for a module that names `minKernel` 0.13.0-beta.2 or later only; for other modules, and any other deleted object, it is `object.not_found` |
-| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit` or `references` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
+| `query(type, filter)` | `filter` with the keys `where`, `after`, `limit`, `references`, `room`: objects matching an expression in the language of an aspect's `where` (`now()`, `today()`, `%me`, date arithmetic, names of the host type; without `where` all readable objects), readable ones only, ordered by id, paged by key (`limit` 100 by default, at most 500, at least 1); answers `{"items": [...], "next": "<id>" \| null}`; another key beside them is `query.bad_filter`. `room` (a room id, kernel feature `query-room`) keeps only objects placed in that room (of their own, by a rule or through their whole), read from the room's placements without going over the rest of its content: `query("base:Assignment", {"room": r, "references": true})` gives the assignments at room `r` with holder, profile and origin. A room the caller cannot read, or none with that id, finds nothing (as a room without such objects); a `room` that is no id is `query.bad_filter`. A `where` that is one named filter of the catalog alone (`"@ns:name"`, or `"@name"` of the type's module) may follow references as the catalog declares it; any other expression may not (`query.path_not_allowed`), also when it combines a named filter with other terms. `{"equals": {"<attr>": value, …}}`: own attributes equal to the given values, at most 200, as an array, without paging (with `limit` or `after`: `query.bad_filter`). A map of attribute values alone is the older form of `equals`; an attribute named `where`, `after`, `limit`, `references` or `room` is compared only under `equals`. `limit` is a whole number (`query.bad_filter` otherwise), clamped to 1 … 500 |
 | `get-with(id, options)` | `get` with options as JSON `{"ends": ["<end>", …]}` (0.13.0, added after 0.13.0-beta.4; an empty string is `{}`): `references` names only those ends (each as `get` names it; a name the object does not have is left out), and an empty list gives no `references` at all; without `ends` it answers as `get`. Name only the ends you need: each end costs its targets' read checks. Options that are not such JSON (another key, `ends` not a list of strings) are `module.bad_get_options` |
 | `ends(id, end, offset, limit)` | ids of the readable objects at a reference end, in the end's order, at most 500 per call; also for an object the open order deleted, as `get` reads it (a module naming `minKernel` 0.13.0-beta.2 or later only; others get `object.not_found`) |
 | `order(ops)` | operations as in `POST /v1/orders`, applied at once in the open order (the object form `{"ops", "expectVersions", "transaction"}` names an explicit transaction instead, 0.13.0: see [Explicit transactions in module code](#explicit-transactions-in-module-code)); returns `{local name: id, "conflicts": […]}` (a create with the local name `conflicts` is refused with `order.bad_local`); an order with a `clone` adds `"cloned": {local name: {"from", "parts", "omitted"}}` beside `conflicts` (as `cloned` of `POST /v1/orders`), and only there the local name `cloned` is refused with `order.bad_local`. A clone's own `ref` names the clone like the `ref` of a create. Local names (`ref`) belong to the frame that makes them: one run of an operation, a call or a hook. Later `order()` calls of the same frame use them; the caller, the operations it calls and its hooks do not see them (`order.unknown_ref`), and each frame starts with none, so an operation called twice in one order may name its objects the same. Pass ids between frames. `conflicts` lists, without judgement and without a lock, values unique per room (`@uniqueIn`) that objects of this call share with an existing object now: `error_id` (`integrity.not_unique`), `id` of the existing object (if readable), `object` (the one written), `type`, `attribute`, `room`. The check at the end of the order decides: resolve the conflict in a further `order()`, return an error of the module, or leave it and the order fails with `integrity.not_unique`. An empty list promises nothing (concurrent orders are not seen). To run imports into one channel one after another, hold the channel object first (`{"op": "hold", "id": …}`, see api.md, Orders; it needs `write` on one of the object's types): it is locked until the order ends without getting a version. Hold first, before writing anything, and several objects in a fixed order (for example sorted by id): two orders that take the same objects in opposite order wait for each other until the database ends one of them as a deadlock, and an order that already wrote something when a later order committed an object it then holds is refused with `order.retry` |
@@ -559,6 +578,9 @@ in `i3cm/module.ts` (see tools.md, Scaffolds).
 | `modules()` | the modules this kernel has loaded (0.12.0), with the values `GET /v1/modules` gives for them (a module installed but not loaded, `"loaded": false` there, is not in the list): JSON `[{"name", "active", "mandatory", "color"}]` in catalog order; `active` whether the module is active in the handle's tenant, `mandatory` `true`, `false` or `"development"`, `color` `{"start": n}` when the module declares a start number in the color scheme and `null` when it declares none (then it starts at 0). Needs no right; also on a read-only handle and in a data source |
 | `tenant-time(request)` | the time in the tenant's zone (0.12.0), the zone `today()` uses: the tenant's `timeZone`, else the server's `I3CM_TIMEZONE`, else UTC (named `+00:00`). `request` is JSON. `{}` (or an empty string) answers `{"zone", "now", "today"}`: the zone's name (`Europe/Berlin`, or an offset such as `+01:00`), now as RFC 3339 in UTC (`2026-01-15T23:30:00Z`) and the calendar day `YYYY-MM-DD` in the zone. `{"local": "YYYY-MM-DDTHH:MM[:SS]"}` answers `{"utc"}`, the instant of that wall-clock time in the zone as RFC 3339 in UTC, e.g. the end of a calendar day there (`"2026-01-16T23:59:59"` in Berlin is `2026-01-16T22:59:59Z`). When summer time starts, a time in the gap moves forward by the length of the gap (`2026-03-29T02:30` in Berlin is `01:30Z`, 03:30 summer time); when it ends, a time that exists twice is the earlier instant (`2026-10-25T02:30` is `00:30Z`). `zone` is the name as configured, an IANA name or an offset; `+00:00` when nothing is set. Errors: `time.bad_request` (not JSON, not an object, a key other than `local`, or `local` not a string), `time.bad_local` (`local` is not a time of that form, or its year is outside 1 to 9999; a zone, an offset or fractions of a second in it are refused). Needs no right; also on a read-only handle and in a data source |
 | `may-with(id, art, options)` | `may` with options as JSON `{"fallback", "exceptOwn"}` (0.13.0); `exceptOwn` leaves the calling module's own explicit types out of `write`, `delete` and `freeze` on the whole object: an object whose explicit types are all the calling module's gives false; `exceptOwn: false` equals plain `may` (see below `may`) |
+| `may-caller(id, art)` | `may` for the person whose request started the operation (0.13.0, kernel feature `seats`), asked only of objects the handle's identity reads: `false` for others, in a frame no person's request started (hooks, schedules, calls from another module) and for an invited agent (it never stands for a person here; the kernel itself refuses the agent's seating with `rights.denied`, `reason: delegated`, or `grant.reserved` through module code, so a module that asks `may-caller` first answers its own refusal instead). Lets a carrier check the person before it acts for them, for example before it fills a seat |
+| `seat-holders(room, seat?)` | the seats of `room` with their direct holders (0.13.0, feature `seats`): `{"seats": [{"name", "holders": [{"id", "type"}]}]}`, `type` `account` or `group`; with `seat` that seat only (`seat.unknown` otherwise); a room the handle's identity cannot read is `object.not_found` |
+| `seats-of(carrier)` | the seats an account or group holds, itself or through its groups (0.13.0, feature `seats`): `{"seats": [{"room", "seat", "kind", "via"?}]}`, rooms the handle's identity reads only |
 | `blockers(ids)` | what would stand in the way of deleting `ids` (0.13.0; ids or local names of this frame) if the open order deleted them now: `{"blockers": [{"object", "type", "field", "target", "transaction"?}], "total", "more_hidden", "hidden_settings"?, "total_capped"?}`, at most 100 blockers the handle's identity may read, as the refusal `object.referenced` names them; `target` is always named for the ids given, for another object of what would be deleted (a part) only when the handle's identity may read it, else `null` (see [Deleting](api.md#references-rights-and-deletion)). Read-only and without the right to delete: an id this order deleted already (for example the object of a `delete` hook) needs no read right and is not deleted again, the answer lists what still points at it and at the parts this order deleted with it (as for a live id); any other id the handle's identity cannot read answers `object.not_found`, as an unknown id does; the other ids are deleted on trial as the guardian role would and undone, without hooks, and the rights count only when the real delete comes. The order goes on unchanged; when a trial delete is refused for another reason (`object.frozen`, `room.not_empty`, a park or personal room the guardian role does not reach, …), that error is the answer and the order still goes on; a refusal that would name an object the identity cannot read (a lock's holders, a part, an account) answers `blockers.unavailable` instead, naming no ids, and `room.not_empty` comes without its counts. In an order of an invited agent, a delete that would end rights answers 404 `grant.reserved` (`reason: delegated`, `type`, no `op_index`), on the caller's handle too, as module code's own `order` would. An empty list answers what the order's own deletes so far leave in the way. In a request of an explicit transaction (an operation called with `?transaction=`) it answers against the state of the transaction, its earlier requests and the open order's own links included; in a transaction hook at the end, against the end state; asked outside, a link pending in an open transaction is named with its `transaction` (it holds its target until that transaction ends). Inside a transaction the delete request itself passes; the answer names what the end will refuse with `object.referenced` unless a later request removes it. Use it instead of a trial delete: an `order()` that fails aborts the whole order. The answer follows the rights of the handle: asked with a carrier (`impersonate`), it may name objects the original caller cannot read, so do not pass ids from such an answer on to the caller unchecked |
 | `begin-transaction(request)` | opens an explicit transaction (0.13.0) for this module and the handle's account, as `POST /v1/transactions`: `request` is JSON `{"ttl", "expect"}` (both optional; an empty string is `{}`); answers the transaction (`id`, `state`, `deadline`, …). See [Explicit transactions in module code](#explicit-transactions-in-module-code); not on a read-only handle |
 | `end-transaction(id, request)` | ends a transaction of this module and the handle's account (0.13.0), as `POST /v1/transactions/{id}/end`: `request` `{"expect", "dry_run"}` (both optional); answers the order result of the end; `tx.in_use` (409) for the transaction the open order runs in, `tx.written_in_order` (409) when the transaction holds an object the open order wrote, `tx.nested_end` (409) from module code that runs inside the end of a transaction; what it commits stays committed even when the open order fails later; not on a read-only handle; ended with a carrier (`impersonate`), an `object.referenced` of the end names blockers by the carrier's rights, so pass it on to the caller only as checked as any carrier read |
@@ -883,6 +905,11 @@ export const filters: Record<string, FilterDef> = {
 * An operation marked `dataSource: true` only reads, whoever calls it (REST, `call` from other
   code, a schedule): every write it tries, and every write of an operation it calls, is refused with
   `module.read_only` (`params.reason`: `"data source"`; a `before` hook gets `"hook"`).
+* An operation marked `kernelOnly: true` runs only when the kernel starts it for a caller (the
+  folder operations of a room kind, see [room kinds](types.md#room-kinds-and-seats)): a request,
+  a schedule, a hook and a call from module code are refused with `operation.kernel_only`; it is
+  neither `hookOnly`, `directOnly` nor a data source. Routes that start such operations are not
+  part of this release.
 * An operation marked `hookOnly: true` runs only as a hook of its module. A request
   (`POST /v1/modules/{m}/ops/{op}`), a schedule and a call from module code (`call`, `call-data`)
   are refused with `module.hook_only` (400) before it runs. Mark hook handlers this way: otherwise
@@ -966,7 +993,7 @@ export const filters: Record<string, FilterDef> = {
   carrier without this mark, also when an agent's order queued their work: what they end is the
   module's responsibility, so a module must not let an agent's input decide which rights a
   schedule ends. The kernel's own work
-  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. Hooks get `{"phase", "on", "type",
+  (revoking or deleting an account by an administrator, expiry, sweeps) is not affected. <a id="hooks"></a>Hooks get `{"phase", "on", "type",
   "id", "op"}` as parameters (`textType` for text hooks). A `before` hook gets a read-only handle and rejects the order by returning an error (a
   JSON error object `{"error_id", "description", "params"}` or text). A `before` hook does not
   run when the caller cannot read the object the operation names; the order answers
@@ -1014,8 +1041,38 @@ export const filters: Record<string, FilterDef> = {
   Placing, removing and moving an object (`place`, `remove`, `move`) run no hook: they set no
   values, and the rights `place` and `remove` decide them. Limit: the hooks run for the type named
   in the operation only. Types attached or detached along with it (imprinted or implied by rules)
-  and the parts deleted with a whole run no hooks of their own; a check that must hold for them
-  belongs on the named type or on the whole.
+  run no hooks of their own; a check that must hold for them belongs on the named type.
+  **Parts deleted with their whole:** a part deleted with its whole runs the `delete` hooks
+  (`before`, `after`, `commit`) of each active module whose type it carries and that has such
+  hooks, as if it were deleted by name: `id` is the part, `deletedWith` the object deleted, `op`
+  the `delete` of it (phase `commit` gets no `op`, as for any `commit` hook). A `before`
+  hook that refuses refuses the whole delete. The one exception: a part that hangs at its whole
+  (the whole of the delete through which the delete reaches it) over part references of the
+  module itself only runs no hooks of that module. Such a link the module guards with its own
+  link hooks on its part reference (who may attach what to which whole), and the `delete` hook of
+  the whole may read the whole's parts: **a module protects its own whole-part structures
+  itself**, and a folder of a document module with ten thousand documents filed over the
+  module's own reference costs nothing extra. Every other reference counts as foreign: one of
+  another module, and the kernel's (`base:Folder.of`, `base:Folder.parent`), whatever types the
+  object deleted carries. So an account that may attach a type of another module to your object,
+  or a type of your module to a throwaway whole, and link your object as a part over a reference
+  you do not guard cannot bypass your delete guard by deleting the whole. A document of your
+  module filed in a kernel folder runs your `delete` hooks when the folder is deleted. The hooks
+  run also for a part the caller cannot read; a refusal for such a part (in `before`, `after` or
+  `commit`, and a transaction hook refusing over it) is answered with the generic 409
+  `delete.part_refused`, which names neither the part nor anything of the hook's error (a
+  refusal that asks to repeat the request, `order.retry` or `tenant.busy`, stays one, without
+  parameters). Kernel types run no module hooks. When an active module has a `delete` hook or a
+  transaction hook on deletes, the parts of a deleted object are read before the hooks, one
+  statement per level of parts, and the types of the parts reached over a foreign reference in
+  one more; a part linked meanwhile by another order, or one whose hooks would be others now (a
+  type attached or detached, a link over another reference), refuses the delete (409
+  `delete.parts_changed`, send it again). Kernel objects with delete rules of their own (rooms,
+  groups, memberships, assignments, save conflicts, compartments, objects the module sync
+  manages) never become parts over a module's reference (409 `partOf.kernel_object`); a delete
+  whose parts include a group, membership or assignment is refused the same way, and an account among the parts is held to the rules of deleting it by name
+  (`deployment.active` for an approved or running deployment, `partOf.kernel_object` for a host's
+  account).
   **Deleting and references:** a delete keeps the object's links, and live references from outside
   protect their target: the order is refused with `object.referenced` at its end, after the `delete`
   hooks (see [Deleting](api.md#references-rights-and-deletion)). A module whose objects point at
@@ -1099,6 +1156,48 @@ export const filters: Record<string, FilterDef> = {
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
+  The links the kernel makes for a new object fire these hooks like an explicit `link` with the
+  same reference, holder and target, in every phase (`before`, `after`, `commit`, and they count
+  for transaction hooks): the links of a `create` with `sameWholeAs` to the wholes of the model
+  object, and those of each object of a clone (to its wholes, the links taken over, and links of
+  objects of the clone made before it that end at it). A `before` hook that refuses one refuses
+  the `create` or the clone, so a module guarding the parts of its wholes with a link hook is asked
+  for these as well. `op` is the `create` (for a clone, as hooks of a clone see it). In phase
+  `before` one end of such a link does not exist yet, and the parameter `new` says which: `"id"`
+  when it is the object at the hook's end, `"other"` when it is the object at the other end (for
+  a clone this happens for a link held by an object of the clone made before the new one, say a
+  whole's clone pointing at the clone of its part). The new object's types come from the
+  operation; read only the end that exists. A clone creates its objects one at a time, a whole
+  before its parts, each as a step of its own with its own hooks. A link is made in the step that
+  creates its second end. So `new` names only the object created in that step; the other end,
+  even one from the same clone, exists already and can be read. `new` is absent for explicit
+  links and in the phases `after` and `commit`. Hooks fire for these links also when the caller cannot read the whole
+  (the module protects its wholes first), before the link's own rights are checked. A whole taken
+  from a model object or a clone's source is never named in the answer: a refusal of such a hook
+  loses the parameters that name it, and its id in the description and hint. When the caller
+  cannot read that whole, a refusal by a link hook for the link to it (also a failure of a `call`
+  or `order` the hook made) is answered with one generic error instead, 409 `create.link_refused`
+  (`clone.link_refused` for a clone), with nothing of the hook's error: the answer does not tell
+  the caller how the module sees a whole it cannot read. Within one explicit transaction this
+  holds up to its end. Links the kernel keeps itself (`base:clonedFrom`, references derived from seats)
+  fire no link hooks, as before.
+  A `link` with `"replace": true` (see [the API](api.md#references-rights-and-deletion)) that
+  ends the links at a full end fires, for each link it ends, the `unlink` hooks of both ends like
+  an explicit `unlink`, and then the `link` hooks of the new link, in every phase; the `before`
+  hooks run before anything changes, and `op` is the `link`. Module code sends it in `order` like
+  any other operation, to move a part whose only room comes from its whole. The rights of ending
+  those links are checked before any hook runs. An other end the caller cannot read (of a link
+  `replace` ends, or of a link an `unlink` by `end` ends) is named by no answer: a hook refusing
+  over it is answered with the generic 409 `link.replace_refused` or `unlink.refused`. An `unlink`
+  by `end` whose `target` the caller cannot read runs no link hook: it is answered as for a target
+  not linked (`reference.not_found`).
+* Parameters some hooks get beside the ones above:
+
+  | Parameter | Hooks | Meaning |
+  |---|---|---|
+  | `new` | `link` hooks in phase `before`, for a link the kernel makes for a new object (`sameWholeAs`, clone) | `"id"` or `"other"`: the end that does not exist yet; absent for explicit links and in other phases |
+  | `deletedWith` | `delete` hooks (`before`, `after`, `commit`) of a part deleted with its whole | the id of the object the delete named; absent when the object itself is deleted |
+  | `clonedFrom` | `create` hooks of a clone (every phase) | the id of the object's own source |
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
@@ -1127,8 +1226,11 @@ export const filters: Record<string, FilterDef> = {
   below it) was created, changed, deleted, linked to it or moved to another whole (the old and
   the new whole get `part`). An object created and deleted in the same order is listed with
   `["create", "delete"]` and `"deleted": true`. What is deleted along with an object (its parts,
-  see [Deleting](api.md#references-rights-and-deletion)) runs no hooks of its own: `delete` stands
-  only at the object the order deletes, and its wholes get `part`. `on` narrows the hook to some kinds, one or a list
+  see [Deleting](api.md#references-rights-and-deletion)) is listed only where its `delete` hooks
+  run (above: a part reached over a reference foreign to its module), with `delete`,
+  `"deleted": true` and the types of those modules; otherwise `delete` stands only at the object
+  the order deletes, and its wholes get `part`. A refusal of a transaction hook over such a part
+  the caller cannot read is the generic 409 `delete.part_refused`. `on` narrows the hook to some kinds, one or a list
   (`on: ["create", "part"]`); without `on` every kind counts. Such a hook checks whether the
   objects fit together: it reads the end state of the whole order, including what the order
   freezes, and refuses the order by returning an error. It only reads (`module.read_only`), and it
@@ -1194,7 +1296,41 @@ export const filters: Record<string, FilterDef> = {
   does not reach (frozen objects among them) the sync and the activation report per type as
   `requiresUnmet`, the count of objects that carry the type without what it requires once the
   hooks ran. A supertype cannot be added that way: an install that changes `extends` of a type
-  with objects is refused (`install.supertype_changed`).
+  with objects is refused (`install.supertype_changed`), except `base:Folder` added on top (next
+  point).
+* <a id="late-folder-types"></a>**A type becomes a folder type** (kernel feature
+  `folder-supertype`): a new version may declare `extends base:Folder` for a type that has
+  objects, drop the type's own `name` and `items` and name them in its `folderTypes` entry
+  (`itemsFrom`, `nameFrom`, see [Types](types.md#late-folder-types)). Before the module's own sync
+  in a tenant (and before its `upgrade` hook, which may read the objects as folders), the kernel
+  gives every object of the type, deleted and frozen ones included, the parts `base:Folder` and
+  `base:Structure` with the same id, takes over the links of the old reference into
+  `base:Folder.items` and the old value into `base:Structure.name`, and ends the old links and
+  empties the old column in the same step. It works in pages of 500 objects, each a transaction
+  of its own (`function` `migration`, the kernel as the account) while the tenant is still
+  syncing; a page that fails fails the module's sync, and the next sync goes on with the objects
+  that still need the move. Whether it is due goes by the data, not by the version the tenant
+  recorded: an object of the type without the folder part (a pending one of an open transaction
+  counts as there), or with a value left in the old column or a live link left in the old
+  reference (a package built again under the same version moves too). An object that carries
+  `base:Folder` through another type already gets the old links added to the ones it files (each
+  object once) and the old name only where its `base:Structure.name` is empty. An open explicit
+  transaction with rows the move would miss or take half (an object of the type it created, a
+  pending or ending link of the old reference, a pending or ending row with the old name, an
+  object the move takes that it wrote or holds) fails the module's sync with
+  `folder.move_blocked` (`module`, `type`); the next sync, after the transaction committed, was
+  rolled back or expired, moves the objects. Each object moved gets a version (kind `migration`
+  in its version list); a frozen one keeps its content as it was. The install refuses the change
+  while any object of the type is a room (`folder.attach_room`), coincident ones included. In
+  the sync, which also covers objects made after that check, a coincident room is merged like any
+  other folder and a room without the folder part fails the module's sync with
+  `folder.attach_room`. The sync report names the move per type as a change `{"id":
+  "types.supertype_added", "params": {"module", "type", "supertype", "objects", "frozen",
+  "items", "names"}}` (`changeEntries` of the sync); a dry run of the install names the objects
+  that would get the folder part (`objects`). Activating a module that was not active moves its
+  objects the same way first, under the tenant's sync lock (an instance a later one superseded
+  answers `module.stale`; a module that became active meanwhile `module.active`). New compartments of the folder type are not created in the moved
+  folders.
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
   references declared without `@inheritsRights` (`{"part", "end", "whole", "reference"}`): their
@@ -1203,6 +1339,33 @@ export const filters: Record<string, FilterDef> = {
   the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
+* <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
+  room has its kind (set in the `upgrade` hook), the module turns a group that stands for a seat
+  into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The
+  members stay and hold the seat with exactly the rights they had: there is no step with more
+  rights. The kernel renames the group `seat:<room>:<seat>`, marks it as the seat, and writes the
+  origin of its assignments as the seat's (`seat:<module>:<kind>/<seat>`), so from then on the seat
+  group, its assignments and memberships are the kernel's, and seat changes of later module
+  versions apply to them. The `seat` hook runs once per member with `change: "add"`, and the
+  references derived from the seat are written. Only module code of the kind's module running as
+  its carrier adopts (`seat.operation_only` otherwise), with the rights of seating (`grant` on
+  `base:GroupMembership` at the room, the limits of granting over the seat's profiles); an order
+  of an agent a person invited adopts nothing. Refusals:
+  * `seat.adopt_mismatch` (`reason`): `assignments` when the group's live assignments are not
+    exactly the seat's profiles at the room (no `profileRooms`, no mask; `missing` the profiles it
+    lacks, `extra` `[{profile, room, profileRooms?, mask?}]` the ones beyond); `room` when the
+    group does not lie in the room; `member` when the group is itself a member of another group;
+    `single` when the seat is `single` and the group has more than one member or a group as
+    member; `group` when the object is no group; `members` when a member is not visible to the
+    caller (as `seat` asks of its holder: readable, or the caller's own account or group), naming
+    no member and no count. In `extra`, an assignment at a room the caller cannot read is left
+    out; `hidden: true` says there is at least one. End the group's assignments at other rooms
+    and its memberships in other groups earlier in the same order.
+  * `seat.adopt_exists`: the seat has its seat group at the room already.
+  * a group a module's sync registered answers as for a write on it (`base.managed`).
+  * per member the checks of `seat`: `seat.holder_invalid` (`seat`, `assign`, `delegated`,
+    `carrier`; also for a group that is a seat group already), and `seat.unknown`,
+    `seat.retired` as for `seat`.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB
@@ -1873,8 +2036,10 @@ the closed versions only); links of a dropped reference are not shown, not follo
 filters and not ended when one of their objects is deleted. An attribute declared again under
 the same name keeps its old column: with another value type the install is refused
 (`attribute.type_changed`), give it a new name. The supertypes of a type that has objects cannot
-change either (`install.supertype_changed`, see [types](types.md)). Moving values from a dropped attribute or
-reference to a new one is the module's work, in an operation run after the update.
+change either (`install.supertype_changed`, see [types](types.md)), except that a type may become a
+folder type, whose items and name the kernel moves ([above](#late-folder-types)). Moving values
+from any other dropped attribute or reference to a new one is the module's work, in an operation
+run after the update.
 
 Packages carry the module's sources (`src/`, the files under `i3cm/`); the installer puts them in
 `<modules-dir>/src/<module>/i3cm/`. They serve `GET /v1/modules/{name}/sources` and source checks

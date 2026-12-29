@@ -516,7 +516,8 @@ impl Exec<'_> {
         if all.is_empty() {
             return Ok(());
         }
-        Err(referenced_error(self.blocker_page(&all, more, None, NAMED_MAX).await?))
+        let folders = self.store.filed_in(self.tx, self.ctx, &set, Some(self.txn)).await?;
+        Err(referenced_error(self.blocker_page(&all, more, None, NAMED_MAX).await?).with("folders", folders))
     }
 
     /// `GET /v1/objects/{id}/blockers` after the delete of the object was applied (and is rolled

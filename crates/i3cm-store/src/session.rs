@@ -74,6 +74,8 @@ struct State {
     originals: HashMap<Uuid, BTreeSet<String>>,
     /// Objects the order created that no part was linked to yet.
     leaves: BTreeSet<Uuid>,
+    /// Changes of seating not yet handed to the `seat` hooks (see [`Session::take_seat_changes`]).
+    seat_changes: Vec<crate::order::SeatChange>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -88,6 +90,12 @@ enum ExecTask<'a> {
     Freeze,
     /// Lay out a clone (`Op::Clone`) into the steps given.
     ClonePlan(&'a Op, &'a mut Vec<crate::order::CloneStep>),
+    /// Lay out the links of a `create` with `sameWholeAs`.
+    PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
+    /// The parts a `delete` takes along, with their types.
+    CascadeParts(&'a Op, &'a BTreeSet<String>, &'a mut (BTreeSet<Uuid>, Vec<crate::order::CascadePart>)),
+    /// The links a `link` with `replace` ends.
+    ReplacePlan(&'a Op, &'a mut Vec<(String, Uuid, Uuid, Uuid)>),
     /// One page of the references in the way of what the order deleted (anchor, size, only
     /// those pointing at these targets, answer).
     Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
@@ -188,6 +196,10 @@ pub struct Session {
     /// The operation (its address) whose read check [`Session::check_before_hooks`] made: its
     /// `apply` does not ask again.
     checked: Option<usize>,
+    /// The operations `create` with `sameWholeAs` (their addresses) that
+    /// [`Session::reserve_create`] laid out and that did not run yet (hooks of module code
+    /// between nest), with the id and links reserved for each: its `apply` makes exactly these.
+    reserved: Vec<(usize, crate::order::Prepared)>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -330,6 +342,7 @@ impl Store {
             frozen_skipped: BTreeMap::new(),
             guards: 0,
             checked: None,
+            reserved: vec![],
             tx: None,
             tx_changes: None,
         };
@@ -454,6 +467,17 @@ impl Session {
     /// Whether the order runs lifecycle hooks.
     pub fn is_lifecycle(&self) -> bool {
         self.lifecycle
+    }
+
+    /// Whether the order created object `id`.
+    pub fn is_new(&self, id: Uuid) -> bool {
+        self.state.new_objects.contains(&id)
+    }
+
+    /// The changes of seating the operations so far made (directly with `seat`/`unseat`, or when
+    /// a holder was deleted), each handed out once: the `seat` hooks run on them.
+    pub fn take_seat_changes(&mut self) -> Vec<crate::order::SeatChange> {
+        std::mem::take(&mut self.state.seat_changes)
     }
 
     /// The order runs `activate` or `upgrade` hooks: operations on frozen objects are left out
@@ -671,6 +695,8 @@ impl Session {
             self.state.admin_before = Some(had);
         }
         let pre_checked = self.checked.take() == Some(op as *const Op as usize);
+        let at = op as *const Op as usize;
+        let reserved = self.reserved.iter().position(|(a, _)| *a == at).map(|i| self.reserved.remove(i).1);
         let before: BTreeSet<Uuid> = self.state.new_objects.clone();
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
@@ -703,12 +729,17 @@ impl Session {
             unnamed: st.unnamed,
             seen: st.seen,
             kernel_ends: false,
+            kernel_folders: false,
+            lifecycle: self.lifecycle,
+            seat_holders: BTreeMap::new(),
             pre_checked,
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
+            seat_changes: st.seat_changes,
+            reserved,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -716,7 +747,7 @@ impl Session {
         // later in it, a carrier set up by an activation)
         let assigning = match op {
             Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
-            Op::Delete { .. } | Op::Unlink { .. } => true,
+            Op::Delete { .. } | Op::Unlink { .. } | Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } => true,
             _ => false,
         };
         if res.is_ok() && assigning {
@@ -761,6 +792,7 @@ impl Session {
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -875,6 +907,80 @@ impl Session {
         Ok(steps.into_iter().map(|step| Op::CloneOne { step: Box::new(step) }).collect())
     }
 
+    /// Before a `create` with `sameWholeAs` runs with its hooks (after
+    /// [`Session::check_before_hooks`]): reserve the id of the new object and lay out its links to
+    /// the model object's wholes, as `apply` of this very operation then makes them. Answers the
+    /// id and the links (reference, whole) for the link hooks; `None` for any other operation, or
+    /// when the links cannot be made (the operation refuses then, where it would have). Nothing
+    /// is written.
+    pub async fn reserve_create(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<(Uuid, Vec<(String, Uuid)>)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Create { same_whole_as: Some(_), .. }) {
+            return Ok(None);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = None;
+        let res = self.run_exec(store, ctx, ExecTask::PlanSameWhole(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let Some(r) = out else { return Ok(None) };
+        let planned = r.1.as_ref().ok().map(|l| (r.0, l.clone()));
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::SameWhole(r)));
+        Ok(planned)
+    }
+
+    /// Before a `delete` runs with its hooks: the parts it takes along (not the object named)
+    /// that run the delete hooks of modules of `watching` (see [`crate::order::cascade_fires`]),
+    /// with their types. The delete then refuses (`delete.parts_changed`) a part that is not
+    /// among those it takes now (linked meanwhile) or whose hooks would be others now. Nothing is
+    /// written.
+    pub async fn cascade_parts(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        op: &Op,
+        watching: &BTreeSet<String>,
+    ) -> Result<Vec<crate::order::CascadePart>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Delete { .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = Default::default();
+        let res = self.run_exec(store, ctx, ExecTask::CascadeParts(op, watching, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let (seen, parts) = out;
+        let fired = crate::order::fired_types(&parts);
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::DeleteParts { seen, watching: watching.clone(), fired }));
+        Ok(parts)
+    }
+
+    /// Before a `link` with `replace` runs with its hooks: the links it ends (reference, link,
+    /// holder, target), so their unlink hooks can run. The link then refuses if the links at
+    /// its full ends are no longer these (`link.replace_changed`). Nothing is written.
+    pub async fn reserve_replace(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<(String, Uuid, Uuid, Uuid)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Link { replace: true, .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::ReplacePlan(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let ids: BTreeSet<Uuid> = out.iter().map(|(_, l, _, _)| *l).collect();
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::Replace(ids)));
+        Ok(out)
+    }
+
+    /// Forget what [`Session::reserve_create`] reserved for `op` once it ran or failed (its
+    /// address may be another operation's later).
+    pub fn drop_reserved(&mut self, op: &Op) {
+        let at = op as *const Op as usize;
+        self.reserved.retain(|(a, _)| *a != at);
+    }
+
     /// What the clone with id `id` reports (`cloned` of the answer), once it is made.
     pub fn clone_report(&self, id: Uuid) -> Option<serde_json::Value> {
         self.state.clones.get(&id).cloned()
@@ -935,7 +1041,7 @@ impl Session {
     }
 
     /// Which of `ids` the caller may not read (as before its delete, if deleted).
-    async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    pub async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         let mut seen = vec![];
         self.run_exec(store, ctx, ExecTask::Readable(ids, &mut seen)).await?;
         Ok(ids.iter().zip(seen).filter(|(_, s)| !s).map(|(i, _)| *i).collect())
@@ -1073,11 +1179,16 @@ impl Session {
             seen: Default::default(),
             pre_checked: false,
             kernel_ends: false,
+            kernel_folders: false,
+            lifecycle: self.lifecycle,
+            seat_holders: BTreeMap::new(),
             cloned: st.cloned,
             clones: st.clones,
             weak: st.weak,
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
+            seat_changes: st.seat_changes,
+            reserved: None,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1085,6 +1196,9 @@ impl Session {
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
             ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
+            ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
+            ExecTask::CascadeParts(op, watching, out) => ex.cascade_parts(op, watching).await.map(|r| *out = r),
+            ExecTask::ReplacePlan(op, out) => ex.replace_plan(op).await.map(|r| *out = r),
             ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
             ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
             ExecTask::Readable(ids, out) => {
@@ -1130,6 +1244,7 @@ impl Session {
             weak: ex.weak,
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
         };
         res
     }
@@ -1204,11 +1319,16 @@ impl Session {
                 seen: Default::default(),
                 pre_checked: false,
                 kernel_ends: false,
+                kernel_folders: false,
+                lifecycle: self.lifecycle,
+                seat_holders: BTreeMap::new(),
                 cloned: st.cloned,
                 clones: st.clones,
                 weak: st.weak,
                 originals: std::sync::Mutex::new(st.originals),
                 leaves: st.leaves,
+                seat_changes: st.seat_changes,
+                reserved: None,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -1266,7 +1386,17 @@ impl Session {
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements, cloned };
+                let result = OrderResult {
+                    txn: self.txn,
+                    dry_run: false,
+                    created,
+                    links,
+                    warnings,
+                    written: report,
+                    movements,
+                    cloned,
+                    params: None,
+                };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
@@ -1335,7 +1465,15 @@ impl Session {
                 client.batch_execute("ROLLBACK").await.map_err(db)?;
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned })
+                // a delete: the folders that file what it deletes, as they are before the order
+                let deleted: Vec<Uuid> = report.as_ref().map(|w| w.deleted.clone()).unwrap_or_default();
+                let params = if deleted.is_empty() {
+                    None
+                } else {
+                    let n = store.filed_in(&**client, ctx, &deleted, None).await?;
+                    Some([("folders".to_string(), serde_json::json!(n))].into_iter().collect())
+                };
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned, params })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;
