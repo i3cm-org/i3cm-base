@@ -1174,6 +1174,7 @@ async fn run_open(
             session.discard_staged(store);
             session.abort().await;
             let timeout = is_timeout(&trap);
+            tracing::warn!(module = %module, op = %op, timeout, "module code failed, order aborted: {trap:#}");
             Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
                 .with("module", module)
                 .with("op", op)
@@ -1439,6 +1440,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
             .with("moduleError", i3cm_store::defaultview::module_error_id(&module_error(&e).error_id))),
         Err(trap) => {
             let timeout = is_timeout(&trap);
+            tracing::warn!(module = %module, op = %name, timeout, "the view provider failed: {trap:#}");
             Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed")
                 .with("module", module)
                 .with("op", name)
@@ -2602,6 +2604,7 @@ async fn hook_frame(
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         // the deadline ran out inside the hook: a timeout, as for an operation
         Err(trap) => {
+            tracing::warn!(hook = %format!("{module}:{op}"), timeout = is_timeout(&trap), "hook failed, order aborted: {trap:#}");
             Err(BaseError::invalid(if is_timeout(&trap) { "module.timeout" } else { "module.trap" }, "hook failed, order aborted")
                 .with("hook", format!("{module}:{op}"))
                 .with("detail", format!("{trap:#}")))

@@ -73,6 +73,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **A refused right on the folder part names the folder type.** Creating or cloning an object
   with a folder part of a module's folder type without the right answers `rights.denied` with
   that folder type (`type`) instead of `base:Folder`.
+- **Module timeouts and traps are logged.** An operation, hook or view provider that runs out of
+  time (`module.timeout`) or traps (`module.trap`) now writes a warning with the module, the
+  operation or hook and the trap to the kernel log; before, only the caller saw the error.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 
