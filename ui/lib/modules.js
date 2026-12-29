@@ -210,7 +210,8 @@ const rightKey = (r) => JSON.stringify([r.profile, [...(r.art ?? [])].sort(), [.
  * take its colour (sign, condition and reasons stay from the catalog, which the answer does not
  * carry), except that a row red in the catalog for a reason only the browser judges
  * (`BROWSER_REASONS`) stays red with those reasons when the server answers green, marked
- * `browserRed`; a red row of the server keeps those reasons beside its own. Rows only the server lists are added, rows the server does not list are left out.
+ * `browserRed`; a red row of the server keeps those reasons beside its own. Rows only the server
+ * lists are added, rows the server does not list are left out.
  * Rows marked `extra` (not listed by the server) are kept as they are. Each row says where its
  * colour comes from (`source`: "server" or "catalog"). A right the server names with `room: ""`
  * counts as one without a room (`null`, the room of the seat for a seat profile).
@@ -224,9 +225,9 @@ export function mergeRights(preview, answered) {
     if (r.extra) { out.push({ ...r, source: "catalog" }); continue; }
     const y = left.get(key(r))?.shift();
     if (!y) continue;
-    // red by the server's judgement: its own reasons, the catalog's, or that the server says so
     // the catalog's reasons the server does not judge
     const own = r.color === "red" ? (r.reasons ?? []).filter((x) => BROWSER_REASONS.includes(x)) : [];
+    // red by the server's judgement: its own reasons (with the browser's), the catalog's, or that the server says so
     if (y.color === "red") {
       const named = reasonsOf(y);
       out.push({ ...r, color: "red", reasons: named ? [...new Set([...named, ...own])] : (r.reasons?.length ? r.reasons : ["server"]), source: "server" });

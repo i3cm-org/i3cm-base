@@ -379,17 +379,21 @@ test("the module list shows the last sync of a module, withdrawals first, open a
 test("a dry run that answers the browser's own reasons green keeps them red: acceptance needed and kept, no difference after", async () => {
   const green = (a) => ({ ...a, rights: a.rights.map((r) => ({ ...r, color: "green" })) });
   const granted = rightsPreview(catalog, "projects", { rooms: true }).map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "green" }));
-  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": dry(green), "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 8, rights: granted } } });
+  const gate = deferred();
+  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": () => gate.p.then(() => dry(green)),
+    "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 8, rights: granted } } });
   document.connect(c);
   await settle(); await settle();
-  c.accept(); // nothing prepared yet: ignored
   const p = c.prepare("projects");
+  await settle();
+  assert.equal(await c.activate(), null, "red rights must be accepted first");
+  // accepted while the dry run is still out: its green answer brings no red the person had not seen
+  c.accept();
+  gate.resolve();
   await p.checked;
   const grant = p.steps[0].rights.find((r) => r.profile === "projects:manager" && r.art.join() === "grant");
   assert.deepEqual([grant.color, grant.browserRed], ["red", true]);
-  assert.equal(await c.activate(), null, "red rights must be accepted first");
-  c.accept();
-  assert.equal(p.reaccept ?? false, false);
+  assert.deepEqual([p.accepted, p.reaccept ?? false], [true, false], "the acceptance stays");
   await c.activate();
   const res = byClass(c, "panel mc-result");
   assert.ok(text(res).includes("projects is active"));
