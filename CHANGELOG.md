@@ -4,7 +4,7 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.5 (2026-12-29)
 
 Pre-release of milestone 0.13, the fifth beta. The latest stable release stays 0.12.10. It adds
 folders, room kinds and seats, groups that become seats (`adopt`), late folder types for existing
