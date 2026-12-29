@@ -168,7 +168,7 @@ export const placements = [
 | `on` | the trigger: an attribute or a data end of the type |
 | `is` | only with an attribute: the values at which the rule holds; without `is` it holds once the attribute is set |
 | `action` | `place` (put the object into the target room) or `reparent` (hang the room at the end `room` under the target room) |
-| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`) |
+| `target` | `@path` (a room the module declares in `rooms`, or `park`), `end` (a data end of the object on `base:Room`) or `end.end2` (one step over a data end, there a data end on `base:Room`; `end2` belongs to the type `end` reaches or a supertype, or else to a type of the rule's module attached to the object reached: one joined to that type by `@requires`, `@requiresAll`, `@imprintsOn` or `@brings`, or a subtype of it, any type of the module when `end` reaches `AnyObject`. Several such types with an end of that name are refused with reason `path.ambiguous`) |
 | `room` | only `reparent`: the data end of the object on the room to hang |
 | `leave` | only `place`: an expression like `target`. While the rule holds, the kernel ends the object's ordinary placement in that room (not one from a rule or a whole); it does not put it back when the rule stops holding. The carrier needs `remove` there |
 | `fallback` | `@path`: where the object goes when the rule's placement would be its last one, and where a `reparent` room goes when the rule no longer holds; required unless `on` is a reference with a minimum of 1 (an attribute trigger always needs one) |
@@ -183,8 +183,14 @@ export const placements = [
   last placement of an object goes to the fallback room as an ordinary placement (not the rule's:
   it stays when the rule holds again, and whoever has `remove` there may end it); without a
   fallback the order fails with `placement.last_room`.
-* A reached object without the type of `end2` is passed over; one with it but without a room
-  there fails the order with `placement.no_target`.
+* A reached object without the type of `end2` (for an end of an attached type: an object that
+  does not carry that type) is passed over; one with it but without a room there fails the order
+  with `placement.no_target`. If objects are reached but none carries the type, the rule counts
+  as not holding, as without the link: it takes back its placements and the last one goes to the
+  fallback room. Example: `{ type: "tasks:Task", on: "assignees", target: "assignees.taskRoom",
+  fallback: "@tasks" }` with `taskRoom` on `tasks:Tray`, a type of the module attached to accounts
+  and groups (`@requires(Account, Group)`); a task given to an account without a tray stays where
+  it lies or falls back.
 * The carrier needs `place` in the target room on `*` or on one original type of the object it may
   read (a type the object has carried since its creation; types another module attached later,
   facets and failure types go along without a right, see
@@ -192,7 +198,9 @@ export const placements = [
   on the object; for `leave` also `remove` there by the same rule; for `reparent` read on the
   object and `remove` and `place` on `base:Room`. A missing right fails the order with
   `placement.denied` (`rule`, `art`, `room`).
-  Nothing crosses the park boundary (`room.park_boundary`); a room never hangs under itself
+  Nothing crosses the park boundary (`room.park_boundary`), checked before the carrier's rights:
+  an object in a person's own room (settings) that a rule would put elsewhere refuses the order
+  with `room.park_boundary`, also where the carrier cannot read it; a room never hangs under itself
   (`room.cycle`). A target in a park room whose module does not keep the type fails with
   `park.type_not_allowed`, a declared room missing in the tenant with `room.unknown`. These errors
   (409) leave out a `room` or `id` the caller may not read.

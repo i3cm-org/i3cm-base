@@ -153,6 +153,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   generic 409 `unlink.refused` (both named that end before, as `object.not_found`). The Rust
   client has `Order::link_replace`. Feature `link-replace`.
 
+- **Placement rules over attached types.** The second step of a placement target (`end.end2`)
+  may name a data end on `base:Room` of a type of the rule's module that is attached to the object
+  the first end reaches (joined to its type by `@requires`, `@requiresAll`, `@imprintsOn` or
+  `@brings`, or a subtype of it; any type of the module when the first end reaches `AnyObject`),
+  e.g. `assignees.taskRoom` with `taskRoom` on a tray type attached to accounts and groups. Such a
+  rule was refused with `placement.bad_target` ("unknown end") by the server and by typecat.
+  Several such types with an end of that name are refused with reason `path.ambiguous`. At run
+  time only reached objects carrying that type count; when objects are reached but none carries
+  the type of `end2`, the rule counts as not holding (its placements go back, the last one to the
+  fallback room) instead of failing the order with `placement.no_target`.
+- **Placement rules at the personal boundary.** A rule that would put an object lying in a
+  person's own room (settings) into another room refuses the order with `room.park_boundary`
+  before it looks at the carrier's rights; it answered `placement.denied` (`art` `read`) when the
+  carrier could not read the object.
+
 ## 0.13.0-beta.4.1 (2026-12-29)
 
 Pre-release of milestone 0.13: 0.13.0-beta.4 with cheaper reads of module code, a cheaper

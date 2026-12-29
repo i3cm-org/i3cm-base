@@ -1399,7 +1399,34 @@ function checkPlacements(m, types, references, issues) {
     const first = shapeOf(types, references, t).ends.get(parts[0]);
     if (!first) return "unknown end";
     if (!first.datum) return "a lookup end, not a data end";
-    return roomEnd(first.other, parts[1]);
+    const own = first.other === "*" ? "unknown end" : roomEnd(first.other, parts[1]);
+    return own === "unknown end" ? attachedRoomEnd(first.other, parts[1]) : own;
+  };
+  // the second step may name an end of a type of the module that objects of `via` carry beside
+  // it (joined by requires, brings or imprintsOn, or a subtype; any type of the module for "*"):
+  // one such end, by the type declaring it
+  const byName = new Map(types.map((x) => [x.name, x]));
+  const ancestors = (x) => {
+    const out = [];
+    for (let c = byName.get(x); c && out.length <= 64; c = c.extends ? byName.get(c.extends) : null) out.push(c);
+    return out;
+  };
+  const isA = (x, of) => ancestors(x).some((a) => a.name === of);
+  const links = (x, y) => ancestors(x).some((d) => [...(d.requires?.types ?? []), ...(d.brings ?? []), ...(d.imprintsOn ?? [])].some((z) => isA(y, z) || isA(z, y)));
+  const attachedRoomEnd = (via, name) => {
+    const found = new Set();
+    let refused = null;
+    for (const d of types) {
+      if (!d.name.startsWith(`${m.name}:`) || d.name === via) continue;
+      if (via !== "*" && (isA(via, d.name) || !(isA(d.name, via) || links(via, d.name) || links(d.name, via)))) continue;
+      const e = shapeOf(types, references, d.name).ends.get(name);
+      const why = roomEnd(d.name, name);
+      if (why === null) found.add(e.ref.name);
+      else if (why !== "unknown end") refused ??= why;
+    }
+    if (found.size === 1) return null;
+    if (found.size > 1) return "path.ambiguous: several attachable types have an end with this name";
+    return refused ?? (via === "*" ? "the first end reaches no type" : "unknown end");
   };
   const names = new Set();
   for (const d of m.placements ?? [])

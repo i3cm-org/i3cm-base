@@ -105,7 +105,7 @@ pub fn step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Resul
 /// Can one object carry both types? Yes if one is a subtype of the other, or one requires,
 /// brings or imprints on the other (or on one of its supertypes). Names are only resolved
 /// against such types, never against unrelated ones.
-fn can_share(m: &Model, a: &str, b: &str) -> bool {
+pub(crate) fn can_share(m: &Model, a: &str, b: &str) -> bool {
     if a == ANY || b == ANY || m.is_a(a, b) || m.is_a(b, a) {
         return true;
     }

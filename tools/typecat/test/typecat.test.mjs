@@ -1164,9 +1164,11 @@ test("placement rules and assurances: data ends on rooms, one step, a fallback",
       `export const profiles = [{ name: "guest", rights: [{ sign: "+", art: ["read"], types: ["pr:Doc", "pr:Project"] }] }, { name: "worker", rights: [{ sign: "+", art: ["place"], types: ["pr:Project"], room: "pr" }] }];\n` +
       `export const carriers = [{ name: "pr-carrier", profiles: ["worker"] }];\n` + rules);
     fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"),
-      `import { ns, Ref } from "@i3cm/lib";\nimport { Room } from "@i3cm/base";\n` +
+      `import { ns, requires, Ref } from "@i3cm/lib";\nimport { Room, Carrier, Account, Group } from "@i3cm/base";\n` +
       `@ns("pr") export class Project { status?: string; room?: Ref<Room, "prProjects">; contracts?: Ref<Room, "prContracts">; parent?: Ref<Project, "children">; }\n` +
-      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n`);
+      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n` +
+      `@ns("pr") export class Task { assignees?: Ref<Carrier, "prTasks">[]; }\n` +
+      `@ns("pr") @requires(Account, Group) export class Tray { taskRoom?: Ref<Room, "prTrays">; }\n`);
     return repo;
   };
   const build = (p, a = []) => buildCatalog(typesDir, { modules: [mkRepo(`export const placements = ${JSON.stringify(p)};\nexport const assurances = ${JSON.stringify(a)};\n`)] });
@@ -1184,6 +1186,10 @@ test("placement rules and assurances: data ends on rooms, one step, a fallback",
   fails([{ name: "x", type: "pr:Project", on: "status", action: "reparent", room: "children", target: "@pr/archive", fallback: "@pr" }], [], "placement.bad_target", "room");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room", leave: "children", fallback: "@pr" }], [], "placement.bad_target", "leave");
   fails([{ name: "x", type: "pr:Doc", on: "project", action: "place", target: "project.parent.room", fallback: "@pr" }], [], "placement.bad_target", "target");
+  // the second step may name an end of a type of the module attached to the object reached
+  assert.equal(build([{ name: "tasks", type: "pr:Task", on: "assignees", action: "place", target: "assignees.taskRoom", fallback: "@pr" }]).modules.find((x) => x.name === "pr").placements.length, 1);
+  fails([{ name: "x", type: "pr:Task", on: "assignees", action: "place", target: "assignees.nothing", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Task", on: "assignees", action: "place", target: "assignees.room", fallback: "@pr" }], [], "placement.bad_target", "target");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "@park", fallback: "@pr" }], [], "placement.bad_target");
   fails([{ name: "x", type: "pr:Project", on: "children", action: "place", target: "room", fallback: "@pr" }], [], "placement.trigger_not_datum");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room" }], [], "placement.no_fallback");

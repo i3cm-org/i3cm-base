@@ -7,7 +7,7 @@ export const module = { name: "rules", requires: ["base"], version: "1.0.0" };
 export const rooms: string[] = ["rules", "rules/active", "rules/archive"];
 export const profiles: ProfileDef[] = [
   { name: "worker", rights: [
-    { sign: "+", art: ["read", "write", "create", "place", "remove"], types: ["rules:Project", "rules:Doc", "rules:Card", "rules:Pin", "base:Room"], room: "root" } ] },
+    { sign: "+", art: ["read", "write", "create", "place", "remove"], types: ["rules:Project", "rules:Doc", "rules:Card", "rules:Pin", "rules:Task", "rules:Tray", "base:Room"], room: "root" } ] },
   // the profile of an assurance with `excludes`: who holds it in a project does not reach its contracts
   { name: "guest", rights: [ { sign: "+", art: ["read"], types: ["rules:Doc"] } ] },
   { name: "clerk", rights: [ { sign: "+", art: ["read"], types: ["rules:Doc"] } ] },
@@ -25,6 +25,9 @@ export const placements = [
   // two rules into the same room
   { name: "openCard", type: "rules:Card", on: "state", is: ["open"], action: "place", target: "@rules/active", fallback: "@rules" },
   { name: "hotCard", type: "rules:Card", on: "hot", is: ["yes"], action: "place", target: "@rules/active", fallback: "@rules" },
+  // a task lies in the room of the tray attached to its assignee (a type of this module on an
+  // account or group, not the type the end reaches)
+  { name: "tasksAtTray", type: "rules:Task", on: "assignees", action: "place", target: "assignees.taskRoom", fallback: "@rules" },
   // a required list of rooms: no fallback
   { name: "pinned", type: "rules:Pin", on: "at", action: "place", target: "at" },
   // the room of an archived project hangs under the archive

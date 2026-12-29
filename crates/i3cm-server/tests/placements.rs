@@ -355,6 +355,65 @@ fn place_rules_follow_their_trigger_and_fall_back() {
     });
 }
 
+/// A step whose second end belongs to a type of the module attached to the object reached: a task
+/// lies in the room of the tray attached to its assignee. An assignee without a tray reaches no
+/// room, and the rule counts as not holding (no error; the last placement falls back as without
+/// the link); a tray attached later files the task there.
+#[test]
+fn a_step_reads_the_room_end_of_an_attached_type() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_attached")).await;
+        let (root, home) = (e.root().await, e.module_room("rules").await);
+        let trays = e.rooms_new(&[("tray a", None), ("tray b", None)]).await;
+        let account = |n: &str| json!({"base:Person": {"lastName": n}, "base:PersonAccount": {"login": format!("{n}-{}", Uuid::new_v4())}});
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "a", "types": account("a")}, {"op": "create", "ref": "b", "types": account("b")}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (id(&v["created"]["a"]), id(&v["created"]["b"]));
+        let (code, v) = e.order(json!([{"op": "attach", "id": a, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": a, "to": trays[0]}])).await;
+        assert_eq!(code, 200, "{v}");
+        // given to the account with a tray: into the tray's room
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "t", "types": {"rules:Task": {"title": "t"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "t", "to": a}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let t = id(&v["created"]["t"]);
+        assert_eq!(e.rooms(t).await, sorted(vec![(root, String::new()), (trays[0], "rule:rules:tasksAtTray".into())]));
+        // given to the account without one: no room, and no error
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "u", "types": {"rules:Task": {"title": "u"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "u", "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(id(&v["created"]["u"])).await, vec![(root, String::new())]);
+        // the tray's room is the task's last: handed to the account without a tray, it falls back
+        let (code, v) = e.order(json!([{"op": "remove", "id": t, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .order(json!([
+                {"op": "unlink", "id": t, "end": "assignees", "target": a},
+                {"op": "link", "reference": "rules:Task.assignees", "from": t, "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, vec![(home, String::new())], "into the fallback room");
+        // a tray attached to that account later files the task there
+        let (code, v) = e.order(json!([{"op": "attach", "id": b, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": b, "to": trays[1]}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, sorted(vec![(home, String::new()), (trays[1], "rule:rules:tasksAtTray".into())]));
+    });
+}
+
 /// Deleting a whole counts every live placement, a rule's included: a pin that lies only where its
 /// rule put it is deleted by who may delete pins in that room.
 #[test]
@@ -463,6 +522,7 @@ fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
         };
         let (code, v) = put(json!({"notify": true})).await;
         assert!((400..500).contains(&code), "the rule may not file the settings: {code} {v}");
+        assert_eq!(v["error_id"], json!("room.park_boundary"), "the rule refuses the write, it does not pass the settings over: {v}");
         let (code, v) = put(json!({"notify": false})).await;
         assert_eq!(code, 200, "{v}");
         let settings = id(&v["id"]);

@@ -104,8 +104,9 @@ pub enum RoomExpr {
     Room(String),
     /// The rooms at a data end of the object.
     End(EndRef),
-    /// One step: the objects at the first end (those carrying `via`), there the rooms at the
-    /// second end.
+    /// One step: the objects at the first end (those carrying `via`: the type the first end
+    /// reaches, or a type of the rule's module attached to such objects that declares the second
+    /// end), there the rooms at the second end.
     Step(EndRef, String, EndRef),
 }
 
@@ -218,6 +219,15 @@ fn other_type(m: &Model, e: &EndRef) -> String {
     }
 }
 
+/// The type that holds an end (its own side).
+fn own_type(m: &Model, e: &EndRef) -> String {
+    let r = m.ref_def(&e.reference).expect("resolved end");
+    match e.side {
+        Side::Holder => r.holder.type_name.clone(),
+        Side::Target => r.target.type_name.clone(),
+    }
+}
+
 /// A data end named `name` of an object of type `t`, as module `md` names it: an end several
 /// references have there is the module's own, else the base's ([`Model::read_end`]); `Err` with
 /// a reason otherwise.
@@ -242,6 +252,39 @@ fn room_end(m: &Model, md: &str, t: &str, name: &str) -> std::result::Result<End
     Ok(e)
 }
 
+/// A data end `name` on `base:Room` of a type of module `md` that objects of type `via` can
+/// carry without being of it: a type whose `@requires`, `@requiresAll`, `@imprintsOn` or `@brings`
+/// joins it to `via` (or `via` to it), or a subtype of `via` (any type of the module when `via`
+/// is `*`). With that type, which the reached object must carry for the end to count; `None`
+/// when no such type has the end; `Err` when the end is not a room end or several types have it.
+fn attached_room_end(m: &Model, md: &str, via: &str, name: &str) -> std::result::Result<Option<(String, EndRef)>, &'static str> {
+    let mut found: Vec<EndRef> = vec![];
+    let mut refused = None;
+    for d in m.catalog.types.iter().filter(|d| Model::module_of(&d.name) == md && d.name != via) {
+        if via != crate::catalog::ANY && (m.is_a(via, &d.name) || !crate::paths::can_share(m, via, &d.name)) {
+            continue;
+        }
+        match room_end(m, md, &d.name, name) {
+            Ok(e) => found.push(e),
+            Err("unknown end") => {}
+            Err(why) => refused = refused.or(Some(why)),
+        }
+    }
+    // subtypes of a type with the end have it too: the type that declares the end counts
+    let mut out: Vec<(String, EndRef)> = vec![];
+    for e in found {
+        if !out.iter().any(|(_, x)| x == &e) {
+            out.push((own_type(m, &e), e));
+        }
+    }
+    match (out.len(), refused) {
+        (1, _) => Ok(out.pop()),
+        (0, None) => Ok(None),
+        (0, Some(why)) => Err(why),
+        _ => Err("path.ambiguous: several attachable types have an end with this name"),
+    }
+}
+
 /// A room expression of a rule of module `md` on objects of type `t`.
 fn room_expr(m: &Model, md: &Module, t: &str, expr: &str) -> std::result::Result<RoomExpr, &'static str> {
     if let Some(path) = expr.strip_prefix('@') {
@@ -256,11 +299,21 @@ fn room_expr(m: &Model, md: &Module, t: &str, expr: &str) -> std::result::Result
         [first, second] => {
             let a = datum_end(m, &md.name, t, first)?;
             let via = other_type(m, &a);
-            if via == crate::catalog::ANY || m.type_def(&via).is_none() {
+            let any = via == crate::catalog::ANY;
+            if !any && m.type_def(&via).is_none() {
                 return Err("the first end reaches no type");
             }
-            let b = room_end(m, &md.name, &via, second)?;
-            Ok(RoomExpr::Step(a, via, b))
+            // an end of the reached type or a supertype of it
+            let own = if any { Err("unknown end") } else { room_end(m, &md.name, &via, second) };
+            match own {
+                Ok(b) => Ok(RoomExpr::Step(a, via, b)),
+                Err("unknown end") => match attached_room_end(m, &md.name, &via, second)? {
+                    Some((decl, b)) => Ok(RoomExpr::Step(a, decl, b)),
+                    None if any => Err("the first end reaches no type"),
+                    None => Err("unknown end"),
+                },
+                Err(why) => Err(why),
+            }
         }
         _ => Err("more than one step"),
     }
@@ -470,6 +523,17 @@ mod tests {
     use crate::catalog::Catalog;
     use serde_json::json;
 
+    fn ty(name: &str, extends: Option<&str>, requires: &[&str]) -> Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": [],
+               "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+    }
+
+    fn to_room(t: &str, end: &str) -> Value {
+        json!({"name": format!("{t}.{end}"), "holder": {"type": t, "end": end, "min": 0, "max": 1},
+               "target": {"type": "base:Room", "end": format!("{}{end}", t.replace(':', "")), "min": 0, "max": null}, "partOf": false, "ordered": false})
+    }
+
     fn model(placements: Value, assurances: Value) -> Result<Model> {
         let c = json!({
             "format": 1,
@@ -477,16 +541,24 @@ mod tests {
                 {"name": "base", "requires": [], "rooms": [], "profiles": [], "i18n": {}},
                 {"name": "p", "requires": ["base"], "rooms": ["p", "p/archive"], "i18n": {},
                  "profiles": [{"name": "p:guest", "rights": [{"sign": "+", "art": ["read"], "types": ["p:Project"]}]}],
-                 "placements": placements, "assurances": assurances}
+                 "placements": placements, "assurances": assurances},
+                {"name": "q", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {}}
             ],
             "types": [
                 {"name": "base:Room", "ns": "base", "local": "Room", "abstract": false, "extends": null, "attributes": [{"name": "name", "vt": {"kind": "string"}, "required": true, "list": false, "indexed": false, "unique": false}],
                  "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []},
                 {"name": "p:Project", "ns": "p", "local": "Project", "abstract": false, "extends": null,
                  "attributes": [{"name": "status", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
-                 "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}
+                 "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []},
+                ty("base:Carrier", None, &[]), ty("base:Account", Some("base:Carrier"), &[]), ty("base:Group", Some("base:Carrier"), &[]),
+                ty("p:Task", None, &[]),
+                // facets of `p` attached to accounts or groups, and one of `q`
+                ty("p:Tray", None, &["base:Account", "base:Group"]), ty("p:Desk", None, &["base:Account"]),
+                ty("p:Shelf", None, &["base:Group"]), ty("q:Box", None, &["base:Account"])
             ],
             "references": [
+                to_room("p:Tray", "taskRoom"), to_room("p:Desk", "deskRoom"), to_room("p:Shelf", "deskRoom"), to_room("q:Box", "boxRoom"),
+                {"name": "p:Task.assignees", "holder": {"type": "p:Task", "end": "assignees", "min": 0, "max": null}, "target": {"type": "base:Carrier", "end": "tasks", "min": 0, "max": null}, "partOf": false, "ordered": false},
                 {"name": "p:Project.room", "holder": {"type": "p:Project", "end": "room", "min": 0, "max": 1}, "target": {"type": "base:Room", "end": "projects", "min": 0, "max": null}, "partOf": false, "ordered": false},
                 {"name": "p:Project.contracts", "holder": {"type": "p:Project", "end": "contracts", "min": 0, "max": 1}, "target": {"type": "base:Room", "end": "contractsOf", "min": 0, "max": null}, "partOf": false, "ordered": false},
                 {"name": "p:Project.parent", "holder": {"type": "p:Project", "end": "parent", "min": 0, "max": 1}, "target": {"type": "p:Project", "end": "children", "min": 0, "max": null}, "partOf": false, "ordered": false}
@@ -520,6 +592,26 @@ mod tests {
         assert!(ix.reserved.contains_key("p:Project.contracts"));
         assert!(!ix.reserved.contains_key("p:Project.parent"));
         assert_eq!(ix.assurances[1].profile.as_deref(), Some("p:guest"));
+    }
+
+    /// The second step may name an end of a type of the rule's module attached to the objects
+    /// the first end reaches; not one of another module, not one several such types have.
+    #[test]
+    fn a_step_reads_an_end_of_an_attached_type_of_the_module() {
+        let rule = |target: &str| json!([{"name": "x", "type": "p:Task", "on": "assignees", "action": "place", "target": target, "fallback": "@p"}]);
+        let ix = rules(rule("assignees.taskRoom"), json!([])).unwrap();
+        let RoomExpr::Step(a, via, b) = &ix.rules[0].target else { panic!("a step: {:?}", ix.rules[0].target) };
+        assert_eq!((a.reference.as_str(), via.as_str(), b.reference.as_str()), ("p:Task.assignees", "p:Tray", "p:Tray.taskRoom"));
+        assert!(ix.reserved.contains_key("p:Tray.taskRoom"));
+        let why = |target: &str| {
+            let e = rules(rule(target), json!([])).err().expect("refused");
+            (e.error_id.clone(), e.params.get("reason").and_then(Value::as_str).unwrap_or_default().to_string())
+        };
+        assert_eq!(why("assignees.nothing"), ("placement.bad_target".into(), "unknown end".into()));
+        assert_eq!(why("assignees.boxRoom"), ("placement.bad_target".into(), "unknown end".into()), "an end of another module");
+        let (id, reason) = why("assignees.deskRoom");
+        assert_eq!(id, "placement.bad_target");
+        assert!(reason.starts_with("path.ambiguous"), "{reason}");
     }
 
     #[test]
