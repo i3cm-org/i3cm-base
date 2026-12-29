@@ -551,6 +551,9 @@ administration tree. It keeps activating modules; there is no deactivation.
 * **While an activation runs:** "Cancel" and the acceptance checkbox are disabled, and
   `cancel()` and `accept()` are ignored, because what the server did counts; `prepare()` is
   ignored as well.
+* **Wide rights tables:** every rights table (preview and result) scrolls sideways in a region
+  of its own (`.rs-scroll`, focusable, named "Rights of {module}: table, scrolls sideways"), and
+  the reason under "beyond" wraps, so on a narrow screen Profile and Room stay reachable.
 * **Answer of the activation:** the answer of `POST /v1/modules/{name}/activate` is
   authoritative: the console shows the transaction, rooms, carriers, the number of objects that
   received imprinted types and the rights the server granted, and compares these rights with the
