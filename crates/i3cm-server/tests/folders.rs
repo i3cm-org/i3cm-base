@@ -107,6 +107,9 @@ fn catalog() -> Catalog {
                 {"name": "fx:roombuilder", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"]},
                     {"sign": "block", "art": ["read", "create"], "types": ["base:Folder"]}]},
                 {"name": "fx:binders", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["fx:Binder"]}]},
+                {"name": "fx:bindermaker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["fx:Binder"]}]},
+                {"name": "fx:bindernofolder", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["fx:Binder"]},
+                    {"sign": "block", "art": ["create"], "types": ["base:Folder"]}]},
                 {"name": "fx:notes", "rights": [{"sign": "+", "art": ["read"], "types": ["fx:Note"]}]}
             ]}))
         .unwrap(),
@@ -891,6 +894,25 @@ async fn a_new_sub_folder_takes_a_folder_type() {
     assert_eq!(s, 200, "{v}");
     let (_, v) = mkdir(&writer, plain, json!({"name": "no", "type": "fx:Binder"})).await;
     assert_eq!(v["error_id"], "rights.denied", "{v}");
+    // `_may.mkdir` says what the route does without a type: a sub-folder of the binder is a
+    // binder, so a writer of plain folders may not, a maker of binders may
+    let v = env.get(&writer, &format!("/folders/{b}")).await;
+    assert_eq!(v["_may"]["mkdir"], false, "{v}");
+    let (s, v) = mkdir(&writer, b, json!({"name": "no"})).await;
+    assert_eq!((s, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    let maker = env.user("fx:bindermaker", Some(room)).await;
+    let v = env.get(&maker, &format!("/folders/{b}")).await;
+    assert_eq!(v["_may"]["mkdir"], true, "{v}");
+    let (s, v) = mkdir(&maker, b, json!({"name": "made"})).await;
+    assert_eq!(s, 200, "{v}");
+    let v = env.get(&maker, &format!("/folders/{plain}")).await;
+    assert_eq!(v["_may"]["mkdir"], false, "no right on plain folders: {v}");
+    // a block on base:Folder refuses the folder part of a new binder, in _may as in the route
+    let blocked = env.user("fx:bindernofolder", Some(room)).await;
+    let v = env.get(&blocked, &format!("/folders/{b}")).await;
+    assert_eq!(v["_may"]["mkdir"], false, "{v}");
+    let (s, v) = mkdir(&blocked, b, json!({"name": "no"})).await;
+    assert_eq!((s, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
 }
 
 /// A right on one module's folder type reaches the compartments and sub-folders of its own
