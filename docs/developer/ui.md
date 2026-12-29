@@ -448,10 +448,11 @@ administration tree. It keeps activating modules; there is no deactivation.
   for `single` ("several holders" otherwise). A fixed room of the module that carries a kind
   (`{path, kind}`) is listed as "path (kind)". On such a server the rights of the preview also
   change:
-  * the rights of a profile at a seat that name no room act at the room of the seat; the Room
-    column says "room of the seat". Rights of such profiles are red on `*`, on types of other
-    modules and for the reserved kinds `grant`, `place` and `remove`. A right of a seat profile
-    that does name a room (the kernel refuses such profiles) is judged by that room;
+  * the rights of a profile at a seat (or of a profile of the module it includes) that name no
+    room act at the room of the seat; the Room column says "room of the seat". Rights of such
+    profiles are red on `*`, on types of other modules and for the reserved kinds `grant`, `place`
+    and `remove`. A right of a seat profile that does name a room (the kernel refuses such
+    profiles) is judged by that room;
   * a right of any other profile that names no room has no fixed room: it acts only where its
     profile is assigned. The Room column says "where the profile is assigned", and the right is not
     red for its room;

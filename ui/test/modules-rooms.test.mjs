@@ -79,6 +79,25 @@ test("with room kinds: seat profiles have the room of the seat; reserved kinds, 
   assert.ok(r.some((x) => x.room === "projects" && x.color === "green"), "an own room given as an object counts as own");
 });
 
+test("a profile a seat profile includes stands at the seat too: its reserved kinds stay red", () => {
+  const mod = { name: "projects", rooms: ["projects"], roomKinds: [{ name: "project", seats: [{ name: "lead", profiles: ["lead"] }] }],
+    profiles: [
+      { name: "projects:lead", includes: ["projects:core", "dms:reader"], rights: [] },
+      { name: "projects:core", includes: ["projects:deep"], rights: [{ art: ["remove"], types: ["projects:Project"] }] },
+      { name: "projects:deep", rights: [{ art: ["read"], types: ["projects:Project"] }] },
+      { name: "projects:other", rights: [{ art: ["read"], types: ["projects:Project"] }, { art: ["read"], types: ["*"], room: "" }, { art: ["read"], types: ["dms:Document"] }] },
+    ] };
+  assert.deepEqual([...seatProfiles(mod)].sort(), ["projects:core", "projects:deep", "projects:lead"], "own includes, also deeper; not other modules'");
+  const r = rightsPreview({ modules: [{ name: "base", rooms: [], profiles: [] }, mod], types: [] }, "projects", { rooms: true });
+  const core = r.find((x) => x.profile === "projects:core" && !x.extra);
+  assert.deepEqual([core.seat, core.unfixed, core.color, core.reasons], [true, undefined, "red", ["reserved-art"]]);
+  const other = r.filter((x) => x.profile === "projects:other");
+  assert.deepEqual(other.map((x) => [x.seat, x.unfixed, x.room, x.color, x.reasons]), [
+    [undefined, true, null, "green", []],
+    [undefined, true, null, "red", ["any-type"]],
+    [undefined, true, null, "red", ["foreign-type"]]], "room \"\" counts as no room; types are still judged");
+});
+
 test("without room kinds the preview stays as before: no seats, no new reasons, a missing sign is not a plus", () => {
   const r = rightsPreview(catalog, "projects");
   const own = r.find((x) => x.profile === "projects:manager" && x.art.join() === "read,write");
@@ -133,6 +152,14 @@ test("a seat profile's right the server names with room \"\" is the catalog's ro
   // after activation the server answers the same rights with room "": no deviation
   assert.deepEqual(compareRights(m, answered), []);
   assert.deepEqual(compareRights(preview.map((r) => ({ ...r, color: "red" })), answered), []);
+  // a row only the server lists with room "" of a profile the catalog has at no seat has no fixed room
+  const loose = mergeRights(preview, [{ profile: "projects:viewer", art: ["write"], types: ["projects:Project"], room: "", color: "green" }]).find((r) => r.art.join() === "write" && r.profile === "projects:viewer");
+  assert.deepEqual([loose.unfixed, loose.seat, loose.room], [true, undefined, null]);
+  // the catalog's room-less row and the server's room "" are the same right: kept unfixed, no deviation
+  const viewer = preview.find((r) => r.profile === "projects:viewer");
+  const both = mergeRights(preview, [{ profile: "projects:viewer", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
+  assert.equal(both.find((r) => r.profile === "projects:viewer").unfixed, true);
+  assert.deepEqual(compareRights([viewer], [{ profile: "projects:viewer", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]), []);
   // a row only the server lists with room "" is a seat row too
   const only = mergeRights([], [{ profile: "projects:y", art: ["read"], types: ["projects:Project"], room: "", color: "green" }]);
   assert.deepEqual([only[0].room, only[0].seat], [null, true]);
@@ -335,6 +362,18 @@ test("a refusal of the activation is shown at the action, a module's refusal nam
   await d.activate();
   const t2 = text(byClass(d, "panel mc-result"));
   assert.ok(t2.includes("locked by someone else") && t2.includes("try again later") && !t2.includes("Refused by module"));
+});
+
+test("after activation the granted rights keep the room marks of the catalog: room of the seat, where the profile is assigned", async () => {
+  const granted = rightsPreview(catalog, "projects", { rooms: true }).map(({ profile, art, types, room, color }) => ({ profile, art, types, room: room ?? "", color }));
+  const c = tenantConsole({ "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 7, rights: granted } } });
+  document.connect(c);
+  await settle(); await settle();
+  await c.prepare("projects").checked; c.accept();
+  await c.activate();
+  const res = text(byClass(c, "panel mc-result"));
+  assert.ok(res.includes("projects is active"), res);
+  assert.ok(res.includes("room of the seat") && res.includes("where the profile is assigned"), "the server's room \"\" is named");
 });
 
 function fakeOperator(routes) {
