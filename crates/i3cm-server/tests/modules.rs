@@ -857,6 +857,43 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         assert_eq!(r.status().as_u16(), 401);
         let r = http.get(format!("http://{addr}/v1/operator/registry")).bearer_auth("x".repeat(40)).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
+        // a dry run: every check, nothing kept (no file in the modules directory, no package
+        // recorded), the module and version, and per tenant where it is active a report (none:
+        // the module is not active anywhere)
+        let install = |q: &'static str, b: Value| {
+            let http = http.clone();
+            async move {
+                let r = http.post(format!("http://{addr}/v1/operator/modules/install{q}")).bearer_auth("x".repeat(40)).json(&b).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            }
+        };
+        let packages = || {
+            let http = http.clone();
+            async move {
+                http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("x".repeat(40)).send().await.unwrap().json::<Value>().await.unwrap()
+            }
+        };
+        let pkgs_before = packages().await;
+        for q in ["?dry_run=true", "?dry_run"] {
+            let (code, v) = install(q, json!({"name": "example", "version": "0.6.0"})).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!((v["dry_run"].as_bool(), v["module"].as_str(), v["version"].as_str()), (Some(true), Some("example"), Some("0.6.0")), "{v}");
+            assert_eq!(v["tenants"], json!([]), "{v}");
+            assert_eq!(v["installed"]["module"], "example", "{v}");
+            assert!(v["installed"]["files"].as_array().unwrap().iter().any(|f| f == "example.wasm"), "{v}");
+            assert!(v.get("note").is_none(), "{v}");
+        }
+        assert!(std::fs::read_dir(&mods2).unwrap().filter_map(|e| e.ok()).all(|e| e.file_name() == ".lock"), "nothing but the lock in the modules directory");
+        assert_eq!(packages().await, pkgs_before, "no package recorded");
+        // the refusals are the same as without dry run
+        for b in [json!({"name": "nothing"}), json!({"version": "0.6.0"}), json!({"name": "example", "version": "9.9.9"})] {
+            let (code_dry, dry) = install("?dry_run=true", b.clone()).await;
+            let (code, real) = install("", b.clone()).await;
+            assert_eq!((code_dry, &dry["error_id"]), (code, &real["error_id"]), "{b}: {dry} / {real}");
+            assert_ne!(code, 200, "{real}");
+        }
+        let (code, v) = install("?dry_run=maybe", json!({"name": "example"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("install.bad_dry_run")), "{v}");
         let r = http.post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
         let code = r.status().as_u16();
         assert_eq!(code, 200, "{}", r.text().await.unwrap());
@@ -1306,6 +1343,73 @@ fn example_catalog_variant(tag: &str, edit: impl Fn(&mut Value)) -> PathBuf {
     let p = model.with_file_name(format!("catalog-{tag}.json"));
     std::fs::write(&p, cat.to_string()).unwrap();
     p
+}
+
+/// The dry run of an installation reports per tenant the sync the next start would run with the
+/// new catalog (here a new version of a mandatory module: a profile gone, one changed, one and a
+/// carrier new), the profile no longer defined under `withdraws`; nothing of it is kept, and the
+/// real sync afterwards does what the dry run said.
+#[test]
+fn a_dry_run_of_an_installation_reports_the_sync_and_keeps_nothing() {
+    rt().block_on(async {
+        let url = db_named("install_dry_run");
+        let v1 = example_catalog_variant("dry-v1", |_| {});
+        let store = Store::connect(&url, i3cm_server::load_catalog(&v1).unwrap(), 8).await.unwrap();
+        let init = store.init_tenant(&format!("dry-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let v2 = example_catalog_variant("dry-v2", |ex| {
+            let profiles = ex["profiles"].as_array_mut().unwrap();
+            profiles.retain(|p| p["name"] != "example:roomReader");
+            let writer = profiles.iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+            writer["rights"][0]["art"] = json!(["read", "write", "delete"]);
+            profiles.push(json!({"name": "example:auditor", "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}));
+            ex["carriers"].as_array_mut().unwrap().push(json!({"name": "example:helper", "profiles": ["example:auditor"]}));
+        });
+        let c = store.client().await.unwrap();
+        let (cref, tenant) = (&c, init.tenant);
+        let state = move || async move {
+            let mut out = vec![];
+            for q in [
+                "SELECT string_agg(name, ',' ORDER BY name) FROM profile WHERE tenant_id=$1",
+                "SELECT string_agg(profile || idx || array_to_string(arts, '+'), ',' ORDER BY profile, idx) FROM profile_right WHERE tenant_id=$1",
+                "SELECT string_agg(name, ',' ORDER BY name) FROM module_carrier WHERE tenant_id=$1",
+                "SELECT count(*)::text FROM object WHERE tenant_id=$1",
+                "SELECT coalesce(max(seq), 0)::text FROM tenant_clock WHERE tenant_id=$1",
+                "SELECT count(*)::text FROM txn WHERE tenant_id=$1",
+                "SELECT coalesce(string_agg(state || complete::text, ','), '') FROM tenant_sync WHERE tenant_id=$1",
+            ] {
+                out.push(cref.query_one(q, &[&tenant]).await.unwrap().get::<_, Option<String>>(0).unwrap_or_default());
+            }
+            out
+        };
+        let before = state().await;
+        let tenants = store.install_dry_run(i3cm_server::load_catalog(&v2).unwrap(), "example").await.unwrap();
+        let t = tenants.iter().find(|t| t["tenant"] == json!(init.tenant)).unwrap_or_else(|| panic!("{tenants:?}"));
+        let r = &t["report"];
+        let changes: Vec<&str> = r["changes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for want in ["example: profile example:auditor created", "example: profile example:writer updated", "example: carrier example:helper created"] {
+            assert!(changes.contains(&want), "{r}");
+        }
+        assert_eq!(
+            r["withdraws"],
+            json!([{"id": "profiles.retired", "params": {"module": "example", "profile": "example:roomReader"},
+                "description": "example: profile example:roomReader is no longer defined by the module (kept)"}]),
+            "{r}"
+        );
+        // named once: under withdraws, not again among the warnings
+        assert!(!r["warnings"].to_string().contains("roomReader"), "{r}");
+        assert_eq!(state().await, before, "the dry run kept nothing");
+        // the module unknown to the catalog: refused
+        let e = store.install_dry_run(i3cm_server::load_catalog(&v2).unwrap(), "nothing").await.unwrap_err();
+        assert_eq!(e.error_id, "module.not_installed");
+        // the real sync with the new catalog does what the dry run said
+        let store2 = Store::connect(&url, i3cm_server::load_catalog(&v2).unwrap(), 4).await.unwrap();
+        let s = store2.sync_modules(init.tenant).await.unwrap();
+        for want in ["example: profile example:auditor created", "example: profile example:writer updated", "example: carrier example:helper created"] {
+            assert!(s.changes.iter().any(|c| c == want), "{s:?}");
+        }
+        assert_eq!(s.report()["withdraws"], r["withdraws"], "{s:?}");
+        assert_ne!(state().await, before);
+    });
 }
 
 #[test]

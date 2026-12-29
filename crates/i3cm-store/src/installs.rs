@@ -573,6 +573,15 @@ impl Store {
     /// on the instance when it is offered, or else the newest offered release (never a
     /// pre-release unless named).
     pub async fn install_create(&self, ctx: &Ctx, name: &str, version: Option<&str>) -> Result<Value> {
+        self.install_create_with(ctx, name, version, false).await
+    }
+
+    /// [`Store::install_create`], or with `dry_run` the same checks and the same writes, rolled
+    /// back: the answer is the install as it would be (without `id`), with `"dry_run": true` and
+    /// `tenants`, the caller's tenant with the report of what the install changes in it now (the
+    /// activation of a package on the instance, computed and rolled back; nothing for a new
+    /// package, which waits for the operator). Nothing is kept.
+    pub async fn install_create_with(&self, ctx: &Ctx, name: &str, version: Option<&str>, dry_run: bool) -> Result<Value> {
         if !self.may_install(ctx).await? {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("profile", INSTALLER_PROFILE));
         }
@@ -722,6 +731,7 @@ impl Store {
         a.insert("newPackage".into(), json!(!present));
         a.insert("confirmed".into(), json!(false));
         a.insert("requestedBy".into(), json!(me.to_string()));
+        let attrs = Value::Object(a.clone());
         let id = w
             .sess
             .apply(
@@ -745,11 +755,59 @@ impl Store {
             )
             .await
             .map_err(db)?;
+        if dry_run {
+            return self.install_dry_answer(ctx.tenant, w, attrs, name, present && !active).await;
+        }
         self.op_end(w, &actor, "install.requested", &format!("{id} {name}@{version}")).await?;
         if present && !active {
             self.carry_out(ctx.tenant, id).await?;
         }
         self.install_view(ctx.tenant, id).await
+    }
+
+    /// The answer of a dry run of an install: the write `w` is checked and rolled back; with
+    /// `activate`, the activation the install would carry out is computed as a dry run.
+    async fn install_dry_answer(&self, tenant: Uuid, w: OpWrite, mut attrs: Value, name: &str, activate: bool) -> Result<Value> {
+        // checked and rolled back; the tenant's write turn ends with it
+        {
+            let mut w = w;
+            w.sess.mark_wrote();
+            w.sess.finish(self, &mut w.ctx, false).await?;
+        }
+        let mut sync = crate::tenant::ModuleSync { tenant, ..Default::default() };
+        if activate {
+            let k = self.kernel_ctx_of(tenant).await?;
+            if k.inactive.contains(name) {
+                match self.activate_module_with(&k, name, true).await {
+                    Ok(act) => {
+                        let version = self.model.catalog.modules.iter().find(|m| m.name == name).and_then(|m| m.version.clone());
+                        sync = crate::tenant::activation_sync(tenant, &act, version.as_deref());
+                        if self.has_lifecycle(name, "activate") {
+                            sync.warnings.push(format!("{name}: activate hooks are not run in a dry run"));
+                        }
+                        attrs["state"] = json!("active");
+                    }
+                    Err(e) => {
+                        attrs["state"] = json!("failed");
+                        attrs["error"] = json!(e.error_id);
+                        attrs["next"] = json!(e.hint.clone().unwrap_or_else(|| e.description.clone()));
+                        sync.failed.push(e.with("module", name.to_string()));
+                    }
+                }
+            } else {
+                attrs["state"] = json!("active");
+            }
+        } else if text(&attrs, "state") == "requested" {
+            sync.warnings
+                .push(format!("{name}: the package is not on the instance; nothing changes in the tenant until it is installed there"));
+        }
+        let mut o = self.install_json(Uuid::nil(), &attrs).await?;
+        if let Some(m) = o.as_object_mut() {
+            m.remove("id");
+        }
+        o["dry_run"] = json!(true);
+        o["tenants"] = json!([{"tenant": tenant, "name": self.tenant_name(tenant).await?, "report": sync.report()}]);
+        Ok(o)
     }
 
     /// Activate the module of an install whose package is on the instance, and mark it `active`

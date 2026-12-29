@@ -264,7 +264,9 @@ struct Mods {
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
 /// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
-/// (the catalog and installs through objects), `operator-tenant` (operator tenant,
+/// (the catalog and installs through objects), `install-dry-run` (`?dry_run=true` on
+/// `POST /v1/installs` and `POST /v1/operator/modules/install`: every check, nothing kept, per
+/// tenant a report `{changes, withdraws, warnings}`), `operator-tenant` (operator tenant,
 /// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
 /// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
 /// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
@@ -308,6 +310,7 @@ pub const FEATURES: &[&str] = &[
     "get-with",
     "host-objects",
     "host-trust-audit",
+    "install-dry-run",
     "install-objects",
     "keys-by-prefix",
     "keys-reload",
@@ -1879,7 +1882,9 @@ struct InstallBody {
     version: Option<String>,
 }
 
-/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant.
+/// `POST /v1/installs` (`{"name", "version"?}`): install a module for the tenant; with
+/// `?dry_run=true` (or a bare `?dry_run`) the same checks, nothing kept, and the report of what
+/// the install would change in the tenant.
 async fn install_create(
     State(s): State<Store>,
     h: HeaderMap,
@@ -1887,11 +1892,18 @@ async fn install_create(
     Json(b): Json<InstallBody>,
 ) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    // a dry run of an install is not offered yet: refuse it rather than install for real
-    if q.contains_key("dry_run") {
-        return Err(BaseError::invalid("install.dry_run_unsupported", "this kernel offers no dry run of an install").into());
+    let dry = dry_run_asked(q.get("dry_run").map(String::as_str))?;
+    Ok(Json(s.install_create_with(&r.ctx, &b.name, b.version.as_deref(), dry).await?))
+}
+
+/// Whether the query asks for a dry run: `dry_run` bare or `true`; `false` is none; another
+/// value is refused, so that a typo never installs for real.
+pub fn dry_run_asked(v: Option<&str>) -> Result<bool, BaseError> {
+    match v {
+        None | Some("false") => Ok(false),
+        Some("" | "true") => Ok(true),
+        Some(other) => Err(BaseError::invalid("install.bad_dry_run", "dry_run is true or false").with("dry_run", other.to_string())),
     }
-    Ok(Json(s.install_create(&r.ctx, &b.name, b.version.as_deref()).await?))
 }
 
 /// `GET /v1/installs`: the tenant's installs.
