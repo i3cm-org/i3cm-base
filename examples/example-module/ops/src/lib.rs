@@ -781,8 +781,52 @@ impl Guest for Example {
                 ]).to_string())?;
                 let after = title(conn.get(a));
                 let children_after = ends(conn);
+                // the carrier read the hidden note (a child of `a`): the person's `ends` and the
+                // references of its `get` still leave it out
+                let refs = |c: &Connection| {
+                    c.get(a).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).map(|v| v["references"]["children"].clone()).unwrap_or(Value::Null)
+                };
+                let system_children = sys.ends(a, "children", 0, 500).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).unwrap_or(Value::Null);
+                let system_refs = refs(&sys);
+                let person_children = ends(conn);
+                let person_refs = refs(conn);
+                // a write by an operation the frame calls, and one by a hook of an order (the
+                // test's after-create hook of labels writes the note the label's code names), are
+                // seen by the next read
+                let _ = title(sys.get(a));
+                sys.call("example:cacheWrite", &json!({ "id": a, "title": "changed by a call" }).to_string())?;
+                let after_call = title(sys.get(a));
+                sys.order(&json!([{ "op": "create", "room": "example", "types": { "example:Label": { "code": a } } }]).to_string())?;
+                let after_hook = title(sys.get(a));
+                // `blockers`, a write that changes the answer, `blockers` again
+                #[cfg(feature = "v13")]
+                let (blockers_before, blockers_after) = {
+                    let first = sys.blockers(&[a.to_string()])?;
+                    let kids: Value = serde_json::from_str(&sys.ends(a, "children", 0, 500)?).map_err(|e| e.to_string())?;
+                    let kid = kids.as_array().and_then(|k| k.iter().find(|x| x.as_str() != Some(b))).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                    sys.order(&json!([{ "op": "delete", "id": kid }]).to_string())?;
+                    (first, sys.blockers(&[a.to_string()])?)
+                };
+                #[cfg(not(feature = "v13"))]
+                let (blockers_before, blockers_after) = (String::new(), String::new());
                 Ok(json!({ "before": before, "again": again, "after": after, "systemReads": system_reads, "personReads": person_reads,
-                           "personQueries": person_queries, "childrenBefore": children_before, "childrenAfter": children_after }).to_string())
+                           "personQueries": person_queries, "childrenBefore": children_before, "childrenAfter": children_after,
+                           "systemChildren": system_children, "systemRefs": system_refs, "personChildren": person_children, "personRefs": person_refs,
+                           "afterCall": after_call, "afterHook": after_hook,
+                           "blockersBefore": blockers_before, "blockersAfter": blockers_after }).to_string())
+            }
+            // writes a note's title (called by `cacheProbe`)
+            // (or, as an after-create hook of a label, the note the label's code names)
+            "cacheWrite" => {
+                let (id, title) = if args["title"].is_string() {
+                    (args["id"].clone(), args["title"].clone())
+                } else {
+                    let label: Value = serde_json::from_str(&conn.get(args["id"].as_str().unwrap_or_default())?).map_err(|e| e.to_string())?;
+                    let code = label["parts"].as_array().and_then(|ps| ps.iter().find(|p| p["type"] == "example:Label")).map(|p| p["attributes"]["code"].clone()).unwrap_or(Value::Null);
+                    (code, json!("changed by a hook"))
+                };
+                conn.order(&json!([{ "op": "update", "id": id, "types": { "example:Note": { "title": title } } }]).to_string())?;
+                Ok("{}".into())
             }
             // what hooks of a planning module read (a test catalog binds them, tests/hook_cost.rs):
             // the object and every object its references name

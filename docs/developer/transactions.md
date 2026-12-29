@@ -417,7 +417,8 @@ transaction, filter memberships, settling, the placement rules; `phase` `members
 the deadline when the end started; the time module code runs in hooks of the end does not count
 against it, it has a budget of its own (each
 hook 10 s from its start, all of them together at most 5 min of running module code,
-`END_TIMEOUT`). When the kernel's work passes the deadline, the end stops at its next step, the
+`END_TIMEOUT`). So an end can commit after the deadline by up to the time its hooks ran. When
+the kernel's work passes the deadline, the end stops at its next step, the
 transaction is aborted as `expired` (`tx.expired`, with `phase`, `kernelMs` and `elapsedMs`) and
 an error is logged with the transaction, the tenant, the phase and the times; it never stays in
 `ending`. A dry run answers the same error (logged as well) and leaves the transaction open.

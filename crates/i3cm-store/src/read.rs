@@ -81,6 +81,19 @@ struct RawRows {
     hidden: std::collections::HashMap<Uuid, Option<crate::rights::Hidden>>,
 }
 
+/// The most objects whose rows a [`RawCache`] keeps; past it, it starts anew.
+const RAW_MAX: usize = 10_000;
+
+impl RawRows {
+    /// How many objects (or type parts of objects) it keeps rows of, in its largest map.
+    fn objects(&self) -> usize {
+        [self.heads.len(), self.states.len(), self.types.len(), self.attrs.len(), self.texts.len(), self.contents.len(), self.hidden.len()]
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// The raw current rows of objects (object row, placements, types, attributes, texts, content,
 /// hidden state) that the reads of module code took inside one open order, kept while nothing
 /// can have changed them: the module runtime keeps one per frame of module code, reads with it
@@ -113,7 +126,9 @@ pub async fn with_raw_cache<F: std::future::Future>(cache: std::sync::Arc<RawCac
 fn raw<R>(tenant: Uuid, f: impl FnOnce(&mut RawRows) -> R) -> Option<R> {
     RAW.try_with(|c| {
         let mut g = c.0.lock().unwrap_or_else(|e| e.into_inner());
-        if g.tenant != tenant {
+        // another tenant's rows, or more than RAW_MAX objects kept (the cache lies outside the
+        // memory limits of module code): start anew
+        if g.tenant != tenant || g.objects() > RAW_MAX {
             *g = RawRows { tenant, ..Default::default() };
         }
         f(&mut g)

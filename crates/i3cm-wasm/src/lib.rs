@@ -374,12 +374,13 @@ struct HostState {
     /// clears them ([`HostState::conn`]), and a new frame starts with none.
     raw: Arc<i3cm_store::read::RawCache>,
     /// The last answer of `blockers` in this frame while no other host call came in between (its
-    /// trial deletes are undone, so asking again finds the same): (module, account, ids, answer).
+    /// trial deletes are undone, so asking again finds the same), for the handle that asked.
     blockers_memo: std::sync::Mutex<Option<BlockersMemo>>,
 }
 
-/// An answer of `blockers`: (module, account of the handle, ids asked, answer).
-type BlockersMemo = (String, Uuid, Vec<String>, String);
+/// An answer of `blockers`: (the handle, its module, its account, ids asked, answer). Another
+/// handle (another identity or other rights, also of the same account) asks anew.
+type BlockersMemo = (u32, String, Uuid, Vec<String>, String);
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -1996,14 +1997,14 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     let mut out = BTreeSet::new();
     // the object's types (implied ones included) first, in one statement: a filter over a type
-    // it does not have is not asked
+    // it is not (itself, implied or through `extends`) is not asked
     let types: BTreeSet<String> =
         if rt.bound.len() > 1 { shared.store.types_in(s.client(), ctx.tenant, id).await?.into_iter().collect() } else { BTreeSet::new() };
     for (i, b) in rt.bound.iter().enumerate() {
         if !bound_active(b, &ctx.inactive) {
             continue;
         }
-        if rt.bound.len() > 1 && !types.contains(&b.type_name) {
+        if rt.bound.len() > 1 && !shared.store.model.set_is_a(&types, &b.type_name) {
             continue;
         }
         if shared.store.object_matches(s.client(), ctx, &b.type_name, &b.filter, id).await? {
@@ -3958,9 +3959,11 @@ impl HostConnection for HostState {
 
     async fn blockers(&mut self, s: Resource<ConnRep>, ids: Vec<String>) -> wasmtime::Result<std::result::Result<String, String>> {
         // asked again with nothing in between: the same answer (the trial deletes are undone)
+        let rep = s.rep();
         let c = self.read_conn(&s)?;
         let me = c.ctx.me();
-        if let Some((m, a, i, answer)) = self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        if let Some((h, m, a, i, answer)) = self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *h == rep
             && *m == c.module
             && *a == me
             && *i == ids
@@ -3970,7 +3973,7 @@ impl HostConnection for HostState {
         let module = c.module.clone();
         let out = self.blockers_asked(c, &ids).await;
         if let Ok(answer) = &out {
-            *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((module, me, ids, answer.clone()));
+            *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((rep, module, me, ids, answer.clone()));
         }
         Ok(out)
     }

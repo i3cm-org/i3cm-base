@@ -10459,12 +10459,22 @@ fn reads_of_a_frame_are_fresh_after_writes_and_keep_the_rights() {
         let cat = catalog_variant("cacheprobe", |cat| {
             let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
             ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheProbe", "impersonates": ["example:system"]}));
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheWrite", "impersonates": []}));
+            ex["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "example:Label", "on": "create", "phase": "after", "op": "cacheWrite"}));
         });
         let e = v13_env_with(&cat).await;
         let visible = e.note_in_room("probe visible", json!({})).await;
-        // a note at the root: the room reader does not read it, the carrier does
+        // a note at the root, a child of the visible one: the room reader does not read it, the
+        // carrier does
         let (code, v) = e
-            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "probe hidden"}}}]}))
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "probe hidden"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "n", "to": visible}]}),
+            )
             .await;
         assert_eq!(code, 200, "{v}");
         let hidden = v["created"]["n"].as_str().unwrap().to_string();
@@ -10481,6 +10491,16 @@ fn reads_of_a_frame_are_fresh_after_writes_and_keep_the_rights() {
         assert_eq!(v["after"], json!("changed in the frame"), "the read after the write sees it: {v}");
         assert_eq!(v["childrenBefore"], json!([]), "{v}");
         assert_eq!(v["childrenAfter"].as_array().map(|a| a.len()), Some(1), "the child linked in the frame: {v}");
+        // the carrier's reads of the hidden child give the person nothing (ends, references)
+        let has = |x: &Value| x.as_array().is_some_and(|a| a.contains(&json!(hidden)));
+        assert!(has(&v["systemChildren"]) && has(&v["systemRefs"]), "the carrier reads the hidden child: {v}");
+        assert!(!has(&v["personChildren"]), "the person's ends leave it out: {v}");
+        assert!(!has(&v["personRefs"]), "the person's references leave it out: {v}");
+        // writes by a called operation and by a hook of an order are seen by the next read
+        assert_eq!(v["afterCall"], json!("changed by a call"), "{v}");
+        assert_eq!(v["afterHook"], json!("changed by a hook"), "the hook's write is seen: {v}");
+        // `blockers` after a write that changes the answer asks anew
+        assert_ne!(v["blockersBefore"], v["blockersAfter"], "{v}");
     });
 }
 
@@ -10556,5 +10576,39 @@ fn end_budget_counts_module_code_and_the_deadline_bounds_the_kernel() {
         println!("log: {text}");
         assert!(text.contains("ERROR") && text.contains("passed the transaction's deadline"), "{text}");
         assert!(text.contains(&t) && text.contains(&e.tenant.to_string()) && text.contains(&phase), "{text}");
+    });
+}
+
+/// A filter bound on a type holds for objects of its subtypes too, also with several bound
+/// filters (the kernel asks a filter only for objects of its type, the subtypes included): a note
+/// of a type that extends `example:Note` enters and leaves `@done`.
+#[test]
+fn bound_filters_hold_for_subtypes() {
+    rt().block_on(async {
+        let cat = catalog_variant("subnote", |cat| {
+            cat["types"].as_array_mut().unwrap().push(
+                json!({"name": "example:SubNote", "ns": "example", "local": "SubNote", "abstract": false,
+                "extends": "example:Note", "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [],
+                "content": null, "textTypes": []}),
+            );
+        });
+        let e = Env::with_catalog(&cat, &db_named("bound_subtypes")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:SubNote": {"title": "sub", "status": "open"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the enter hook of @done ran for the subtype");
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the leave hook of @done ran for the subtype");
     });
 }

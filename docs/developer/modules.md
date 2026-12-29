@@ -509,7 +509,8 @@ Everything a handle reads or writes is checked against the rights of its identit
 
 Within one frame of module code (one operation, hook or call), the kernel keeps the raw rows that
 `get`, `get-with`, `ends` and `query` read (an object's types, placements, object row, attributes,
-texts) until the frame calls a host function other than these, `blockers` or `me`, or ends, and reads the targets of a page of `query`, of
+texts; of at most 10,000 objects, past that it starts anew) until the frame calls a host
+function other than these, `blockers` or `me`, or ends, and reads the targets of a page of `query`, of
 `ends` and of the references of `get` in a few statements for all of them; the rights of the
 handle are checked on every read as before. Reading the same objects again before writing is
 cheap, and a read after any other host call (`order`, `call`, `impersonate`, …) reads anew. A

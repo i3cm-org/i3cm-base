@@ -386,6 +386,9 @@ fn hooks_that_read_cost_a_bounded_number_of_statements() {
             }
             e.run_as(e.user, ops).await;
         }
+        // statistics as a database in use has them: without, the plan of a page of an end over
+        // the fresh rows may scan them (seconds, the same number of statements)
+        e.pg.batch_execute("ANALYZE").await.unwrap();
         let mut ctx = e.ctx(e.user).await;
         let o = order(vec![json!({"op": "detach", "id": plan.to_string(), "type": "example:Pending"})]);
         let (detach, r) = e.measure("detach a working type from a plan with 2,000 steps (2 hooks)", false, e.rt.execute(&mut ctx, &o)).await;
