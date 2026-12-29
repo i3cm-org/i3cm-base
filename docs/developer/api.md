@@ -966,7 +966,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `redact`, `room-kinds`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -3470,7 +3470,7 @@ park room of `base` in the operator tenant are the catalog (`kind` `package` or 
 | `DELETE /v1/operator/registry/{source}` | `base:operator` | reset a source: its list version is forgotten, its entries withdrawn |
 | `PATCH /v1/operator/registry/{source}/{name}/{version}` | `base:operator` | `{"offered": true \| false}` |
 | `GET /v1/registry` | every signed-in caller of every tenant | what is offered |
-| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}` |
+| `POST /v1/installs` | the tenant's administrators, holders of `base:installer` | `{"name", "version"?}`; `?dry_run=true` checks and keeps nothing (below) |
 | `GET /v1/installs`, `GET /v1/installs/{id}` | the same | the tenant's installs |
 | `DELETE /v1/installs/{id}` | the same | take an install back |
 | `GET /v1/operator/installs[?state=]` | `base:operator` | every tenant's installs, with `tenant`, `tenantName` and `host` |
@@ -3538,6 +3538,29 @@ install is `active` in the answer, without a host, a window or a restart. A modu
 version counts as no version. Otherwise `next` says what the install waits for: "no host carries
 it out", "waits for the operator's restart window", or "waits for the controller of a host".
 Activating a module with drone forms requests its deployments (see above).
+
+**Dry run.** `POST /v1/installs?dry_run=true` (also a bare `?dry_run`; `false` is no dry run,
+another value 400 `install.bad_dry_run`) makes the same checks and the same writes as the
+install and rolls them back: no install is kept, no request counts against the limit of new
+packages, nothing is activated. A refusal is the same as without dry run. The answer is the
+install as it would be, without `id`, with `"dry_run": true` and `tenants`, which holds the
+caller's tenant with a report of what the install changes in it now:
+
+```json
+{"name": "crm", "version": "1.2.0", "source": "main", "state": "active", "newPackage": false,
+ "confirmed": false, "requestedBy": "…", "dry_run": true,
+ "tenants": [{"tenant": "…", "name": "acme", "report": {
+   "changes": ["crm: room crm created", "crm: profile crm:user created", "crm: version 1.2.0 recorded"],
+   "withdraws": [], "warnings": []}}]}
+```
+
+For a package on the instance the activation is computed as `POST
+/v1/modules/{name}/activate?dry_run=true` computes it (its `activate` hooks do not run, a warning
+says so); an activation that would fail gives `"state": "failed"` with `error` and `next`, and the
+error among the report's `warnings`. For a new package the state is `requested` and nothing
+changes in the tenant until the package is on the instance (a warning says so). The report has
+the fixed form the operator's dry run of an installation gives for every tenant the module
+reaches (see [Installing modules](../operator/tenants-and-modules.md#installing-modules)).
 
 **A new package stops every tenant.** In 0.12 a new package needs a restart of the kernel, which
 interrupts the whole instance; no tenant decides that alone. The controller may fetch and check the

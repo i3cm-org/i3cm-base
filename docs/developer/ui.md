@@ -700,7 +700,10 @@ with its id, its tenant where several tenants are shown together, the text and h
 `rooms.retired`, `rooms.retire_not_empty`, `carriers.retired`, `block_removed`, `block_held`,
 `folders.compartment_added`, `folders.compartment_released`, `types.supertype_added`; other ids
 after them as the server names them, in the order they came; texts last. A report of another form
-is not read.
+is not read. The server gives such reports from the feature `install-dry-run` on, in its dry runs
+of an installation and in the tenants of a sync job; of the withdrawals it names
+`profiles.retired` and `block_removed` so far (see
+[Installing modules](../operator/tenants-and-modules.md#installing-modules)).
 
 ### Version history
 

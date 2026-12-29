@@ -76,6 +76,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Module timeouts and traps are logged.** An operation, hook or view provider that runs out of
   time (`module.timeout`) or traps (`module.trap`) now writes a warning with the module, the
   operation or hook and the trap to the kernel log; before, only the caller saw the error.
+- **A dry run of an installation.** `POST /v1/installs?dry_run=true` and `POST
+  /v1/operator/modules/install?dry_run=true` (also a bare `?dry_run`) make every check the
+  installation makes and keep nothing: no install, no package file, no catalog change, no tenant
+  data. The answer is the installation's answer with `"dry_run": true` and `tenants`, per tenant
+  `{"tenant", "name", "report"}` with a report `{"changes", "withdraws", "warnings"}`. The tenant
+  route reports its own tenant (the activation of a package on the instance, computed and rolled
+  back); the operator route adds `module` and `version` and reports every tenant in which the
+  module is active under the new catalog, with the module's sync as the next start would run it,
+  in a transaction per tenant that is rolled back. A dry run runs no module code (no lifecycle
+  hooks). Refusals are the same as without dry run; another value than `true` or `false` is 400
+  `install.bad_dry_run`. The sync reports withdrawals as entries: `profiles.retired` (a profile
+  the module no longer defines) and `block_removed` (a block the profile's new version lacks); a
+  module sync and the tenants of a sync job (`GET /v1/operator/modules/sync/{job}`) carry them
+  in `withdraws` and the whole as `report`. Feature `install-dry-run`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

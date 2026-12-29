@@ -451,6 +451,38 @@ what happens when a sync fails is described under
 [Module sync and several containers](#module-sync-and-several-containers). The package format and signatures are described in
 [../developer/modules.md](../developer/modules.md).
 
+**A dry run before installing.** `POST /v1/operator/modules/install?dry_run=true` (also a bare
+`?dry_run`; another value than `true` or `false` is 400 `install.bad_dry_run`) fetches and checks
+the package as the installation does (checksum, signature, kernel version and features, module
+code, the merged catalog, the tables in a transaction that is rolled back) and keeps nothing: no
+file in the modules directory (only its lock file is taken), no download, no recorded package.
+Then, for every tenant in which the module is active under the new catalog (activated, mandatory
+or required by such a module), it runs the module's sync as the next start would run it, in a
+transaction per tenant that first creates the new tables and is rolled back. Module code does not
+run in a dry run: lifecycle hooks are named in a warning instead. A refusal is the same as
+without dry run. The answer:
+
+```json
+{"dry_run": true, "module": "crm", "version": "1.3.0",
+ "installed": {"module": "crm", "sha256": "…", "tables": 12, "files": ["crm.json", "…"]},
+ "tenants": [{"tenant": "…", "name": "acme", "report": {
+   "changes": ["crm: profile crm:auditor created", "crm: version 1.3.0 after 1.2.0"],
+   "withdraws": [{"id": "profiles.retired", "params": {"module": "crm", "profile": "crm:old"},
+                  "description": "crm: profile crm:old is no longer defined by the module (kept)"}],
+   "warnings": ["crm: upgrade hooks are not run in a dry run"]}}]}
+```
+
+`installed` is what the installation would do (`files` it would place, `tables` the statements
+of the catalog); `tenants` lists only the tenants the module reaches. A report has a fixed form:
+`changes` and `warnings` are texts, a module whose sync would fail is an entry `{"id", "params",
+"description", "hint"}` among the warnings, and `withdraws` lists what the sync takes away or opens
+up: `profiles.retired` (a profile the new version no longer defines; it is kept and its
+assignments act on) and `block_removed` (a block the profile's new version lacks, so its
+assignments no longer keep others out). The dry run takes the tables' locks while each tenant's
+check runs, as an installation does; run it when the change of tables is small or the servers are
+idle. The server offers it when `GET /v1/version` names the feature `install-dry-run`; a server
+started without a store for it answers 400 `install.dry_run_unsupported`.
+
 The UI frame loads `modules/<ns>.html` and the module's browser code (`modules/<ns>/<ns>.js`) for every
 active module. The server serves them from its modules directory under `/v1/ui/modules/{path}` (public, no
 token); the nginx of `deploy/compose.ui.yaml` maps `/modules/` there, so installing a module needs no
@@ -768,7 +800,8 @@ background, through the container's queue (a named tenant at the front, all tena
 background lane) and slots. It answers `202 {"job", "status": "running"}` at once
 (`404 tenant.not_found` for an unknown name). `GET /v1/operator/modules/sync/{job}` answers the
 status (`running`, `done`, `failed`) and, once done, per tenant what changed, what it noticed and
-which modules failed (`tenants`). Jobs live in the server process that runs them (the last 100):
+which modules failed (`tenants`), each tenant also as a `report` of the fixed form the dry run of
+an installation gives ([Installing modules](#installing-modules)). Jobs live in the server process that runs them (the last 100):
 ask the same container.
 
 The forced sync always syncs to the catalog of the container that receives it, also when a
@@ -796,7 +829,7 @@ operator session. The routes for people, marked below, are also open to a person
 | Call | Purpose | People |
 |---|---|---|
 | `GET /v1/operator/registry` | entries of the configured registry | |
-| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only) | |
+| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only); `?dry_run=true` checks and keeps nothing ([above](#installing-modules)) | |
 | `GET /v1/operator/packages` | the installed module packages (below) | |
 | `GET /v1/operator/modules/sync` | sync state of the container (above) | |
 | `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) | |
