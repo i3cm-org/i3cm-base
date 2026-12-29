@@ -90,6 +90,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the module no longer defines) and `block_removed` (a block the profile's new version lacks); a
   module sync and the tenants of a sync job (`GET /v1/operator/modules/sync/{job}`) carry them
   in `withdraws` and the whole as `report`. Feature `install-dry-run`.
+- **An end with a maximum is checked at the link.** A link that would give an end more links than
+  its maximum is refused at once with `integrity.violated` (`cardinality.violated`), not only at
+  the end of the order. Before, an order could link a second target to an end of at most one,
+  let a hook check the first and act on the second, and end the first link again before the
+  order ended. Upgrade note: to replace a link, end the old one first; an order that links the
+  new one first is now refused.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 
