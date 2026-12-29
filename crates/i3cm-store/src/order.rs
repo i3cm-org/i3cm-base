@@ -647,7 +647,15 @@ pub(crate) struct Exec<'a> {
     /// The seats and their holders of rooms read for derived references, under the room's seat
     /// lock (see [`Exec::lock_seats`]); a room's entry goes when this order changes its seating.
     pub(crate) seat_holders: BTreeMap<Uuid, Vec<(String, Uuid, Vec<Uuid>)>>,
+    /// For the `create` with `sameWholeAs` this run applies: the id the session reserved for the
+    /// new object and the links to the wholes it planned (or why it could not), as the link
+    /// hooks saw them before (see [`crate::session::Session::reserve_create`]).
+    pub(crate) reserved: Option<Reserved>,
 }
+
+/// A `create` with `sameWholeAs` laid out before its hooks run: the id of the new object and its
+/// links to the model object's wholes (reference, whole), or the error making them would give.
+pub(crate) type Reserved = (Uuid, std::result::Result<Vec<(String, Uuid)>, BaseError>);
 
 /// What an order freezes at its end, and what that checks then.
 #[derive(Default, Clone)]
@@ -3148,11 +3156,30 @@ impl Exec<'_> {
         }
     }
 
-    /// `sameWholeAs`: link the new object `id` to each whole of the model object, over the same
-    /// reference if the object can be a part over it, else over the one part reference that
-    /// fits both; with the caller's rights, the whole never named in an answer.
-    async fn same_whole(&mut self, id: Uuid, m: &str) -> Result<()> {
-        let m = self.model_object(m).await?;
+    /// `sameWholeAs`: link the new object `id` to each whole of the model object, with the
+    /// caller's rights, the whole never named in an answer. `planned`: the links laid out before
+    /// the hooks ran ([`Exec::same_whole_links`]), made as the link hooks saw them.
+    async fn same_whole(&mut self, id: Uuid, m: &str, planned: Option<std::result::Result<Vec<(String, Uuid)>, BaseError>>) -> Result<()> {
+        let links = match planned {
+            Some(p) => p?,
+            None => {
+                let m = self.model_object(m).await?;
+                let mine: BTreeSet<String> = types_of(self.tx, self.tenant(), id, None).await?.into_keys().collect();
+                self.same_whole_links(&mine, m).await?
+            }
+        };
+        for (reference, w) in links {
+            self.unnamed.insert(w);
+            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
+            hide_ids(r, &[w])?;
+        }
+        Ok(())
+    }
+
+    /// The links `sameWholeAs` makes for a new object of types `mine` (with those they imply)
+    /// after model object `m`: to each whole of `m`, over the same reference if the object can be
+    /// a part over it, else over the one part reference that fits both. Reads only.
+    pub(crate) async fn same_whole_links(&self, mine: &BTreeSet<String>, m: Uuid) -> Result<Vec<(String, Uuid)>> {
         let tenant = self.tenant();
         let refs = crate::parts::part_refs(self.m);
         let wholes: Vec<(String, Uuid)> = crate::parts::links(self.tx, self.m, tenant, By::Part, &[m], Other::Live, Valid::Current)
@@ -3160,10 +3187,7 @@ impl Exec<'_> {
             .into_iter()
             .map(|l| (refs[l.r].name.clone(), l.whole))
             .collect();
-        if wholes.is_empty() {
-            return Ok(());
-        }
-        let mine: BTreeSet<String> = types_of(self.tx, tenant, id, None).await?.into_keys().collect();
+        let mut out = vec![];
         for (name, w) in wholes {
             let fits = self.m.ref_def(&name).is_some_and(|d| self.m.set_is_a(mine.iter(), &d.holder.type_name));
             let reference = if fits {
@@ -3194,11 +3218,28 @@ impl Exec<'_> {
                     }
                 }
             };
-            self.unnamed.insert(w);
-            let r = self.link(&reference, &id.to_string(), &w.to_string(), &None).await;
-            hide_ids(r, &[w])?;
+            out.push((reference, w));
         }
-        Ok(())
+        Ok(out)
+    }
+
+    /// Before a `create` with `sameWholeAs` runs with its hooks: the id the new object will get
+    /// and the links to the model object's wholes it will make (or the error that would give,
+    /// raised when the operation reaches its wholes). `None` for any other operation, and when the
+    /// model object cannot be resolved or read (the operation refuses that as before).
+    pub(crate) async fn plan_same_whole(&self, op: &Op) -> Result<Option<Reserved>> {
+        let Op::Create { types, same_whole_as: Some(m), .. } = op else { return Ok(None) };
+        let Ok(m) = self.model_object(m).await else { return Ok(None) };
+        let explicit: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
+        let mine = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
+        let links = self.same_whole_links(&mine, m).await;
+        // a failure to read is the order's own: not deferred
+        if let Err(e) = &links
+            && e.kind == i3cm_core::ErrorKind::Internal
+        {
+            return Err(e.clone());
+        }
+        Ok(Some((Uuid::new_v4(), links)))
     }
 
     /// Link `from` to `to` over `reference` (operation `link`).
@@ -3589,7 +3630,9 @@ impl Exec<'_> {
             Op::Seat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, true)).await?,
             Op::Unseat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, false)).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
-                let id = Uuid::new_v4();
+                // a `sameWholeAs` laid out before its hooks: the id and links they saw
+                let planned = same_whole_as.as_ref().and(self.reserved.take());
+                let id = planned.as_ref().map_or_else(Uuid::new_v4, |(id, _)| *id);
                 if let Some(l) = local
                     && self.local.insert(l.clone(), id).is_some()
                 {
@@ -3627,7 +3670,7 @@ impl Exec<'_> {
                 }
                 self.mark_module_origin(id, types).await?;
                 if let Some(m) = same_whole_as {
-                    self.same_whole(id, m).await?;
+                    self.same_whole(id, m, planned.map(|(_, l)| l)).await?;
                 }
             }
             Op::Update { id, types } => {

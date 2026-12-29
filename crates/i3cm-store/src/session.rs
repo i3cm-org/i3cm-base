@@ -90,6 +90,8 @@ enum ExecTask<'a> {
     Freeze,
     /// Lay out a clone (`Op::Clone`) into the steps given.
     ClonePlan(&'a Op, &'a mut Vec<crate::order::CloneStep>),
+    /// Lay out the links of a `create` with `sameWholeAs`.
+    PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
     /// One page of the references in the way of what the order deleted (anchor, size, only
     /// those pointing at these targets, answer).
     Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
@@ -190,6 +192,10 @@ pub struct Session {
     /// The operation (its address) whose read check [`Session::check_before_hooks`] made: its
     /// `apply` does not ask again.
     checked: Option<usize>,
+    /// The operations `create` with `sameWholeAs` (their addresses) that
+    /// [`Session::reserve_create`] laid out and that did not run yet (hooks of module code
+    /// between nest), with the id and links reserved for each: its `apply` makes exactly these.
+    reserved: Vec<(usize, crate::order::Reserved)>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -332,6 +338,7 @@ impl Store {
             frozen_skipped: BTreeMap::new(),
             guards: 0,
             checked: None,
+            reserved: vec![],
             tx: None,
             tx_changes: None,
         };
@@ -679,6 +686,8 @@ impl Session {
             self.state.admin_before = Some(had);
         }
         let pre_checked = self.checked.take() == Some(op as *const Op as usize);
+        let at = op as *const Op as usize;
+        let reserved = self.reserved.iter().position(|(a, _)| *a == at).map(|i| self.reserved.remove(i).1);
         let before: BTreeSet<Uuid> = self.state.new_objects.clone();
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
@@ -721,6 +730,7 @@ impl Session {
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
             seat_changes: st.seat_changes,
+            reserved,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -886,6 +896,35 @@ impl Session {
         self.state.rules_dirty = dirty;
         res?;
         Ok(steps.into_iter().map(|step| Op::CloneOne { step: Box::new(step) }).collect())
+    }
+
+    /// Before a `create` with `sameWholeAs` runs with its hooks (after
+    /// [`Session::check_before_hooks`]): reserve the id of the new object and lay out its links to
+    /// the model object's wholes, as `apply` of this very operation then makes them. Answers the
+    /// id and the links (reference, whole) for the link hooks; `None` for any other operation, or
+    /// when the links cannot be made (the operation refuses then, where it would have). Nothing
+    /// is written.
+    pub async fn reserve_create(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<(Uuid, Vec<(String, Uuid)>)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Create { same_whole_as: Some(_), .. }) {
+            return Ok(None);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = None;
+        let res = self.run_exec(store, ctx, ExecTask::PlanSameWhole(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let Some(r) = out else { return Ok(None) };
+        let planned = r.1.as_ref().ok().map(|l| (r.0, l.clone()));
+        self.reserved.push((op as *const Op as usize, r));
+        Ok(planned)
+    }
+
+    /// Forget what [`Session::reserve_create`] reserved for `op` once it ran or failed (its
+    /// address may be another operation's later).
+    pub fn drop_reserved(&mut self, op: &Op) {
+        let at = op as *const Op as usize;
+        self.reserved.retain(|(a, _)| *a != at);
     }
 
     /// What the clone with id `id` reports (`cloned` of the answer), once it is made.
@@ -1095,6 +1134,7 @@ impl Session {
             originals: std::sync::Mutex::new(st.originals),
             leaves: st.leaves,
             seat_changes: st.seat_changes,
+            reserved: None,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1102,6 +1142,7 @@ impl Session {
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
             ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
+            ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
             ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
             ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
             ExecTask::Readable(ids, out) => {
@@ -1231,6 +1272,7 @@ impl Session {
                 originals: std::sync::Mutex::new(st.originals),
                 leaves: st.leaves,
                 seat_changes: st.seat_changes,
+                reserved: None,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause

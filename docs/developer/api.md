@@ -353,7 +353,9 @@ rule that holds for it places it again on its own). A model object with no room 
 `create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
 of the model object (`@partOf`), over the same reference, or over the one part reference that fits
 the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
-`link`; a model object without a whole gives a new object without one. `sameWholeAs` goes with
+`link`; a model object without a whole gives a new object without one. These links fire the link
+hooks of module code like an explicit `link` ([modules](modules.md)): a hook guarding the whole may
+refuse the `create`. `sameWholeAs` goes with
 `sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
 (the root room), and lies in its whole's rooms as every part does. Both need read on the model
 object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
@@ -1960,7 +1962,10 @@ holds are not; of a `@mutual` reference too, only the links the object holds), a
 (`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
 (over two part references) is cloned once and hangs at both their clones. A link between two objects
 of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
-that points to the next page points to the clone of that page in the clone. A link to an object
+that points to the next page points to the clone of that page in the clone. Each of these links (a
+clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
+of module code like an explicit `link` ([modules](modules.md)): a hook guarding a whole may refuse
+the clone. A link to an object
 outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
 alone to another part of its whole. Where the target takes only one such link (an end with at most
 one link, or a `@mutual` reference), the clone then fails on the end state with the cardinality

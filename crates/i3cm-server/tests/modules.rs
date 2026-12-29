@@ -3346,6 +3346,103 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
     });
 }
 
+/// The links the kernel makes for a new object fire the link hooks like an explicit `link`: a
+/// `create` with `sameWholeAs` and a clone of a part are refused by a `before` hook guarding the
+/// whole (the answer naming no whole taken from the model object), the `after` hooks see the
+/// links of those that go through.
+#[test]
+fn link_hooks_guard_the_wholes_of_same_whole_and_clones() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        for r in cat["references"].as_array_mut().unwrap() {
+            if r["name"] == "example:Note.parent" {
+                r["partOf"] = json!(true);
+            }
+        }
+        // a note's parent must be a label (`checkScheme` refuses any other end)
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "example:Note", "on": "link", "end": "parent", "phase": "before", "op": "checkScheme"}));
+        let p = model.with_file_name("catalog-whole-guard.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("whole_guard")).await;
+        e.activate().await;
+        // a whole that is a label while its part is linked, then no longer: guarded
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "guarded whole"}, "example:Label": {"code": "W"}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "linkhook part"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"},
+            {"op": "create", "ref": "o", "types": {"example:Note": {"title": "open whole"}, "example:Label": {"code": "O"}}},
+            {"op": "create", "ref": "k", "types": {"example:Note": {"title": "linkhook open part"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "o"},
+            {"op": "detach", "id": "w", "type": "example:Label"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (w, c, o, k) = (id("w"), id("c"), id("o"), id("k"));
+        // an explicit link to the guarded whole is refused
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "n"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "n", "to": w}]}),
+            )
+            .await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        // so is a create taking the guarded whole over from a part (the whole not named)
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "sameRoomsAs": c, "sameWholeAs": c, "types": {"example:Note": {"title": "linkhook new"}}}]}),
+            )
+            .await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole of the model object: {x}");
+        // and a clone of the part, which hangs at the same whole
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": c, "ref": "n"}]})).await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole of the source: {x}");
+        let notes = e.notes().await;
+        let at_w: Vec<&String> = notes.iter().filter(|n| n.starts_with("link parent") && n.ends_with(&w)).collect();
+        assert_eq!(at_w, vec![&format!("link parent {c} {w}")], "nothing of the refused orders stays: {notes:?}");
+
+        // an open whole: both go through, and the after hooks see the links (holder and whole)
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "sameRoomsAs": k, "sameWholeAs": k, "types": {"example:Note": {"title": "linkhook new"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{x}");
+        let n = x["created"]["n"].as_str().unwrap().to_string();
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": k, "ref": "m"}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let m = x["created"]["m"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("link parent {n} {o}")), "the link hook saw sameWholeAs: {notes:?}");
+        assert!(notes.contains(&format!("link parent {m} {o}")), "the link hook saw the clone's whole: {notes:?}");
+        for x in [&n, &m] {
+            let (_, v) = e.get(&format!("/v1/objects/{x}/ends/parent")).await;
+            assert_eq!(v.as_array().map(|a| a.len()), Some(1), "{x} hangs at the open whole: {v}");
+        }
+        // a clone of the whole takes its part along: the part's clone hangs at the whole's clone
+        // (a link inside the clone), seen by the hook as well
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": o, "ref": "q", "types": {"example:Label": {"code": "Q"}}}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let q = x["created"]["q"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert!(notes.iter().any(|t| t.starts_with("link parent ") && t.ends_with(&format!(" {q}"))), "{notes:?}");
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {

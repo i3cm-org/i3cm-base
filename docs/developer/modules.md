@@ -1117,6 +1117,18 @@ export const filters: Record<string, FilterDef> = {
   of the reference at its other type (`id` and `other` are then swapped). A `create` or `update`
   hook is no substitute: a link or unlink does not run it. `typecat check` resolves the end the
   same way, also with `--server none`.
+  The links the kernel makes for a new object fire these hooks like an explicit `link` with the
+  same reference, holder and target, in every phase (`before`, `after`, `commit`, and they count
+  for transaction hooks): the links of a `create` with `sameWholeAs` to the wholes of the model
+  object, and those of each object of a clone (to its wholes, the links taken over, and links of
+  objects of the clone made before it that end at it). A `before` hook that refuses one refuses
+  the `create` or the clone, so a module guarding the parts of its wholes with a link hook is asked
+  for these as well. `op` is the `create` (for a clone, as hooks of a clone see it); in phase
+  `before` the new object does not exist yet (`id` names it, its types come from the operation),
+  so read the other end (`other`). A whole taken from a model object or a clone's source is never
+  named in the answer: a refusal of such a hook loses the parameters that name it, and its id in
+  the description. Links the kernel keeps itself (`base:clonedFrom`, references derived from seats)
+  fire no link hooks, as before.
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of
   the order, after all operations and filter hooks, with a read-only handle on the end state
