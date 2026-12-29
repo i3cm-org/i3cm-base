@@ -314,7 +314,7 @@ test("right before each step the server checks again: new notes do not stop the 
   assert.deepEqual(sales.differences.map((d) => [d.kind, d.right.profile]), [["server-only", "sales:x"]], "compared with what was shown at the click");
   const text = (e) => (e?.children ?? []).map((x) => (typeof x === "string" ? x : x?.children?.length ? text(x) : x?.textContent ?? "")).join("");
   const diff = find(c, (x) => x.getAttribute("class") === "mc-diff");
-  assert.ok(diff && text(diff).includes("only on the server: sales:x"), "no alert: the block is part of the result's live region");
+  assert.ok(diff && text(diff).includes("only on the server: sales:x"), "listed in the result");
   assert.equal(diff.getAttribute("role"), null);
 });
 

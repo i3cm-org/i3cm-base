@@ -669,7 +669,7 @@ export class BaseModuleConsole extends HTMLElement {
           el("p", { role: once(r) }, t("Checked by the server in a dry run for every tenant.")),
           // withdrawals of all tenants first, each named with its tenant; a report that cannot be
           // read may hide some: that is said here as well, naming the tenants
-          v.tenants.some((x) => !x.report) ? el("p", { class: "mc-withdrawals mc-unread" }, fill(t("The update may withdraw something where a tenant's report could not be read: {tenants}"), { tenants: v.tenants.filter((x) => !x.report).map((x) => x.name).join(", ") })) : null,
+          v.tenants.some((x) => !x.report) ? el("p", { class: "mc-unread" }, fill(t("The update may withdraw something where a tenant's report could not be read: {tenants}"), { tenants: v.tenants.filter((x) => !x.report).map((x) => x.name).join(", ") })) : null,
           withdrawalsOf(v.tenants).length ? el("section", { class: "mc-withdrawals" }, el("h4", {}, t("Withdrawals")), ...this.#reportGroups(withdrawalsOf(v.tenants))) : null,
           v.tenants.length ? el("ul", { class: "mc-tenants" }, v.tenants.map((x) => el("li", { "data-tenant": x.tenant ?? "" }, `${t("Tenant")} ${x.name}`,
             x.report ? this.#renderReport({ ...x.report, withdraws: [] }) : el("p", { class: "error-hint" }, t("The report of this tenant could not be read."))))) : el("p", { class: "empty" }, t("No tenants."))),
