@@ -677,6 +677,7 @@ async fn version_names_the_features() {
     for want in [
         "install-dry-run",
         "link-replace",
+        "seat-adopt",
         "weak-references",
         "get-with",
         "solo-http",

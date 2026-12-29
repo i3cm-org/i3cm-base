@@ -211,6 +211,12 @@ impl Order {
         self.ops.push(json!({"op": "unseat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
         self
     }
+    /// Make group `group`, lying in room `room`, the seat group of seat `seat` (module code of the
+    /// room kind's module only).
+    pub fn adopt(&mut self, room: impl IdRef, seat: &str, group: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "adopt", "room": room.id_ref(), "seat": seat, "group": group.id_ref()}));
+        self
+    }
     /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
     pub fn hide(&mut self, id: impl IdRef, reason: Option<&str>) -> &mut Self {
         let mut op = json!({"op": "hide", "id": id.id_ref()});

@@ -768,6 +768,11 @@ pub const HINTS: &[(&str, &str)] = &[
     ("seat.not_holder", "GET /v1/rooms/{id}/seats lists the holders of each seat"),
     ("seat.kernel_only", "seat and unseat holders with the seat routes or the order operations seat and unseat"),
     ("seat.retired", "the room kind is retired: its seats take no new holders"),
+    (
+        "seat.adopt_mismatch",
+        "end the group's other assignments and its memberships in other groups first, in the same order; params name what is missing or extra",
+    ),
+    ("seat.adopt_exists", "the seat has its seat group at the room already: seat the members there instead"),
     ("seat.foreign_profile", "a seat names profiles of its own module only"),
     ("seat.profile_fixed_room", "give a seat profiles whose rights name no room of their own and that are not assigned from data"),
     ("seat.profile_broad", "narrow the seat's profile to the types the room kind needs"),

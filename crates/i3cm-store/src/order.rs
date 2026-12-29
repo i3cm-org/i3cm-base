@@ -252,6 +252,14 @@ pub enum Op {
         seat: String,
         holder: String,
     },
+    /// Make group `group`, lying in room `room` (a room with a kind), the seat group of seat
+    /// `seat`: its live assignments are exactly the seat's profiles at the room, its members
+    /// become the seat's holders. Only a carrier of the kind's module, with the rights to seat.
+    Adopt {
+        room: String,
+        seat: String,
+        group: String,
+    },
     /// A new object like object `id`: its types, values, content, texts, the links it holds and
     /// its parts, in room `room` (or the rooms of `sameRoomsAs`); a clone of a part hangs at the
     /// same whole. `ref` names the clone in the operations after it; `types` gives values of
@@ -802,7 +810,7 @@ fn changes_visibility(m: &Model, op: &Op) -> bool {
         }
         Op::Create { types, .. } => types.keys().any(|t| grant(t)),
         Op::Attach { type_name, .. } | Op::Detach { type_name, .. } => grant(type_name),
-        Op::Seat { .. } | Op::Unseat { .. } => true,
+        Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } => true,
         _ => false,
     }
 }
@@ -881,6 +889,10 @@ pub(crate) async fn check_visible(
         Op::Seat { room, holder, .. } | Op::Unseat { room, holder, .. } => {
             must.extend(resolve(room));
             must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h)));
+        }
+        Op::Adopt { room, group, .. } => {
+            must.extend(resolve(room));
+            must.extend(resolve(group));
         }
         Op::Link { reference, from, to, .. } => {
             must.extend(resolve(from));
@@ -998,7 +1010,7 @@ pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
     }
     match op {
         // an order of an agent a person invited seats and unseats nobody, whatever the room
-        Op::Seat { .. } | Op::Unseat { .. } if ctx.delegated.is_some() && !kernel => {
+        Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } if ctx.delegated.is_some() && !kernel => {
             return Err(refused(GROUP_MEMBERSHIP));
         }
         Op::Create { types, .. } => {
@@ -3937,6 +3949,7 @@ impl Exec<'_> {
             Op::CloneOne { step } => self.clone_one(step).await?,
             Op::Seat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, true)).await?,
             Op::Unseat { room, seat, holder } => Box::pin(self.seat_op(room, seat, holder, false)).await?,
+            Op::Adopt { room, seat, group } => Box::pin(self.adopt_op(room, seat, group)).await?,
             Op::Create { local, room, types, same_rooms_as, same_whole_as } => {
                 // a `sameWholeAs` laid out before its hooks: the id and links they saw
                 let planned = match (same_whole_as, self.reserved.take()) {

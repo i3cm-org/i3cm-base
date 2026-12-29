@@ -167,6 +167,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   person's own room (settings) into another room refuses the order with `room.park_boundary`
   before it looks at the carrier's rights; it answered `placement.denied` (`art` `read`) when the
   carrier could not read the object.
+- **Groups become seats (`adopt`).** The new order operation `{"op": "adopt", "room", "seat",
+  "group"}` turns an existing group lying in a room with a kind into the seat group of `seat`,
+  for the step from groups to seats in existing tenants. Only module code of the kind's module as
+  its carrier adopts, with the rights of seating. The group's live assignments must be exactly the
+  seat's profiles at the room (`seat.adopt_mismatch`, `reason` `assignments` with `missing` and
+  `extra`; also `room`, `member`, `single`, `group`), and the seat must have no seat group there
+  yet (`seat.adopt_exists`); every member passes the checks of `seat`. The kernel renames the
+  group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its assignments; members
+  keep exactly their rights, the `seat` hook runs per member with `add`, and derived references
+  are written. The Rust client has `Order::adopt`. Feature `seat-adopt`.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

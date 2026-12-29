@@ -138,9 +138,12 @@ fn module() -> Value {
                 {"sign": "+", "art": ["read", "delete"], "types": ["base:Room"], "room": "root"}]},
             {"name": "sx:desk", "assign": "account", "rights": [
                 {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership"], "room": "root"},
-                {"sign": "+", "art": ["read", "write", "create"], "types": ["sx:Mailbox", "base:Room", "base:Folder", "base:Person", "base:Account", "base:Group"], "room": "root"}]}
+                {"sign": "+", "art": ["read", "write", "create"], "types": ["sx:Mailbox", "base:Room", "base:Folder", "base:Person", "base:Account", "base:Group"], "room": "root"}]},
+            {"name": "sx:mover", "assign": "account", "rights": [
+                {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership", "base:Assignment"], "room": "root"},
+                {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["sx:Mailbox", "base:Room", "base:Person", "base:Account", "base:Group", "base:GroupMembership", "base:Assignment"], "room": "root"}]}
         ],
-        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}, {"name": "sx:janitor", "profiles": ["sx:janitor"]}]})
+        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}, {"name": "sx:janitor", "profiles": ["sx:janitor"]}, {"name": "sx:mover", "profiles": ["sx:mover"]}]})
 }
 
 struct Env {
@@ -1101,4 +1104,151 @@ async fn the_modules_carrier_may_fill_an_operation_seat() {
     ctx.module_code = None;
     let v = env.store.room_seats(&ctx, room, "en").await.unwrap();
     assert_eq!(seat_of(&v, "clerk")["_may"]["seat"], false, "{v}");
+}
+
+impl Env {
+    /// Group `name` lying in room `room` with `members`, holding `profiles` at their rooms.
+    async fn group_in(&self, room: Uuid, name: &str, members: &[Uuid], profiles: &[(&str, Uuid)]) -> (Uuid, Vec<Uuid>) {
+        let g = self.make(room, json!({"base:Group": {"name": name}})).await;
+        for (i, m) in members.iter().enumerate() {
+            let mut o = Order::new();
+            let l = format!("k{i}");
+            o.create(&l, Some(room), json!({"base:GroupMembership": {}}));
+            o.link("base:GroupMembership.group", l.as_str(), g);
+            o.link("base:GroupMembership.member", l.as_str(), *m);
+            self.admin.order(&o).await.unwrap();
+        }
+        let mut asg = vec![];
+        for (p, r) in profiles {
+            asg.push(self.admin.assign_in(p, g, *r).await.unwrap());
+        }
+        (g, asg)
+    }
+
+    /// An order as code of module `sx` running as its carrier `sx:mover`, with the error itself.
+    async fn as_mover(&self, ops: Vec<Value>) -> Result<i3cm_store::order::OrderResult, i3cm_core::BaseError> {
+        let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": ops})).unwrap();
+        self.store.execute_as_carrier(self.tenant, "sx", "sx:mover", &order).await
+    }
+}
+
+fn adopt(room: Uuid, seat: &str, group: Uuid) -> Value {
+    json!({"op": "adopt", "room": room.to_string(), "seat": seat, "group": group.to_string()})
+}
+
+/// `adopt`: a group whose assignments are exactly a seat's profiles at the room becomes that
+/// seat's group, renamed and marked by the kernel; its members hold the seat with the rights they
+/// had, the seat hook hears each of them (`add`), the derived references follow, and from then on
+/// the seat is the kernel's like any other.
+#[tokio::test]
+async fn adopt_turns_a_group_into_a_seat() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("ada").await;
+    let (anna, anna_c) = env.person("anna", &[]).await;
+    let (bert, bert_c) = env.person("bert", &[]).await;
+    let (carl, carl_c) = env.person("carl", &[]).await;
+    let (g, asg) = env.group_in(room, "readers of ada", &[anna, bert], &[("sx:reader", room)]).await;
+    anna_c.get_object(mailbox, None).await.unwrap();
+    bert_c.get_object(mailbox, None).await.unwrap();
+    // in a session: the seat changes the hooks would hear
+    let a = env.store.module_carrier(env.tenant, "sx", "sx:mover").await.unwrap();
+    let mut ctx = env.store.ctx(env.tenant, a).await.unwrap();
+    ctx.order.module = Some("sx".into());
+    ctx.module_code = Some("sx".into());
+    let mut s = env.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+    let op: i3cm_store::order::Op = serde_json::from_value(adopt(room, "reader", g)).unwrap();
+    s.apply(&env.store, &mut ctx, &op).await.unwrap();
+    let mut heard: Vec<(Uuid, bool, String)> = s.take_seat_changes().into_iter().map(|c| (c.holder, c.add, c.seat)).collect();
+    heard.sort();
+    let mut want = vec![(anna, true, "reader".to_string()), (bert, true, "reader".to_string())];
+    want.sort();
+    assert_eq!(heard, want, "the seat hook hears each member once, add");
+    s.finish(&env.store, &mut ctx, true).await.unwrap();
+    // the seat lists the members; the group is renamed, its assignment's origin the seat's
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    let mut both = vec![anna, bert];
+    both.sort();
+    assert_eq!(holder_ids(seat_of(&v, "reader")), both);
+    let gv = env.get(&env.admin, &format!("/objects/{g}")).await;
+    assert!(gv.to_string().contains(&format!("seat:{room}:reader")), "{gv}");
+    let list = env.get(&env.admin, &format!("/assignments?carrier={g}")).await;
+    let list = list.as_array().cloned().unwrap_or_else(|| list["items"].as_array().cloned().unwrap_or_default());
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["id"].as_str(), Some(asg[0].to_string().as_str()), "the same assignment: no gap");
+    assert_eq!(list[0]["origin"], "seat:sx:mailbox/reader", "{list:?}");
+    // the rights stay: no more, no less
+    anna_c.get_object(mailbox, None).await.unwrap();
+    bert_c.get_object(mailbox, None).await.unwrap();
+    assert_eq!(err_id(carl_c.get_object(mailbox, None).await.unwrap_err()), "object.not_found");
+    assert_eq!(env.ends(mailbox, "readers").await, both, "derived references written");
+    // from now on the seat is the kernel's: seating goes into the same group, direct writes are refused
+    env.seat(&env.admin, room, "reader", carl).await.unwrap();
+    carl_c.get_object(mailbox, None).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "reader")).len(), 3, "{v}");
+    env.unseat(&env.admin, room, "reader", anna).await.unwrap();
+    assert_eq!(err_id(anna_c.get_object(mailbox, None).await.unwrap_err()), "object.not_found");
+    let mut o = Order::new();
+    o.update(g, json!({"base:Group": {"name": "again"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.kernel_only");
+    // a second group for the same seat: the seat has its group already
+    let (h, _) = env.group_in(room, "more readers", &[anna], &[("sx:reader", room)]).await;
+    assert_eq!(env.as_mover(vec![adopt(room, "reader", h)]).await.unwrap_err().error_id, "seat.adopt_exists");
+    // adopting the seat group again: it is one already
+    assert_eq!(env.as_mover(vec![adopt(room, "porter", g)]).await.unwrap_err().error_id, "seat.holder_invalid");
+}
+
+/// `adopt` refuses a group that does not match the seat (`seat.adopt_mismatch`, naming the
+/// difference) and a caller who is not a carrier of the kind's module; the module ends the
+/// group's assignment at another room in the same order first.
+#[tokio::test]
+async fn adopt_refuses_what_does_not_match() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("bea").await;
+    let (other, _) = env.mailbox("other").await;
+    let (anna, anna_c) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    // a profile beyond the seat's
+    let (g, _) = env.group_in(room, "extra", &[anna], &[("sx:reader", room), ("sx:porter", room)]).await;
+    let e = env.as_mover(vec![adopt(room, "reader", g)]).await.unwrap_err();
+    assert_eq!(e.error_id, "seat.adopt_mismatch", "{e:?}");
+    assert_eq!(e.params["reason"], "assignments", "{e:?}");
+    assert_eq!(e.params["extra"][0]["profile"], "sx:porter", "{e:?}");
+    assert_eq!(e.params["missing"], json!([]), "{e:?}");
+    // a profile of the seat missing
+    let (g, _) = env.group_in(room, "none", &[anna], &[]).await;
+    let e = env.as_mover(vec![adopt(room, "reader", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["missing"]), ("seat.adopt_mismatch", &json!(["sx:reader"])), "{e:?}");
+    // an assignment at another room
+    let (g, asg) = env.group_in(room, "two rooms", &[anna], &[("sx:reader", room), ("sx:reader", other)]).await;
+    let e = env.as_mover(vec![adopt(room, "reader", g)]).await.unwrap_err();
+    assert_eq!(e.error_id, "seat.adopt_mismatch", "{e:?}");
+    assert_eq!(e.params["extra"][0]["room"].as_str(), Some(other.to_string().as_str()), "{e:?}");
+    // a caller who is not the module's carrier: not even the guardian
+    let mut o = Order::new();
+    o.delete(asg[1]);
+    o.adopt(room, "reader", g);
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "seat.operation_only");
+    // ... the module ends the other assignment in the same order, then adopts
+    env.as_mover(vec![json!({"op": "delete", "id": asg[1].to_string()}), adopt(room, "reader", g)]).await.unwrap();
+    anna_c.get_object(mailbox, None).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "reader")), [anna]);
+    // single: a group of two members, or with a group as member
+    let (g, _) = env.group_in(room, "owners", &[anna, bert], &[("sx:owner", room)]).await;
+    let e = env.as_mover(vec![adopt(room, "owner", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("single")), "{e:?}");
+    let inner = env.group("inner", &[anna]).await;
+    let (g, _) = env.group_in(room, "nested owner", &[inner], &[("sx:owner", room)]).await;
+    let e = env.as_mover(vec![adopt(room, "owner", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("single")), "{e:?}");
+    // a group that is itself a member of another group
+    let (g, _) = env.group_in(room, "member", &[anna], &[("sx:porter", room)]).await;
+    env.group("outer", &[g]).await;
+    let e = env.as_mover(vec![adopt(room, "porter", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("member")), "{e:?}");
+    // a group that lies elsewhere
+    let (g, _) = env.group_in(env.root, "elsewhere", &[anna], &[("sx:porter", room)]).await;
+    let e = env.as_mover(vec![adopt(room, "porter", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("room")), "{e:?}");
 }

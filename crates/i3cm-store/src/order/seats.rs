@@ -52,6 +52,15 @@ pub struct SeatChange {
     pub add: bool,
 }
 
+/// A live assignment a group holds: its id, profile, `profileRooms`, mask and room.
+struct HeldAssignment {
+    id: Uuid,
+    profile: String,
+    profile_rooms: bool,
+    mask: Option<String>,
+    room: Option<Uuid>,
+}
+
 /// For each derived reference of an object: the holders it should point to and its live links
 /// (link id, target).
 type DerivedPlan = Vec<(BTreeSet<Uuid>, Vec<(Uuid, Uuid)>)>;
@@ -373,6 +382,212 @@ impl Exec<'_> {
         }
         self.seat_holders.remove(&room);
         self.sync_derived(room, &kind).await
+    }
+
+    /// `adopt`: group `group`, lying in room `room`, becomes the seat group of seat `seat` of the
+    /// room's kind, with its members as holders. Only a carrier of the kind's module adopts, with
+    /// the rights to seat (`grant` on `base:GroupMembership` at the room and the limits of
+    /// granting over the seat's profiles). The group's live assignments must be exactly the
+    /// seat's profiles at the room (no `profileRooms`, no mask; `seat.adopt_mismatch` names what is
+    /// missing and what is extra); it is no member of another group; every member passes the
+    /// checks of `seat`, and a `single` seat takes one account. A seat group the seat has at the
+    /// room already: `seat.adopt_exists`. The kernel renames the group `seat:<room>:<seat>`,
+    /// marks it, and writes the origin of its assignments as the seat's, so the group gains or
+    /// loses no right in the step; each member is noted as seated (`add`) and the derived
+    /// references are written.
+    pub(super) async fn adopt_op(&mut self, room: &str, seat: &str, group: &str) -> Result<()> {
+        let tenant = self.tenant();
+        let room = self.resolve(room)?;
+        let group = self.resolve(group)?;
+        if self.ctx.delegated.is_some() && !self.ctx.subject.kernel() {
+            return Err(delegated_refusal(self.ctx, GROUP_MEMBERSHIP));
+        }
+        let kernel = self.ctx.subject.kernel();
+        self.hold(&[room], false).await?;
+        self.lock_seats(&[room]).await?;
+        self.live(room).await?;
+        let path = anc_path(self.tx, tenant, room).await?;
+        if !types_of(self.tx, tenant, room, None).await?.contains_key(ROOM) {
+            return Err(seat_unknown(room, seat));
+        }
+        let kind = self.room_kind_of(room).await?.ok_or_else(|| seat_unknown(room, seat))?;
+        let (module, def) = match self.m.room_kind(&kind) {
+            Some((m, k)) if !self.ctx.inactive.contains(&m.name) => (m.name.clone(), k.clone()),
+            _ => return Err(seat_unknown(room, seat)),
+        };
+        let sd = def.seat(seat).cloned().ok_or_else(|| seat_unknown(room, seat))?;
+        if def.retired {
+            return Err(BaseError::conflict("seat.retired", "the room kind is retired: its seats take no new holders")
+                .with("room", room.to_string())
+                .with("kind", kind.clone()));
+        }
+        if !kernel {
+            if !self.carrier_of(&module).await? {
+                return Err(BaseError::conflict("seat.operation_only", "only the room kind's module adopts a group as a seat")
+                    .with("room", room.to_string())
+                    .with("seat", seat));
+            }
+            let places = vec![path.clone()];
+            if !self.ctx.subject.may(Art::Grant, GROUP_MEMBERSHIP, &places) {
+                return Err(denied(Art::Grant, GROUP_MEMBERSHIP).with("room", room.to_string()));
+            }
+            for p in &sd.profiles {
+                let Some(info) = super::profile_info(self.tx, tenant, p).await? else { continue };
+                let g = super::grants::Grant { profile: p.clone(), room, profile_rooms: false };
+                self.check_limits(&g, &info, &path).await?;
+            }
+        }
+        if self.seat_group(room, seat).await?.is_some() {
+            return Err(BaseError::conflict("seat.adopt_exists", "the seat has a seat group at the room already")
+                .with("room", room.to_string())
+                .with("seat", seat));
+        }
+        let mismatch = |reason: &str| {
+            BaseError::conflict("seat.adopt_mismatch", "the group does not match the seat")
+                .with("room", room.to_string())
+                .with("seat", seat)
+                .with("group", group.to_string())
+                .with("reason", reason)
+        };
+        // the group: a live base:Group lying in the room, no seat group yet
+        let (rooms, _) = self.live(group).await?;
+        let gtypes = types_of(self.tx, tenant, group, None).await?;
+        if !self.m.set_is_a(gtypes.keys(), GROUP) {
+            return Err(mismatch("group"));
+        }
+        if self.seat_of_group(group).await?.is_some() {
+            return Err(holder_invalid(group, "seat"));
+        }
+        if !rooms.contains(&room) {
+            return Err(mismatch("room").hint("put the group into the room first"));
+        }
+        // no member of another group
+        if let Some(mr) = self.m.ref_def(MEMBERSHIP_MEMBER).map(ref_table) {
+            let member_of = self
+                .tx
+                .query_opt(
+                    &format!(
+                        "SELECT 1 FROM {mr} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL LIMIT 1"
+                    ),
+                    &[&tenant, &group],
+                )
+                .await
+                .map_err(db)?;
+            if member_of.is_some() {
+                return Err(mismatch("member").hint("end the group's memberships in other groups first, in the same order"));
+            }
+        }
+        // its live assignments: exactly the seat's profiles at the room
+        let assignments = self.held_assignments(group).await?;
+        let want: BTreeSet<&str> = sd.profiles.iter().map(String::as_str).collect();
+        let mut have: BTreeSet<&str> = BTreeSet::new();
+        let mut extra: Vec<Value> = vec![];
+        for a in &assignments {
+            if a.room == Some(room) && want.contains(a.profile.as_str()) && !a.profile_rooms && a.mask.is_none() {
+                have.insert(a.profile.as_str());
+                continue;
+            }
+            let mut x = serde_json::json!({"profile": a.profile, "room": a.room.map(|r| r.to_string())});
+            if a.profile_rooms {
+                x["profileRooms"] = Value::Bool(true);
+            }
+            if let Some(m) = &a.mask {
+                x["mask"] = Value::String(m.clone());
+            }
+            extra.push(x);
+        }
+        let missing: Vec<&str> = want.difference(&have).copied().collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            return Err(mismatch("assignments")
+                .with("missing", serde_json::json!(missing))
+                .with("extra", Value::Array(extra))
+                .hint("end the group's other assignments first, in the same order, and give it each profile of the seat at the room"));
+        }
+        // its members: each one a holder `seat` would take
+        let members = self.memberships_of(group).await?;
+        let mut holders: Vec<Uuid> = vec![];
+        for (_, x) in &members {
+            if !holders.contains(x) {
+                holders.push(*x);
+            }
+        }
+        let mut htypes = vec![];
+        for h in &holders {
+            let ht = match state_of(self.tx, tenant, *h, None).await? {
+                Some(s) if s.deleted.is_none() => types_of(self.tx, tenant, *h, None).await?,
+                _ => continue,
+            };
+            htypes.push((*h, ht));
+        }
+        if sd.single && (htypes.len() > 1 || htypes.iter().any(|(_, t)| self.m.set_is_a(t.keys(), GROUP))) {
+            return Err(mismatch("single").with("members", htypes.len() as u64));
+        }
+        for (h, ht) in &htypes {
+            self.check_holder(*h, ht, &sd).await?;
+        }
+        // as the kernel: the group renamed and marked, the origin of its assignments the seat's
+        let mut ids: Vec<Uuid> = vec![group];
+        ids.extend(assignments.iter().map(|a| a.id));
+        ids.sort();
+        let saved = self.enter_kernel();
+        let r = async {
+            self.lock(&ids).await?;
+            self.not_frozen(group, None).await?;
+            let mut values = Map::new();
+            values.insert("name".into(), Value::String(seat_group_name(room, seat)));
+            values.insert(GROUP_SEAT_ATTR.into(), Value::String(format!("{kind}/{seat}")));
+            if values.keys().any(|k| self.store.search_relevant(GROUP, k)) {
+                self.searched.insert(group);
+            }
+            self.version_type_row(group, GROUP, &values, None).await?;
+            self.touched.insert(group);
+            let mut origin = Map::new();
+            origin.insert("origin".into(), Value::String(format!("{SEAT_PREFIX}{kind}/{seat}")));
+            for a in &assignments {
+                self.version_type_row(a.id, super::ASSIGNMENT, &origin, None).await?;
+                self.touched.insert(a.id);
+            }
+            Ok::<(), BaseError>(())
+        }
+        .await;
+        self.leave_kernel(saved);
+        r?;
+        for (h, _) in htypes {
+            let change = SeatChange { room, kind: kind.clone(), seat: seat.to_string(), holder: h, add: true };
+            if !self.seat_changes.contains(&change) {
+                self.seat_changes.push(change);
+            }
+        }
+        self.seat_holders.remove(&room);
+        self.sync_derived(room, &kind).await
+    }
+
+    /// The live assignments group `group` holds.
+    async fn held_assignments(&self, group: Uuid) -> Result<Vec<HeldAssignment>> {
+        let Some(hr) = self.m.ref_def(super::ASSIGNMENT_HOLDER).map(ref_table) else { return Ok(vec![]) };
+        let at = type_table(self.m.require_type(super::ASSIGNMENT)?);
+        let rows = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT a.object_id, a.{profile}, coalesce(a.{pr}, false), nullif(a.{mask}, ''), \
+                       (SELECT p.room_id FROM object_room p WHERE p.tenant_id=a.tenant_id AND p.object_id=a.object_id AND p.valid_to IS NULL LIMIT 1) \
+                     FROM {hr} h JOIN {at} a ON a.tenant_id=h.tenant_id AND a.object_id=h.a_id AND a.valid_to IS NULL \
+                     JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     WHERE h.tenant_id=$1 AND h.b_id=$2 AND h.valid_to IS NULL ORDER BY 1",
+                    profile = col("profile"),
+                    pr = col("profileRooms"),
+                    mask = col("mask"),
+                ),
+                &[&self.tenant(), &group],
+            )
+            .await
+            .map_err(db)?;
+        Ok(rows
+            .iter()
+            .map(|r| HeldAssignment { id: r.get(0), profile: r.get(1), profile_rooms: r.get(2), mask: r.get(3), room: r.get(4) })
+            .collect())
     }
 
     /// Who may hold seat `sd`: a live account or group (`reason: "carrier"`); with `single` an

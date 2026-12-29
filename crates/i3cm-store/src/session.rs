@@ -742,7 +742,7 @@ impl Session {
         // later in it, a carrier set up by an activation)
         let assigning = match op {
             Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
-            Op::Delete { .. } | Op::Unlink { .. } | Op::Seat { .. } | Op::Unseat { .. } => true,
+            Op::Delete { .. } | Op::Unlink { .. } | Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } => true,
             _ => false,
         };
         if res.is_ok() && assigning {

@@ -491,3 +491,5 @@ tx-nested_end = beende die Transaktion in einem späteren Aufruf, nach dem Ende,
 server-busy = wiederhole die Anfrage nach einem Moment
 value-reserved = eine andere offene Transaktion hält den Wert: versuch es nach ihrem Ende wieder (params.until), oder wähle einen anderen Wert
 value-reserved--description = eine offene Transaktion hält diesen Wert
+seat-adopt_mismatch = beende zuerst, im selben Auftrag, die übrigen Zuordnungen der Gruppe und ihre Mitgliedschaften in anderen Gruppen; params nennen, was fehlt oder zu viel ist
+seat-adopt_exists = der Platz hat am Raum schon seine Platzgruppe: besetze ihn dort mit den Mitgliedern

@@ -1288,6 +1288,29 @@ export const filters: Record<string, FilterDef> = {
   the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
+* <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
+  room has its kind (set in the `upgrade` hook), the module turns a group that stands for a seat
+  into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The
+  members stay and hold the seat with exactly the rights they had: there is no step with more
+  rights. The kernel renames the group `seat:<room>:<seat>`, marks it as the seat, and writes the
+  origin of its assignments as the seat's (`seat:<module>:<kind>/<seat>`), so from then on the seat
+  group, its assignments and memberships are the kernel's, and seat changes of later module
+  versions apply to them. The `seat` hook runs once per member with `change: "add"`, and the
+  references derived from the seat are written. Only module code of the kind's module running as
+  its carrier adopts (`seat.operation_only` otherwise), with the rights of seating (`grant` on
+  `base:GroupMembership` at the room, the limits of granting over the seat's profiles); an order
+  of an agent a person invited adopts nothing. Refusals:
+  * `seat.adopt_mismatch` (`reason`): `assignments` when the group's live assignments are not
+    exactly the seat's profiles at the room (no `profileRooms`, no mask; `missing` the profiles it
+    lacks, `extra` `[{profile, room, profileRooms?, mask?}]` the ones beyond); `room` when the
+    group does not lie in the room; `member` when the group is itself a member of another group;
+    `single` when the seat is `single` and the group has more than one member or a group as
+    member; `group` when the object is no group. End the group's assignments at other rooms and
+    its memberships in other groups earlier in the same order.
+  * `seat.adopt_exists`: the seat has its seat group at the room already.
+  * per member the checks of `seat`: `seat.holder_invalid` (`seat`, `assign`, `delegated`,
+    `carrier`; also for a group that is a seat group already), and `seat.unknown`,
+    `seat.retired` as for `seat`.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB

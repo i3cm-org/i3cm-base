@@ -295,7 +295,8 @@ struct Mods {
 /// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
 /// /v1/rooms/{id}/path`), `seats` (seats of room kinds: the order operations `seat` and
 /// `unseat`, `/v1/rooms/{id}/seats`, `/v1/me/seats`, `/v1/carriers/{id}/seats`, the `seat`
-/// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`),
+/// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`), `seat-adopt`
+/// (the order operation `adopt`: an existing group becomes a seat group),
 /// `tenant-time` (WIT 0.12.0: `tenant-time`, now, today and wall-clock times in the tenant's zone
 /// for module code), `weak-references` (`@weak` references protect no target; deleting it ends
 /// their links).
@@ -328,6 +329,7 @@ pub const FEATURES: &[&str] = &[
     "pane-typed",
     "redact",
     "room-kinds",
+    "seat-adopt",
     "seats",
     "solo-http",
     "tenant-time",

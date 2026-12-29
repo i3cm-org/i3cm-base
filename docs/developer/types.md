@@ -440,6 +440,10 @@ Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats
 every change of seating at a room of the kind, with `{room, kind, seat, holder, change: "add" |
 "remove"}`.
 
+**Groups become seats (`adopt`, kernel feature `seat-adopt`).** For existing stock, the order
+operation `{"op": "adopt", "room", "seat", "group"}` turns a group that lies in a room of the kind
+into the seat group of `seat`, see [modules](modules.md#groups-become-seats).
+
 Not yet: synchronising kinds and rooms on a module update (rooms of a kind a module drops, rooms
 named in `rooms` with a kind), the folder operations of a room kind, uploads into folders.
 
