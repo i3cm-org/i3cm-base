@@ -158,7 +158,7 @@ export const SEATS_DE = {
   "This room kind is no longer used.": "Diese Raumart wird nicht mehr verwendet.",
   "Try again": "Erneut versuchen", "Close": "Schließen",
   "through seat {title}": "über Platz {title}", "through the seats {list}": "über die Plätze {list}", "read-only field": "nur lesbar",
-  "seat changed": "Platz geändert", "changed by the system": "vom System umgestellt",
+  "seat changed": "Platz geändert", "a part changed": "ein Teil geändert", "changed by the system": "vom System umgestellt",
   "My settings": "Meine Einstellungen", "My seats": "Meine Plätze", "via group {g}": "über Gruppe {g}",
   "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
   "a room you cannot read": "ein für dich nicht lesbarer Raum", "via a group you cannot read": "über eine für dich nicht lesbare Gruppe", "a room you cannot read ({kind})": "ein für dich nicht lesbarer Raum ({kind})", "{heading}: table, scrolls sideways": "{heading}: Tabelle, seitlich verschiebbar", "every right": "alle Rechte", "blocked:": "gesperrt:", "all types": "alle Typen",
