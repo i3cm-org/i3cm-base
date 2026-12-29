@@ -29,8 +29,8 @@ refusals over objects the caller cannot read are now generic errors that name no
   sub-folders `children`); attaching a folder type creates its compartments, which lie and move
   only with their folder. New routes under `/v1/folders` list, read, file, take out, create,
   rename and delete folders; they need read on the folder part. A right on a module's folder type
-  covers the `base:Folder` part of its folders, and a right or block on folders does not reach
-  rooms. Feature `folders`; see [Folders](docs/developer/api.md#folders). New error ids:
+  covers the `base:Folder` part of its folders and their name, also in `may(room,
+  "create@<folder type>")`, and a right or block on folders does not reach rooms. Feature `folders`; see [Folders](docs/developer/api.md#folders). New error ids:
   `folder.cycle`, `folder.two_wholes`, `folder.coincident_parent`, `folder.coincident_items`,
   `folder.coincident`, `folder.coincident_fixed`, `folder.compartment_fixed`,
   `folder.type_not_accepted`, `folder.attach_room`, `folder.item_unknown`, `folder.bad_cursor`,

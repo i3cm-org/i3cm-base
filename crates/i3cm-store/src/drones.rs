@@ -502,7 +502,19 @@ impl Store {
         }
         for x in fresh.iter().filter(|x| x.as_str() != t) {
             let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
-            if required && !self.may_place(c, ctx, art_of(x), x, at).await? {
+            if !required {
+                continue;
+            }
+            // as an order checks a part (`check_part`): the name of a structure follows its room
+            // or folder part, and a right on a folder type covers the folder part
+            let mut ok = false;
+            for cand in self.model.rights_types(x, fresh.iter()) {
+                if self.may_place(c, ctx, art_of(x), &cand, at).await? {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
                 return Ok(false);
             }
         }

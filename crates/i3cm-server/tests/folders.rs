@@ -998,3 +998,54 @@ async fn a_clone_with_a_folder_part_needs_create_on_its_folder_type() {
     let admin2 = env.user("fp:admin2", None).await;
     clone(&admin2, p).await.expect("with create on the folder type the project is cloned with its folder");
 }
+
+/// `may(room, "create@<folder type>")` answers as an order creating such a folder decides: a
+/// right on the folder type covers the folder part and the name of the structure, so no right on
+/// `base:Folder` or `base:Structure` is needed.
+#[tokio::test]
+async fn may_create_a_folder_type_follows_the_order() {
+    let store = Store::connect(&db_url(), Model::new(project_catalog()).unwrap(), 8)
+        .await
+        .unwrap()
+        .with_files(&std::env::temp_dir().join(format!("i3cm-folders-{}", Uuid::new_v4())))
+        .unwrap();
+    let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
+    let (addr, _task) = serve(store.clone(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let base = format!("http://{addr}");
+    let admin = Client::new(&base, &init.token);
+    let fp = admin.rooms().await.unwrap()["fp"];
+    let person = |profile: &'static str| {
+        let admin = admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create(
+                "p",
+                None,
+                json!({"base:Person": {"lastName": profile}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+            );
+            let id = admin.order(&o).await.unwrap().created["p"];
+            admin.assign_in(profile, id, init.root_room).await.unwrap();
+            id
+        }
+    };
+    let may = |account: Uuid| {
+        let store = store.clone();
+        async move {
+            let c = store.client().await.unwrap();
+            let ctx = store.ctx(init.tenant, account).await.unwrap();
+            store
+                .may_on_with(&**c, &ctx, fp, i3cm_core::Art::Create, Some("fp:ProjectFolder"), i3cm_store::CreateOn::Like(None))
+                .await
+                .unwrap()
+        }
+    };
+    let with_create = person("fp:admin2").await;
+    assert!(may(with_create).await, "create on the folder type covers its folder part and name");
+    let without = person("fp:admin").await;
+    assert!(!may(without).await, "no create on the folder type");
+    // the order agrees
+    let tok = admin.create_token(with_create).await.unwrap();
+    let mut o = Order::new();
+    o.create("f", Some(fp), json!({"fp:ProjectFolder": {}, "base:Folder": {"name": "pf"}}));
+    Client::new(&base, &tok).order(&o).await.expect("the order creates it");
+}
