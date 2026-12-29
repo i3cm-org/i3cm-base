@@ -3443,6 +3443,101 @@ fn link_hooks_guard_the_wholes_of_same_whole_and_clones() {
     });
 }
 
+/// Catalog with a whole the hooks guard: notes hang at documents (`folder`, part of), a document
+/// pins a note (`pinned`, an ordinary link), `guardWhole` guards both, and a profile that reads
+/// and writes notes only (no documents).
+fn guarded_whole_catalog() -> PathBuf {
+    catalog_variant("guarded-whole", |cat| {
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:Note.folder",
+            "holder": {"type": "example:Note", "end": "folder", "min": 0, "max": 1},
+            "target": {"type": "example:Doc", "end": "notes", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Doc.pinned",
+            "holder": {"type": "example:Doc", "end": "pinned", "min": 0, "max": 1},
+            "target": {"type": "example:Note", "end": "pinnedIn", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let hooks = ex["hooks"].as_array_mut().unwrap();
+        hooks.push(json!({"type": "example:Note", "on": "link", "end": "folder", "phase": "before", "op": "guardWhole"}));
+        hooks.push(json!({"type": "example:Doc", "on": "link", "end": "pinned", "phase": "before", "op": "guardWhole"}));
+        ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:noteWriter", "includes": [], "guardian": false,
+            "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["example:Note"], "room": "root"}]}));
+    })
+}
+
+/// A link hook refusing a link of a new object to a whole the caller cannot read answers with one
+/// generic error (`create.link_refused`, `clone.link_refused`) naming nothing of the whole, also
+/// when the hook failed through a nested `call`; a readable whole keeps the hook's own error. In
+/// phase `before` the hook learns which end does not exist yet (`new`), also for the incoming
+/// links of an object of a clone.
+#[test]
+fn link_hooks_refuse_hidden_wholes_generically_and_name_the_new_end() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&guarded_whole_catalog(), &db_named("guarded_whole")).await;
+        e.activate().await;
+        // a document with a note as its part, and the document pinning another part
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"example:Doc": {"name": "the whole"}}},
+            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "a part"}}},
+            {"op": "link", "reference": "example:Note.folder", "from": "p", "to": "w"},
+            {"op": "create", "ref": "q", "types": {"example:Note": {"title": "linkreport pinned part"}}},
+            {"op": "link", "reference": "example:Note.folder", "from": "q", "to": "w"},
+            {"op": "link", "reference": "example:Doc.pinned", "from": "w", "to": "q"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (w, p) = (id("w"), id("p"));
+
+        // the administrator reads the whole: the hook reports which end is new
+        let (code, x) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "sameWholeAs": p, "types": {"example:Note": {"title": "linkreport folder"}}}]}))
+            .await;
+        assert_eq!((code, x["error_id"].as_str()), (400, Some("example.link_report")), "{x}");
+        assert_eq!((x["params"]["end"].as_str(), x["params"]["new"].as_str()), (Some("folder"), Some("id")), "{x}");
+        assert!(!x.to_string().contains(&w), "{x}");
+        // a clone of the whole: the pinned part's clone is linked from the whole's clone made
+        // before it (an incoming link), so the end that does not exist yet is `other`
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": w, "ref": "c"}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (400, Some("example.link_report")), "{x}");
+        assert_eq!((x["params"]["end"].as_str(), x["params"]["new"].as_str()), (Some("pinned"), Some("other")), "{x}");
+
+        // a person who reads and writes notes, not documents
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "u", "types": {"base:Person": {"firstName": "N", "lastName": "W"}, "base:PersonAccount": {"login": "notewriter"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let u = v["created"]["u"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:noteWriter", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, t) = e.post("/v1/tokens", json!({"account": u})).await;
+        let token = t["token"].as_str().unwrap().to_string();
+        let post = |body: Value| {
+            let (http, url, token) = (e.http.clone(), format!("{}/v1/orders", e.base), token.clone());
+            async move {
+                let r = http.post(url).bearer_auth(&token).json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let r = e.http.get(format!("{}/v1/objects/{p}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "the person reads the part");
+        let r = e.http.get(format!("{}/v1/objects/{w}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "but not its whole");
+        // the hook refuses the whole it cannot read: one generic error, nothing of the whole
+        for title in ["plain", "bycall"] {
+            let (code, x) = post(json!({"ops": [{"op": "create", "ref": "n", "sameWholeAs": p, "types": {"example:Note": {"title": title}}}]})).await;
+            assert_eq!((code, x["error_id"].as_str()), (409, Some("create.link_refused")), "{title}: {x}");
+            assert!(!x.to_string().contains(&w), "{title}: the answer names no whole: {x}");
+            assert!(x["params"].as_object().is_none_or(|m| m.keys().all(|k| k == "op_index")), "{title}: nothing of the hook's: {x}");
+        }
+        let (code, x) = post(json!({"ops": [{"op": "clone", "id": p, "ref": "c", "types": {"example:Note": {"title": "bycall clone"}}}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("clone.link_refused")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole: {x}");
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {

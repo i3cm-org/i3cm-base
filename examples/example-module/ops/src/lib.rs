@@ -153,6 +153,27 @@ impl Guest for Example {
                 }
                 Ok("{}".into())
             }
+            // before a link to a whole (a test catalog binds it): a new note titled "linkreport
+            // <end>" is refused with what the hook got at that end; at the end `folder` a whole the caller cannot
+            // read is refused, for a note titled "bycall" through a `call` that fails on it
+            "guardWhole" => {
+                let other = args["other"].as_str().unwrap_or_default();
+                let title = args["op"]["types"]["example:Note"]["title"].as_str().unwrap_or("");
+                if args["phase"] == "before" && title.contains(&format!("linkreport {}", args["end"].as_str().unwrap_or_default())) {
+                    return Err(json!({ "error_id": "example.link_report", "description": "what the link hook got", "params": { "end": args["end"], "new": args["new"] } }).to_string());
+                }
+                if args["end"] != "folder" {
+                    return Ok("{}".into());
+                }
+                if title.contains("bycall") {
+                    conn.call("example:getWith", &json!({ "id": other, "options": "" }).to_string())?;
+                    return Ok("{}".into());
+                }
+                if conn.get(other).is_err() {
+                    return Err(json!({ "error_id": "example.no_whole", "description": format!("the whole {other} cannot be read"), "params": { "other": other } }).to_string());
+                }
+                Ok("{}".into())
+            }
             // 0.10: the settings of the person who asks, and what the module's carrier gets
             #[cfg(feature = "v10")]
             "mySettings" => {

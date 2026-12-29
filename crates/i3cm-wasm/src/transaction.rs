@@ -374,6 +374,12 @@ pub(crate) async fn step_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
     if !gone.is_empty() {
         changes[GONE] = Value::Object(gone);
     }
+    // the wholes the request linked new objects to: the end's answers name none of them either
+    let unnamed: serde_json::Map<String, Value> =
+        shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(w, id)| (w.to_string(), json!(id))).collect();
+    if !unnamed.is_empty() {
+        changes[UNNAMED] = Value::Object(unnamed);
+    }
     if changes.as_object().is_some_and(|m| m.is_empty()) {
         return Ok(());
     }
@@ -401,6 +407,29 @@ fn cap_old(gone: &mut serde_json::Map<String, Value>, allowed: usize) {
             n += 1;
         }
     }
+}
+
+/// The key in `tx_call.changes` under which a request of a long transaction keeps the wholes it
+/// linked new objects to that no answer names (`Shared::unnamed`), with their generic refusal.
+const UNNAMED: &str = "_unnamed";
+
+/// At the end of a long transaction: the wholes its requests kept under [`UNNAMED`], named by no
+/// answer of the end either.
+pub(crate) async fn take_unnamed(shared: &Shared) -> IResult<()> {
+    let kept = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.tx_kept_changes().await?
+    };
+    let mut g = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+    for v in &kept {
+        for (w, id) in v.get(UNNAMED).and_then(Value::as_object).into_iter().flatten() {
+            let Ok(w) = Uuid::parse_str(w) else { continue };
+            let id = if id.as_str() == Some("clone.link_refused") { "clone.link_refused" } else { "create.link_refused" };
+            g.entry(w).or_insert(id);
+        }
+    }
+    Ok(())
 }
 
 /// The key in `tx_call.changes` under which a request of a long transaction keeps the objects it
@@ -541,7 +570,8 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
         let pages = list.len().div_ceil(PAGE);
         for (i, page) in list.chunks(PAGE).enumerate() {
             let params = json!({ "phase": TRANSACTION_PHASE, "type": h.type_name, "changed": page, "page": i, "pages": pages });
-            hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params).await?;
+            // naming no whole the kernel linked a new object to (also of an earlier request)
+            hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params).await.map_err(|e| shared.scrub(e))?;
         }
     }
     Ok(())

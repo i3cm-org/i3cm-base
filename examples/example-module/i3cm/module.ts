@@ -127,6 +127,10 @@ export const operations: OperationDef[] = [
   { name: "peekSettings" },
   /** Before-hook on linking the configuration's color scheme: only a label will do. */
   { name: "checkScheme", hookOnly: true },
+  /** Before-hook on links to a whole where a test catalog binds one: refuses a whole the caller
+   * cannot read (directly, or through a failing `call` for a new note titled "bycall"), and
+   * reports what it got at an end for a new note titled "linkreport <end>". */
+  { name: "guardWhole" },
   /** After-hook on deleting a note titled "release …": its children let go of it. */
   { name: "releaseChildren", hookOnly: true },
   /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call. */

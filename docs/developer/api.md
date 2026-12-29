@@ -355,7 +355,8 @@ of the model object (`@partOf`), over the same reference, or over the one part r
 the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
 `link`; a model object without a whole gives a new object without one. These links fire the link
 hooks of module code like an explicit `link` ([modules](modules.md)): a hook guarding the whole may
-refuse the `create`. `sameWholeAs` goes with
+refuse the `create`. When the caller cannot read that whole, such a refusal is 409
+`create.link_refused`, naming nothing of the whole or of the hook's error. `sameWholeAs` goes with
 `sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
 (the root room), and lies in its whole's rooms as every part does. Both need read on the model
 object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
@@ -1751,8 +1752,9 @@ ends are data.
   count the link would make), not only on the end state of the order. So nothing later in the
   order, no hook and no module code, sees an end of at most one link holding two. To replace a
   link, end the old one first and link the new one after it in the same order; the other way
-  round is refused. A whole taken from a model object (`sameWholeAs`) is not named, as on the end
-  state (`unnamed`). Minimums are checked on the end state only.
+  round is refused. This holds for every order alike: one a client or an SDK sends, and one module
+  code sends (`order`, also from a hook). A whole taken from a model object (`sameWholeAs`) is not
+  named, as on the end state (`unnamed`). Minimums are checked on the end state only.
 * **Concurrent links at a lookup end:** when the end has a minimum above 0 or a maximum, orders
   that link to or unlink from the same object run one after the other, as do orders that delete an
   object linked to it. Two links at once cannot both take the last free place: the second is
@@ -1965,7 +1967,7 @@ of the source that are both cloned (the whole and a part, or two parts) links th
 that points to the next page points to the clone of that page in the clone. Each of these links (a
 clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
 of module code like an explicit `link` ([modules](modules.md)): a hook guarding a whole may refuse
-the clone. A link to an object
+the clone (409 `clone.link_refused`, naming nothing of the whole, when the caller cannot read it). A link to an object
 outside what is cloned (also to a part left out) keeps its target; so does a link of a part cloned
 alone to another part of its whole. Where the target takes only one such link (an end with at most
 one link, or a `@mutual` reference), the clone then fails on the end state with the cardinality

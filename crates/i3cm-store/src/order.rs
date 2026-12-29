@@ -3225,11 +3225,17 @@ impl Exec<'_> {
 
     /// Before a `create` with `sameWholeAs` runs with its hooks: the id the new object will get
     /// and the links to the model object's wholes it will make (or the error that would give,
-    /// raised when the operation reaches its wholes). `None` for any other operation, and when the
-    /// model object cannot be resolved or read (the operation refuses that as before).
+    /// raised when the operation reaches its wholes; also when the model object cannot be resolved
+    /// or read). `None` for any other operation.
     pub(crate) async fn plan_same_whole(&self, op: &Op) -> Result<Option<Reserved>> {
         let Op::Create { types, same_whole_as: Some(m), .. } = op else { return Ok(None) };
-        let Ok(m) = self.model_object(m).await else { return Ok(None) };
+        // a model object that cannot be resolved or read: the error is reserved as well, so the
+        // operation raises it and never recomputes links without the hooks that watch them
+        let m = match self.model_object(m).await {
+            Ok(m) => m,
+            Err(e) if e.kind == i3cm_core::ErrorKind::Internal => return Err(e),
+            Err(e) => return Ok(Some((Uuid::new_v4(), Err(e)))),
+        };
         let explicit: BTreeSet<String> = types.keys().filter(|t| self.m.type_def(t).is_some()).cloned().collect();
         let mine = self.m.implied_closure_in(&explicit, &self.ctx.inactive);
         let links = self.same_whole_links(&mine, m).await;
@@ -3315,13 +3321,6 @@ impl Exec<'_> {
             return Err(assignment_fixed());
         }
         self.check_operator_holder(&def.name, a, b, &tb).await?;
-        // one holder: a second link would give the assignment rights twice over
-        if def.name == ASSIGNMENT_HOLDER && self.count_end(&def, Side::Holder, a).await? > 0 {
-            return Err(BaseError::conflict("integrity.violated", "the end state violates integrity rules").with(
-                "violations",
-                json!([{"error_id": "cardinality.violated", "object": a, "end": def.holder.end, "reference": def.name, "count": 2, "min": def.holder.min, "max": def.holder.max}]),
-            ));
-        }
         if is_membership_end(&def.name) && !self.new_objects.contains(&a) {
             return Err(membership_fixed());
         }

@@ -94,8 +94,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   its maximum is refused at once with `integrity.violated` (`cardinality.violated`), not only at
   the end of the order. Before, an order could link a second target to an end of at most one,
   let a hook check the first and act on the second, and end the first link again before the
-  order ended. Upgrade note: to replace a link, end the old one first; an order that links the
-  new one first is now refused.
+  order ended. This applies alike to orders of clients and SDKs and to orders of module code
+  (also from hooks). Upgrade note: to replace a link, end the old one first; an order that links
+  the new one first is now refused, in module code as well.
 - **The kernel's links of a new object fire link hooks.** The links a `create` with `sameWholeAs`
   makes to the wholes of the model object, and those a clone makes (to its wholes, the links it
   takes over, the links between its objects), fire the `before`, `after` and `commit` link hooks
@@ -103,8 +104,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   that guards the parts of its wholes with a link hook (say, no attachment added to a received
   mail) could be bypassed. Modules guarding wholes with link hooks are now also asked for
   `sameWholeAs` and clones; a `before` hook refusing such a link refuses the order. In phase
-  `before` the new object does not exist yet (`id` names it); a refusal never names a whole taken
-  from the model object or the clone's source.
+  `before` one end does not exist yet: the new hook parameter `new` says which (`"id"` or
+  `"other"`; for a clone's links held by an object of the clone made earlier it is `other`). A
+  refusal never names a whole taken from the model object or the clone's source, nor does a
+  failure of module code or a transaction hook in that order (also at the end of an explicit
+  transaction). When the caller cannot read that whole, a link hook's refusal (also one through a
+  failing `call` or `order` of the hook) is answered with the generic 409 `create.link_refused`
+  or `clone.link_refused`, without anything of the hook's error. A clone now lays out link events
+  only for the ends a hook watches, reading their types in one batch per object.
 
 ## 0.13.0-beta.4.1 (2026-12-29)
 

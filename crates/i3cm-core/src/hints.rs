@@ -163,6 +163,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("content.none", "this object has no content yet; write it first"),
     ("content.source", "take content from an object you may read that has content"),
     ("create.no_part_reference", "create the object without sameWholeAs and link it to the whole yourself"),
+    (
+        "create.link_refused",
+        "a module refused linking the new object to a whole of the model object: create it without sameWholeAs, or ask whoever may read the whole",
+    ),
     ("create.no_rooms", "give a fallback room: \"sameRoomsAs\": {\"of\": \"<id>\", \"fallback\": \"<room>\"}"),
     ("create.one_room", "create a room or an assignment with room, in one room"),
     ("create.room_and_same_rooms", "give either room or sameRoomsAs"),
@@ -801,6 +805,10 @@ pub const HINTS: &[(&str, &str)] = &[
     (
         "reference.reserved_end",
         "name the end differently: `clonedFrom` and `clones` are the ends of base:clonedFrom at every object, names starting with _ are reserved",
+    ),
+    (
+        "clone.link_refused",
+        "a module refused linking an object of the clone to a whole of the source: create the object anew, or ask whoever may read the whole",
     ),
     ("clone.room_at_part", "a clone of a part hangs at the same whole and lies in its rooms: leave out `room` and `sameRoomsAs`"),
     (

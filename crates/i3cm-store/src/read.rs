@@ -1296,6 +1296,17 @@ impl Store {
         Ok(types_of(c, tenant, id, None).await?.into_keys().collect())
     }
 
+    /// The types of each of `ids` (live types, implied ones included), in one read; an object
+    /// without live types is missing from the answer.
+    pub async fn types_in_many(
+        &self,
+        c: &tokio_postgres::Client,
+        tenant: Uuid,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<String>>> {
+        Ok(types_of_many(c, tenant, ids).await?.into_iter().map(|(id, t)| (id, t.into_keys().collect())).collect())
+    }
+
     /// All tenant ids (scheduler).
     pub async fn tenant_ids(&self) -> Result<Vec<Uuid>> {
         let c = self.client().await?;

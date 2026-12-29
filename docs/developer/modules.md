@@ -1123,11 +1123,21 @@ export const filters: Record<string, FilterDef> = {
   object, and those of each object of a clone (to its wholes, the links taken over, and links of
   objects of the clone made before it that end at it). A `before` hook that refuses one refuses
   the `create` or the clone, so a module guarding the parts of its wholes with a link hook is asked
-  for these as well. `op` is the `create` (for a clone, as hooks of a clone see it); in phase
-  `before` the new object does not exist yet (`id` names it, its types come from the operation),
-  so read the other end (`other`). A whole taken from a model object or a clone's source is never
-  named in the answer: a refusal of such a hook loses the parameters that name it, and its id in
-  the description. Links the kernel keeps itself (`base:clonedFrom`, references derived from seats)
+  for these as well. `op` is the `create` (for a clone, as hooks of a clone see it). In phase
+  `before` one end of such a link does not exist yet, and the parameter `new` says which: `"id"`
+  when it is the object at the hook's end, `"other"` when it is the object at the other end (for
+  a clone this happens for a link held by an object of the clone made before the new one, say a
+  whole's clone pointing at the clone of its part). The new object's types come from the
+  operation; read only the end that exists. `new` is absent for explicit links and in the phases
+  `after` and `commit`. Hooks fire for these links also when the caller cannot read the whole
+  (the module protects its wholes first), before the link's own rights are checked. A whole taken
+  from a model object or a clone's source is never named in the answer: a refusal of such a hook
+  loses the parameters that name it, and its id in the description and hint. When the caller
+  cannot read that whole, a refusal by a link hook for the link to it (also a failure of a `call`
+  or `order` the hook made) is answered with one generic error instead, 409 `create.link_refused`
+  (`clone.link_refused` for a clone), with nothing of the hook's error: the answer does not tell
+  the caller how the module sees a whole it cannot read. Within one explicit transaction this
+  holds up to its end. Links the kernel keeps itself (`base:clonedFrom`, references derived from seats)
   fire no link hooks, as before.
 * Phase `commit` (deprecated, use phase `transaction`; it keeps working) (any hook on a type or on
   references) runs once per hook and object at the end of

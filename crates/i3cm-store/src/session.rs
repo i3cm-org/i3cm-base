@@ -987,7 +987,7 @@ impl Session {
     }
 
     /// Which of `ids` the caller may not read (as before its delete, if deleted).
-    async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    pub async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         let mut seen = vec![];
         self.run_exec(store, ctx, ExecTask::Readable(ids, &mut seen)).await?;
         Ok(ids.iter().zip(seen).filter(|(_, s)| !s).map(|(i, _)| *i).collect())

@@ -255,8 +255,10 @@ struct Shared {
     /// goes on and returns a result (an order is never committed half done).
     failed: std::sync::Mutex<Option<BaseError>>,
     /// Wholes the kernel linked new objects to for the caller (`sameWholeAs`, a clone) that an
-    /// answer never names: also not the errors of link hooks fired for those links.
-    unnamed: std::sync::Mutex<BTreeSet<Uuid>>,
+    /// answer never names: also not the errors of link hooks fired for those links, nor a failure
+    /// of module code. Each with the generic error that replaces a link hook's refusal when the
+    /// caller cannot read the whole (`create.link_refused`, `clone.link_refused`).
+    unnamed: std::sync::Mutex<BTreeMap<Uuid, &'static str>>,
 }
 
 /// A hook in phase `commit` to run: module, operation, object, parameters.
@@ -339,9 +341,30 @@ impl Shared {
         }
     }
 
-    /// The failure that aborts the order, if module code went on after one.
+    /// The failure that aborts the order, if module code went on after one (naming no whole of
+    /// `unnamed`: module code may have failed on one in a nested `call` or `order`).
     fn failure(&self) -> Option<BaseError> {
-        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let f = self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        f.map(|e| self.scrub(e))
+    }
+
+    /// A refusal that stands for the first failure as well: module code that failed in a nested
+    /// `call` or `order` and refused with it is answered with `e` (see [`hook_refusal`]).
+    fn replace_failure(&self, e: &BaseError) {
+        let mut g = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() {
+            *g = Some(e.clone());
+        }
+    }
+
+    /// The wholes no answer of the order names (see `unnamed`).
+    fn unnamed_ids(&self) -> Vec<Uuid> {
+        self.unnamed.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+    }
+
+    /// `e` naming none of the wholes of `unnamed`.
+    fn scrub(&self, e: BaseError) -> BaseError {
+        unnamed_in(e, &self.unnamed_ids())
     }
 
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
@@ -1161,7 +1184,7 @@ async fn run_open(
     if let Some(e) = kernel {
         session.discard_staged(store);
         session.abort().await;
-        return Err(e.with("module", module).with("op", op));
+        return Err(order.scrub(e).with("module", module).with("op", op));
     }
     match res {
         Ok(Ok(out)) => {
@@ -1171,7 +1194,8 @@ async fn run_open(
         Ok(Err(e)) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(module_error(&e).with("module", module).with("op", op))
+            // the module may pass on the error of a nested order naming a whole it may not
+            Err(order.scrub(module_error(&e)).with("module", module).with("op", op))
         }
         Err(trap) => {
             session.discard_staged(store);
@@ -1210,7 +1234,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
         failed: std::sync::Mutex::new(None),
-        unnamed: std::sync::Mutex::new(BTreeSet::new()),
+        unnamed: std::sync::Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -1264,7 +1288,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(e)
+            // no answer names a whole the kernel linked a new object to (`unnamed`)
+            Err(shared.scrub(e))
         }
     }
 }
@@ -1275,6 +1300,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 /// hooks, and the kernel's end checks in `finish`.
 async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
+    // the wholes the requests of the transaction linked new objects to: named by no answer
+    transaction::take_unnamed(&shared).await?;
     // applying a large transaction takes the kernel a while: each hook of the end gets the whole
     // budget of module code from its own start, the time of module code in all at most
     // END_BUDGET_FACTOR budgets (the kernel's work does not count), and an end that module code
@@ -1352,7 +1379,7 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(e)
+            Err(shared.scrub(e))
         }
     }
 }
@@ -1819,56 +1846,83 @@ async fn typing_event(model: &Model, shared: &Shared, ctx: &Ctx, op: &Op) -> IRe
 /// end's name, the object at the other end, the reference.
 type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
 
+/// The link events of an operation and what goes with them (see [`link_events`]).
+#[derive(Default)]
+struct LinkPlan {
+    /// Both ends of every link the operation makes or ends.
+    events: Vec<LinkEvent>,
+    /// The wholes among their ends no answer names, each with the generic error that replaces a
+    /// link hook's refusal when the caller cannot read the whole.
+    unnamed: Vec<(Uuid, &'static str)>,
+    /// The object a `create` with `sameWholeAs` or a clone step makes: in phase `before` it does
+    /// not exist yet (hook parameter `new`).
+    new: Option<Uuid>,
+}
+
+/// Whether an active module watches the links of `reference` at end `end`: a link hook (any
+/// phase) on that end, meant for that reference (as [`hooks_for_link`] matches it, before the
+/// types of the object are known).
+fn end_watched(model: &Model, inactive: &BTreeSet<String>, reference: &str, end: &str) -> bool {
+    model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).any(|m| {
+        m.hooks.iter().any(|h| {
+            h.filter.is_none()
+                && h.on == "link"
+                && h.end.as_deref() == Some(end)
+                && !i3cm_core::paths::step_for(model, &h.type_name, end, Some(&m.name)).is_ok_and(|s| s.reference != reference)
+        })
+    })
+}
+
 /// The link events of an operation (both ends of every link it makes or ends), read before it
 /// runs. Besides `link` and `unlink`: the links the kernel makes for a new object, which module
 /// code sees like explicit links (a module guarding its wholes is asked for them as well): to the
 /// wholes of a `create` with `sameWholeAs` (`planned`: the new object's id and those links, see
 /// `Session::reserve_create`), and the wholes, links and incoming links of an object of a clone
 /// (not `base:clonedFrom`, the kernel's). The new object does not exist yet: its types come from
-/// the operation.
-/// Answers the events and the wholes among their ends no answer names (errors of the hooks).
+/// the operation. Of a clone step only the ends some hook watches are laid out (a link hook on
+/// that end, or a transaction hook that sees links), their types read in one batch.
 async fn link_events(
     shared: &Shared,
     ctx: &Ctx,
     model: &Model,
     op: &Op,
     planned: Option<(Uuid, Vec<(String, Uuid)>)>,
-) -> IResult<(Vec<LinkEvent>, Vec<Uuid>)> {
+) -> IResult<LinkPlan> {
     let g = shared.session.lock().await;
-    let Some(s) = g.as_ref() else { return Ok((vec![], vec![])) };
+    let Some(s) = g.as_ref() else { return Ok(LinkPlan::default()) };
     let c = s.client();
     // the object a create or clone makes, with its types (as it will carry them)
     let mut new_object: Option<(Uuid, Vec<String>)> = None;
     let mut unnamed = vec![];
     let (on, links): (&'static str, Vec<(String, Uuid, Uuid)>) = match op {
         Op::Link { reference, from, to, .. } => {
-            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok((vec![], vec![])) };
+            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok(LinkPlan::default()) };
             ("link", vec![(reference.clone(), a, b)])
         }
         Op::Unlink { reference: Some(r), id, end: None, .. } => {
-            let Ok(lid) = Uuid::parse_str(id) else { return Ok((vec![], vec![])) };
+            let Ok(lid) = Uuid::parse_str(id) else { return Ok(LinkPlan::default()) };
             ("unlink", shared.store.link_ends(c, ctx.tenant, r, lid).await?.map(|(a, b)| vec![(r.clone(), a, b)]).unwrap_or_default())
         }
         Op::Unlink { reference, id, end: Some(end), target } => {
-            let Some(obj) = s.resolve_id(id) else { return Ok((vec![], vec![])) };
+            let Some(obj) = s.resolve_id(id) else { return Ok(LinkPlan::default()) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
             ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt, ctx.module_code.as_deref()).await?)
         }
         Op::Create { types, same_whole_as: Some(_), .. } => {
-            let Some((id, wholes)) = planned else { return Ok((vec![], vec![])) };
+            let Some((id, wholes)) = planned else { return Ok(LinkPlan::default()) };
             let explicit: BTreeSet<String> = types.keys().filter(|t| model.type_def(t).is_some()).cloned().collect();
             new_object = Some((id, model.implied_closure_in(&explicit, &ctx.inactive).into_iter().collect()));
             // the wholes of a model object: never named in an answer
-            unnamed.extend(wholes.iter().map(|(_, w)| *w));
+            unnamed.extend(wholes.iter().map(|(_, w)| (*w, "create.link_refused")));
             ("link", wholes.into_iter().map(|(r, w)| (r, id, w)).collect())
         }
         Op::CloneOne { step } => {
             if !links_watched(model, &ctx.inactive) {
-                return Ok((vec![], vec![]));
+                return Ok(LinkPlan::default());
             }
             let id = step.id;
             new_object = Some((id, model.implied_closure_in(&step.explicit, &ctx.inactive).into_iter().collect()));
-            unnamed.extend(step.wholes.iter().map(|(_, w, _)| *w).filter(|w| step.hidden.contains(w)));
+            unnamed.extend(step.wholes.iter().map(|(_, w, _)| *w).filter(|w| step.hidden.contains(w)).map(|w| (w, "clone.link_refused")));
             let mut l: Vec<(String, Uuid, Uuid)> = vec![];
             l.extend(step.wholes.iter().map(|(r, w, _)| (r.clone(), id, *w)));
             l.extend(step.links.iter().map(|(r, b, _)| (r.clone(), id, *b)));
@@ -1876,8 +1930,21 @@ async fn link_events(
             // `base:clonedFrom` is the kernel's (an explicit link over it is refused): no hooks
             ("link", l)
         }
-        _ => return Ok((vec![], vec![])),
+        _ => return Ok(LinkPlan::default()),
     };
+    let new = new_object.as_ref().map(|(n, _)| *n);
+    // the ends to lay out: of an explicit link or unlink both; of a link the kernel makes for a
+    // new object only those a hook watches (a clone may take over thousands of links)
+    let all = new.is_none() || transaction::hooks(model, &ctx.inactive).iter().any(|(_, h)| h.wants_any(["link", "part"]));
+    let mut ends: Vec<(String, Uuid, String, Uuid)> = vec![];
+    for (r, a, b) in links {
+        let Some(def) = model.ref_def(&r) else { continue };
+        for (x, end, other) in [(a, &def.holder.end, b), (b, &def.target.end, a)] {
+            if all || end_watched(model, &ctx.inactive, &r, end) {
+                ends.push((r.clone(), x, end.clone(), other));
+            }
+        }
+    }
     // a deleted end gets no unlink hook: only the live object lets go (and is written)
     let deleted = |x: Uuid| async move {
         if on != "unlink" {
@@ -1892,26 +1959,28 @@ async fn link_events(
             .map_err(|e| BaseError::internal(e.to_string()))?;
         Ok(r.is_some())
     };
-    let types = |x: Uuid| {
-        let known = new_object.as_ref().filter(|(n, _)| *n == x).map(|(_, t)| t.clone());
-        async move {
-            match known {
-                Some(t) => Ok(t),
-                None => shared.store.types_in(c, ctx.tenant, x).await,
-            }
-        }
-    };
-    let mut out = vec![];
-    for (r, a, b) in links {
-        let Some(def) = model.ref_def(&r) else { continue };
-        if !deleted(a).await? {
-            out.push((on, types(a).await?, a, def.holder.end.clone(), b, r.clone()));
-        }
-        if !deleted(b).await? {
-            out.push((on, types(b).await?, b, def.target.end.clone(), a, r.clone()));
-        }
+    let mut types: std::collections::HashMap<Uuid, Vec<String>> = std::collections::HashMap::new();
+    if let Some((n, t)) = &new_object {
+        // the other ends of a new object's links: one read
+        let mut ids: Vec<Uuid> = ends.iter().map(|(_, x, _, _)| *x).filter(|x| x != n).collect();
+        ids.sort();
+        ids.dedup();
+        types = shared.store.types_in_many(c, ctx.tenant, &ids).await?;
+        types.insert(*n, t.clone());
     }
-    Ok((out, unnamed))
+    let mut events = vec![];
+    for (r, x, end, other) in ends {
+        if deleted(x).await? {
+            continue;
+        }
+        let t = match types.get(&x) {
+            Some(t) => t.clone(),
+            None if new_object.is_some() => vec![],
+            None => shared.store.types_in(c, ctx.tenant, x).await?,
+        };
+        events.push((on, t, x, end, other, r));
+    }
+    Ok(LinkPlan { events, unnamed, new })
 }
 
 /// Whether module code watches links in the tenant at all: a hook on `link` of an active module,
@@ -1940,6 +2009,42 @@ fn unnamed_in(mut e: BaseError, unnamed: &[Uuid]) -> BaseError {
         }
     }
     e
+}
+
+/// The answer to a link hook that failed with `e` (`params`: what the hook was given). When the
+/// link has a whole of `unnamed` at one end that the caller cannot read, one generic error
+/// (`create.link_refused`, `clone.link_refused`) without anything of the hook's, which also stands
+/// for a failure of a nested `call` or `order` of the hook: a refusal must not tell the caller how
+/// a module sees a whole it cannot read. Otherwise the hook's own error, naming no whole of
+/// `unnamed`.
+async fn hook_refusal(shared: &Shared, ctx: &Ctx, e: BaseError, params: &Value) -> BaseError {
+    let named: Vec<(Uuid, &'static str)> = {
+        let text = params.to_string();
+        let g = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().filter(|(w, _)| text.contains(&w.to_string())).map(|(w, id)| (*w, *id)).collect()
+    };
+    if !named.is_empty() {
+        let ids: Vec<Uuid> = named.iter().map(|(w, _)| *w).collect();
+        let unreadable = {
+            let mut g = shared.session.lock().await;
+            match g.as_mut() {
+                Some(s) => s.unreadable(&shared.store, &mut ctx.clone(), &ids).await,
+                None => Ok(ids.clone()),
+            }
+        };
+        // a failed read: as if unreadable (the generic error says least)
+        let unreadable = unreadable.unwrap_or(ids);
+        if let Some((_, id)) = named.iter().find(|(w, _)| unreadable.contains(w)) {
+            let generic = if *id == "clone.link_refused" {
+                BaseError::conflict("clone.link_refused", "a module refused a link of an object of the clone to a whole")
+            } else {
+                BaseError::conflict("create.link_refused", "a module refused a link of the new object to a whole")
+            };
+            shared.replace_failure(&generic);
+            return generic;
+        }
+    }
+    shared.scrub(e)
 }
 
 /// Hooks on link or unlink at end `end` of objects of these types, in this phase.
@@ -1982,9 +2087,10 @@ async fn settle_rules(shared: &Shared, ctx: &mut Ctx) -> IResult<()> {
 /// order (all operations and filter hooks done); any of them may still refuse the order.
 async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let unnamed: Vec<Uuid> = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
     for (module, op, _, params) in todo {
-        hook_frame(rt, shared, ctx, &module, &op, 0, false, params).await.map_err(|e| unnamed_in(e, &unnamed))?;
+        if let Err(e) = hook_frame(rt, shared, ctx, &module, &op, 0, false, params.clone()).await {
+            return Err(hook_refusal(shared, ctx, e, &params).await);
+        }
     }
     Ok(())
 }
@@ -2416,7 +2522,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
         _ => None,
     };
-    let (links, unnamed) = link_events(shared, ctx, &rt.model, op, planned).await?;
+    let LinkPlan { events: links, unnamed, new } = link_events(shared, ctx, &rt.model, op, planned).await?;
     if !unnamed.is_empty() {
         shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).extend(unnamed.iter().copied());
     }
@@ -2440,9 +2546,16 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json });
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3, &le.5) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, false, link_params("before", h, le))
-                .await
-                .map_err(|e| unnamed_in(e, &unnamed))?;
+            let mut params = link_params("before", h, le);
+            // a link the kernel makes for a new object: which end does not exist yet
+            match new {
+                Some(n) if n == le.2 => params["new"] = json!("id"),
+                Some(n) if n == le.4 => params["new"] = json!("other"),
+                _ => {}
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, false, params.clone()).await {
+                return Err(hook_refusal(shared, ctx, e, &params).await);
+            }
         }
     }
     note_before(rt, shared, ctx, op).await?;
@@ -2537,9 +2650,10 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     }
     for le in &links {
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3, &le.5) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le))
-                .await
-                .map_err(|e| unnamed_in(e, &unnamed))?;
+            let params = link_params("after", h, le);
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, true, params.clone()).await {
+                return Err(hook_refusal(shared, ctx, e, &params).await);
+            }
         }
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3, &le.5) {
