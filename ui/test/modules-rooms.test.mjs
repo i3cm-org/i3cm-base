@@ -147,6 +147,18 @@ test("red for a reason only the browser judges stays red when the server answers
   assert.deepEqual([row("projects:manager", "read").color, row("projects:manager", "read").reasons], ["green", []], "* is the server's to judge");
   assert.deepEqual([row("projects:member", "read").color, row("projects:member", "read").reasons], ["green", []], "a type of another module as well");
   assert.deepEqual(compareRights(m, green), [], "after activation the same green answer is no deviation");
+  // a row the dry run answered red is the server's: a green activation answer differs
+  const red = mergeRights(preview, preview.map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "red" })));
+  const redGrant = red.find((x) => x.profile === "projects:manager" && x.art.join() === "grant");
+  assert.deepEqual([redGrant.reasons, redGrant.browserRed], [["reserved-art"], undefined]);
+  assert.ok(compareRights(red, green).some((d) => d.kind === "color" && d.right.art.join() === "grant"));
+  // the server's own reasons and the browser's stand side by side
+  const both = mergeRights(preview, [{ profile: "projects:manager", art: ["grant"], types: ["projects:Project"], room: "", color: "red", reasons: ["room"] }]);
+  assert.deepEqual(both[0].reasons, ["room", "reserved-art"]);
+  // a minus row with a browser reason stays green
+  const minus = mergeRights([{ profile: "p:x", sign: "-", art: ["grant"], types: ["p:T"], room: null, seat: true, color: "green", reasons: ["reserved-art"] }],
+    [{ profile: "p:x", art: ["grant"], types: ["p:T"], room: "", color: "green" }]);
+  assert.deepEqual([minus[0].color, minus[0].reasons], ["green", []]);
   assert.deepEqual(compareRights(preview, green).map((d) => d.right.profile + " " + d.right.art.join()).sort(),
     ["projects:bot write", "projects:clerk write", "projects:manager read", "projects:manager read", "projects:member read"], "against the catalog only the reasons the server judges differ");
 });
@@ -362,6 +374,26 @@ test("the module list shows the last sync of a module, withdrawals first, open a
   details.dispatchEvent({ type: "toggle", target: { open: true } });
   c.render();
   assert.equal(byClass(row("projects"), "mc-last-sync").hasAttribute("open"), true, "stays open");
+});
+
+test("a dry run that answers the browser's own reasons green keeps them red: acceptance needed and kept, no difference after", async () => {
+  const green = (a) => ({ ...a, rights: a.rights.map((r) => ({ ...r, color: "green" })) });
+  const granted = rightsPreview(catalog, "projects", { rooms: true }).map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "green" }));
+  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": dry(green), "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 8, rights: granted } } });
+  document.connect(c);
+  await settle(); await settle();
+  c.accept(); // nothing prepared yet: ignored
+  const p = c.prepare("projects");
+  await p.checked;
+  const grant = p.steps[0].rights.find((r) => r.profile === "projects:manager" && r.art.join() === "grant");
+  assert.deepEqual([grant.color, grant.browserRed], ["red", true]);
+  assert.equal(await c.activate(), null, "red rights must be accepted first");
+  c.accept();
+  assert.equal(p.reaccept ?? false, false);
+  await c.activate();
+  const res = byClass(c, "panel mc-result");
+  assert.ok(text(res).includes("projects is active"));
+  assert.equal(byClass(res, "error mc-diff"), null, "no difference for rows only the browser kept red");
 });
 
 test("a refusal of the activation is shown at the action, a module's refusal named as such", async () => {
