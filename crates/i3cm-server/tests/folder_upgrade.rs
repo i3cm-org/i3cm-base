@@ -67,15 +67,22 @@ fn ty(name: &str, extends: Option<&str>, attributes: &[&str]) -> Value {
 }
 
 /// Version 1: `fz:Binder` with its own `name` and strong `items`; `fw:Space`, a type some of
-/// whose objects are rooms. Version 2: both extend `base:Folder`; the binder drops `name` and
-/// `items` and names them in `itemsFrom` and `nameFrom`.
+/// whose objects are rooms; `fz:Shelf`, a folder type in both versions. Version 2: both extend
+/// `base:Folder`; the binder drops `name` and `items` and names them in `itemsFrom` and
+/// `nameFrom`.
 fn catalog(v2: bool) -> Catalog {
+    catalog_as(v2, if v2 { "2.0.0" } else { "1.0.0" })
+}
+
+/// [`catalog`] with the version number `version` for both modules.
+fn catalog_as(v2: bool, version: &str) -> Catalog {
     let mut c = kernel_catalog();
     let folder = v2.then_some("base:Folder");
     for t in [
         ty("fz:Doc", None, &["title"]),
         ty("fz:Binder", folder, if v2 { &[] } else { &["name"] }),
         ty("fw:Space", folder, if v2 { &[] } else { &["title"] }),
+        ty("fz:Shelf", Some("base:Folder"), &[]),
     ] {
         c.types.push(serde_json::from_value(t).unwrap());
     }
@@ -88,7 +95,6 @@ fn catalog(v2: bool) -> Catalog {
             .unwrap(),
         );
     }
-    let version = if v2 { "2.0.0" } else { "1.0.0" };
     let folder_types = if v2 { json!([{"type": "fz:Binder", "itemsFrom": "items", "nameFrom": "name"}]) } else { json!([]) };
     c.modules.push(
         serde_json::from_value(json!({"name": "fz", "version": version, "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
@@ -228,6 +234,72 @@ async fn a_type_becomes_a_folder_type_with_its_items_and_name() {
     let v = get(&base2, &admin, &format!("/folders/{b1}/items")).await;
     assert_eq!(ids(&v["items"]), vec![d2], "{v}");
     // nothing left to move: a second sync reports nothing
+    let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
+    assert!(s.change_entries.is_empty(), "{s:?}");
+}
+
+/// Whether the move is due goes by the data, not by the version the tenant recorded: a package
+/// built again under the same version moves too. A binder that is a folder already through
+/// another type keeps its name, and its old items join the ones it files (each once). An open
+/// transaction with a binder of its own blocks the move (`folder.move_blocked`, the module's sync
+/// fails) until it ends; the next sync moves.
+#[tokio::test]
+async fn the_move_goes_by_the_data_merges_and_waits_for_open_transactions() {
+    let store = Store::connect(&db_url(), Model::new(catalog_as(false, "1.0.0")).unwrap(), 8).await.unwrap();
+    let tenant_name = format!("t-{}", Uuid::new_v4());
+    let init = store.init_tenant(&tenant_name, "admin").await.unwrap();
+    let base1 = server(store.clone()).await;
+    let admin = Client::new(&base1, &init.token);
+    let root = admin.rooms().await.unwrap()["root"];
+    let room = make(&admin, root, json!({"base:Room": {"name": "work"}})).await;
+    let d1 = make(&admin, room, json!({"fz:Doc": {"title": "d1"}})).await;
+    let d2 = make(&admin, room, json!({"fz:Doc": {"title": "d2"}})).await;
+    let b = make(&admin, room, json!({"fz:Binder": {"name": "Binder"}, "fz:Shelf": {}, "base:Folder": {"name": "Shelf"}})).await;
+    let mut o = Order::new();
+    o.link("fz:Binder.items", b, d1).link("fz:Binder.items", b, d2).link("base:Folder.items", b, d2);
+    admin.order(&o).await.unwrap();
+    // a binder created in a transaction still open
+    let t: Uuid = admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().parse().unwrap();
+    admin
+        .post_value(
+            "/orders",
+            &json!({"transaction": t.to_string(), "ops": [{"op": "create", "ref": "x", "room": room.to_string(), "types": {"fz:Binder": {"name": "pending"}}}]}),
+        )
+        .await
+        .unwrap();
+
+    // version 2 under the number of version 1
+    let upgraded = Store::connect(&db_url(), Model::new(catalog_as(true, "1.0.0")).unwrap(), 8).await.unwrap();
+    let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
+    let blocked = s.failed.iter().find(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")).unwrap_or_else(|| panic!("{s:?}"));
+    assert_eq!((blocked.error_id.as_str(), &blocked.params["type"]), ("folder.move_blocked", &json!("fz:Binder")), "{blocked:?}");
+    // the transaction ends; the next sync moves
+    admin.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
+    let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
+    assert!(!s.failed.iter().any(|e| e.params.get("module").and_then(Value::as_str) == Some("fz")), "{s:?}");
+    let e = s.change_entries.iter().find(|e| e["params"]["type"] == "fz:Binder").unwrap_or_else(|| panic!("{s:?}"));
+    assert_eq!(
+        e["params"],
+        json!({"module": "fz", "type": "fz:Binder", "supertype": "base:Folder", "objects": 1, "frozen": 0, "items": 1, "names": 0}),
+        "{e}"
+    );
+    let base2 = server(upgraded.clone()).await;
+    let admin = Client::new(&base2, &init.token);
+    let v = get(&base2, &admin, &format!("/folders/{b}")).await;
+    assert_eq!(v["name"], "Shelf", "the name it had stays: {v}");
+    let v = get(&base2, &admin, &format!("/folders/{b}/items")).await;
+    assert_eq!(ids(&v["items"]), sorted(vec![d1, d2]), "{v}");
+    let (c, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let n: i64 = c.query_one("SELECT count(*) FROM r_fz_binder_items WHERE a_id = $1 AND valid_to IS NULL", &[&b]).await.unwrap().get(0);
+    assert_eq!(n, 0, "the old links ended");
+    let n: i64 = c
+        .query_one("SELECT count(*) FROM t_fz_binder WHERE object_id = $1 AND valid_to IS NULL AND \"name\" IS NOT NULL", &[&b])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0, "the old name emptied");
+    // nothing left to move
     let s = upgraded.sync_modules_named(&tenant_name).await.unwrap();
     assert!(s.change_entries.is_empty(), "{s:?}");
 }

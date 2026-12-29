@@ -139,11 +139,15 @@ fn module() -> Value {
             {"name": "sx:desk", "assign": "account", "rights": [
                 {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership"], "room": "root"},
                 {"sign": "+", "art": ["read", "write", "create"], "types": ["sx:Mailbox", "base:Room", "base:Folder", "base:Person", "base:Account", "base:Group"], "room": "root"}]},
+            {"name": "sx:steward", "assign": "account", "rights": [
+                {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership", "base:Assignment"], "room": "root"},
+                {"sign": "+", "art": ["read"], "types": ["base:Group"], "room": "root"}]},
+            {"name": "sx:roomread", "rights": [{"sign": "+", "art": ["read"], "types": ["sx:Mailbox", "base:Room", "base:Person"]}]},
             {"name": "sx:mover", "assign": "account", "rights": [
                 {"sign": "+", "art": ["grant"], "types": ["base:GroupMembership", "base:Assignment"], "room": "root"},
                 {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["sx:Mailbox", "base:Room", "base:Person", "base:Account", "base:Group", "base:GroupMembership", "base:Assignment"], "room": "root"}]}
         ],
-        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}, {"name": "sx:janitor", "profiles": ["sx:janitor"]}, {"name": "sx:mover", "profiles": ["sx:mover"]}]})
+        "carriers": [{"name": "sx:desk", "profiles": ["sx:desk"]}, {"name": "sx:janitor", "profiles": ["sx:janitor"]}, {"name": "sx:mover", "profiles": ["sx:mover"]}, {"name": "sx:steward", "profiles": ["sx:steward"]}]})
 }
 
 struct Env {
@@ -1130,6 +1134,12 @@ impl Env {
         let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": ops})).unwrap();
         self.store.execute_as_carrier(self.tenant, "sx", "sx:mover", &order).await
     }
+
+    /// The same as the carrier `sx:steward` (grant at the root, reads groups, no accounts).
+    async fn as_steward(&self, ops: Vec<Value>) -> Result<i3cm_store::order::OrderResult, i3cm_core::BaseError> {
+        let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": ops})).unwrap();
+        self.store.execute_as_carrier(self.tenant, "sx", "sx:steward", &order).await
+    }
 }
 
 fn adopt(room: Uuid, seat: &str, group: Uuid) -> Value {
@@ -1251,4 +1261,118 @@ async fn adopt_refuses_what_does_not_match() {
     let (g, _) = env.group_in(env.root, "elsewhere", &[anna], &[("sx:porter", room)]).await;
     let e = env.as_mover(vec![adopt(room, "porter", g)]).await.unwrap_err();
     assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("room")), "{e:?}");
+}
+
+/// `adopt` asks of each member what `seat` asks of its holder: a member the caller cannot see
+/// refuses the adoption with one `seat.adopt_mismatch` (`reason: "members"`) that names no member
+/// and no count; an extra assignment at a room the caller cannot read is not listed, `hidden: true`
+/// says there is one (a room where the caller holds an assignment itself it reads). The caller's
+/// own account needs no read right.
+#[tokio::test]
+async fn adopt_names_nothing_the_caller_cannot_see() {
+    let env = env().await;
+    let (room, mailbox) = env.mailbox("seen").await;
+    let other = env.make(env.root, json!({"base:Room": {"name": "unseen"}})).await;
+    let steward = env.store.module_carrier(env.tenant, "sx", "sx:steward").await.unwrap();
+    env.admin.assign_in("sx:roomread", steward, room).await.unwrap();
+    let (anna, _) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    // members the steward cannot read: one refusal, the same for one member and for two
+    let (g, _) = env.group_in(room, "two unseen", &[anna, bert], &[("sx:reader", room)]).await;
+    let e = env.as_steward(vec![adopt(room, "reader", g)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("members")), "{e:?}");
+    let keys: Vec<&str> = e.params.keys().map(String::as_str).filter(|k| *k != "op_index").collect();
+    assert_eq!(keys, ["group", "reason", "room", "seat"], "{e:?}");
+    let text = format!("{e:?}");
+    assert!(!text.contains(&anna.to_string()) && !text.contains(&bert.to_string()), "no member named: {text}");
+    let (one, _) = env.group_in(room, "one unseen", &[anna], &[("sx:reader", room)]).await;
+    let e1 = env.as_steward(vec![adopt(room, "reader", one)]).await.unwrap_err();
+    assert_eq!((e1.error_id.as_str(), &e1.params["reason"]), ("seat.adopt_mismatch", &json!("members")), "{e1:?}");
+    // a group the steward reads as the member, with an extra assignment at a room the steward
+    // cannot read (it holds nothing there itself)
+    let inner = env.group("inner", &[]).await;
+    let (h, asg) = env.group_in(room, "with inner", &[inner], &[("sx:reader", room), ("sx:porter", other)]).await;
+    let e = env.as_steward(vec![adopt(room, "reader", h)]).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("assignments")), "{e:?}");
+    assert_eq!((e.params.get("extra"), e.params.get("hidden")), (Some(&json!([])), Some(&json!(true))), "{e:?}");
+    assert!(!format!("{e:?}").contains(&other.to_string()), "the unreadable room is not named: {e:?}");
+    // the mover reads that room: it is named to it
+    let e = env.as_mover(vec![adopt(room, "reader", h)]).await.unwrap_err();
+    assert_eq!(e.params["extra"][0]["room"].as_str(), Some(other.to_string().as_str()), "{e:?}");
+    assert!(e.params.get("hidden").is_none(), "{e:?}");
+    // without the other assignment the steward adopts that group
+    let mut o = Order::new();
+    o.delete(asg[1]);
+    env.admin.order(&o).await.unwrap();
+    env.as_steward(vec![adopt(room, "reader", h)]).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "reader")), [inner]);
+    assert_eq!(env.ends(mailbox, "readers").await, [inner]);
+    // its own account needs no read right: a group with the steward as member it adopts as well
+    let (own, _) = env.group_in(room, "the steward", &[steward], &[("sx:porter", room)]).await;
+    env.as_steward(vec![adopt(room, "porter", own)]).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "porter")), [steward]);
+}
+
+/// `adopt` locks the group before it reads the group's assignments and members: an order still
+/// open that gives the group an assignment is waited for and then seen (here one the seat does not
+/// have: refused). An order that links a membership to a group an open `adopt` holds waits as well
+/// and is then refused as one into a seat group.
+#[tokio::test]
+async fn adopt_and_links_to_the_group_go_one_after_the_other() {
+    let env = env().await;
+    let (room, _) = env.mailbox("race").await;
+    let (anna, _) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    let audit = i3cm_store::session::Audit::default();
+    let admin = env.admin_id().await;
+    let op = |v: Value| -> i3cm_store::order::Op { serde_json::from_value(v).unwrap() };
+    // an assignment linked in an order still open: the adoption waits and then sees it
+    let (g, _) = env.group_in(room, "racers", &[anna], &[("sx:reader", room)]).await;
+    let mut actx = env.store.ctx(env.tenant, admin).await.unwrap();
+    let mut s = env.store.begin(&actx, &audit).await.unwrap();
+    s.apply(
+        &env.store,
+        &mut actx,
+        &op(json!({"op": "create", "ref": "a", "room": room.to_string(), "types": {"base:Assignment": {"profile": "sx:porter"}}})),
+    )
+    .await
+    .unwrap();
+    s.apply(&env.store, &mut actx, &op(json!({"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": g.to_string()})))
+        .await
+        .unwrap();
+    let store = env.store.clone();
+    let tenant = env.tenant;
+    let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": [adopt(room, "reader", g)]})).unwrap();
+    let adoption = tokio::spawn(async move { store.execute_as_carrier(tenant, "sx", "sx:mover", &order).await });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    assert!(!adoption.is_finished(), "the adoption waits for the order linking to its group");
+    s.finish(&env.store, &mut actx, true).await.unwrap();
+    let e = adoption.await.unwrap().unwrap_err();
+    assert_eq!((e.error_id.as_str(), &e.params["reason"]), ("seat.adopt_mismatch", &json!("assignments")), "{e:?}");
+    assert_eq!(e.params["extra"][0]["profile"], "sx:porter", "{e:?}");
+    // an adoption still open: a membership linked to the group waits, then is refused
+    let (g, _) = env.group_in(room, "adopted", &[anna], &[("sx:reader", room)]).await;
+    let mover = env.store.module_carrier(env.tenant, "sx", "sx:mover").await.unwrap();
+    let mut mctx = env.store.ctx(env.tenant, mover).await.unwrap();
+    mctx.order.module = Some("sx".into());
+    mctx.module_code = Some("sx".into());
+    let mut s = env.store.begin(&mctx, &audit).await.unwrap();
+    s.apply(&env.store, &mut mctx, &op(adopt(room, "reader", g))).await.unwrap();
+    let base = env.base.clone();
+    let token = env.admin.token().to_string();
+    let linking = tokio::spawn(async move {
+        let mut o = Order::new();
+        o.create("k", Some(room), json!({"base:GroupMembership": {}}));
+        o.link("base:GroupMembership.group", "k", g);
+        o.link("base:GroupMembership.member", "k", bert);
+        Client::new(&base, &token).order(&o).await.map(|_| ()).map_err(err_id)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    s.finish(&env.store, &mut mctx, true).await.unwrap();
+    let r = linking.await.unwrap();
+    assert!(r == Err("seat.kernel_only".into()) || r == Err("order.retry".into()), "{r:?}");
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    assert_eq!(holder_ids(seat_of(&v, "reader")), [anna], "{v}");
 }

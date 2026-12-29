@@ -3586,6 +3586,11 @@ impl Exec<'_> {
         } else {
             self.lock_link(&def, a, b).await?;
         }
+        // again under the lock of the target: a group adopted as a seat by an order this one
+        // waited for is a seat group now
+        if [MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER, ASSIGNMENT_HOLDER].contains(&def.name.as_str()) {
+            self.check_seat_link(&def.name, b).await?;
+        }
         // nothing new points at a deleted object (read under the lock: a delete that committed
         // meanwhile is seen)
         self.not_deleted_target(b).await?;
@@ -4903,9 +4908,12 @@ impl Exec<'_> {
                 let want = target.as_deref().map(|t| self.resolve(t)).transpose()?;
                 // a target the caller named but cannot see (nor could, before it was deleted)
                 // answers as one not linked, whether a link to it exists or not: nothing of it is
-                // locked, read or ended
+                // locked, read or ended. The caller's own account and groups need no read right
+                // (as for `link`)
                 let blind = match want {
-                    Some(t) if !self.new_objects.contains(&t) => !self.store.sees(self.tx, self.ctx, t).await?,
+                    Some(t) if !self.new_objects.contains(&t) && !self.ctx.subject.carriers.contains(&t) => {
+                        !self.store.sees(self.tx, self.ctx, t).await?
+                    }
                     _ => false,
                 };
                 // the object and every other end in one sorted batch (no crosswise waiting); with

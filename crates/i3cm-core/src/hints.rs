@@ -745,6 +745,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "folder.attach_room",
         "create the coincident structure with base:Room and base:Folder in one create; a type whose objects are rooms does not get base:Folder later",
     ),
+    (
+        "folder.move_blocked",
+        "end or let expire the open transactions of the tenant that hold objects of the type; the next module sync moves the objects",
+    ),
     ("folder.item_unknown", "list what the folder files with GET /v1/folders/{id}/items"),
     ("folder.not_a_folder_type", "name base:Folder or a module type that derives from it, or leave out type for the parent's folder type"),
     ("folder.bad_cursor", "start the list again without cursor, or pass the next of the previous page"),
@@ -773,7 +777,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("seat.retired", "the room kind is retired: its seats take no new holders"),
     (
         "seat.adopt_mismatch",
-        "end the group's other assignments and its memberships in other groups first, in the same order; params name what is missing or extra",
+        "end the group's other assignments and its memberships in other groups first, in the same order; params name what is missing or extra; every member of the group must be visible to the caller",
     ),
     ("seat.adopt_exists", "the seat has its seat group at the room already: seat the members there instead"),
     ("seat.foreign_profile", "a seat names profiles of its own module only"),

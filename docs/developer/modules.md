@@ -1295,14 +1295,24 @@ export const filters: Record<string, FilterDef> = {
   empties the old column in the same step. It works in pages of 500 objects, each a transaction
   of its own (`function` `migration`, the kernel as the account) while the tenant is still
   syncing; a page that fails fails the module's sync, and the next sync goes on with the objects
-  that still lack the folder part. Each object moved gets a version (kind `migration` in its
+  that still need the move. Whether it is due goes by the data, not by the version the tenant
+  recorded: an object of the type without the folder part, or with a value left in the old
+  column or a live link left in the old reference (a package built again under the same version
+  moves too). An object that carries `base:Folder` through another type already gets the old
+  links added to the ones it files (each object once) and the old name only where its
+  `base:Structure.name` is empty. An open explicit transaction with rows the move would miss or
+  take half (an object of the type it created, a pending or ending link of the old reference, a
+  pending or ending row with the old name) fails the module's sync with `folder.move_blocked`
+  (`module`, `type`); the next sync, after the transaction committed, was rolled back or
+  expired, moves the objects. Each object moved gets a version (kind `migration` in its
   version list); a frozen one keeps its content as it was. An object of the type that is a room
   fails the module's sync with `folder.attach_room` (the install refuses it already where it
   finds one). The sync report names the move per type as a change `{"id":
   "types.supertype_added", "params": {"module", "type", "supertype", "objects", "frozen",
   "items", "names"}}` (`changeEntries` of the sync); a dry run of the install names the objects
   that would get the folder part (`objects`). Activating a module that was not active moves its
-  objects the same way first. New compartments of the folder type are not created in the moved
+  objects the same way first, under the tenant's sync lock (an instance a later one superseded
+  answers `module.stale`; a module that became active meanwhile `module.active`). New compartments of the folder type are not created in the moved
   folders.
 * A new version of a module in a tenant (an `upgrade`, not its first activation) lists, in the
   sync's `partsWidened`, its `@partOf`
@@ -1329,9 +1339,13 @@ export const filters: Record<string, FilterDef> = {
     lacks, `extra` `[{profile, room, profileRooms?, mask?}]` the ones beyond); `room` when the
     group does not lie in the room; `member` when the group is itself a member of another group;
     `single` when the seat is `single` and the group has more than one member or a group as
-    member; `group` when the object is no group. End the group's assignments at other rooms and
-    its memberships in other groups earlier in the same order.
+    member; `group` when the object is no group; `members` when a member is not visible to the
+    caller (as `seat` asks of its holder: readable, or the caller's own account or group), naming
+    no member and no count. In `extra`, an assignment at a room the caller cannot read is left
+    out; `hidden: true` says there is at least one. End the group's assignments at other rooms
+    and its memberships in other groups earlier in the same order.
   * `seat.adopt_exists`: the seat has its seat group at the room already.
+  * a group a module's sync registered answers as for a write on it (`base.managed`).
   * per member the checks of `seat`: `seat.holder_invalid` (`seat`, `assign`, `delegated`,
     `carrier`; also for a group that is a seat group already), and `seat.unknown`,
     `seat.retired` as for `seat`.

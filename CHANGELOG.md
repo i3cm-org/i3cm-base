@@ -177,7 +177,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   yet (`seat.adopt_exists`); every member passes the checks of `seat`. The kernel renames the
   group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its assignments; members
   keep exactly their rights, the `seat` hook runs per member with `add`, and derived references
-  are written. The Rust client has `Order::adopt`. Feature `seat-adopt`.
+  are written. The Rust client has `Order::adopt`. Feature `seat-adopt`. Every member must be
+  visible to the caller (as a holder of `seat`; its own account and groups need no read right),
+  otherwise one `seat.adopt_mismatch` with `reason` `members` that names no member and no count;
+  an extra assignment at a room the caller cannot read is not listed in `extra`, `hidden: true`
+  says there is one. The group is locked before its assignments and members are read: a link to
+  it (an assignment, a membership in it or of it) that an adoption waited for is seen, and one
+  that waited for an adoption is refused as one to a seat group. A group a module's sync keeps is
+  not adopted (`base.managed`).
 - **`unlink` by end with a target the caller cannot read.** An `unlink` by `end` naming a
   `target` the caller cannot read answered 409 `unlink.refused` when a link to it existed and 404
   `reference.not_found` when not, which told whether such a link exists. It now answers 404
@@ -185,7 +192,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   nothing; `unlink.refused` stays for links the kernel finds at an end where no `target` was
   named. An `unlink` by link id refused at an end the caller cannot read answered
   `object.not_found` naming that end; it now answers as for an unknown link id
-  (`reference.not_found` with the link `id`).
+  (`reference.not_found` with the link `id`). The caller's own account and groups need no read
+  right as the `target`, as for `link`: a caller that cannot read its own account object still
+  takes it off by end.
 - **A type becomes a folder type in an update.** A new version of a module may declare
   `extends base:Folder` for a type that has objects (the one change of supertypes an install
   accepts for such a type; a type whose objects are rooms is refused with `folder.attach_room`,
@@ -198,7 +207,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   its own, taken up again by the next sync if one fails. Each object moved gets a version of the
   kernel's own, with the new kind `migration` in its version list; a frozen object keeps its
   content as it was. The sync report and the dry run of an install name the move as a change
-  `types.supertype_added` (`changeEntries` of the sync). Feature `folder-supertype`.
+  `types.supertype_added` (`changeEntries` of the sync). Feature `folder-supertype`. Whether the
+  move is due goes by the data (objects of the type without the folder part, or with an old name
+  or old links left), not by the version the tenant recorded, so a package built again under the
+  same version moves too. An object that is a folder already through another type gets the old
+  items added to the ones it files (each object once) and the old name only where it has none. An
+  open explicit transaction with rows the move would miss or take half (an object of the type it
+  created, a pending link or unlink in the old items table) fails the module's sync with the new
+  `folder.move_blocked` (`module`, `type`); the next sync, after the transaction ended, moves. An
+  activation moves under the tenant's sync lock, after checking that the instance is not
+  superseded (`module.stale`) and the module still inactive.
 - **`query` by room.** `query` of module code takes the filter key `room`: only objects placed in
   that room, paged and filtered like any query, read from the room's placements without the rest
   of its content (`query("base:Assignment", {"room": r, "references": true})`: the assignments at

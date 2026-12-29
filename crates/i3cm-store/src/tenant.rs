@@ -805,9 +805,27 @@ impl Store {
             return Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", name));
         }
         // objects of a type that became a folder type while the module was not active get the
-        // folder part first (see `folder_move`)
-        if !dry_run {
+        // folder part first (see `folder_move`): under the tenant's sync lock (no sync moves or
+        // changes the same objects meanwhile), not by an instance a later one superseded, and
+        // only for a module still inactive once the lock is held
+        if !dry_run && self.folder_move_due(&**self.client().await?, tenant, &m).await? {
+            let mut lc = self.client().await?;
+            let lock = lc.transaction().await.map_err(db)?;
+            self.take_sync_lock(&lock, tenant).await?;
+            let rows = self.sync_rows(&*lock, tenant).await?;
+            if self.is_superseded(&rows) {
+                return Err(BaseError::conflict(
+                    "module.stale",
+                    "this container runs an older module state than a live container; it serves the tenant as that one left it and changes no profiles",
+                )
+                .with("module", name));
+            }
+            if lock.query_opt("SELECT 1 FROM module_active WHERE tenant_id=$1 AND name=$2", &[&tenant, &name]).await.map_err(db)?.is_some()
+            {
+                return Err(BaseError::conflict("module.active", "module is already active").with("module", name));
+            }
             self.move_late_folders(tenant, &m).await?;
+            lock.commit().await.map_err(db)?;
         }
         // guardian context with the module visible, for creating its rooms and carriers
         let mut gctx = ctx.clone();

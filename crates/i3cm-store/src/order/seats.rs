@@ -389,12 +389,16 @@ impl Exec<'_> {
     /// the rights to seat (`grant` on `base:GroupMembership` at the room and the limits of
     /// granting over the seat's profiles). The group's live assignments must be exactly the
     /// seat's profiles at the room (no `profileRooms`, no mask; `seat.adopt_mismatch` names what is
-    /// missing and what is extra); it is no member of another group; every member passes the
-    /// checks of `seat`, and a `single` seat takes one account. A seat group the seat has at the
-    /// room already: `seat.adopt_exists`. The kernel renames the group `seat:<room>:<seat>`,
-    /// marks it, and writes the origin of its assignments as the seat's, so the group gains or
-    /// loses no right in the step; each member is noted as seated (`add`) and the derived
-    /// references are written.
+    /// missing and what is extra; an extra one at a room the caller cannot read only as `hidden`);
+    /// it is no member of another group and none a module's sync registered; every member is
+    /// visible to the caller as the holder of `seat` must be (otherwise `reason: "members"`,
+    /// naming none) and passes the checks of `seat`, and a `single` seat takes one account. The
+    /// group is locked (as the kernel) before its assignments and members are read: a link to it
+    /// waits for this order and is then refused as one to a seat group. A seat group the seat has
+    /// at the room already: `seat.adopt_exists`. The kernel renames the group
+    /// `seat:<room>:<seat>`, marks it, and writes the origin of its assignments as the seat's, so
+    /// the group gains or loses no right in the step; each member is noted as seated (`add`) and
+    /// the derived references are written.
     pub(super) async fn adopt_op(&mut self, room: &str, seat: &str, group: &str) -> Result<()> {
         let tenant = self.tenant();
         let room = self.resolve(room)?;
@@ -449,12 +453,21 @@ impl Exec<'_> {
                 .with("group", group.to_string())
                 .with("reason", reason)
         };
-        // the group: a live base:Group lying in the room, no seat group yet
+        // the group under the kernel's row lock before anything of it is read: a link to it made
+        // meanwhile (an assignment, a membership in it or of it) has committed, and one made from
+        // now on waits for this order and is then refused as one to a seat group
+        let saved = self.enter_kernel();
+        let r = self.lock(&[group]).await;
+        self.leave_kernel(saved);
+        r?;
+        // the group: a live base:Group lying in the room, no seat group yet, none a module's sync
+        // keeps
         let (rooms, _) = self.live(group).await?;
         let gtypes = types_of(self.tx, tenant, group, None).await?;
         if !self.m.set_is_a(gtypes.keys(), GROUP) {
             return Err(mismatch("group"));
         }
+        self.check_managed_object(group).await?;
         if self.seat_of_group(group).await?.is_some() {
             return Err(holder_invalid(group, "seat"));
         }
@@ -478,14 +491,48 @@ impl Exec<'_> {
                 return Err(mismatch("member").hint("end the group's memberships in other groups first, in the same order"));
             }
         }
-        // its live assignments: exactly the seat's profiles at the room
+        // its members: each one visible to the caller, as `seat` asks of its holder (the
+        // caller's own account and groups need no read right); otherwise one refusal that names
+        // no member and no count
+        let members = self.memberships_of(group).await?;
+        let mut holders: Vec<Uuid> = vec![];
+        for (_, x) in &members {
+            if !holders.contains(x) {
+                holders.push(*x);
+            }
+        }
+        if !kernel {
+            for h in &holders {
+                if self.new_objects.contains(h) || self.ctx.subject.carriers.contains(h) {
+                    continue;
+                }
+                // a member deleted since holds nothing (it is passed over below as well)
+                if !state_of(self.tx, tenant, *h, None).await?.is_some_and(|s| s.deleted.is_none()) {
+                    continue;
+                }
+                if !super::seen_by(self.store, self.tx, self.ctx, *h).await? {
+                    return Err(mismatch("members").hint("the caller sees each member of the group"));
+                }
+            }
+        }
+        // its live assignments: exactly the seat's profiles at the room; an extra one at a room
+        // the caller cannot read is not listed, `hidden: true` says there is at least one
         let assignments = self.held_assignments(group).await?;
         let want: BTreeSet<&str> = sd.profiles.iter().map(String::as_str).collect();
         let mut have: BTreeSet<&str> = BTreeSet::new();
         let mut extra: Vec<Value> = vec![];
+        let mut hidden = false;
         for a in &assignments {
             if a.room == Some(room) && want.contains(a.profile.as_str()) && !a.profile_rooms && a.mask.is_none() {
                 have.insert(a.profile.as_str());
+                continue;
+            }
+            if let Some(r) = a.room
+                && r != room
+                && !kernel
+                && !self.store.readable_on(self.tx, self.ctx, r).await?
+            {
+                hidden = true;
                 continue;
             }
             let mut x = serde_json::json!({"profile": a.profile, "room": a.room.map(|r| r.to_string())});
@@ -498,20 +545,16 @@ impl Exec<'_> {
             extra.push(x);
         }
         let missing: Vec<&str> = want.difference(&have).copied().collect();
-        if !missing.is_empty() || !extra.is_empty() {
-            return Err(mismatch("assignments")
-                .with("missing", serde_json::json!(missing))
-                .with("extra", Value::Array(extra))
-                .hint("end the group's other assignments first, in the same order, and give it each profile of the seat at the room"));
+        if !missing.is_empty() || !extra.is_empty() || hidden {
+            let mut e = mismatch("assignments").with("missing", serde_json::json!(missing)).with("extra", Value::Array(extra));
+            if hidden {
+                e = e.with("hidden", true);
+            }
+            return Err(
+                e.hint("end the group's other assignments first, in the same order, and give it each profile of the seat at the room")
+            );
         }
         // its members: each one a holder `seat` would take
-        let members = self.memberships_of(group).await?;
-        let mut holders: Vec<Uuid> = vec![];
-        for (_, x) in &members {
-            if !holders.contains(x) {
-                holders.push(*x);
-            }
-        }
         let mut htypes = vec![];
         for h in &holders {
             let ht = match state_of(self.tx, tenant, *h, None).await? {

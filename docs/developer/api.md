@@ -1719,8 +1719,11 @@ inviting person do not read: such an agent cannot be seated), `seat.operation_on
 alone; the order also checks the limits of granting and can still refuse.
 `{"op": "adopt", "room", "seat", "group"}` (feature `seat-adopt`, module code of the kind's module
 as its carrier only) makes a group lying in the room the seat group of `seat`, its members the
-holders; errors `seat.adopt_mismatch` (`reason`, and `missing`/`extra` for the assignments) and
-`seat.adopt_exists`, see [modules](modules.md#groups-become-seats).
+holders; errors `seat.adopt_mismatch` (`reason`, and `missing`/`extra`/`hidden` for the
+assignments; `members` when a member is not visible to the caller, naming none) and
+`seat.adopt_exists`, see [modules](modules.md#groups-become-seats). The group is locked before
+its assignments and members are read; a link to it made meanwhile waits and is then refused as
+one to a seat group.
 `GET /v1/types/{t}/objects?seats=false` leaves seat groups out of a list of groups.
 
 ## References, rights and deletion
@@ -1803,7 +1806,8 @@ ends are data.
   version. A link it may not end whose other end the caller cannot read is refused with the
   generic 409 `unlink.refused`, which names nothing of that end. A `target` the caller cannot read
   is answered as a target not linked (404 `reference.not_found`), whether a link to it exists or
-  not, and nothing changes; `unlink.refused` comes only where the caller named no `target`. The
+  not, and nothing changes (the caller's own account and groups need no read right, as for
+  `link`); `unlink.refused` comes only where the caller named no `target`. The
   form with `reference` and the link `id` stays; it needs read on one of the link's ends
   (`reference.not_found`), and a refusal at an end the caller cannot read is answered as for an
   unknown link id (404 `reference.not_found` with the `id`).

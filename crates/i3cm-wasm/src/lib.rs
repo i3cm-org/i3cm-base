@@ -2026,9 +2026,11 @@ async fn link_events(
             let Some(obj) = s.resolve_id(id) else { return Ok(LinkPlan::default()) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
             // a target the caller cannot see: the kernel answers as for one not linked, so no
-            // hook hears of a link to it (nor is it locked here)
+            // hook hears of a link to it (nor is it locked here); the caller's own account and
+            // groups need no read right
             if let Some(t) = tgt
                 && !s.is_new(t)
+                && !ctx.subject.carriers.contains(&t)
                 && !shared.store.sees(c, ctx, t).await?
             {
                 return Ok(LinkPlan::default());

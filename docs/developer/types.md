@@ -369,7 +369,10 @@ links become links of `base:Folder.items` (`@weak` from then on: a link to an ob
 before is not taken over, except at a frozen folder; an object is filed once), the value becomes
 `base:Structure.name`, and the old links end and the old column is emptied in the same step. Until
 then the old values show nowhere, as for any attribute the schema no longer names, and the old
-strong reference protects nothing. Frozen objects are moved too, with their content as it was;
+strong reference protects nothing. An object that is a folder already through another type gets
+the old links added to the ones it files and the old name only where it has none; an open
+explicit transaction with objects of the type or pending links of the old reference holds the
+move back (`folder.move_blocked`) until it ends. Frozen objects are moved too, with their content as it was;
 every object moved gets a version of the kernel's own, listed with the kind `migration`. See
 [Modules](modules.md#late-folder-types) for the sync.
 
