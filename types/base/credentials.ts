@@ -10,7 +10,7 @@ import { ns, indexed, unique, noFreeze, Int, DateTime } from "../lib";
  * valid at operator routes); `parent`: the token an operator session was opened with (it ends with
  * it); `provisional`: issued over the bridge or by a controller's renewal and not yet
  * acknowledged; `purpose`: `personal-tool` for a person's token for a tool of their own (it issues
- * no tokens, devices or invitations), empty for any other. */
+ * no tokens, devices or invitations and revokes none but itself), empty for any other. */
 @ns("base") @noFreeze
 export class Token {
   @unique hash!: string;
