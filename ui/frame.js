@@ -153,7 +153,7 @@ const UI_DE = {
   "Search results for “{q}” in all types": "Suchergebnisse für „{q}“ in allen Typen", "Only types that have a default view are searched.": "Durchsucht werden nur Typen mit einer Standardansicht.",
   "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
-  "Save conflicts": "Speicherkonflikte", "No open save conflicts.": "Keine offenen Speicherkonflikte.",
+  "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
   "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
   "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
   "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
@@ -161,8 +161,8 @@ const UI_DE = {
   "someone else held the document, or your session had ended": "jemand anderes hatte das Dokument in Arbeit, oder deine Sitzung war abgelaufen",
   "someone else saved the document in between": "jemand anderes hat das Dokument zwischendurch gespeichert",
   "a module refused the content": "ein Modul hat den Inhalt abgelehnt",
-  "Your save was not stored in the document. The kernel kept it here for you; it cannot be edited. Accept it as the document's new version, keep it as a new document, or discard it.":
-    "Dein Speichern ist nicht im Dokument angekommen. Der Kern hat es hier für dich aufbewahrt; bearbeiten lässt es sich nicht. Übernimm es als neue Fassung des Dokuments, behalte es als neues Dokument oder verwirf es.",
+  "Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (merge it with the current one first, if needed) or discard it; you can also keep it as a new document.":
+    "Dein Speichern ist nicht im Dokument angekommen: Das ist ein Konflikt. Der Kern bewahrt es hier für dich auf; bearbeiten lässt es sich nicht. Übernimm es als nächste Fassung des Dokuments (wenn nötig, führe es vorher mit der aktuellen zusammen) oder verwirf es; du kannst es auch als neues Dokument behalten.",
   "Accept": "Übernehmen", "Keep as a new document": "Als neues Dokument behalten", "Discard": "Verwerfen",
   "Room (id)": "Raum (ID)", "Types (comma-separated)": "Typen (durch Komma getrennt)",
   "Write this save over the document's current version?": "Dieses Speichern über die aktuelle Fassung des Dokuments schreiben?",
@@ -2165,8 +2165,8 @@ const SAVE_REASONS = {
   outdated: "someone else saved the document in between",
   hook: "a module refused the content",
 };
-/** The person's open save conflicts (refused saves the kernel kept), and one of them with
- *  accept, keep and discard. A case cannot be edited: the page says so. */
+/** The person's open conflicts (refused saves the kernel kept), and one of them with
+ *  accept, keep and discard. A conflict cannot be edited: the page says so. */
 async function showSaveConflicts(caseId) {
   current = null;
   const page = pageArea();
@@ -2179,13 +2179,13 @@ async function showSaveConflicts(caseId) {
   const list = async () => {
     const cases = (await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? [];
     page.replaceChildren(
-      el("h2", {}, T("Save conflicts")),
+      el("h2", {}, T("Conflicts")),
       cases.length
         ? el("table", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), ""].map((h) => el("th", {}, h))),
           ...cases.map((c) => el("tr", {},
             el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, `${c.size} bytes`),
             el("td", {}, el("fluent-button", { size: "small", onclick: () => one(c.id) }, T("Open"))))))
-        : el("p", { class: "empty" }, T("No open save conflicts.")),
+        : el("p", { class: "empty" }, T("No open conflicts.")),
       msg,
     );
   };
@@ -2201,8 +2201,8 @@ async function showSaveConflicts(caseId) {
     const name = el("fluent-text-field", { value: c.originalName ?? "" }, T("Name"));
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
-      el("h2", {}, title(c)),
-      el("p", {}, T("Your save was not stored in the document. The kernel kept it here for you; it cannot be edited. Accept it as the document's new version, keep it as a new document, or discard it.")),
+      el("h2", {}, fill(T("Conflict: {name}"), { name: title(c) })),
+      el("p", {}, T("Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (merge it with the current one first, if needed) or discard it; you can also keep it as a new document.")),
       el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${c.size} bytes `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
