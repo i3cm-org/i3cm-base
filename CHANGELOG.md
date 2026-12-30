@@ -10,6 +10,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`
   answers each case's `reasonText` as well: the reason as a sentence in the caller's language, from
   the catalog's texts `base-SaveConflict-reason-<reason>`. Routes, types and error ids keep their names.
+- **A page to issue a personal tool token.** A tool sends the person to
+  `/_/tokens/new?purpose=personal-tool&label=…`; the UI image redirects it to the frame's page
+  (`/#tokens/new?…`, relative, so it works behind a proxy). Nothing is issued on opening; after
+  the person confirms, the token is shown once with its actual end.
 - **Rooms protected against writing.** `POST /v1/rooms/{id}/protect` and `/unprotect` (the order
   operations `protect` and `unprotect` `{"room"}`, also for module code) protect a room and lift
   the protection; both are idempotent, write a line in the audit trail (`protect`, `unprotect`)
