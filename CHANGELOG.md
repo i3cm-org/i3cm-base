@@ -15,7 +15,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **`I3CM_REGISTRY_TOKEN` never over plain http.** A registry, package or signature URL on
   `http://`, or a redirect to one, that would receive the token is refused with
   `registry.insecure` instead of sending the token unencrypted; loopback hosts (`localhost`,
-  `127.0.0.1`, `::1`) stay allowed. Without the token, plain `http://` is fetched as before.
+  `127.0.0.1`, `::1`) stay allowed and are never reached through a proxy. Redirects are followed
+  one by one, each getting the token only when its own host is meant to, so a chain of redirects
+  no longer carries it to another host. Without the token, plain `http://` is fetched as before.
+  The operator surface answers the new ids instead of `operator.install_failed`.
 - **Docs:** module code has no network access; it reaches the outside only through host functions.
 
 - **A page to issue a personal tool token.** A tool sends the person to

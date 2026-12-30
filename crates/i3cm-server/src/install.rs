@@ -1821,12 +1821,17 @@ fn token_allowed(url: &str, registry_src: &str) -> bool {
         || extra.split(',').map(|x| x.trim().to_ascii_lowercase()).any(|x| !x.is_empty() && x == h)
 }
 
-/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`, and `127.0.0.0/8`
+/// written as an IPv4-mapped IPv6 address).
 fn loopback(url: &str) -> bool {
     host_of(url).is_some_and(|h| {
-        h == "localhost" || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        h == "localhost"
+            || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
     })
 }
+
+/// Redirects a registry fetch follows at most.
+const MAX_REDIRECTS: usize = 10;
 
 /// Whether a request to `url` may carry the registry token: over `https://`, or over plain
 /// `http://` to a loopback host only.
@@ -1854,37 +1859,57 @@ async fn fetch(src: &str) -> Result<Vec<u8>> {
     fetch_from(src, src).await
 }
 
-/// Fetch `src` (URL or file) for the registry `registry_src`: its token only where
-/// [`bearer_for`] says. A request carrying the token follows no redirect to plain `http://`.
+/// Fetch `src` (URL or file) for the registry `registry_src`, with `I3CM_REGISTRY_TOKEN` where
+/// [`bearer_for`] says.
 async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
     if src.starts_with("http://") || src.starts_with("https://") {
         let token = std::env::var("I3CM_REGISTRY_TOKEN").ok();
-        let bearer = bearer_for(src, registry_src, token.as_deref())?;
-        let mut client = reqwest::Client::builder();
-        if bearer.is_some() {
-            client = client.redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if !token_transport_ok(attempt.url().as_str()) {
-                    attempt.error("registry.insecure: a redirect to plain http while the request carries I3CM_REGISTRY_TOKEN")
-                } else if attempt.previous().len() >= 10 {
-                    attempt.error("too many redirects")
-                } else {
-                    attempt.follow()
-                }
-            }));
-        }
-        let mut req = client.build()?.get(src);
-        // private registries: a token for GitHub release assets, given by the operator
-        if let Some(t) = bearer {
-            req = req.bearer_auth(t).header("Accept", "application/octet-stream");
-        }
-        let r = req.send().await.map_err(|e| anyhow::anyhow!("fetching {src}: {}", error_chain(&e)))?;
-        if !r.status().is_success() {
-            bail!("fetching {src}: HTTP {}", r.status());
-        }
-        Ok(r.bytes().await?.to_vec())
+        fetch_url(src, registry_src, token.as_deref()).await
     } else {
         Ok(std::fs::read(src.strip_prefix("file://").unwrap_or(src)).with_context(|| format!("cannot read {src}"))?)
     }
+}
+
+/// Fetch the URL `src` with `token`, following at most [`MAX_REDIRECTS`] redirects one by one:
+/// each hop is checked with [`bearer_for`] on its own, so the token goes only to hops on the
+/// hosts it is meant for, and never over plain `http://` to another host than loopback.
+/// Loopback hosts are reached directly, never through a proxy.
+async fn fetch_url(src: &str, registry_src: &str, token: Option<&str>) -> Result<Vec<u8>> {
+    // private registries: a token for GitHub release assets, given by the operator
+    let mut accept_octets = false;
+    let mut url = src.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        let bearer = bearer_for(&url, registry_src, token)?;
+        accept_octets |= hop == 0 && bearer.is_some();
+        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if loopback(&url) {
+            client = client.no_proxy();
+        }
+        let mut req = client.build()?.get(&url);
+        if let Some(t) = bearer {
+            req = req.bearer_auth(t);
+        }
+        if accept_octets {
+            req = req.header("Accept", "application/octet-stream");
+        }
+        let r = req.send().await.map_err(|e| anyhow::anyhow!("fetching {url}: {}", error_chain(&e)))?;
+        if r.status().is_redirection()
+            && let Some(location) = r.headers().get(reqwest::header::LOCATION)
+        {
+            let location = location.to_str().with_context(|| format!("fetching {url}: unreadable redirect"))?;
+            let next = reqwest::Url::parse(&url)?.join(location).with_context(|| format!("fetching {url}: redirect to {location}"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                bail!("fetching {url}: redirect to {next}, neither http nor https");
+            }
+            url = next.to_string();
+            continue;
+        }
+        if !r.status().is_success() {
+            bail!("fetching {url}: HTTP {}", r.status());
+        }
+        return Ok(r.bytes().await?.to_vec());
+    }
+    bail!("fetching {src}: more than {MAX_REDIRECTS} redirects")
 }
 
 /// An error with its sources, so the reason of a refused redirect is shown.
@@ -1913,7 +1938,8 @@ fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<
     }
     let readable: Vec<(semver::Version, &RegistryEntry)> =
         all.iter().filter_map(|e| semver::Version::parse(&e.version).ok().map(|v| (v, *e))).collect();
-    if let Some((_, e)) = readable.iter().filter(|(v, _)| v.pre.is_empty()).max_by(|a, b| a.0.cmp(&b.0)) {
+    // a pre-release as the catalog's installs tell it (identical for SemVer versions)
+    if let Some((_, e)) = readable.iter().filter(|(_, e)| !i3cm_store::installs::is_prerelease(&e.version)).max_by(|a, b| a.0.cmp(&b.0)) {
         return Ok(e);
     }
     if !readable.is_empty() {
@@ -2852,6 +2878,67 @@ mod bundle_tests {
         assert!(token_transport_ok("http://127.0.0.2/x"));
         assert!(!token_transport_ok("http://objects.example/x"));
         assert!(!token_transport_ok("http://127.0.0.1.example/x"));
+        assert!(!token_transport_ok("http://localhost.evil.com/x"));
+        assert!(token_transport_ok("http://[::ffff:127.0.0.1]:8080/x"));
+        assert!(!token_transport_ok("http://[::ffff:10.0.0.1]/x"));
+    }
+
+    /// A local server: `/r/<n>` redirects `n` times (to itself), `/hop/<host>/<path>` redirects to
+    /// `http://<host>:<port>/<path>`, every other path answers `ok`. It records each request's
+    /// host, path and `Authorization`.
+    async fn redirect_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>) {
+        use axum::http::{HeaderMap, StatusCode, Uri, header};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                let text = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let path = uri.path().to_string();
+                log.lock().unwrap().push((text(header::HOST).unwrap_or_default(), path.clone(), text(header::AUTHORIZATION)));
+                let to = |l: String| (StatusCode::FOUND, [(header::LOCATION, l)], String::new());
+                if let Some(n) = path.strip_prefix("/r/").and_then(|n| n.parse::<usize>().ok()) {
+                    return if n == 0 {
+                        (StatusCode::OK, [(header::LOCATION, String::new())], "ok".into())
+                    } else {
+                        to(format!("/r/{}", n - 1))
+                    };
+                }
+                if let Some((host, rest)) = path.strip_prefix("/hop/").and_then(|p| p.split_once('/')) {
+                    return to(format!("http://{host}:{port}/{rest}"));
+                }
+                (StatusCode::OK, [(header::LOCATION, String::new())], "ok".into())
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn the_registry_token_follows_redirects_only_to_its_own_hosts() {
+        let (port, seen) = redirect_server().await;
+        let reg = format!("http://127.0.0.1:{port}/registry.json");
+        // registry host -> other host -> other host -> back to the registry host
+        let src = format!("http://127.0.0.1:{port}/hop/localhost/hop/localhost/hop/127.0.0.1/pkg");
+        assert_eq!(fetch_url(&src, &reg, Some("secret")).await.unwrap(), b"ok");
+        let log = seen.lock().unwrap().clone();
+        assert_eq!(log.len(), 4, "{log:?}");
+        for (host, path, auth) in &log {
+            let to_registry = host.starts_with("127.0.0.1:");
+            assert_eq!(auth.as_deref(), to_registry.then_some("Bearer secret"), "{host}{path}: {log:?}");
+        }
+        assert!(log[1].0.starts_with("localhost:") && log[2].0.starts_with("localhost:"), "{log:?}");
+        // at most 10 redirects
+        assert_eq!(fetch_url(&format!("http://127.0.0.1:{port}/r/10"), &reg, None).await.unwrap(), b"ok");
+        let e = fetch_url(&format!("http://127.0.0.1:{port}/r/11"), &reg, None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("more than 10 redirects"), "{e:#}");
+        // a redirect to plain http on a host the token goes to, not loopback: refused before the request
+        let e = fetch_url(&format!("http://127.0.0.1:{port}/hop/registry.example/x"), "http://registry.example/registry.json", Some("t"))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.insecure:"), "{e:#}");
     }
 
     #[test]
