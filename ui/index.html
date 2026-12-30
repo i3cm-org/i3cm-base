@@ -133,6 +133,12 @@
   .rs-scroll { overflow-x: auto; max-width: 100%; }
   .rs-holders, .rs-serves { list-style: none; margin: 0; padding: 0; }
   .rs-tip, .rs-more { background: none; border: 0; padding: 0 2px; font: inherit; color: var(--colorBrandForeground1); cursor: pointer; }
+  /* the toggletip is a letter "i" in a circle drawn by CSS: a symbol like "ⓘ" is missing from many fonts */
+  .rs-tip { display: inline-flex; align-items: center; justify-content: center; width: 1.25em; height: 1.25em; flex: none; padding: 0;
+    border: 1px solid currentColor; border-radius: 50%; font-weight: 600; line-height: 1; position: relative; }
+  /* a larger area to click than the circle shows */
+  .rs-tip::after { content: ""; position: absolute; inset: -5px; }
+  .rs-nowrap { white-space: nowrap; }
   .rs-desc { display: block; font-weight: normal; color: var(--colorNeutralForeground2); }
   .rs-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
   base-action { display: inline-flex; align-items: center; gap: 8px; }
@@ -346,7 +352,9 @@
   .ss-note { margin: 2px 0 0; font-size: var(--fontSizeBase200); color: var(--colorNeutralForeground2); }
   base-search-results { display: block; max-width: 960px; }
   base-search-results h2 { margin: 0 0 4px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
-  base-search-results h2:focus { outline: none; }
+  base-search-results h2:focus, h2.sc-heading:focus { outline: none; }
+  .sc-field { display: inline-flex; flex-direction: column; gap: 2px; margin: 4px 8px 4px 0; }
+  .sc-size { white-space: nowrap; }
   .sr-hint { color: var(--colorNeutralForeground3); }
   .sr-status { color: var(--colorNeutralForeground3); margin: 0 0 8px; }
   .sr-notes { list-style: none; margin: 0 0 6px; padding: 4px 10px; font-size: var(--fontSizeBase200); color: var(--colorNeutralForeground2);

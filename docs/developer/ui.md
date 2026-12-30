@@ -101,18 +101,33 @@ and the administration tree the pages of the administration (see
 
 The header shows the application name, one button per `work` page (see [Pages](#pages)),
 the search field (see [Search](#search)), **New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
-opens the person menu: own settings, Devices, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
-are listed by the server like the pages of modules and placed the same way: **Devices** in the
+opens the person menu: own settings, Devices, Save conflicts, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
+are listed by the server like the pages of modules and placed the same way: **Devices** and **Save conflicts** in the
 person menu, **Modules** (see Module console) and **Drones** under **Administration** in the
 tree, for the callers the server lists them for; the server checks every request of these pages.
 Like every page they are shown in the place of the detail pane, beside the tree.
 
-* **Devices** (every account but drones): the devices of the account (`GET /v1/devices`, revoked ones left
-  out) with name, sign-in time, last use and expiry, the current browser marked, each with
-  "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link" (`POST /v1/invitations`) shows a
-  link for another device, valid for 72 hours, and copies it to the clipboard where the browser
-  allows it; the open invitations (`GET /v1/invitations`) with their expiry and "Revoke"
-  (`DELETE /v1/invitations/{id}`).
+* **Devices** (every signed-in person; not drones or invited agents): the devices of the account
+  (`GET /v1/devices`, revoked ones left out) with name, sign-in time, last use and expiry, the
+  current browser marked, each with "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link"
+  (`POST /v1/invitations`) shows a link for another device, valid for 72 hours, and copies it to
+  the clipboard where the browser allows it; the open invitations (`GET /v1/invitations`) with
+  their expiry and "Revoke" (`DELETE /v1/invitations/{id}`).
+* **Conflicts** (every signed-in person; not drones or invited agents; "Save conflicts" in the
+  person menu): the person's open conflicts, regular saves of the online office that the server
+  refused and kept for them (see [api.md](api.md#save-conflicts); `GET /v1/save-conflicts`), with
+  document, reason, time, size and "Open". One conflict shows its reason, "Download"
+  (`GET /v1/objects/{id}/content`) and the document's version now, and offers "Accept"
+  (`POST /v1/save-conflicts/{id}/accept` with `expectVersion`; it makes the conflict the
+  document's next version and replaces the current content), "Discard"
+  (`POST /v1/save-conflicts/{id}/discard`) and "Keep as a new document"
+  (`POST /v1/save-conflicts/{id}/keep` with room, types and name). Accept and Discard ask first.
+  Each of the three ends the conflict; a refused one leaves it open and shows why.
+  A conflict cannot be edited: to merge, download it, work the changes into the document and
+  discard the conflict. When the document cannot be read there is no "Accept"; keeping it as a
+  new document is then the way to keep the work. These are whole saves kept by the server, not
+  the field-level conflicts of the object form, which are resolved in the form with "Take
+  theirs" and "Keep mine" (see Object forms).
 * **Drones** (tenant administrators): the drones of the tenant (`GET /v1/drones`) with state,
   last contact, open locks, queue per filter and the number of errors, and per drone "Switch off"
   or "Switch on" (`POST /v1/drones/{id}/deactivate`, `POST /v1/drones/{id}/activate`) and "New
@@ -1126,8 +1141,9 @@ for a person or `title` for a group or agent, `_may.unseat`, and `me: true` for 
 `hiddenHolders` and `_may` (`seat`, `unseat`, `operation`). A holder of `type` `account` with a
 `displayName` shows as a person, one with a `title` as an account (an agent). The block is a table named by its
 heading: one row per seat with the title as row header (`th scope="row"`; the description in a
-toggletip "ⓘ" that opens with Enter and closes with Escape and is said by the live region, and as
-the header's `aria-describedby` from a hidden element, so it is not part of the header's name),
+toggletip (a letter "i" in a circle drawn by CSS) that opens with Enter and closes with Escape and is said
+by the live region, and as the header's `aria-describedby` from a hidden element, so it is not
+part of the header's name),
 the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
 it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
 right" or "all types"), the holders (person, account or
