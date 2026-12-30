@@ -811,6 +811,12 @@ test("<base-room-seats>: the table is named by its heading; the description is n
   const keep = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-nowrap");
   assert.ok(keep && keep.children.includes(tip) && text(keep).startsWith("Lead"), "the last word and the circle on one line");
   assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-nowrap \{ white-space: nowrap; \}/);
+  // a title of several words: only its last word goes with the circle
+  const b2 = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: answer().seats.map((x) => (x.name === "lead" ? { ...x, title: "Project lead" } : x)) }) } });
+  await settle(); await settle();
+  const head2 = byFocus(b2, "lead|head"), keep2 = all(head2).find((e) => e.getAttribute("class") === "rs-nowrap");
+  assert.equal(head2.children[0], "Project ");
+  assert.equal(text(keep2).startsWith("lead"), true, "the prefix wraps freely, the last word stays with the button");
   assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-tip::after \{[^}]*inset: -5px/, "the hit area reaches 24 px beyond the 1px border");
   tip.dispatchEvent(new Event("click"));
   const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
