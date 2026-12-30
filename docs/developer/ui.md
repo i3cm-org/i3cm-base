@@ -132,7 +132,7 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   list of pages; reached by its address `#tokens/new?purpose=personal-tool&label=<text>`, see
   [Addresses](#addresses)): a person issues a personal tool token (see [api.md](api.md#tokens))
   for a program of their own. The page shows who issues (the name of the signed-in person), the
-  label from the address (editable; at most 100 characters, a longer one is cut; surrounding
+  label from the address (editable; at most 200 characters, a longer one is cut; surrounding
   blanks are dropped; empty means the server labels it `personal tool`), the days (default 90, 1
   to 90) and the warning that the token acts with the person's rights and belongs only in a
   program of their own. The address comes from outside, so opening the page issues nothing: only

@@ -29,7 +29,7 @@ test("toolTokenRequest: an empty query, a missing purpose, other addresses", () 
     assert.equal(toolTokenRequest(h), null, String(h));
 });
 
-test("toolTokenRequest cuts the label to 100 characters without splitting one", () => {
+test("toolTokenRequest cuts the label to 200 characters without splitting one", () => {
   const long = "😀".repeat(TOOL_LABEL_MAX + 5);
   const r = toolTokenRequest(`#token=new&purpose=personal-tool&label=${enc(long)}`);
   assert.equal([...r.label].length, TOOL_LABEL_MAX);
@@ -38,6 +38,7 @@ test("toolTokenRequest cuts the label to 100 characters without splitting one", 
 
 test("toolTtl takes whole days from 1 to 90 only", () => {
   assert.equal(TOOL_TTL_MAX, 90);
+  assert.equal(TOOL_LABEL_MAX, 200, "as POST /v1/tokens takes it");
   for (const [v, want] of [["90", 90], ["1", 1], [" 30 ", 30], [45, 45], ["0", null], ["91", null], ["-1", null], ["1.5", null],
     ["", null], ["abc", null], ["1e1", null], [null, null], ["0090", null]])
     assert.equal(toolTtl(v), want, String(v));

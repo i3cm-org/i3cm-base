@@ -5,8 +5,8 @@
 
 /** The only purpose this page issues. */
 export const TOOL_PURPOSE = "personal-tool";
-/** The longest label the page takes (the server takes 200; the page keeps it to 100). */
-export const TOOL_LABEL_MAX = 100;
+/** The longest label of a token (as the server takes it). */
+export const TOOL_LABEL_MAX = 200;
 /** The longest life of such a token in days, and the default. */
 export const TOOL_TTL_MAX = 90;
 
