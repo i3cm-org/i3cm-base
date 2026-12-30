@@ -1081,7 +1081,7 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
 
         // the writer profile gains grant in a module update: it gives the agent nothing, and the
         // module sync names the agent
-        let (cat, _) = setup();
+        let (cat, dir) = setup();
         let mut c: Value = serde_json::from_str(&std::fs::read_to_string(cat).unwrap()).unwrap();
         let m = c["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "agents").unwrap();
         let w = m["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "agents:writer").unwrap();
@@ -1099,13 +1099,24 @@ fn the_copy_follows_the_persons_rights_at_the_moment_of_invitation() {
             "{:?}",
             report.warnings
         );
-        // the server of this test keeps the old catalog: once its tenant is no longer seen open it
-        // answers `tenant.syncing` and syncs the tenant back; both answers below hold either way
+        // ask a server with the new catalog: the server of this test keeps the old one and, once
+        // asked, would sync the tenant back to it (on a slow machine before the requests below)
+        let rt2 =
+            i3cm_server::runtime_with(&updated, dir, &i3cm_server::install::Trust { allow_unsigned: true, ..Default::default() }).unwrap();
+        let (addr, _t2) = serve_with(updated.clone(), Some(rt2), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let f = Env {
+            base: format!("http://{addr}"),
+            token: e.token.clone(),
+            store: updated,
+            tenant: e.tenant,
+            root: e.root,
+            http: e.http.clone(),
+        };
         let (code, v) =
-            call_synced(&e, "PATCH", &at, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "no longer"}}})).await;
+            call_synced(&f, "PATCH", &at, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "no longer"}}})).await;
         assert_eq!(code, 404, "the profile gives the agent nothing, not even read: {v}");
         let (code, v) =
-            call_synced(&e, "PATCH", &pt, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "the person still may"}}}))
+            call_synced(&f, "PATCH", &pt, &format!("/v1/objects/{d}"), json!({"types": {"agents:Doc": {"title": "the person still may"}}}))
                 .await;
         assert_eq!(code, 200, "{v}");
     });
