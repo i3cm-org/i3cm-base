@@ -4,6 +4,28 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Personal tool tokens.** A person issues a token for a tool of their own with
+  `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
+  only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled
+  `personal tool` when no label is given. `GET /v1/tokens` shows it with
+  `"purpose": "personal-tool"`, and every transaction written with it names it `personal tool` (or
+  `personal tool: <label>`) in `txn.token_label`. It acts as the person (rights, `humanOnly`
+  operations, uploads, ticket release, the token list) and revokes itself, but issues no token,
+  device or invitation, opens no operator session and revokes no other token or device:
+  `token.tool_cannot_issue` (403). Module code hands out no redemption code for a request made
+  with it. `base:Token` has the new attribute `purpose`. New feature `personal-tool-tokens` in
+  `GET /v1/version`.
+- **`GET /v1/tokens` marks the token of the request** with `"current": true` (every entry carries
+  `current`).
+- **A module's carrier never gets a token, device or invitation.** `POST /v1/tokens` for a carrier
+  now answers `token.carrier_refused` with 403 (was `token.carrier_account`, 400); device
+  invitations for it, the command line (`create-token`, `invite`) and every other way a token or
+  invitation is made refuse it the same way. Tokens a carrier holds from before are revoked at
+  every start (logged with their number) and by a restore. Clients that matched
+  `token.carrier_account` match `token.carrier_refused` now.
+
 ## 0.13.0-beta.5.1 (2026-12-29)
 
 - **A database statement module code causes ends with the deadline of that code.** Before, the

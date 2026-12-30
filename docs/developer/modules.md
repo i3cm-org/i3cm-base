@@ -259,8 +259,8 @@ The ends a rule or assurance reads rooms from (`end` and `end2` of `target` and 
 and `room`, `requires`, `excludes` of an assurance) are room ends: only the declaring module's
 code acting as one of its carriers (an operation with `impersonates`, using `impersonate(...)`, a
 schedule of the module), the kernel's own rules run, or the operator's repair links or unlinks
-them. An order through the API, also with a token of a carrier's account (the API issues none:
-`token.carrier_account`), an operation or hook of the module in the caller's identity, the
+them. An order through the API, also with a token of a carrier's account (the kernel issues none:
+`token.carrier_refused`), an operation or hook of the module in the caller's identity, the
 carrier of another module, a tenant administrator: all get `placement.end_reserved` (409, `rule`
 or `assurance`, `end`), also when creating the object and for a room of the same order. Deleting
 the room such an end points at counts as unlinking. The first end of `end.end2` is no room end.

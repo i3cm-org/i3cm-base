@@ -22,6 +22,11 @@ of their secret, never the secret: a dump or a backup of the objects holds the h
 restored whole under its id lets its tokens in again (the server rebuilds its index of hashes at
 start; `i3cm-server repair token-hash` does so on demand).
 
+The account a module acts as (its carrier) gets no token: `create-token` and `invite` for it
+answer `token.carrier_refused`. Tokens such an account holds from an earlier version are revoked at
+every start; the log line `tokens of modules' carriers revoked at start` names how many (`revoked`),
+and a restore revokes them too.
+
 ## Backups
 
 Objects, versions and texts live in the database; binary contents live in the file store of the data
