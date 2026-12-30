@@ -12,6 +12,11 @@ import "./search-slot.js";
 const PICK_PAGE = 50;
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const enc = encodeURIComponent;
+/** The title with the toggletip after it, its last word and the button kept on one line. */
+const tipWithTitle = (title, tip) => {
+  const s = String(title ?? ""), cut = s.trimEnd().lastIndexOf(" ");
+  return [cut < 0 ? "" : s.slice(0, cut + 1), el("span", { class: "rs-nowrap" }, cut < 0 ? s : s.slice(cut + 1), " ", tip)];
+};
 const ICON = { account: "👤", person: "👤", group: "👥", carrier: "•" };
 // what a holder is, said to a screen reader (the symbol is hidden from it)
 const KIND_TEXT = { account: "Account", person: "Person", group: "Group" };
@@ -496,11 +501,13 @@ export class BaseRoomSeats extends HTMLElement {
     const tip = v.description ? el("button", { type: "button", class: "rs-tip", "aria-label": fill(T("About {seat}"), { seat: v.title }), "aria-expanded": f.tip ? "true" : "false",
       onclick: () => this.#toggle(seat.name, "tip"),
       onkeydown: (ev) => { if (ev.key === "Escape" && f.tip) { ev.preventDefault?.(); this.#toggle(seat.name, "tip"); } },
-      "data-focus": `${seat.name}|tip` }, "ⓘ") : null;
+      "data-focus": `${seat.name}|tip` }, "i") : null;
     // the description describes the row header from a hidden element (not part of the header's
     // name); opened, the toggletip shows it and the live region says it
     const headCell = el("th", { scope: "row", tabindex: "-1", "data-focus": `${seat.name}|head`, "aria-describedby": v.description ? `${rid}-desc` : null },
-      v.title, tip ? " " : null, tip,
+      // the last word of the title and the toggletip do not wrap apart on narrow screens (a
+      // no-break space alone does not hold a button: lines may break beside it)
+      ...(tip ? tipWithTitle(v.title, tip) : [v.title]),
       v.description ? el("span", { id: `${rid}-desc`, hidden: true }, v.description) : null,
       v.description && f.tip ? el("span", { class: "rs-desc", "aria-hidden": "true" }, v.description) : null);
     const profiles = el("td", {}, v.profiles.map((p) => p.title).join(", "),
