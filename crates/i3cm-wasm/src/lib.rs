@@ -1135,6 +1135,7 @@ async fn run_open(
         account: ctx.me(),
         guardian: ctx.subject.guardian,
         session: ctx.session,
+        personal_tool: ctx.personal_tool,
     });
     let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
     let res =
@@ -4116,6 +4117,8 @@ impl HostConnection for HostState {
         // an order of an agent a person invited stays one under the carrier: it creates no
         // assignment, membership or token
         ctx.delegated = from.delegated.clone();
+        // as does a request with a personal tool's token: it issues and ends no credential
+        ctx.personal_tool = from.personal_tool;
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }

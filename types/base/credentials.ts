@@ -9,7 +9,8 @@ import { ns, indexed, unique, noFreeze, Int, DateTime } from "../lib";
  * account it lets in; `fromSession`: a request signed in through a browser session made it (never
  * valid at operator routes); `parent`: the token an operator session was opened with (it ends with
  * it); `provisional`: issued over the bridge or by a controller's renewal and not yet
- * acknowledged. */
+ * acknowledged; `purpose`: `personal-tool` for a person's token for a tool of their own (it issues
+ * no tokens, devices or invitations and revokes none but itself), empty for any other. */
 @ns("base") @noFreeze
 export class Token {
   @unique hash!: string;
@@ -21,6 +22,7 @@ export class Token {
   fromSession?: boolean;
   parent?: string;
   provisional?: boolean;
+  purpose?: string;
 }
 
 /** An invitation: a one-time link for a new device of a person account (`kind` `device`), for an

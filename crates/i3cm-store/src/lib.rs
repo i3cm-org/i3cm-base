@@ -251,9 +251,17 @@ pub struct Auth {
     /// The token was issued by a request signed in through a browser session, or by a token
     /// that was (never valid at operator routes).
     pub from_session: bool,
+    /// The purpose the token was issued for (`personal-tool`), if any.
+    pub purpose: Option<String>,
 }
 
 impl Auth {
+    /// Whether the request came with a personal tool's token (it issues no tokens, devices or
+    /// invitations).
+    pub fn is_personal_tool(&self) -> bool {
+        self.purpose.as_deref() == Some(credentials::PURPOSE_PERSONAL_TOOL)
+    }
+
     /// Whether tokens issued by this request count as made in a browser session.
     pub fn taints(&self) -> bool {
         self.kind == "device" || self.from_session
@@ -621,6 +629,9 @@ impl Store {
             // the index of the hashes, derived from the tokens and invitations (after a restore it
             // is rebuilt here)
             self.rebuild_token_hash_on(&**c, None).await?;
+            // a module's carrier has no token: any made before this rule ends now
+            let revoked = self.revoke_carrier_tokens_on(&**c, None).await?;
+            tracing::info!(revoked, "tokens of modules' carriers revoked at start");
             // generators with their templates and runs, and the settings of the tenants, of an
             // earlier version become objects; the settings columns are derived from the objects
             self.migrate_generators(&**c).await?;
@@ -740,8 +751,16 @@ fn inactive() -> BaseError {
     )
 }
 
+/// In builds with the test hooks, the tokens of `Store::test_token_unguarded` let a carrier in
+/// (tests that act as one the way only module code can).
+#[cfg(feature = "test-hooks")]
+const CARRIER_EXCEPT: &str = " AND token.purpose IS DISTINCT FROM 'test-unguarded'";
+#[cfg(not(feature = "test-hooks"))]
+const CARRIER_EXCEPT: &str = "";
+
 impl Store {
-    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected.
+    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected, and every
+    /// token of a module's carrier.
     pub async fn authenticate(&self, token: &str) -> Result<Auth> {
         use credentials::TOKENS;
         let hash = tenant::hash_token(token);
@@ -754,7 +773,8 @@ impl Store {
                      token.last_used IS NULL OR token.last_used < now() - interval '1 minute', \
                      coalesce(token.last_used, token.created_at) < now() - interval '90 days', token.kind, token.from_session, \
                      token.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
-                     token.provisional \
+                     token.provisional, token.purpose, \
+                     EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=token.tenant_id AND m.account=token.account){CARRIER_EXCEPT} \
                      FROM token_hash h JOIN {TOKENS} token ON token.tenant_id=h.tenant_id AND token.id=h.object_id AND token.hash=h.hash WHERE h.hash=$1 AND h.kind='token'"
                 ),
                 &[&hash],
@@ -762,6 +782,13 @@ impl Store {
             .await
             .map_err(db)?
             .ok_or_else(|| unauth("auth.invalid_token", "unknown token"))?;
+        if row.get::<_, bool>(13) {
+            // a module's carrier never signs in, whatever token it holds (one the revocation at
+            // start missed, or one an older server issued during an upgrade); answered as an
+            // unknown token, so the answer tells nothing about the account
+            tracing::warn!(token = %row.get::<_, uuid::Uuid>(2), "a token of a module's carrier was refused");
+            return Err(unauth("auth.invalid_token", "unknown token"));
+        }
         if row.get::<_, bool>(4) {
             return Err(unauth("auth.revoked_token", "the token was revoked"));
         }
@@ -801,9 +828,25 @@ impl Store {
                 .await
                 .map_err(db)?
                 .get(0);
-            return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
+            return Ok(Auth {
+                tenant: tenant_id,
+                account,
+                token: id,
+                expires_at: expires,
+                kind: row.get(8),
+                from_session: row.get(9),
+                purpose: row.get(12),
+            });
         }
-        Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
+        Ok(Auth {
+            tenant: tenant_id,
+            account,
+            token: id,
+            expires_at: row.get(3),
+            kind: row.get(8),
+            from_session: row.get(9),
+            purpose: row.get(12),
+        })
     }
 
     /// Load the request context for an account; a deactivated or deleted account cannot act

@@ -4,6 +4,39 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Personal tool tokens.** A person issues a token for a tool of their own with
+  `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
+  only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled
+  `personal tool` when no label is given. `GET /v1/tokens` shows it with
+  `"purpose": "personal-tool"`, and every transaction written with it names it `personal tool` (or
+  `personal tool: <label>`) in `txn.token_label`. It acts as the person (every route not refused
+  works as with the person's other tokens) and revokes itself, but issues no token, device or
+  invitation, opens no operator session and revokes no other token, device, invitation or invited
+  agent: `token.tool_cannot_issue` (403). Inside a module operation such a request started,
+  `issue-redeem-code` and `revoke-tokens` answer the same; `create-agent-account`,
+  `activate-account` and `deactivate-account` stay allowed, and a schedule run on demand runs as
+  the module, unlimited by the token. Revoking the token ends neither the upload tokens (they run
+  out within the hour) nor the WOPI sessions (bound to the account) made with it. No other token
+  takes a label, and no device a name, starting with `personal tool` (`token.bad_label`,
+  `device.bad_name`). `base:Token` has the new attribute `purpose`. New feature
+  `personal-tool-tokens` in `GET /v1/version`.
+- **`GET /v1/tokens` marks the token of the request** with `"current": true` (every entry carries
+  `current`).
+- **A module's carrier never gets a token, device or invitation.** `POST /v1/tokens` for a carrier
+  now answers `token.carrier_refused` with 403 (was `token.carrier_account`, 400); device
+  invitations for it, the command line (`create-token`, `invite`) and every other way a token or
+  invitation is made refuse it the same way. The sign-in refuses a carrier's token as an unknown
+  token (`auth.invalid_token`), and tokens a carrier holds from before are revoked at every start
+  (logged with their number) and by a restore.
+
+  Upgrade: integrations that used a token of a module's carrier stop working at the first start
+  of this version (the tokens are revoked, the sign-in answers 401); move them to the module's
+  operations. Clients that matched `token.carrier_account` (400) match `token.carrier_refused`
+  (403) instead. `create-token --label` and `init-tenant --label` refuse labels starting with
+  `personal tool`.
+
 ## 0.13.0-beta.5.2 (2026-12-30)
 
 - **The kernel of 0.13.0-beta.5.1, published.** The tag v0.13.0-beta.5.1 was never released: its

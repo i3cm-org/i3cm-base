@@ -370,6 +370,8 @@ CREATE INDEX IF NOT EXISTS module_room_unstamped ON module_room (tenant_id) WHER
 CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id) WHERE txn IS NULL;
 CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
 CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
+-- the sign-in looks up whether a token's account is a module's carrier (it never signs in)
+CREATE INDEX IF NOT EXISTS module_carrier_account ON module_carrier (tenant_id, account);
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
 -- so every row is counted exactly once (the triggers count from here on; a new database has no
 -- templates of an earlier version)

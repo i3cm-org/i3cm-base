@@ -970,11 +970,11 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>", "mask"?: "read"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)); with `mask` `read` only the profile's `read` acts, required for an agent invited read only (`agent.read_only`) |
 | `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null) and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) (`?carrier=` filters), end one (an order deleting it) |
-| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`); see Tokens |
-| `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets), revoke |
+| `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90, "purpose": "personal-tool"}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`; `purpose` optional, see [personal tool tokens](#tokens)); see Tokens |
+| `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets; `current` marks the token of the request, `purpose` a personal tool's), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `query-room`, `redact`, `room-kinds`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kinds`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1549,8 +1549,8 @@ what the order wrote and checks the assurances; both are part of the order:
 * `placement.end_reserved` (409; `rule` or `assurance`, `end`): the order links or unlinks a room
   end of a rule or assurance, or deletes the room one points at. Only the declaring module sets
   these ends, through its own operations; nobody else does, an administrator included, also not
-  with a token of the module's carrier account (`POST /v1/tokens` issues none for a carrier:
-  `token.carrier_account`, 400).
+  with a token of the module's carrier account (the kernel issues none for a carrier:
+  `token.carrier_refused`, 403).
 * `module.upgrade_pending` (409; `module`): the module does not take part in this tenant yet: its
   changed rules are being applied, its stock breaks an assurance, its last sync failed, or its
   lifecycle hooks have not run (or still have sections left). Its operations, and writes of
@@ -2534,8 +2534,7 @@ restored whole under its id lets its tokens in again. An order that creates or c
 tenant's write turn like orders and can answer `409 tenant.busy` or `409 order.retry`; repeat the
 request. Without `account`, a caller
 issues a token for itself; it needs no right and never expires later than the token of the
-request. A token for another account needs the right to grant rights; a module's carrier account
-gets none (`token.carrier_account`, 400), it acts only through the module's code. `ttl` is in days
+request. A token for another account needs the right to grant rights. `ttl` is in days
 (default 90, at most 365). Tokens created on the command line expire as well:
 `i3cm-server create-token <tenant> <login> [--ttl <days>] [--label <label>]` (default 90, at most 365); the first
 token printed by `init-tenant` is a start key valid for one day. `GET /v1/tokens` lists the caller's tokens, or all tokens of the
@@ -2547,7 +2546,64 @@ it is an ordinary token. Tokens issued before 0.12.3 carry no such mark and coun
 own. `DELETE /v1/tokens/{id}` revokes a token at once; revoking it again answers the same
 (idempotent). A token unused for 90 days lapses (`auth.unused_token`). The tokens of a deactivated
 (`deactivated: true` on the account) or deleted account are refused (`auth.account_inactive`); after
-reactivation they work again.
+reactivation they work again. Each entry of `GET /v1/tokens` carries `current`: `true` for the token
+(or device) the listing request came with, `false` for the others.
+
+**A module's carrier never signs in.** The account a module acts as (its carrier, `module_carrier`)
+gets no token, device or invitation: `POST /v1/tokens` for it, a device invitation for it
+(`POST /v1/invitations`), the command line (`create-token`, `invite`) and every other way a token or
+invitation is made refuse it with `token.carrier_refused` (403). It acts only through its module's
+code. The sign-in refuses any token or session of a carrier as an unknown token
+(`auth.invalid_token`, 401), so one issued by an earlier version keeps no way in. Such tokens are
+also revoked whenever the server, or a command of `i3cm-server` that opens the database, starts
+(the log names how many, `tokens of modules' carriers revoked at start`; one transaction per
+tenant, `function` `carrierTokens`) and by a restore.
+
+**Personal tool tokens.** A person issues a token for a tool of their own (an editor plugin, a
+command line helper, an assistant on their machine) with `POST /v1/tokens`
+`{"purpose": "personal-tool", "label": "editor plugin", "ttl": 30}`, from a browser session or with
+another token of theirs. Check for the feature `personal-tool-tokens` in `GET /v1/version` first.
+It is issued only for the caller itself and only to a person (not an agent, drone or carrier):
+another `purpose`, an `account` other than the caller or a caller that is no person answer
+`token.bad_purpose` (400; `params`: `purpose` as sent, `reason` `unknown`, `another account` or
+`not a person`, `allowed` `personal-tool`). It lives at most 90 days (default 90; more:
+`token.bad_ttl`, with `maxDays`) and never longer than the token of the request; issued from a
+browser session, never longer than that browser's device cookie. A tool reads its end from
+`expiresAt` in the answer. Without `label` it is labelled `personal tool`. No other token takes a
+label, and no device a name, that starts with `personal tool`, compared without regard to case and
+with leading blanks ignored (`token.bad_label` with `reason: reserved`, `device.bad_name`, 400).
+
+`GET /v1/tokens` shows it with `"purpose": "personal-tool"` (other tokens carry no `purpose`); the
+tool finds its own entry by `"current": true` and revokes itself with `DELETE /v1/tokens/{that id}`.
+Every transaction written with it names it `personal tool` in `txn.token_label`
+(`personal tool: <label>` when it has a label of its own).
+
+It acts as the person: every route not named below works as with any other token of the person
+(reads, orders, module operations, `humanOnly` ones included, uploads with
+`POST /v1/upload-tokens`, `POST /v1/tickets/release`, `GET /v1/tokens`). A token issued from a
+browser session carries the mark of one (`fromSession`): then, as for every such token, module
+operations that make an agent account or its code answer `agent.token_required`.
+
+It issues nothing and revokes nothing but itself: `POST /v1/tokens`, `POST /v1/invitations`,
+`POST /v1/agent-invitations` (and `…/renew`, `…/reactivate`), `POST /v1/drones`,
+`POST /v1/drones/{id}/rotate-token`, opening an operator session (`POST /v1/operator/session`) and
+the operator routes that create tenants, claims, hosts or host accounts
+(`POST /v1/operator/tenants`, `…/tenants/{id}/claim`, `POST /v1/operator/hosts`,
+`…/hosts/{id}/account`) answer `token.tool_cannot_issue` (403), as do revoking another token
+(`DELETE /v1/tokens/{id}`), a device (`DELETE /v1/devices/{id}`), an invitation
+(`DELETE /v1/invitations/{id}`) or an invited agent with its tokens
+(`DELETE /v1/agent-invitations/{id}`). Inside a module operation the request started (also after
+`impersonate`), the host functions `issue-redeem-code` and `revoke-tokens` answer
+`token.tool_cannot_issue`; `create-agent-account`, `activate-account` and `deactivate-account`
+stay allowed. A schedule run with `POST /v1/modules/{name}/schedules/{op}/run` (development
+tenants) runs as the module, not as the request, and is not limited by the token. The kernel
+checks all this in the route guard and again where it issues or revokes.
+
+Revoking it ends neither the upload tokens nor the WOPI sessions made with it: an upload token is
+checked without the database and runs out on its own (at most `I3CM_UPLOAD_TOKEN_MAX_AGE`, default
+one hour); a WOPI session is bound to the account and the file, not to the token, and ends at its
+own end. The kernel serves no confirmation page for issuing one; a frame that offers one sends this
+request from the person's browser session.
 
 **Every transaction names its token.** A writing order (and every audit line the operator routes
 and the controller of a host write) records the token the request came with in its transaction:
@@ -2555,7 +2611,8 @@ and the controller of a host write) records the token the request came with in i
 them through its transaction (`txn_audit.txn`). The kernel's own work (schedules, module syncs,
 generators) and the command line name none (the command line writes its own audit lines with the
 tool `cli:<user>`, see the operator documentation). So a step taken with a controller's start
-token is told apart from one the same person took in the browser. Transactions written before
+token is told apart from one the same person took in the browser. A personal tool's token is named
+`personal tool` (or `personal tool: <label>`). Transactions written before
 0.12.4 name no token.
 
 **The last administrator is protected.** An order, or the end of an assignment, that would leave the
@@ -2762,6 +2819,7 @@ request of their own (a token not made in a browser session)
 | `base.managed` | 409 | writing `origin` or `deactivatedBy` of an agent account (only the kernel sets them) |
 | `agent.sponsor_inactive` | 409 | switching on an agent account of a module while its sponsor is inactive |
 | `agent.token_required` | 403 | a module operation that makes an agent account or its code, asked through a browser session |
+| `token.tool_cannot_issue` | 403 | `issue-redeem-code` or `revoke-tokens` in an operation a request with a personal tool's token started ([personal tool tokens](#tokens)) |
 | `idempotency.secret_result` | 409 | repeating a module operation marked `secretResult` with the same `Idempotency-Key` |
 
 **Command line.** Since a module page cannot start these operations, the person runs them with a

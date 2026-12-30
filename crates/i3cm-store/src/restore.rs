@@ -536,7 +536,8 @@ impl Store {
         // restore, in a transaction of its own after the restored ones: every token and open
         // invitation under a new name, when cut at --until, or when the directory ends before the
         // backup did (its last transaction is below the tenant's `seq` in tenants.json, or that
-        // `seq` is missing); otherwise the tokens of backup readers, which are set up anew.
+        // `seq` is missing); otherwise the tokens of backup readers, which are set up anew. The
+        // tokens of modules' carriers always (a carrier gets none).
         let all_credentials = renamed || opt.until.is_some() || behind || opt.revoke_credentials;
         let reason = if opt.revoke_credentials {
             "asked with --revoke-credentials"
@@ -554,7 +555,8 @@ impl Store {
             .query(
                 &format!(
                     "SELECT k.id FROM {TOKENS} k WHERE k.tenant_id=$1 AND k.revoked_at IS NULL \
-                     AND ($2 OR EXISTS (SELECT 1 FROM room_grant g WHERE g.tenant_id=k.tenant_id AND g.holder=k.account AND g.profile=$3)) ORDER BY k.id"
+                     AND ($2 OR EXISTS (SELECT 1 FROM room_grant g WHERE g.tenant_id=k.tenant_id AND g.holder=k.account AND g.profile=$3) \
+                     OR EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=k.tenant_id AND m.account=k.account)) ORDER BY k.id"
                 ),
                 &[&tenant, &all_credentials, &crate::backup::BACKUP_PROFILE],
             )

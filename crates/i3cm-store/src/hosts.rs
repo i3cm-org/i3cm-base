@@ -473,6 +473,7 @@ impl Store {
     /// Create a host (operator routes): the host object and the agent account of its controller,
     /// with a token for that account (returned once; the controller keeps it as a file).
     pub async fn operator_create_host(&self, caller: &OperatorCaller, body: &Map<String, Value>) -> Result<(Value, Issued)> {
+        caller.refuse_personal_tool()?;
         let (tenant, root) = self.op_tenant().await?;
         let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
         if !host_name_ok(&name) {
@@ -553,6 +554,7 @@ impl Store {
     /// host's deployments; those deployments get a booked host change (reason `replace`). Returns
     /// the host and the new account's token (once).
     pub async fn operator_replace_host_account(&self, caller: &OperatorCaller, id: &str) -> Result<(Value, Issued)> {
+        caller.refuse_personal_tool()?;
         let (tenant, root) = self.op_tenant().await?;
         let uid = Uuid::parse_str(id).map_err(|_| host_not_found(id))?;
         let (_, row) = self.host_rows(tenant, Some(uid)).await?.into_iter().next().ok_or_else(|| host_not_found(id))?;
