@@ -2188,7 +2188,7 @@ async function showSaveConflicts(caseId) {
         ? el("table", {}, el("caption", { class: "sr-only" }, T("Open conflicts")),
           el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
           el("tbody", {}, ...cases.map((c) => el("tr", {},
-            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, size(c.size)),
+            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", { class: "sc-size" }, size(c.size)),
             el("td", {}, el("fluent-button", { size: "small", "aria-label": fill(T("Open conflict: {name}"), { name: title(c) }), onclick: () => one(c.id) }, T("Open")))))))
         : el("p", { class: "empty" }, T("No open conflicts.")),
       msg,
@@ -2202,21 +2202,31 @@ async function showSaveConflicts(caseId) {
     // the original as the person may read it now: its version (for accept), rooms and types
     let orig = null;
     try { orig = await (await api(`/v1/objects/${encodeURIComponent(c.original)}`)).json(); } catch { orig = null; }
-    const room = el("fluent-text-field", { value: orig?.room ?? "" }, T("Room (id)"));
-    const types = el("fluent-text-field", { value: (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", ") }, T("Types (comma-separated)"));
-    const name = el("fluent-text-field", { value: c.originalName ?? "" }, T("Name"));
+    // plain inputs with a visible label (the frame registers no text-field element)
+    const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
+    const [room, roomField] = field(T("Room (id)"), orig?.room ?? "");
+    const [types, typesField] = field(T("Types (comma-separated)"), (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
+    const [name, nameField] = field(T("Name"), c.originalName ?? "");
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
       el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
       el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
-      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
+      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && uiLang !== "de" ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
-      orig ? el("fluent-button", { appearance: "primary", onclick: run(async () => {
+      orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
         if (!confirm(T("Accept this conflict as the document's next version? It replaces the current content."))) return;
-        await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version }));
+        try { await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version })); }
+        catch (e) {
+          // refused (for instance the document changed meanwhile): show the conflict anew with the
+          // document's version now, and the reason
+          const text = errText(e);
+          try { await one(c.id); } catch { /* the message below still says why */ }
+          msg.textContent = text;
+          return;
+        }
         done();
-      }) }, T("Accept")) : "", " ",
+      } }, T("Accept")) : "", " ",
       el("fluent-button", { onclick: run(async () => {
         if (!confirm(T("Discard this conflict for good?"))) return;
         await api(`/v1/save-conflicts/${c.id}/discard`, json());
@@ -2224,7 +2234,7 @@ async function showSaveConflicts(caseId) {
       }) }, T("Discard")),
       el("div", { role: "group", "aria-labelledby": "sc-keep" },
         el("h3", { id: "sc-keep" }, T("Keep as a new document")),
-        room, " ", types, " ", name, " ",
+        roomField, " ", typesField, " ", nameField, " ",
         el("fluent-button", { onclick: run(async () => {
           const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
           if (name.value.trim()) body.name = name.value.trim();
@@ -2244,7 +2254,7 @@ async function showAgents() {
   current = null;
   const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
-  const label = el("fluent-text-field", { placeholder: T("Label"), maxlength: "100" });
+  const label = el("input", { type: "text", class: "of-input", placeholder: T("Label"), "aria-label": T("Label"), maxlength: "100" });
   const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
   const run = (f) => async () => {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
