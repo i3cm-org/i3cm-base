@@ -133,6 +133,29 @@ const TICK_MS: u64 = 10;
 /// Hard deadline of an order.
 pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default of `I3CM_MODULE_CALL_LOG_MS`: a call of module code taking at least this many
+/// milliseconds is logged at `info`, a faster one at `debug`.
+pub const CALL_LOG_MS: u64 = 1000;
+
+/// The threshold of the call log from `I3CM_MODULE_CALL_LOG_MS` ([`CALL_LOG_MS`] when unset or
+/// empty); see [`parse_call_log_ms`].
+pub fn call_log_ms() -> IResult<u64> {
+    parse_call_log_ms(std::env::var("I3CM_MODULE_CALL_LOG_MS").ok().as_deref())
+}
+
+/// A whole number of milliseconds, 0 or more (0: every call at `info`); unset or empty:
+/// [`CALL_LOG_MS`]; anything else is `config.bad_value` and stops the start.
+pub fn parse_call_log_ms(v: Option<&str>) -> IResult<u64> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(CALL_LOG_MS),
+        Some(s) => s.parse::<u64>().map_err(|_| {
+            BaseError::invalid("config.bad_value", "I3CM_MODULE_CALL_LOG_MS must be a whole number of milliseconds (0 or more)")
+                .with("setting", "I3CM_MODULE_CALL_LOG_MS")
+                .with("value", s.to_string())
+        }),
+    }
+}
+
 /// The end of an explicit transaction gives each hook the whole [`ORDER_TIMEOUT`] from its start,
 /// and its module code at most this many of them in all (5 min, counted only while module code
 /// runs): `module.timeout` after that. The kernel's own work of the end is bounded by the
@@ -442,6 +465,9 @@ struct Inner {
     /// and it pauses this long after applying the transaction (slow kernel work).
     end_kernel_ms: AtomicU64,
     end_pause_ms: AtomicU64,
+    /// Calls of module code taking at least this many milliseconds are logged at `info`, the
+    /// others at `debug` ([`call_log_ms`]).
+    call_log_ms: AtomicU64,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -752,6 +778,7 @@ impl Runtime {
     /// Load `<dir>/<module>.wasm` for every module of the catalog that declares operations, and
     /// the workers in `<dir>/workers`, their signatures checked against `trust`.
     pub fn new(store: Store, dir: &Path, trust: &worker::WorkerTrust) -> IResult<Runtime> {
+        let call_log = call_log_ms()?;
         let (engine, linker) = engine_and_linker()?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -829,6 +856,7 @@ impl Runtime {
             order_timeout_ms: AtomicU64::new(ORDER_TIMEOUT.as_millis() as u64),
             end_kernel_ms: AtomicU64::new(u64::MAX),
             end_pause_ms: AtomicU64::new(0),
+            call_log_ms: AtomicU64::new(call_log),
         });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
@@ -842,6 +870,12 @@ impl Runtime {
     /// The deadline of module code in an order (10 s, [`ORDER_TIMEOUT`]); tests shorten it.
     pub fn set_order_timeout(&self, d: Duration) {
         self.inner.order_timeout_ms.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// The threshold of the call log in milliseconds (`I3CM_MODULE_CALL_LOG_MS` at the start;
+    /// 0: every call of module code at `info`).
+    pub fn set_call_log_ms(&self, ms: u64) {
+        self.inner.call_log_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Tests: the kernel's own work at the end of a transaction may take at most `limit` (as if
@@ -1018,7 +1052,7 @@ impl Runtime {
             session.abort().await;
             return Err(e.with("op", op));
         }
-        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, true).await?;
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, "operation").await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it; an answer with a
         // secret only as the marker (a repeat answers `idempotency.secret_result`)
@@ -1126,9 +1160,8 @@ async fn run_open(
     module: &str,
     op: &str,
     params: &Value,
-    grant: bool,
+    kind: &'static str,
 ) -> IResult<(Session, Value)> {
-    let _ = grant;
     let order = shared_with(inner, store, session);
     // the person who made the request (not an agent a person invited, not the kernel)
     let requester = (ctx.requested && ctx.delegated.is_none() && !ctx.me().is_nil()).then(|| i3cm_store::module_agents::Requester {
@@ -1139,7 +1172,7 @@ async fn run_open(
     });
     let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
     let res =
-        run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), asked)
+        run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", kind, params.to_string(), asked)
             .await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
@@ -1444,6 +1477,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         0,
         false,
         "data source",
+        "view provider",
         params.to_string(),
         Asked::default(),
     )
@@ -1605,7 +1639,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                         session.abort().await;
                         return Err(e);
                     }
-                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?;
+                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle").await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
                         break;
@@ -3028,6 +3062,7 @@ async fn hook_frame(
         depth + 1,
         writable,
         "hook",
+        "hook",
         params.to_string(),
         Asked::default(),
     ))
@@ -3046,9 +3081,73 @@ async fn hook_frame(
     }
 }
 
-/// One frame: fresh store and instance of the module, a new handle, call `run`.
+/// One frame (see [`frame`]), timed: a line of the log per call of module code (`kind`:
+/// `operation`, `lifecycle`, `hook`, `view provider` or `call` from other module code), at
+/// `info` from the threshold of [`call_log_ms`] on, else at `debug`. A nested call has its own
+/// line; its time counts in its caller's as well.
 #[allow(clippy::too_many_arguments)]
 async fn run_frame(
+    rt: Arc<Inner>,
+    order: Arc<Shared>,
+    ctx: Ctx,
+    module: String,
+    op: String,
+    depth: u32,
+    writable: bool,
+    reason: &'static str,
+    kind: &'static str,
+    params: String,
+    asked: Asked,
+) -> wasmtime::Result<std::result::Result<String, String>> {
+    let started = std::time::Instant::now();
+    let (tenant, logged) = (ctx.tenant, (rt.clone(), module.clone(), op.clone()));
+    let r = frame(rt, order, ctx, module, op, depth, writable, reason, params, asked).await;
+    let (rt, module, op) = logged;
+    log_call(&rt, &module, &op, kind, tenant, started.elapsed(), &r);
+    r
+}
+
+/// The line of [`run_frame`]: module and its version, kind and operation (a hook's event as
+/// `on`), tenant, `duration_ms` and `outcome` (`ok`, the error id the code returned, `trap` or
+/// `timeout`); never arguments, answers or other data. Fields are only computed for a line
+/// that is written.
+fn log_call(
+    rt: &Inner,
+    module: &str,
+    op: &str,
+    kind: &'static str,
+    tenant: Uuid,
+    took: Duration,
+    r: &wasmtime::Result<std::result::Result<String, String>>,
+) {
+    let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    let def = || rt.model.catalog.modules.iter().find(|m| m.name == module);
+    let version = || def().and_then(|m| m.version.clone()).unwrap_or_default();
+    let on = || match kind {
+        "hook" | "lifecycle" => def().and_then(|m| m.hooks.iter().find(|h| h.op == op)).map(|h| h.on.clone()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let outcome = || match r {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => module_error(e).error_id,
+        Err(trap) if is_timeout(trap) => "timeout".to_string(),
+        Err(_) => "trap".to_string(),
+    };
+    macro_rules! line {
+        ($level:ident) => {
+            tracing::$level!(module, version = %version(), kind, op, on = %on(), tenant = %tenant, duration_ms = ms, outcome = %outcome(), "module call")
+        };
+    }
+    if ms >= rt.call_log_ms.load(Ordering::Relaxed) {
+        line!(info);
+    } else {
+        line!(debug);
+    }
+}
+
+/// One frame: fresh store and instance of the module, a new handle, call `run`.
+#[allow(clippy::too_many_arguments)]
+async fn frame(
     rt: Arc<Inner>,
     order: Arc<Shared>,
     ctx: Ctx,
@@ -3596,6 +3695,7 @@ impl HostState {
             depth,
             writable,
             reason,
+            "call",
             params,
             asked,
         ))
@@ -5659,6 +5759,26 @@ impl v12::i3cm::module::host::HostConnection for HostState {
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await
+    }
+}
+
+#[cfg(test)]
+mod call_log_tests {
+    use super::{CALL_LOG_MS, parse_call_log_ms};
+
+    /// Unset or empty: the default; a whole number (0 included): that; anything else stops the
+    /// start with `config.bad_value` naming the setting.
+    #[test]
+    fn the_call_log_threshold_is_read_strictly() {
+        assert_eq!(parse_call_log_ms(None).unwrap(), CALL_LOG_MS);
+        assert_eq!(parse_call_log_ms(Some("")).unwrap(), CALL_LOG_MS);
+        assert_eq!(parse_call_log_ms(Some(" 250 ")).unwrap(), 250);
+        assert_eq!(parse_call_log_ms(Some("0")).unwrap(), 0);
+        for bad in ["-1", "1.5", "1s", "many"] {
+            let e = parse_call_log_ms(Some(bad)).unwrap_err();
+            assert_eq!(e.error_id, "config.bad_value", "{bad}");
+            assert!(e.description.contains("I3CM_MODULE_CALL_LOG_MS"), "{bad}");
+        }
     }
 }
 

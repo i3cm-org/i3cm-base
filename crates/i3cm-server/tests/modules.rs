@@ -305,6 +305,46 @@ fn operations_write_call_and_impersonate_in_one_order() {
     });
 }
 
+/// Each call of module code leaves one line in the log with module, kind, operation, tenant,
+/// duration and outcome; with the threshold at 0 at `info`, never with arguments or answers.
+#[test]
+fn every_module_call_is_logged_with_its_duration() {
+    use tracing::instrument::WithSubscriber;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        e.rt.set_call_log_ms(0);
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap();
+        let ctx = e.store.ctx(e.tenant, admin).await.unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(sink.clone()))
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let v = e.rt.run_op(&ctx, "example", "greet", &json!({"name": "Secret-Ada"}), None).with_subscriber(sub).await.unwrap();
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let line = text.lines().find(|l| l.contains("module call") && l.contains("op=\"greet\"")).unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains(" INFO "), "{line}");
+        assert!(line.contains("module=\"example\"") && line.contains("kind=\"operation\""), "{line}");
+        assert!(line.contains(&format!("tenant={}", e.tenant)) && line.contains("duration_ms=") && line.contains("outcome=ok"), "{line}");
+        assert!(!text.contains("Secret-Ada"), "no arguments or answers in the log: {text} ({v})");
+        // the default threshold: a quick call stays below `info`
+        e.rt.set_call_log_ms(i3cm_wasm::CALL_LOG_MS);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(sink.clone()))
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        e.rt.run_op(&ctx, "example", "greet", &json!({}), None).with_subscriber(sub).await.unwrap();
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("module call"), "{text}");
+    });
+}
+
 /// Lifecycle hooks: activation runs `on: "activate"` as the module's carrier in the same order; a
 /// new version brought in by the sync runs `on: "upgrade"` with old and new version. The example
 /// sets templates up by purpose: a changed one stays, a missing one comes back, none twice. A failing
