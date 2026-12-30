@@ -2203,7 +2203,9 @@ async function showSaveConflicts(caseId) {
   };
   const title = (c) => c.originalName || c.filename || c.original;
   // the kernel's sentence in the person's language, so page and API say the same
-  const why = (c) => (typeof c.reasonText === "string" && c.reasonText.trim() ? c.reasonText : T(SAVE_REASONS[c.reason] ?? c.reason));
+  const why = (c) => (typeof c.reasonText === "string" && c.reasonText.trim() ? c.reasonText.trim() : T(SAVE_REASONS[c.reason] ?? c.reason));
+  // the kernel's detail in brackets, unless it only repeats the reason
+  const more = (c, reason) => (c.text && (uiLang !== "de" || c.reason === "hook") && c.text.trim().toLowerCase() !== reason.toLowerCase() ? ` (${c.text})` : "");
   const size = (n) => (n == null ? "" : Number(n) === 1 ? T("1 byte") : fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) }));
   // after a change of view the focus goes to the new heading (the pressed button is gone)
   const focusHeading = () => page.querySelector("h2")?.focus?.();
@@ -2239,7 +2241,7 @@ async function showSaveConflicts(caseId) {
     page.replaceChildren(
       el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
       el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
-      el("p", {}, `${T("Why")}: ${why(c)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
+      el("p", {}, `${T("Why")}: ${why(c)}${more(c, why(c))} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
       orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
