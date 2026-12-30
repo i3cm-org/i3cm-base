@@ -5415,6 +5415,41 @@ async fn wopi_frozen_document_opens_read_only() {
     assert_eq!(session(&env.admin, other, "edit").await.1["mode"], "edit");
 }
 
+/// A save into a room protected after the office opened the document is refused as a withdrawn
+/// right to write is: 404 `rights.denied` to the office, the body kept as a save conflict with the
+/// reason `denied`; the document stays as it was, and lifting the protection lets saves through
+/// again.
+#[tokio::test]
+async fn wopi_save_in_a_protected_room_becomes_a_save_conflict() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (_, person, _) = scan_editor(&env, "sc-protect", true).await;
+    let mut o = Order::new();
+    o.create("r", None, json!({"base:Room": {"name": "archive"}}));
+    let room = env.admin.order(&o).await.unwrap().created["r"];
+    let mut o = Order::new();
+    o.create("d", Some(room), json!({"t:Scan": {"label": "doc"}}));
+    o.content("d", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("brief.docx"));
+    let doc = env.admin.order(&o).await.unwrap().created["d"];
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "P", &[]).await.status().as_u16(), 200);
+    env.admin.post_value(&format!("/rooms/{room}/protect"), &json!({})).await.unwrap();
+    let r = office.put(doc, &t, "P", b"protected", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let case = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, case).await["reason"], "denied");
+    assert_eq!(person.get_content(case).await.unwrap(), b"protected");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // a new pass opens for viewing only
+    assert_eq!(session(&person, doc, "edit").await.1["mode"], "view");
+    env.admin.post_value(&format!("/rooms/{room}/unprotect"), &json!({})).await.unwrap();
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "Q", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "Q", b"v2", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
+}
+
 /// A reader who may not write gets a view pass when asking for `edit` (not 404), a writer an
 /// edit pass; `_may` of the object tells each of them what they may do now, and a frozen object
 /// answers false for everything but `delete`, which follows the rights as for any whole.

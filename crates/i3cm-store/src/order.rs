@@ -2742,20 +2742,26 @@ impl Exec<'_> {
     /// rights of the order act with the new state at once.
     async fn protect(&mut self, id: Uuid, on: bool) -> Result<()> {
         let tenant = self.tenant();
-        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+        let is_room = types_of(self.tx, tenant, id, None).await?.contains_key(ROOM);
+        // the right at the room makes it known (a module's carrier protects its own rooms without
+        // reading the room objects, which lie above them)
+        let path = if is_room { anc_path(self.tx, tenant, id).await? } else { vec![] };
+        let may = is_room && (self.ctx.subject.kernel() || self.ctx.subject.may(Art::Protect, ROOM, &one(&path)));
+        if !may && !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
             return Err(not_found(id));
         }
-        if !types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
+        if !is_room {
             return Err(BaseError::invalid("room.unknown", "unknown room").with("room", id.to_string()));
         }
         if id == self.ctx.root {
             return Err(BaseError::invalid("room.root_fixed", "the root room cannot be protected").with("room", id.to_string()));
         }
-        self.lock_placing(&[id]).await?;
-        self.live(id).await?;
-        let path = anc_path(self.tx, tenant, id).await?;
-        if !self.ctx.subject.kernel() && !self.ctx.subject.may(Art::Protect, ROOM, &one(&path)) {
+        if !may {
             return Err(denied(Art::Protect, ROOM).with("room", id.to_string()));
+        }
+        self.lock_placing(&[id]).await?;
+        if !self.new_objects.contains(&id) && state_of(self.tx, tenant, id, None).await?.is_none_or(|s| s.deleted.is_some()) {
+            return Err(not_found(id));
         }
         let me = self.ctx.me();
         let n = if on {
