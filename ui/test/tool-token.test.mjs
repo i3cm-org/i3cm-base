@@ -81,7 +81,9 @@ test("an invitation opened over the page's address brings the person back to it"
   const change = frame.slice(frame.indexOf('window.addEventListener("hashchange"'), frame.indexOf("// the tab visible again"));
   assert.match(change, /if \(inv\) \{ const back = ev\.oldURL \? new URL\(ev\.oldURL\)\.hash : ""; return redeemInvite\(inv, toolTokenRequest\(back\) \? back : null\); \}/);
   const redeem = frame.slice(frame.indexOf("function redeemInvite("), frame.indexOf("function showSettings"));
-  assert.match(redeem, /start: \(\) => \{ if \(back\) history\.replaceState\(null, "", location\.pathname \+ location\.search \+ back\); return runStart\(\); \}/);
+  assert.match(redeem, /start: \(\) => \{ restore\(\); return runStart\(\); \}/);
+  assert.match(redeem, /const refused = \(e\) => \{ restore\(\);/, "a refused invitation keeps the address");
+  assert.match(redeem, /if \(r\?\.declined\) restore\(\)/, "a declined one too");
 });
 
 test("start and a changed address open the page before any other address", () => {

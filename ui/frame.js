@@ -162,6 +162,7 @@ const UI_DE = {
   "This token acts with your rights. Paste it only into a program of your own; never send it to anyone.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein und schicke es nie an jemanden.",
   "This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.": "Diese Seite wurde über einen Link geöffnet, die Bezeichnung kam mit ihm. Stelle ein Token nur aus, wenn du selbst eines wolltest.",
   "The server sent no token.": "Der Server hat kein Token geschickt.",
+  "A token issued after you left the page could not be revoked:": "Ein Token, das nach dem Verlassen der Seite ausgestellt wurde, konnte nicht widerrufen werden:",
   "Issue": "Ausstellen", "Copy": "Kopieren", "Copied.": "Kopiert.", "Your token": "Dein Token",
   "Enter whole days from 1 to {n}.": "Gib ganze Tage von 1 bis {n} ein.",
   "Copy the token now: it is not shown again.": "Kopiere das Token jetzt: Es wird nicht wieder angezeigt.",
@@ -2097,16 +2098,18 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
  */
 function redeemInvite(secret, back = null) {
-  const refused = (e) => { show("#login"); $("#login-error").textContent = describeFailure(e, T); };
+  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
+  const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
+  const refused = (e) => { restore(); show("#login"); $("#login-error").textContent = describeFailure(e, T); };
   return nav.invite(secret, {
     confirm: () => confirm(T("This browser is signed in already. Switch it to the invited account?")),
     running: () => !$("#app").hidden,
     clear: () => clearSession(),
     loading: () => show("#loading"),
-    start: () => { if (back) history.replaceState(null, "", location.pathname + location.search + back); return runStart(); },
+    start: () => { restore(); return runStart(); },
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
-  }).catch(refused);
+  }).then((r) => { if (r?.declined) restore(); return r; }, refused);
 }
 /**
  * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
@@ -2333,9 +2336,9 @@ async function showToolToken(req) {
   try { features = await serverFeatures(api); }
   catch (e) { return done(el("p", { class: "error", role: "alert" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
   if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error", role: "alert" }, T("This kernel cannot do that yet.")));
-  const msg = el("div", { class: "error", role: "status" });
+  const msg = el("div", { class: "error", role: "status", id: "tt-msg" });
   const label = el("input", { type: "text", class: "of-input", autocomplete: "off", maxlength: String(TOOL_LABEL_MAX), value: req.label, "aria-describedby": "tt-label-note" });
-  const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off" });
+  const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off", "aria-describedby": "tt-msg" });
   const issue = el("fluent-button", { appearance: "primary" }, T("Issue"));
   issue.addEventListener("click", async () => {
     if (issue.disabled) return;
@@ -2357,7 +2360,8 @@ async function showToolToken(req) {
     // session ended): nobody saw the token and the frame lists none, so in the same session it is
     // revoked at once; the address of what is shown stays
     if (!page.isConnected || location.hash !== shownAt || nav.session !== session) {
-      if (t?.id && nav.session === session) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" }).catch(() => {});
+      if (t?.id && nav.session === session) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" })
+        .catch((e) => { if (e?.status !== 401) barMessage("tool-token", `${T("A token issued after you left the page could not be revoked:")} ${describeFailure(e, T)}`); });
       return;
     }
     if (!t?.token) { issue.disabled = false; msg.textContent = T("The server sent no token."); return; }
@@ -2386,7 +2390,7 @@ async function showToolToken(req) {
     el("p", { class: "tt-warning" }, T("This token acts with your rights. Paste it only into a program of your own.")),
     req.label ? el("p", {}, T("This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.")) : "",
     el("div", { class: "tt-row" },
-      el("div", { class: "sc-field" }, el("label", { class: "sc-field" }, T("Label"), " ", label), el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
+      el("div", { class: "tt-field" }, el("label", { class: "sc-field" }, T("Label"), " ", label), el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
       el("label", { class: "sc-field" }, fill(T("Valid for (days, at most {n})"), { n: TOOL_TTL_MAX }), " ", days)),
     issue,
     msg,
