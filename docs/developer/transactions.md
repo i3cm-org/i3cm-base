@@ -344,9 +344,9 @@ written in the order get `pending_tx` from a row trigger (`i3cm_tx_row`, active 
 setting `i3cm.tx` names a transaction); the same trigger marks closed versions with `closing_tx`
 and refuses what cannot be parked (deleting or changing a valid version in place:
 `tx.unsupported`). Derived tables without versions (`room_anc`, `room_grant`, `person_room`,
-`token_hash`, `object_hidden`, the module tables) refuse writes inside a transaction
-(`tx.unsupported`): creating or moving rooms, assignments, memberships, tokens and hiding are not
-possible in a transaction yet.
+`token_hash`, `object_hidden`, `room_protect`, the module tables) refuse writes inside a
+transaction (`tx.unsupported`): creating or moving rooms, assignments, memberships, tokens,
+hiding and protecting rooms are not possible in a transaction yet.
 
 The rest of what an order writes beside versions is held back as well:
 

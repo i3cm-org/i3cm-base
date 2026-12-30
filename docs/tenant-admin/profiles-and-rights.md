@@ -210,13 +210,14 @@ is never protected (`room.root_fixed`).
   refusal is `room.protected` (403), naming the protecting room (`room`) and the kind (`art`).
 - **Everyone is bound**, persons, agents, drones, the modules' carriers and the guardian role
   (`base:admin`) alike: an administrator lifts the protection first. Only the kernel itself is not
-  bound (setting up the tenant, the module sync, its own scheduled work).
+  bound (setting up the tenant, the module sync, its own scheduled work). A module's carrier may
+  lift and set again the protection of the module's own rooms, for example in an upgrade.
 - **Other rooms still count.** An object that also lies in an unprotected room can be written
   through the rights there.
 - **Nothing moves in or out.** Putting an object into the protected area and taking it out are
   refused, as are creating a room below it and renaming, moving or deleting the protected room or
   a room below it. A room above it may still be moved; the protection goes with the room.
-- **Assignments stay.** Assignments in the protected area keep giving reading, but none is made,
+- **Assignments stay.** Assignments in the protected area keep acting (for reading), but none is made,
   ended, or filled or emptied as a seat until the protection is lifted; a holder cannot take
   itself off a seat there either. The life of an account goes on, though: when an account or a
   group is deleted, its assignments, memberships and seats end with it, also in a protected area.

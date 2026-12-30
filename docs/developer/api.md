@@ -1629,15 +1629,18 @@ lifts in an `order()` call acts with the new state in its later calls of the sam
   over at that room again, after its own rules, each object on its own: a rule or assurance that
   fails for one of them (its target was deleted meanwhile, say) leaves that object as it was,
   keeps its note and is logged at warn with room, object, rule and error id; lifting the
-  protection succeeds anyway. The rules act on such an object again when it is next written or
+  protection succeeds anyway. A room the same order protects again is skipped: its notes wait for
+  the next lift. The rules act on such an object again when it is next written or
   its module's rules change. The notes are not in backups: after a restore, deferred rules apply
   again only when the object is written or the module's rules change.
 * Rights are read when an order starts: an order that loaded them before another order protected
   a room may still commit its writes there, the same as an order whose right was withdrawn while
   it ran.
 * Freezing is refused; frozen objects stay frozen; lifting the protection changes no object.
-* A save of an [online office](#online-office-wopi) into a protected room becomes a save conflict
-  with the reason `denied`, as after a withdrawn right to write.
+* Protecting and lifting are not possible inside a transaction (`tx.unsupported`).
+* Locks for writing (`POST /v1/locks`) answer `room.protected`. A save of the
+  [online office](#online-office-wopi) into a protected room gets 404 `rights.denied`, as after a
+  withdrawn right to write, and is kept as a save conflict with the reason `denied`.
 * Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
   `room.protected` as well where the protection takes the right away.
 * `GET /v1/rooms/{id}` answers `protected`, `protectedBy` (the nearest protected room on the

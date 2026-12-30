@@ -1297,8 +1297,11 @@ export const filters: Record<string, FilterDef> = {
   change data there lifts the protection, writes, and sets it again in the same order:
   `[{"op": "unprotect", "room": r}, …the changes…, {"op": "protect", "room": r}]`. Everything is
   one transaction, so nobody else writes in between, and a failing hook leaves the protection as
-  it was. Protect again only the rooms that were protected before (`GET /v1/rooms/{id}`, field
-  `protected` with `protectedBy` the room itself).
+  it was. Module code cannot read whether a room is protected (`unprotect` of an unprotected room
+  succeeds and says nothing): lift and set again only rooms whose protection the module sets
+  itself. No hooks run on `protect` or `unprotect`. Placement rules run at the end of the order,
+  when the room is protected again: a rule that would move a changed object across the protection
+  passes it over until a later lift.
 * A new version that adds `@requires` to a type (or changes what it requires) does not stop the
   type's existing objects: `@requires` is checked only for objects whose types an order changes
   (see [Types](types.md#when-requires-is-checked)). Attach the host in the `upgrade` hook; what it
