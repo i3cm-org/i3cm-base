@@ -1692,8 +1692,8 @@ They keep their own placements in addition.
   but at the end of an order an object that the order linked to a whole has at most one live
   whole over all of them, of every module: otherwise the order is refused with 409
   `object.second_whole` (`params.id` the object, `references` the part references over which it
-  hangs, `count` the number of its live wholes; the wholes are not named, nor the object when the
-  caller may not read it). A dry run answers the
+  hangs, `count` the number of its live wholes; the wholes are not named, nor an object taken from a model
+  object). A dry run answers the
   same. The same whole over two part references is one whole. An explicit transaction is checked
   at its end (and its dry run), with the links of all its requests. Only the end state counts: to move a part to another whole, end its link to the old whole
   and link the new one in the same order, in either sequence, or link with `"replace": true` over

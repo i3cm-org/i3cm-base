@@ -1757,7 +1757,8 @@ impl Exec<'_> {
     /// state counts, so moving a part from one whole to another in one order passes; a link to a
     /// deleted whole does not count. At the end of an explicit transaction the links its earlier
     /// requests made (pending in it, current now) count as made by the order. Objects that already
-    /// had several wholes before this rule and gain no new whole in the order are left alone. One
+    /// had several wholes before this rule are left alone unless the order links them, then they
+    /// are refused even when the link leads to a whole they have. One
     /// statement, and none for an order that made no link.
     async fn check_single_whole(&self) -> Result<()> {
         let tx = self.ctx.order.transaction.filter(|_| self.ctx.order.tx_end);
@@ -5976,7 +5977,7 @@ fn held_by_deleted(t: &str, attr: &str, id: Uuid) -> BaseError {
 }
 
 /// `object.second_whole`: object `id` ends the order as a part of `count` live wholes, over the
-/// part references `via`. The wholes are not named, nor the object if the caller may not see it.
+/// part references `via`. The wholes are not named, nor the object when it was taken from a model object.
 fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     let mut e = BaseError::conflict("object.second_whole", "an object is a part of one whole only");
     if let Some(id) = id {
