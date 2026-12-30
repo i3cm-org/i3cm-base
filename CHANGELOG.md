@@ -6,6 +6,29 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Rooms protected against writing.** `POST /v1/rooms/{id}/protect` and `/unprotect` (the order
+  operations `protect` and `unprotect` `{"room"}`, also for module code) protect a room and lift
+  the protection; both are idempotent, write a line in the audit trail (`protect`, `unprotect`)
+  and no version. Where a protected room lies on the path of a placement (the room itself or a room
+  above it), that placement grants only `read`, `history` and `derive`; every other art is refused
+  with `room.protected` (403, `params.room` the protecting room, `params.art`). It binds everyone
+  but the kernel, the guardian role and modules' carriers included; an object that also lies in an
+  unprotected room is written through the rights there. The protected room is not renamed, moved
+  or deleted, nothing is placed into or taken out of the protected area, assignments and seats
+  there stay as they are, freezing is refused, and a refused save of an online office there is kept
+  as a save conflict with the reason `denied`. `GET /v1/rooms/{id}` answers `protected`, `protectedAt`,
+  `protectedBy` and `_may.protect`. The root room is never protected (`room.root_fixed`, 400).
+  Placement rules pass over objects whose move would cross a protection and place them after the
+  lift (details in the API docs). Deleting an account still ends its assignments and seats in a
+  protected area; deactivating one ends nothing. New tables `room_protect` and `rules_deferred`
+  (neither in backups; the restore rebuilds the first). New feature `room-protect` in
+  `GET /v1/version`.
+  **Upgrade note for clients and modules:** there is a new art `protect` (on `base:Room`, checked
+  at the room). `*` includes it, the guardian role holds it, and a module's carrier holds it on
+  the module's own rooms, so an `upgrade` hook can lift a protection, write and set it again in one
+  order. Profiles and pages may name `protect`; code that lists every art (`GET /v1/catalog`
+  consumers, TypeScript `Art`) should expect it. Handle `room.protected` like `rights.denied` for
+  the user, but show that the room is protected rather than that a right is missing.
 - **Personal tool tokens.** A person issues a token for a tool of their own with
   `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
   only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled

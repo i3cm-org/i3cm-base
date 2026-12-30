@@ -375,6 +375,18 @@ impl Exec<'_> {
         if add.is_empty() && drop.is_empty() && leave.is_empty() {
             return Ok(());
         }
+        // a rule takes no object into a protected area and none out of one: it passes the object
+        // over until the protection is lifted (the fallback room counts where it may be needed)
+        let mut rooms: Vec<Uuid> = add.iter().chain(&drop).chain(&leave).copied().collect();
+        if !drop.is_empty()
+            && let Some(fb) = &rule.fallback
+            && let Ok(fb) = self.module_room(&rule.module, fb).await
+        {
+            rooms.push(fb);
+        }
+        if let Some(p) = self.rule_protected(carrier, &rooms).await? {
+            return self.defer_rule(rule, id, p).await;
+        }
         self.lock_placing(&[id]).await?;
         if !add.is_empty() && !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, add[0]));
@@ -496,6 +508,13 @@ impl Exec<'_> {
                 .with("room", room.to_string())
                 .with("rule", rule.qualified()));
         }
+        // a protected room (itself or below one) is never moved by a rule, and no room is moved
+        // into a protected one: passed over until the protection is lifted
+        let from = anc_path(self.tx, self.tenant(), room).await?;
+        let into = anc_path(self.tx, self.tenant(), to).await?;
+        if let Some(p) = self.rule_protected_paths(carrier, &[from, into]) {
+            return self.defer_rule(rule, id, p).await;
+        }
         if !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, room));
         }
@@ -534,6 +553,43 @@ impl Exec<'_> {
         }
         self.reparent(room, to).await?;
         self.bump_moved(1);
+        Ok(())
+    }
+
+    /// The protected room that one of `rooms` (or a room above it) is, for the rule's carrier.
+    async fn rule_protected(&self, carrier: &Ctx, rooms: &[Uuid]) -> Result<Option<Uuid>> {
+        if carrier.subject.protected.is_empty() {
+            return Ok(None);
+        }
+        let mut paths = vec![];
+        for r in rooms {
+            paths.push(anc_path(self.tx, self.tenant(), *r).await?);
+        }
+        Ok(self.rule_protected_paths(carrier, &paths))
+    }
+
+    /// The protected room on one of `paths` (rooms with their ancestors), for the rule's carrier.
+    fn rule_protected_paths(&self, carrier: &Ctx, paths: &[Vec<Uuid>]) -> Option<Uuid> {
+        paths.iter().find_map(|p| carrier.subject.protecting(Art::Place, &one(p)))
+    }
+
+    /// Pass object `id` over for rule `rule`: a move would go into or out of the protected area
+    /// of `room`. Noted in `rules_deferred`; the order that lifts the protection of `room` applies
+    /// the rules to the object again.
+    async fn defer_rule(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
+        self.defer_origin(&rule.qualified(), id, room).await
+    }
+
+    /// Like [`Self::defer_rule`] for the rule named `rule` (also one its module no longer has).
+    async fn defer_origin(&self, rule: &str, id: Uuid, room: Uuid) -> Result<()> {
+        tracing::info!(rule = %rule, room = %room, object = %id, "a placement rule passed over an object at a protected room");
+        self.tx
+            .execute(
+                "INSERT INTO rules_deferred (tenant_id, room_id, object_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                &[&self.tenant(), &room, &id],
+            )
+            .await
+            .map_err(db)?;
         Ok(())
     }
 
@@ -1176,22 +1232,93 @@ impl Exec<'_> {
             // placements of rules the module no longer has: they end; the last one of an object
             // stays as an ordinary placement
             if mode == Mode::Withdraw {
-                let gone: Vec<(Uuid, String)> =
-                    self.placements(*id).await?.into_iter().filter(|(_, o)| o.starts_with(&prefix) && !known.contains(o)).collect();
-                for (room, origin) in gone {
-                    let rest = self.placements(*id).await?.into_iter().filter(|(r, o)| !(*r == room && *o == origin)).count();
-                    self.lock_placing(&[*id]).await?;
-                    if rest == 0 {
-                        self.add_placement(*id, room, "").await?;
-                    }
-                    self.close_placement(*id, room, &origin).await?;
-                    self.touched.insert(*id);
-                }
+                self.withdraw_gone(*id, &prefix, &known, &carrier).await?;
             }
             for r in &rules {
                 self.apply_rule(r, *id, &carrier, mode).await?;
             }
         }
         Ok(())
+    }
+
+    /// End the placements of object `id` by rules the module (origins with `prefix`) no longer
+    /// has (`known`: the origins of those it has); the last one of the object stays as an
+    /// ordinary placement. One in a protected area (for the module's carrier) is passed over and
+    /// noted, as a rule passes over an object there.
+    async fn withdraw_gone(&mut self, id: Uuid, prefix: &str, known: &BTreeSet<String>, carrier: &Ctx) -> Result<()> {
+        let gone: Vec<(Uuid, String)> =
+            self.placements(id).await?.into_iter().filter(|(_, o)| o.starts_with(prefix) && !known.contains(o)).collect();
+        for (room, origin) in gone {
+            if let Some(p) = self.rule_protected(carrier, &[room]).await? {
+                self.defer_origin(origin.strip_prefix("rule:").unwrap_or(&origin), id, p).await?;
+                continue;
+            }
+            let rest = self.placements(id).await?.into_iter().filter(|(r, o)| !(*r == room && *o == origin)).count();
+            self.lock_placing(&[id]).await?;
+            if rest == 0 {
+                self.add_placement(id, room, "").await?;
+            }
+            self.close_placement(id, room, &origin).await?;
+            self.touched.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Object `id`, which placement rules passed over at room `room`, after this order lifted
+    /// the protection of the room: its note goes, and the rules of the modules whose rules are
+    /// in effect look at it again (also ending the placements of rules a module no longer has),
+    /// then the assurances. Runs in a savepoint of its own (see `Session::settle_released`): an
+    /// error undoes only this, and the note with it.
+    pub(crate) async fn settle_released(&mut self, room: Uuid, id: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        self.tx
+            .execute("DELETE FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2 AND object_id=$3", &[&tenant, &room, &id])
+            .await
+            .map_err(db)?;
+        match state_of(self.tx, tenant, id, None).await? {
+            Some(st) if st.deleted.is_none() => {}
+            _ => return Ok(()),
+        }
+        let m: &Model = self.m;
+        let ix = m.rules();
+        if ix.is_empty() {
+            return Ok(());
+        }
+        let state = self.rule_state().await?;
+        if state.ready.is_empty() {
+            return Ok(());
+        }
+        let before = self.touched.clone();
+        let types = types_of(self.tx, tenant, id, None).await?;
+        let held: BTreeSet<String> = self.placements(id).await?.into_iter().map(|(_, o)| o).filter(|o| o.starts_with("rule:")).collect();
+        let mut carriers: HashMap<String, Ctx> = HashMap::new();
+        for module in &state.ready {
+            let rules: Vec<&Rule> = ix.rules.iter().filter(|r| r.module == *module).collect();
+            let prefix = format!("rule:{module}:");
+            let known: BTreeSet<String> = rules.iter().map(|r| r.origin.clone()).collect();
+            let gone = held.iter().any(|o| o.starts_with(&prefix) && !known.contains(o));
+            let mine: Vec<&Rule> =
+                rules.into_iter().filter(|r| m.set_is_a(types.keys(), &r.def.type_name) || held.contains(&r.origin)).collect();
+            if !gone && mine.is_empty() {
+                continue;
+            }
+            if !carriers.contains_key(module) {
+                let c = self.carrier_ctx(module).await?;
+                carriers.insert(module.clone(), c);
+            }
+            let c = carriers.get(module).cloned().expect("just loaded");
+            if gone {
+                self.withdraw_gone(id, &prefix, &known, &c).await?;
+            }
+            for r in mine {
+                self.apply_rule(r, id, &c, Mode::Full).await?;
+            }
+        }
+        // the assurances for the object and what the rules changed with it
+        let mut after: BTreeSet<Uuid> = self.touched.difference(&before).copied().collect();
+        after.insert(id);
+        let after: Vec<Uuid> = after.into_iter().collect();
+        let types = self.types_of_many(&after).await?;
+        self.check_assurances(&state, &types).await
     }
 }

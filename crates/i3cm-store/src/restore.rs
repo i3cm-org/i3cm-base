@@ -1063,6 +1063,21 @@ impl Store {
             )
             .await
             .map_err(db)?;
+        // protected rooms: the last line protect or unprotect of the audit trail per room
+        let protected = tx
+            .execute(
+                "INSERT INTO room_protect (tenant_id, room_id, at, by_account, on_behalf_of) \
+                 SELECT $1, x.room_id, x.at, x.identity, x.on_behalf_of FROM ( \
+                   SELECT DISTINCT ON (a.target) a.target::uuid AS room_id, a.action, t.at, a.identity, a.on_behalf_of FROM txn_audit a \
+                   JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn \
+                   WHERE a.tenant_id=$1 AND a.action IN ('protect', 'unprotect') AND a.module IS NULL AND a.function IS NULL \
+                   AND a.target ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                   ORDER BY a.target, t.seq DESC, a.seq DESC) x \
+                 JOIN object o ON o.tenant_id=$1 AND o.id=x.room_id WHERE x.action='protect' ON CONFLICT DO NOTHING",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
         tx.execute(
             "UPDATE object o SET last_txn = m.t FROM (SELECT object_id, max(txn) t FROM object_change WHERE tenant_id=$1 AND kind=0 GROUP BY object_id) m WHERE o.tenant_id=$1 AND o.id=m.object_id",
             &[&tenant],
@@ -1091,7 +1106,7 @@ impl Store {
                 advance_seq(tx, &name, r.get(1)).await?;
             }
         }
-        Ok(json!({"roomAncestors": rooms, "roomGrants": grants, "ownRooms": own_rooms, "hidden": hidden}))
+        Ok(json!({"roomAncestors": rooms, "roomGrants": grants, "ownRooms": own_rooms, "hidden": hidden, "protected": protected}))
     }
 }
 

@@ -647,6 +647,18 @@ async fn restore_round_trip() {
     let mut o = Order::new();
     o.hide(hidden, Some("spam"));
     t.admin.order(&o).await.unwrap();
+    // a protected room, and one protected and lifted again: derived by the restore as well
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Room": {"name": "protected"}}));
+    o.create("q", None, json!({"base:Room": {"name": "lifted"}}));
+    let made = t.admin.order(&o).await.unwrap().created;
+    let (protected, lifted) = (made["p"], made["q"]);
+    let mut o = Order::new();
+    o.protect(protected).protect(lifted);
+    t.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.unprotect(lifted);
+    t.admin.order(&o).await.unwrap();
     let (st, sv) = call(&base, "PUT", "/v1/settings/f", Some(json!({"values": {"theme": "dark"}})), t.admin.token()).await;
     assert_eq!(st, 200, "{sv}");
     // an open save conflict of the administrator (in the same own room): restored as it was
@@ -724,6 +736,9 @@ async fn restore_round_trip() {
     let hid = derived(&src, t.id, "object_hidden", "object_id, by_account, on_behalf_of").await;
     assert_eq!(hid, vec![json!([hidden, t.admin_account, null]).to_string()]);
     assert_eq!(hid, derived(&dst, t.id, "object_hidden", "object_id, by_account, on_behalf_of").await);
+    let prot = derived(&src, t.id, "room_protect", "room_id, by_account, on_behalf_of").await;
+    assert_eq!(prot, vec![json!([protected, t.admin_account, null]).to_string()]);
+    assert_eq!(prot, derived(&dst, t.id, "room_protect", "room_id, by_account, on_behalf_of").await);
     let http = reqwest::Client::new();
     // the reader belongs to the operator tenant of the source
     assert_eq!(get(&http, &format!("{dbase}/v1/backup/tenants"), &token).send().await.unwrap().status(), 401);

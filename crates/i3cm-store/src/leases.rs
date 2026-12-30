@@ -77,6 +77,13 @@ pub struct ObjectLock {
     pub expires: String,
 }
 
+/// The refusal of a lock on object `id`: `room.protected` where a protected room took the right
+/// away (see [`crate::order::protected_refusal`]), else `rights.denied`.
+fn lock_refused(ctx: &Ctx, id: Uuid) -> BaseError {
+    let e = BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string());
+    crate::order::protected_refusal(e, ctx.subject.take_protect_hit())
+}
+
 fn ttl_of(ttl: Option<u64>) -> Result<u64> {
     let t = ttl.unwrap_or(LOCK_TTL_DEFAULT);
     if !(LOCK_TTL_MIN..=LOCK_TTL_MAX).contains(&t) {
@@ -93,6 +100,13 @@ impl Store {
     /// May the caller lock this object in `mode`: a delete lock needs read, the others what
     /// [`Store::may_lock`] needs.
     async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
+        // one check: a refusal a protected room caused is told as such (see [`lock_refused`])
+        let scope = ctx.subject.check_scope(if mode == "delete" { Art::Delete } else { Art::Write });
+        let may = self.may_lock_as_in(c, ctx, id, mode).await?;
+        Ok(scope.map_or(may, |s| s.done(may)))
+    }
+
+    async fn may_lock_as_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
         // an agent a person invited: read only, no lock at all; otherwise a lock needs the right
         // it protects (a delete lock `delete`, a write lock `write`)
         if let Some(d) = &ctx.delegated {
@@ -301,9 +315,7 @@ impl Store {
                 }
                 for id in &req.objects {
                     if !self.may_lock_as(tx, ctx, *id, &mode).await? {
-                        return Err(BaseError::not_found("rights.denied", "not allowed or not found")
-                            .with("art", "write")
-                            .with("id", id.to_string()));
+                        return Err(lock_refused(ctx, *id));
                     }
                 }
                 let mut set: Vec<Uuid> = req.objects.clone();
@@ -341,9 +353,7 @@ impl Store {
             if still {
                 kept.push(*id);
             } else if req.filter.is_none() {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found")
-                    .with("art", "write")
-                    .with("id", id.to_string()));
+                return Err(lock_refused(ctx, *id));
             }
         }
         chosen = kept;

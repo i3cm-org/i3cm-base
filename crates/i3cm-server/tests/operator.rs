@@ -678,6 +678,7 @@ async fn version_names_the_features() {
         "install-dry-run",
         "link-replace",
         "seat-adopt",
+        "room-protect",
         "folder-supertype",
         "query-room",
         "weak-references",

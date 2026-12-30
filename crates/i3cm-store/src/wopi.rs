@@ -299,7 +299,9 @@ impl Store {
             .hint("open the document again; a frozen document opens for viewing"));
         }
         if !self.may_content(c, ctx, pass.object, Art::Write).await? {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
+            // a protected room takes the right to write: told as `room.protected`
+            let e = BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write");
+            return Err(crate::order::protected_refusal(e, ctx.subject.take_protect_hit()));
         }
         Ok(())
     }

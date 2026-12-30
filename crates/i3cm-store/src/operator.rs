@@ -201,6 +201,8 @@ pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
             root: Uuid::nil(),
             personal: Uuid::nil(),
             unnarrowed: None,
+            protected: vec![],
+            protect_hit: Default::default(),
         },
         root,
         inactive: Default::default(),

@@ -76,6 +76,8 @@ struct State {
     leaves: BTreeSet<Uuid>,
     /// Changes of seating not yet handed to the `seat` hooks (see [`Session::take_seat_changes`]).
     seat_changes: Vec<crate::order::SeatChange>,
+    /// Rooms whose protection the order lifted, for the objects rules passed over there.
+    released: Vec<Uuid>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -103,6 +105,9 @@ enum ExecTask<'a> {
     Deleted(&'a mut Vec<Uuid>),
     /// Whether the caller may read each object (as before its delete, if deleted).
     Readable(&'a [Uuid], &'a mut Vec<bool>),
+    /// The rules again for an object they passed over at a room whose protection the order
+    /// lifted (room, object).
+    Released(Uuid, Uuid),
 }
 
 /// What a trial in the order changes of a [`Session`], to undo it.
@@ -648,6 +653,8 @@ impl Session {
             | Op::Remove { .. }
             | Op::Hide { .. }
             | Op::Unhide { .. }
+            | Op::Protect { .. }
+            | Op::Unprotect { .. }
             | Op::Hold { .. } => {
                 return Ok(FrozenGuard { saved: None });
             }
@@ -768,6 +775,7 @@ impl Session {
             leaves: st.leaves,
             seat_changes: st.seat_changes,
             reserved,
+            released: st.released,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -821,11 +829,13 @@ impl Session {
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
+            released: ex.released,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
-        // order gets a commit number like any write (caches keyed on it start afresh)
-        if matches!(op, Op::Hide { .. } | Op::Unhide { .. }) {
+        // order gets a commit number like any write (caches keyed on it start afresh); so do
+        // protecting a room and lifting its protection, which change what callers may write
+        if matches!(op, Op::Hide { .. } | Op::Unhide { .. } | Op::Protect { .. } | Op::Unprotect { .. }) {
             self.state.marked = true;
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
@@ -889,7 +899,53 @@ impl Session {
         }
         let lifecycle = self.lifecycle;
         self.run_exec(store, ctx, ExecTask::Settle(lifecycle)).await?;
+        self.settle_released(store, ctx).await?;
         self.state.rules_dirty = false;
+        Ok(())
+    }
+
+    /// The objects placement rules passed over at rooms whose protection this order lifted (and
+    /// that are not protected again): the rules look at each again, in a savepoint of its own. A
+    /// rule or assurance that fails there undoes only that object (its note stays for the next
+    /// time the rules look at it, it is logged); lifting the protection succeeds anyway. Errors
+    /// a repeat of the order may not meet again (serialization, deadlock, lost connection) end
+    /// the order as anywhere.
+    async fn settle_released(&mut self, store: &Store, ctx: &mut Ctx) -> Result<()> {
+        let rooms = std::mem::take(&mut self.state.released);
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let notes: Vec<(Uuid, Uuid)> = self
+            .client()
+            .query(
+                "SELECT d.room_id, d.object_id FROM rules_deferred d WHERE d.tenant_id=$1 AND d.room_id = ANY($2) \
+                 AND NOT EXISTS (SELECT 1 FROM room_protect p WHERE p.tenant_id=d.tenant_id AND p.room_id=d.room_id) \
+                 ORDER BY d.room_id, d.object_id",
+                &[&ctx.tenant, &rooms],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        for (room, id) in notes {
+            self.client().batch_execute("SAVEPOINT rules_released").await.map_err(db)?;
+            let (saved, txn) = (self.state.clone(), self.txn);
+            match self.run_exec(store, ctx, ExecTask::Released(room, id)).await {
+                Ok(()) => self.client().batch_execute("RELEASE SAVEPOINT rules_released").await.map_err(db)?,
+                Err(e) if crate::transactions::retryable(&e) => return Err(e),
+                Err(e) => {
+                    self.client()
+                        .batch_execute("ROLLBACK TO SAVEPOINT rules_released; RELEASE SAVEPOINT rules_released")
+                        .await
+                        .map_err(db)?;
+                    self.state = saved;
+                    self.txn = txn;
+                    let rule = e.params.get("rule").and_then(serde_json::Value::as_str).unwrap_or("");
+                    tracing::warn!(room = %room, object = %id, rule = %rule, error = %e.error_id, "the placement rules failed again for an object passed over at a room whose protection was lifted; the object stays as it was");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1217,9 +1273,11 @@ impl Session {
             leaves: st.leaves,
             seat_changes: st.seat_changes,
             reserved: None,
+            released: st.released,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
+            ExecTask::Released(room, id) => ex.settle_released(room, id).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
@@ -1273,6 +1331,7 @@ impl Session {
             originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
+            released: ex.released,
         };
         res
     }
@@ -1357,6 +1416,7 @@ impl Session {
                 leaves: st.leaves,
                 seat_changes: st.seat_changes,
                 reserved: None,
+                released: st.released,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
