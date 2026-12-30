@@ -4450,6 +4450,13 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
         assert_eq!(c["reason"], "hook", "{c}");
         assert!(c["text"].as_str().is_some_and(|t| t.contains("no new content")), "{c}");
+        // the reason in the caller's language as well, English without a header
+        assert_eq!(c["reasonText"], "A module refused the save", "{c}");
+        let r =
+            e.http.get(format!("{}/v1/save-conflicts", e.base)).bearer_auth(&e.token).header("accept-language", "de").send().await.unwrap();
+        let v: Value = r.json().await.unwrap();
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reasonText"], "Ein Modul hat das Speichern abgelehnt", "{c}");
         // a hook refusing with object.not_found about another object: still `hook`, not
         // `unreadable` (the kernel reads and writes the document), and the office is told 500
         let (code, v) = e

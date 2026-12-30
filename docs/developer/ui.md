@@ -101,8 +101,8 @@ and the administration tree the pages of the administration (see
 
 The header shows the application name, one button per `work` page (see [Pages](#pages)),
 the search field (see [Search](#search)), **New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
-opens the person menu: own settings, Devices, Save conflicts, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
-are listed by the server like the pages of modules and placed the same way: **Devices** and **Save conflicts** in the
+opens the person menu: own settings, Devices, Conflicts, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
+are listed by the server like the pages of modules and placed the same way: **Devices** and **Conflicts** in the
 person menu, **Modules** (see Module console) and **Drones** under **Administration** in the
 tree, for the callers the server lists them for; the server checks every request of these pages.
 Like every page they are shown in the place of the detail pane, beside the tree.
@@ -113,8 +113,7 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   (`POST /v1/invitations`) shows a link for another device, valid for 72 hours, and copies it to
   the clipboard where the browser allows it; the open invitations (`GET /v1/invitations`) with
   their expiry and "Revoke" (`DELETE /v1/invitations/{id}`).
-* **Conflicts** (every signed-in person; not drones or invited agents; "Save conflicts" in the
-  person menu): the person's open conflicts, regular saves of the online office that the server
+* **Conflicts** (every signed-in person; not drones or invited agents; in the person menu): the person's open conflicts, regular saves of the online office that the server
   refused and kept for them (see [api.md](api.md#save-conflicts); `GET /v1/save-conflicts`), with
   document, reason, time, size and "Open". One conflict shows its reason, "Download"
   (`GET /v1/objects/{id}/content`) and the document's version now, and offers "Accept"
