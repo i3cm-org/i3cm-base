@@ -224,6 +224,9 @@ struct Shared {
     deadline_tick: Arc<AtomicU64>,
     /// The budget of module code in ticks.
     budget_ticks: u64,
+    /// The bound on statements of the running frame of module code in milliseconds (0: none,
+    /// kernel work), restored when a frame returns.
+    statement_ms: AtomicU64,
     /// The end of an explicit transaction: each hook gets the whole budget, counted from its
     /// start, as long as module code has not used up [`END_BUDGET_FACTOR`] budgets in all;
     /// applying the transaction is the kernel's work and does not count (see [`EndClock`]).
@@ -1223,6 +1226,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         session: Mutex::new(Some(session)),
         deadline_tick: Arc::new(AtomicU64::new(now + (budget.as_millis() as u64 / TICK_MS).max(1))),
         budget_ticks: (budget.as_millis() as u64 / TICK_MS).max(1),
+        statement_ms: AtomicU64::new(0),
         end: std::sync::Mutex::new(None),
         cap_tick: AtomicU64::new(u64::MAX),
         trans: std::sync::Mutex::new(BTreeMap::new()),
@@ -3105,12 +3109,35 @@ async fn run_frame(
     let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
     // local names (`ref`) belong to the frame: it starts with none, and the caller's come back
     // when it returns (a module called twice may name its objects the same)
-    let outer = order.session.lock().await.as_mut().map(|s| s.swap_local(Default::default()));
-    let r = inst.call_run(&mut store, conn, &op, &params).await;
-    if let Some(names) = outer
-        && let Some(s) = order.session.lock().await.as_mut()
-    {
-        s.swap_local(names);
+    // what this code makes the database do ends with its deadline too: a statement still
+    // running then is cancelled (`module.timeout`) instead of holding the connection and its
+    // locks long after; the caller's bound comes back when it returns
+    let left_ms = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)).max(1) * TICK_MS;
+    let prev_ms = order.statement_ms.swap(left_ms, Ordering::SeqCst);
+    let outer = {
+        let mut g = order.session.lock().await;
+        match g.as_mut() {
+            Some(s) => {
+                let _ = s.limit_statements(Some(left_ms)).await;
+                Some(s.swap_local(Default::default()))
+            }
+            None => None,
+        }
+    };
+    let r = i3cm_store::context::MODULE_FRAME.scope(true, inst.call_run(&mut store, conn, &op, &params)).await;
+    // back in the caller's frame: what is left of its time now (never more than it had), none
+    // for the kernel's own work
+    let back = (prev_ms > 0).then(|| {
+        let left = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)).max(1) * TICK_MS;
+        left.min(prev_ms)
+    });
+    order.statement_ms.store(back.unwrap_or(0), Ordering::SeqCst);
+    if let Some(s) = order.session.lock().await.as_mut() {
+        // an aborted transaction refuses this as well; it is rolled back anyway
+        let _ = s.limit_statements(back).await;
+        if let Some(names) = outer {
+            s.swap_local(names);
+        }
     }
     r
 }

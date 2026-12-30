@@ -10289,6 +10289,40 @@ fn a_hook_past_the_deadline_is_a_timeout() {
     });
 }
 
+/// A statement module code makes the database run ends with the deadline of that code: a write
+/// waiting for a row lock someone else holds is cancelled as `module.timeout` (400) when the
+/// deadline passes, not after the lock wait of 5 s, and the kernel's own work afterwards is not
+/// bounded by it.
+#[test]
+fn a_statement_of_module_code_ends_with_its_deadline() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let id = e.note_in_room("locked", json!({})).await;
+        let (h, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        h.batch_execute("BEGIN").await.unwrap();
+        let oid: uuid::Uuid = id.parse().unwrap();
+        h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&e.tenant, &oid]).await.unwrap();
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let (code, v) =
+            e.op("orderRaw", json!({"order": {"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "waits"}}}]}})).await;
+        let took = started.elapsed();
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "after {took:?}: {v}");
+        assert!(took < std::time::Duration::from_secs(3), "cancelled at the deadline, not after the lock wait: {took:?}");
+        h.batch_execute("ROLLBACK").await.unwrap();
+        // the order left nothing behind, and the kernel's next order is not bounded
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "after"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) =
+            e.op("orderRaw", json!({"order": {"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "again"}}}]}})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// A request of a transaction from module code that would use an object the open order wrote is
 /// refused (`tx.written_in_order`, 409) instead of waiting for that order's row lock; the module
 /// catches the error and its order goes on.
