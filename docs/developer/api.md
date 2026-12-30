@@ -2553,9 +2553,11 @@ reactivation they work again. Each entry of `GET /v1/tokens` carries `current`: 
 gets no token, device or invitation: `POST /v1/tokens` for it, a device invitation for it
 (`POST /v1/invitations`), the command line (`create-token`, `invite`) and every other way a token or
 invitation is made refuse it with `token.carrier_refused` (403). It acts only through its module's
-code. Tokens a carrier holds from an earlier version are revoked at every start of the server (the
-log names how many, `tokens of modules' carriers revoked at start`; one transaction per tenant,
-`function` `carrierTokens`) and by a restore.
+code. The sign-in refuses any token or session of a carrier as an unknown token
+(`auth.invalid_token`, 401), so one issued by an earlier version keeps no way in. Such tokens are
+also revoked at every start of the server (the log names how many,
+`tokens of modules' carriers revoked at start`; one transaction per tenant, `function`
+`carrierTokens`) and by a restore.
 
 **Personal tool tokens.** A person issues a token for a tool of their own (an editor plugin, a
 command line helper, an assistant on their machine) with `POST /v1/tokens`
@@ -2564,7 +2566,8 @@ another token of theirs. It is issued only for the caller itself and only to a p
 drone or carrier): another `purpose`, an `account` other than the caller or a caller that is no
 person answer `token.bad_purpose` (400). It lives at most 90 days (default 90; more:
 `token.bad_ttl`) and never longer than the token of the request. Without `label` it is labelled
-`personal tool`. `GET /v1/tokens` shows it with `"purpose": "personal-tool"` (other tokens carry no
+`personal tool`; no other token takes a label, and no device a name, that starts with `personal tool`
+in any case (`token.bad_label`, `device.bad_name`, 400). `GET /v1/tokens` shows it with `"purpose": "personal-tool"` (other tokens carry no
 `purpose`); every transaction written with it names it `personal tool` in `txn.token_label`
 (`personal tool: <label>` when it has a label of its own). It acts as the person: rights,
 `humanOnly` operations, uploads (`POST /v1/upload-tokens`), `POST /v1/tickets/release`,
@@ -2572,9 +2575,14 @@ person answer `token.bad_purpose` (400). It lives at most 90 days (default 90; m
 `POST /v1/tokens`, `POST /v1/invitations`, `POST /v1/agent-invitations` (and `…/renew`,
 `…/reactivate`), `POST /v1/drones`, `POST /v1/drones/{id}/rotate-token`, opening an operator session
 and the operator routes that create tenants, claims, hosts or host accounts answer
-`token.tool_cannot_issue` (403), as do revoking another token (`DELETE /v1/tokens/{id}`) and a device
-(`DELETE /v1/devices/{id}`). Module code hands out no redemption code for a request made with it
-(`issue-redeem-code`: `token.tool_cannot_issue`). The kernel serves no confirmation page for it; a
+`token.tool_cannot_issue` (403), as do revoking another token (`DELETE /v1/tokens/{id}`), a device
+(`DELETE /v1/devices/{id}`), an invitation (`DELETE /v1/invitations/{id}`) or an invited agent with
+its tokens (`DELETE /v1/agent-invitations/{id}`). Module code hands out no redemption code and ends
+no agent's tokens for a request made with it (`issue-redeem-code`, `revoke-tokens`:
+`token.tool_cannot_issue`). The kernel checks this in the route guard and again where it issues or
+revokes. Revoking it ends neither the upload tokens nor the WOPI sessions made with it: an upload
+token runs out on its own (at most `I3CM_UPLOAD_TOKEN_MAX_AGE`, default one hour), a WOPI session
+at its end. The kernel serves no confirmation page for it; a
 frame that offers one (`/_/tokens/new?purpose=personal-tool&label=…`) sends this request from the
 person's browser session.
 
