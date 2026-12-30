@@ -44,6 +44,7 @@ import { serverFeatures, forgetFeatures } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon } from "./lib/seats.js";
+import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -155,6 +156,18 @@ const UI_DE = {
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
   "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
   "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "1 byte": "1 Byte", "Actions": "Handlungen", "Open conflicts": "Offene Konflikte", "Keep": "Behalten",
+  "A token for a tool of your own": "Ein Token für ein eigenes Werkzeug", "Issued for": "Ausgestellt für",
+  "Empty: the server names it “personal tool”.": "Leer: Der Server nennt es „personal tool“.", "Valid for (days, at most {n})": "Gültig für (Tage, höchstens {n})",
+  "This token acts with your rights. Paste it only into a program of your own.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein.",
+  "Issue": "Ausstellen", "Copy": "Kopieren", "Copied.": "Kopiert.", "Your token": "Dein Token",
+  "Enter whole days from 1 to {n}.": "Gib ganze Tage von 1 bis {n} ein.",
+  "Copy the token now: it is not shown again.": "Kopiere das Token jetzt: Es wird nicht wieder angezeigt.",
+  "Valid until {date}.": "Gültig bis {date}.", "The server named no end.": "Der Server hat kein Ende genannt.",
+  "That is earlier than the {n} days asked: a token issued in the browser ends no later than this browser's sign-in.": "Das ist früher als die erbetenen {n} Tage: Ein im Browser ausgestelltes Token endet spätestens mit der Anmeldung dieses Browsers.",
+  "This kernel cannot do that yet.": "Dieser Kern kann das noch nicht.",
+  "The features of the server could not be read:": "Die Merkmale des Servers konnten nicht gelesen werden:",
+  "This address asks for a kind of token this page does not issue.": "Diese Adresse verlangt eine Art Token, die diese Seite nicht ausstellt.",
+  "Copying failed; select the token and copy it yourself.": "Kopieren fehlgeschlagen; markiere das Token und kopiere es selbst.",
   "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
   "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
   "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
@@ -1988,7 +2001,9 @@ async function start() {
   // the tabs of "My settings" follow the server's features: read beside the start, not before it
   readSettings().catch(() => {});
   const h = readAddress(location.hash);
-  if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
+  const tool = toolTokenRequest(location.hash);
+  if (tool) showToolToken(tool);
+  else if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
   else if (h.a) select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
 }
@@ -2018,6 +2033,8 @@ window.addEventListener("hashchange", (ev) => {
   if (!$("#page").hidden && [...$("#page-content").querySelectorAll("base-folder")].some((f) => f.owns?.())) return;
   // uploads still running on the page: leaving asks first (links, the tree, Back and Forward alike)
   if (leaveRefused(ev.oldURL)) return;
+  const tool = toolTokenRequest(location.hash);
+  if (tool) return showToolToken(tool);
   const h = readAddress(location.hash);
   if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
@@ -2289,6 +2306,72 @@ async function showAgents() {
     );
   };
   await render();
+}
+
+/**
+ * A token for a tool of the person's own (`#token=new&purpose=personal-tool&label=…`; the UI image
+ * sends `/_/tokens/new?…` here). The address comes from outside, so nothing is issued on opening:
+ * the page names who issues, takes label and days, and issues on "Issue" only
+ * (`POST /v1/tokens` with `purpose` `personal-tool`). The token is shown once, kept nowhere, with
+ * the end the server gave; the address goes, so a reload does not offer the form again.
+ */
+async function showToolToken(req) {
+  current = null;
+  // no page of the list is shown (menus unmarked, an open still running is overtaken), no tree entry
+  nav.hide(); pageBar = null; selectInTree(null);
+  const page = pageArea();
+  markCurrent();
+  const heading = el("h2", { tabindex: "-1", class: "sc-heading" }, T("A token for a tool of your own"));
+  // a page left meanwhile (another address, the session ended) is not drawn again
+  const done = (...body) => { if (!page.isConnected) return; page.replaceChildren(heading, ...body); heading.focus?.(); };
+  if (req.purpose !== TOOL_PURPOSE) return done(el("p", { class: "error" }, T("This address asks for a kind of token this page does not issue.")));
+  let features;
+  try { features = await serverFeatures(api); }
+  catch (e) { return done(el("p", { class: "error" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
+  if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error" }, T("This kernel cannot do that yet.")));
+  const msg = el("div", { class: "error", role: "status" });
+  const label = el("input", { type: "text", class: "of-input", autocomplete: "off", maxlength: String(TOOL_LABEL_MAX), value: req.label, "aria-describedby": "tt-label-note" });
+  const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off" });
+  const issue = el("fluent-button", { appearance: "primary" }, T("Issue"));
+  issue.addEventListener("click", async () => {
+    if (issue.disabled) return;
+    const ttl = toolTtl(days.value);
+    if (ttl == null) { msg.textContent = fill(T("Enter whole days from 1 to {n}."), { n: TOOL_TTL_MAX }); days.focus(); return; }
+    msg.textContent = "";
+    issue.disabled = true;
+    const asked = Date.now();
+    let t;
+    try {
+      t = await (await api("/v1/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose: TOOL_PURPOSE, label: label.value.trim(), ttl }) })).json();
+    } catch (e) { issue.disabled = false; if (e?.status !== 401) msg.textContent = errText(e); return; }
+    // the token in a read-only field (selectable) and on "Copy"; nowhere else in the page
+    const secret = el("input", { type: "text", class: "of-input tt-secret", readonly: true, value: t.token ?? "", "aria-label": T("Your token"), autocomplete: "off", spellcheck: "false" });
+    const copied = el("span", { role: "status" });
+    const copy = el("fluent-button", {}, T("Copy"));
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(secret.value); copied.textContent = T("Copied."); }
+      catch { secret.select(); copied.textContent = T("Copying failed; select the token and copy it yourself."); }
+    });
+    const end = Date.parse(t.expiresAt ?? "");
+    history.replaceState(null, "", location.pathname + location.search);
+    done(
+      el("p", { class: "tt-warning" }, T("Copy the token now: it is not shown again.")),
+      el("div", { class: "tt-row" }, secret, " ", copy, " ", copied),
+      el("p", {}, Number.isFinite(end) ? fill(T("Valid until {date}."), { date: fmtTime(end) }) : T("The server named no end.")),
+      endsEarly(t.expiresAt, ttl, asked) ? el("p", { class: "tt-note" }, fill(T("That is earlier than the {n} days asked: a token issued in the browser ends no later than this browser's sign-in."), { n: ttl })) : "",
+      el("p", {}, T("This token acts with your rights. Paste it only into a program of your own.")),
+    );
+    secret.select();
+  });
+  done(
+    el("p", {}, `${T("Issued for")}: `, el("strong", {}, $("#user").textContent || T("Account"))),
+    el("p", { class: "tt-warning" }, T("This token acts with your rights. Paste it only into a program of your own.")),
+    el("div", { class: "tt-row" },
+      el("label", { class: "sc-field" }, T("Label"), " ", label, el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
+      el("label", { class: "sc-field" }, fill(T("Valid for (days, at most {n})"), { n: TOOL_TTL_MAX }), " ", days)),
+    issue,
+    msg,
+  );
 }
 
 // ---- control panel (tenant administrators) -----------------------------------------------
