@@ -18,6 +18,10 @@ Each call of module code leaves a line `module call` in the kernel's log with it
 [configuration.md](../operator/configuration.md)), so an operator sees which operations and hooks
 come close to the deadline. Arguments and answers are never logged.
 
+Module code has no network access: the kernel offers no `wasi:http`, and the WASI socket
+interfaces refuse every address and every name lookup. It reaches the outside only through the
+host functions of its connection.
+
 ## Layout
 
 ```
@@ -1921,6 +1925,12 @@ from the operator's keys, never from the registry:
 `package` and `signature` are URLs or file paths. The installer refuses a package whose checksum
 differs from the entry or whose signature matches none of the trusted keys (see below).
 
+Without a version, the installer takes the newest release of the module by SemVer (`0.10.0` after
+`0.9.0`). A pre-release such as `0.10.0-rc.1` and an entry whose version is no SemVer version are
+never taken as the newest (`1.0` is no SemVer version); they are installed only when named. When the module has only
+pre-releases, the installation stops with `registry.only_prereleases`; when no entry of it has a
+SemVer version, with `registry.bad_version`. Both name the versions found.
+
 ## Activation
 
 A tenant has the base and the mandatory modules from its creation. In `module.ts`, `mandatory` is
@@ -2032,7 +2042,9 @@ module profile reaches. A module type may require `base:Registered` (`@requires`
   (signature in `<file>.sig`).
 * From the registry: `i3cm-server module install <name>[@<version>] --registry <url or file of
   registry.json>`; the package checksum must match the registry entry, the signature one of the
-  trusted keys. `I3CM_REGISTRY_TOKEN` is sent for private release assets.
+  trusted keys. `I3CM_REGISTRY_TOKEN` is sent for private release assets, only over `https://`
+  (plain `http://` to a loopback host aside); a registry or package URL on plain `http://` that
+  would receive it is refused with `registry.insecure`.
 * Trusted keys: the key of i3cm-org built into the server (`deploy/keys/i3cm-org.pub`), plus the
   operator's own keys from `--trusted`, `I3CM_TRUSTED_KEYS` (comma-separated) and
   `I3CM_TRUSTED_KEYS_FILE` (one hex key per line, `#` comments). Own keys let an instance run
