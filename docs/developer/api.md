@@ -954,7 +954,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/groups/{id}/members` | members, `?transitive=true` |
 | `GET /v1/rooms` | module rooms by key (the declared path; `<module>:park…` for park rooms) and `root` |
 | `GET /v1/park/{module}/objects`, `/objects/{id}` | tenant administrators only: the objects in a module's park room, paged with `after` (the `next` of the previous page) and `limit`; each look is recorded (`park.read`), more than 60 looks a minute are `park.rate` (429), counted per server process (with several containers each counts on its own); see [profiles and rights](../tenant-admin/profiles-and-rights.md#park-rooms) |
-| `GET /v1/rooms/{id}` | the room's protection against writing: `{id, protected, protectedAt, protectedBy, _may: {protect}}`, see [Protected rooms](#protected-rooms); a room the caller cannot read is `room.unknown` |
+| `GET /v1/rooms/{id}` | the room's protection against writing: `{id, protected, protectedAt, protectedBy, _may: {protect}}`, see [Protected rooms](#protected-rooms); it answers where the caller reads the room or holds `protect` at it, a room the caller neither reads nor may protect is `room.unknown` |
 | `POST /v1/rooms/{id}/protect`, `POST /v1/rooms/{id}/unprotect` | the order operations `protect` and `unprotect` (an order answer; `?dry_run=true`) |
 | `GET /v1/rooms/{id}/children`, `/objects`, `/path` | room tree; `/objects` pages with `limit` and `offset` (the next offset in `I3cm-Next`) and takes the [search slot](#search-slot-of-lists) `q` and `prefix` |
 | `GET /v1/folders`, `GET`/`PATCH`/`DELETE /v1/folders/{id}`, `GET`/`POST /v1/folders/{id}/children`, `GET`/`POST /v1/folders/{id}/items`, `DELETE /v1/folders/{id}/items/{object}` | folders, see [Folders](#folders) |
@@ -1599,7 +1599,9 @@ version of the room; the order takes a transaction number as for [hiding](#hidin
 the order, its hooks included, acts with the new state at once; module code that protects or
 lifts in an `order()` call acts with the new state in its later calls of the same run, and reads
 it with `room-protection` (WIT 0.13.0, feature `host-room-protection`), which answers as
-`GET /v1/rooms/{id}`.
+`GET /v1/rooms/{id}`. `GET /v1/rooms/{id}` answers a caller who reads the room or holds `protect`
+at it (a module's carrier on the module's own rooms, whose room objects it does not read); a room
+the caller neither reads nor may protect is `room.unknown`.
 
 * **A protected room on the path of a placement** (the room itself or a room above it) makes that
   placement count for `read`, `history` and `derive` only (and for `protect`, so the protection can

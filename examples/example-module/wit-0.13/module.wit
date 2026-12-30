@@ -372,12 +372,13 @@ interface host {
     /// ends as `get`. Malformed options are `module.bad_get_options`. Naming fewer ends reads
     /// less: each end costs its targets' read checks.
     get-with: func(id: string, options: string) -> result<string, string>;
-    /// The protection of room `room` against writing (0.13.0, added after 0.13.0-beta.5), as
+    /// The protection of room `room` against writing (0.13.0, added after 0.13.0-beta.5.2), as
     /// `GET /v1/rooms/{id}` answers it for the handle's identity: `{"id", "protected",
     /// "protectedAt", "protectedBy", "_may": {"protect"}}`; `protectedBy` is the nearest protected
     /// room on its path (the room itself first), `null` when it is not protected. Read in the
     /// open order: a `protect` or `unprotect` it ran already counts. A room the identity cannot
-    /// read is `room.unknown`. Lets a module skip its protected rooms in repair work.
+    /// read and may not protect is `room.unknown` (a module's carrier
+    /// holds `protect` on the module's own rooms). Lets a module skip its protected rooms in repair work.
     room-protection: func(room: string) -> result<string, string>;
   }
 }

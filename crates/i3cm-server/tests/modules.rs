@@ -11184,9 +11184,10 @@ fn get_with_reports_the_ends_asked_for() {
 }
 
 /// `room-protection` (0.13.0): module code reads a room's protection as `GET /v1/rooms/{id}`
-/// answers it: unprotected, protected by itself, protected by a room above; a `protect` or
-/// `unprotect` earlier in the same run counts; a room the identity cannot read, an object that is
-/// no room and an unknown id are `room.unknown`.
+/// answers it: unprotected, protected by itself, protected by a room above (also one the identity
+/// cannot read); a `protect` or `unprotect` earlier in the same run counts; a data source (a
+/// read-only handle) reads it too; a room the identity neither reads nor may protect, an object
+/// that is no room and an unknown id are `room.unknown`.
 #[test]
 fn module_code_reads_a_rooms_protection() {
     use reqwest::Method;
@@ -11197,11 +11198,13 @@ fn module_code_reads_a_rooms_protection() {
             .post(
                 "/v1/orders",
                 json!({"ops": [{"op": "create", "ref": "o", "room": rooms["root"], "types": {"base:Room": {"name": "outer"}}},
-                               {"op": "create", "ref": "i", "room": "o", "types": {"base:Room": {"name": "inner"}}}]}),
+                               {"op": "create", "ref": "i", "room": "o", "types": {"base:Room": {"name": "inner"}}},
+                               {"op": "create", "ref": "l", "room": "i", "types": {"base:Room": {"name": "leaf"}}}]}),
             )
             .await;
         assert_eq!(code, 200, "{v}");
-        let (outer, inner) = (v["created"]["o"].as_str().unwrap().to_string(), v["created"]["i"].as_str().unwrap().to_string());
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (outer, inner, leaf) = (id("o"), id("i"), id("l"));
         let read = |room: &str, first: Value| {
             let e = &e;
             let room = room.to_string();
@@ -11213,6 +11216,10 @@ fn module_code_reads_a_rooms_protection() {
         assert_eq!(v["id"], json!(inner), "{v}");
         assert_eq!((&v["protected"], &v["protectedAt"], &v["protectedBy"]), (&json!(false), &Value::Null, &Value::Null), "{v}");
         assert_eq!(v["_may"]["protect"], json!(true), "{v}");
+        // a person who reads rooms in `inner` only (assigned before the protection, which refuses it)
+        let (pid, pt) = person(&e, &format!("leafreader{}", rand_u128()), &[]).await;
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:deskAdmin", "carrier": pid, "room": inner})).await;
+        assert_eq!(code, 200, "{v}");
         // protected: the room itself, and the room below it through it
         let (code, v) = e.post(&format!("/v1/rooms/{outer}/protect"), json!({})).await;
         assert_eq!(code, 200, "{v}");
@@ -11228,12 +11235,29 @@ fn module_code_reads_a_rooms_protection() {
         let (code, v) = read(&inner, Value::Null).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((&v["protected"], &v["protectedBy"], &v["protectedAt"]), (&json!(true), &json!(outer), &o["protectedAt"]), "{v}");
+        // a data source (a read-only handle) reads it as well
+        let (code, d) = e.op("roomProtectionData", json!({"room": inner})).await;
+        assert_eq!(code, 200, "{d}");
+        assert_eq!((&d["protected"], &d["protectedBy"]), (&json!(true), &json!(outer)), "{d}");
+        // a person who reads rooms in `inner` only: `protectedBy` names `outer`, which the person
+        // cannot read, and the person may not protect
+        let (code, v) = call(&e, Method::GET, &pt, &format!("/v1/rooms/{outer}"), None).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "the person does not read outer: {v}");
+        let (code, v) = call(&e, Method::POST, &pt, "/v1/modules/example/ops/roomProtection", Some(json!({"room": leaf}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"], &v["_may"]["protect"]), (&json!(true), &json!(outer), &json!(false)), "{v}");
         // a lift earlier in the same run counts
         let (code, v) = read(&inner, json!([{"op": "unprotect", "room": outer}])).await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "{v}");
         let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
         assert_eq!(rest["protected"], json!(false), "{rest}");
+        // and so does a protection
+        let (code, v) = read(&leaf, json!([{"op": "protect", "room": inner}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(true), &json!(inner)), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{leaf}")).await;
+        assert_eq!(rest["protectedBy"], json!(inner), "{rest}");
         // a room the identity cannot read, no room, no such object, no id
         let (_, ut) = person(&e, &format!("nobody{}", rand_u128()), &[]).await;
         let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/roomProtection", Some(json!({"room": outer}))).await;
@@ -11245,6 +11269,38 @@ fn module_code_reads_a_rooms_protection() {
         }
         let (code, v) = read("no-id", Value::Null).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("object.bad_id")), "{v}");
+    });
+}
+
+/// A module's carrier holds `protect` on the module's own rooms without reading the room objects:
+/// `room-protection` answers it there all the same (as `GET /v1/rooms/{id}` does), and the
+/// carrier protects the room and lifts the protection again.
+#[test]
+fn a_carrier_reads_the_protection_of_its_rooms_it_cannot_read() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let as_system = |first: Value| {
+            let e = &e;
+            let room = room.clone();
+            async move { e.op("roomProtection", json!({"room": room, "as": "system", "first": first})).await }
+        };
+        let (code, v) = as_system(Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["reads"], json!(false), "the carrier does not read its room: {v}");
+        let p = &v["protection"];
+        assert_eq!((&p["id"], &p["protected"], &p["_may"]["protect"]), (&json!(room), &json!(false), &json!(true)), "{v}");
+        let (code, v) = as_system(json!([{"op": "protect", "room": room}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protection"]["protected"], &v["protection"]["protectedBy"]), (&json!(true), &json!(room)), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{room}")).await;
+        assert_eq!(rest["protected"], json!(true), "{rest}");
+        let (code, v) = as_system(json!([{"op": "unprotect", "room": room}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["protection"]["protected"], json!(false), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{room}")).await;
+        assert_eq!(rest["protected"], json!(false), "{rest}");
     });
 }
 

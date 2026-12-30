@@ -83,7 +83,9 @@ export const operations: OperationDef[] = [
   { name: "findOpen" },
   { name: "refs" },
   { name: "getWith" },
-  { name: "roomProtection" },
+  /** 0.13: a room's protection, as the caller or (`"as": "system"`) as the module's carrier. */
+  { name: "roomProtection", impersonates: ["system"] },
+  { name: "roomProtectionData", dataSource: true },
   { name: "onEnter" },
   { name: "onLeave" },
   { name: "onContent" },

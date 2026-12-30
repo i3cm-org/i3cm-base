@@ -973,13 +973,28 @@ impl Guest for Example {
                 };
                 conn.get_with(args["id"].as_str().unwrap_or_default(), &options)
             }
-            // 0.13: a room's protection, after the order `first` when given (in the same run)
+            // 0.13: a room's protection, after the order `first` when given (in the same run); with
+            // `"as": "system"` both as the module's carrier, and then with `reads`, whether the
+            // carrier reads the room object (`get`); `roomProtectionData` is the same as a data source
             #[cfg(feature = "v13")]
-            "roomProtection" => {
+            "roomProtection" | "roomProtectionData" => {
+                let room = args["room"].as_str().unwrap_or_default();
+                let sys;
+                let h = if args["as"] == "system" {
+                    sys = conn.impersonate("system")?;
+                    &sys
+                } else {
+                    conn
+                };
                 if args["first"].is_array() {
-                    conn.order(&args["first"].to_string())?;
+                    h.order(&args["first"].to_string())?;
                 }
-                conn.room_protection(args["room"].as_str().unwrap_or_default())
+                let p = h.room_protection(room)?;
+                if args["as"] == "system" {
+                    let p: Value = serde_json::from_str(&p).map_err(|e| e.to_string())?;
+                    return Ok(json!({ "protection": p, "reads": h.get(room).is_ok() }).to_string());
+                }
+                Ok(p)
             }
             // what lies in a room (only what this identity may read), page by page
             "children" => {
