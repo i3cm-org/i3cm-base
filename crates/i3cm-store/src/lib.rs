@@ -751,8 +751,16 @@ fn inactive() -> BaseError {
     )
 }
 
+/// In builds with the test hooks, the tokens of `Store::test_token_unguarded` let a carrier in
+/// (tests that act as one the way only module code can).
+#[cfg(feature = "test-hooks")]
+const CARRIER_EXCEPT: &str = " AND token.purpose IS DISTINCT FROM 'test-unguarded'";
+#[cfg(not(feature = "test-hooks"))]
+const CARRIER_EXCEPT: &str = "";
+
 impl Store {
-    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected.
+    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected, and every
+    /// token of a module's carrier.
     pub async fn authenticate(&self, token: &str) -> Result<Auth> {
         use credentials::TOKENS;
         let hash = tenant::hash_token(token);
@@ -765,7 +773,8 @@ impl Store {
                      token.last_used IS NULL OR token.last_used < now() - interval '1 minute', \
                      coalesce(token.last_used, token.created_at) < now() - interval '90 days', token.kind, token.from_session, \
                      token.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
-                     token.provisional, token.purpose \
+                     token.provisional, token.purpose, \
+                     EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=token.tenant_id AND m.account=token.account){CARRIER_EXCEPT} \
                      FROM token_hash h JOIN {TOKENS} token ON token.tenant_id=h.tenant_id AND token.id=h.object_id AND token.hash=h.hash WHERE h.hash=$1 AND h.kind='token'"
                 ),
                 &[&hash],
@@ -773,6 +782,13 @@ impl Store {
             .await
             .map_err(db)?
             .ok_or_else(|| unauth("auth.invalid_token", "unknown token"))?;
+        if row.get::<_, bool>(13) {
+            // a module's carrier never signs in, whatever token it holds (one the revocation at
+            // start missed, or one an older server issued during an upgrade); answered as an
+            // unknown token, so the answer tells nothing about the account
+            tracing::warn!(token = %row.get::<_, uuid::Uuid>(2), "a token of a module's carrier was refused");
+            return Err(unauth("auth.invalid_token", "unknown token"));
+        }
         if row.get::<_, bool>(4) {
             return Err(unauth("auth.revoked_token", "the token was revoked"));
         }
