@@ -1171,9 +1171,20 @@ async fn run_open(
         personal_tool: ctx.personal_tool,
     });
     let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
-    let res =
-        run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", kind, params.to_string(), asked)
-            .await;
+    let res = run_frame(
+        inner.clone(),
+        order.clone(),
+        ctx.clone(),
+        module.to_string(),
+        op.to_string(),
+        0,
+        true,
+        "",
+        kind,
+        params.to_string(),
+        asked,
+    )
+    .await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
