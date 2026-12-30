@@ -6,6 +6,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and
+  "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`
+  answers each case's `reasonText` as well: the reason as a sentence in the caller's language, from
+  the catalog's texts `base-SaveConflict-reason-<reason>`. Routes, types and error ids keep their names.
+- **A page to issue a personal tool token.** A tool sends the person to
+  `/_/tokens/new?purpose=personal-tool&label=…`; the UI image redirects it to the frame's page
+  (`/#tokens/new?…`, relative, so it works behind a proxy). Nothing is issued on opening; after
+  the person confirms, the token is shown once with its actual end.
 - **Rooms protected against writing.** `POST /v1/rooms/{id}/protect` and `/unprotect` (the order
   operations `protect` and `unprotect` `{"room"}`, also for module code) protect a room and lift
   the protection; both are idempotent, write a line in the audit trail (`protect`, `unprotect`)
@@ -29,6 +37,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   order. Profiles and pages may name `protect`; code that lists every art (`GET /v1/catalog`
   consumers, TypeScript `Art`) should expect it. Handle `room.protected` like `rights.denied` for
   the user, but show that the room is protected rather than that a right is missing.
+- **Module code reads a room's protection.** WIT `i3cm:module@0.13.0` adds
+  `room-protection(room)`: the same JSON as `GET /v1/rooms/{id}` (`protected`, `protectedAt`,
+  `protectedBy`, `_may.protect`) for the handle's identity, read in the open order, so a
+  `protect` or `unprotect` the run made earlier counts. It writes nothing, so read-only handles may
+  call it. Both answer a caller who reads the room or holds `protect` at it (a module's carrier on
+  the module's own rooms, whose room objects it does not read); a room the caller neither reads nor
+  may protect is `room.unknown`. Components built against older worlds are unchanged. Feature
+  `host-room-protection` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `room-protection` needs this kernel (name the
+  feature in `kernelFeatures`).
 - **Personal tool tokens.** A person issues a token for a tool of their own with
   `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
   only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled

@@ -683,6 +683,7 @@ async fn version_names_the_features() {
         "query-room",
         "weak-references",
         "get-with",
+        "host-room-protection",
         "solo-http",
         "cli-out",
         "operator-tenant",

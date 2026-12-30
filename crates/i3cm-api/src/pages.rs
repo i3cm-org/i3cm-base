@@ -29,7 +29,7 @@ enum FrameWho {
 /// The frame's own pages about the whole tenant: name, level, who sees it, English title.
 const FRAME_PAGES: [(&str, &str, FrameWho, &str); 5] = [
     ("devices", "self", FrameWho::Everyone, "Devices"),
-    ("save-conflicts", "self", FrameWho::Everyone, "Save conflicts"),
+    ("save-conflicts", "self", FrameWho::Everyone, "Conflicts"),
     ("invite-agent", "self", FrameWho::AgentInviter, "Invite an agent"),
     ("modules", "tenantadmin", FrameWho::TenantAdmin, "Modules"),
     ("drones", "tenantadmin", FrameWho::TenantAdmin, "Drones"),

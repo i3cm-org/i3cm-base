@@ -3916,6 +3916,17 @@ impl HostConnection for HostState {
         self.get_ends(s, id, o.ends).await
     }
 
+    async fn room_protection(&mut self, s: Resource<ConnRep>, room: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(rid) = Uuid::parse_str(&room) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room))));
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        // in the order's transaction: what this order protected or lifted so far counts
+        Ok(self.order.store.room_protection_on(sess.client(), &ctx, rid).await.map(|v| v.to_string()).map_err(err))
+    }
+
     async fn ends(
         &mut self,
         s: Resource<ConnRep>,

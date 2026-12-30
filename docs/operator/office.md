@@ -765,7 +765,7 @@ Limits:
 
 A regular save (not an autosave) of an edit session that the kernel refuses is not lost: the
 kernel keeps the bytes as a save conflict, a read-only document in the person's own room, and
-tells the office as before. The person sees it on the frame page "Save conflicts" and accepts it
+tells the office as before. The person sees it on the frame page "Conflicts" and accepts it
 as the document's new version, keeps it as a new document or discards it
 (`GET /v1/save-conflicts`, `POST /v1/save-conflicts/{id}/accept`, `…/keep`, `…/discard`). The
 reasons, in this order: the document is gone or unreadable, the right to write is gone, the document was

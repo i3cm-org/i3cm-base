@@ -10,6 +10,7 @@ use i3cm_core::catalog::{Art, ROOM};
 use i3cm_core::rights::one;
 use i3cm_core::{BaseError, Result};
 use serde_json::{Value, json};
+use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
 impl Store {
@@ -17,15 +18,28 @@ impl Store {
     /// since when (`protectedAt`) and by which room (`protectedBy`, the nearest protected room on
     /// its path, the room itself first), and whether the caller may protect it or lift the
     /// protection (`_may.protect`, the right `protect` on rooms at the room; never at the root).
-    /// A room the caller cannot read is `room.unknown`.
+    /// A room the caller neither reads nor may protect is `room.unknown`.
     pub async fn room_protection(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         let c = self.client().await?;
+        self.room_protection_on(&**c, ctx, id).await
+    }
+
+    /// [`Store::room_protection`] on client `c`: module code asks in its order's transaction and
+    /// sees what the order protected or lifted so far.
+    pub async fn room_protection_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Value> {
         let unknown = || BaseError::invalid("room.unknown", "unknown room").with("room", id.to_string());
-        let types = crate::read::types_of(&**c, ctx.tenant, id, None).await?;
-        if !types.contains_key(ROOM) || !self.readable_on(&**c, ctx, id).await? {
+        let types = crate::read::types_of(c, ctx.tenant, id, None).await?;
+        // a deleted room is unknown to everyone
+        if !types.contains_key(ROOM) || crate::read::state_of(c, ctx.tenant, id, None).await?.is_none_or(|s| s.deleted.is_some()) {
             return Err(unknown());
         }
-        let path = crate::read::anc_path(&**c, ctx.tenant, id).await?;
+        let path = crate::read::anc_path(c, ctx.tenant, id).await?;
+        // the right `protect` at the room makes it known, as for the order operation `protect` (a
+        // module's carrier protects its own rooms without reading the room objects)
+        let holds = ctx.subject.may(Art::Protect, ROOM, &one(&path));
+        if !holds && !ctx.subject.kernel() && !self.readable_on(c, ctx, id).await? {
+            return Err(unknown());
+        }
         let row = c
             .query_opt(
                 "SELECT p.room_id, p.at FROM room_protect p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.anc_id=p.room_id \
@@ -38,7 +52,7 @@ impl Store {
             Some(r) => (Some(r.get(0)), Some(r.get(1))),
             None => (None, None),
         };
-        let may_protect = id != ctx.root && ctx.subject.may(Art::Protect, ROOM, &one(&path));
+        let may_protect = id != ctx.root && holds;
         Ok(json!({
             "id": id,
             "protected": by.is_some(),
