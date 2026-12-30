@@ -6,7 +6,8 @@ package i3cm:module@0.13.0;
 /// `end-transaction`, `rollback-transaction`, `transaction-lock` and `transactions`, and `order` takes
 /// `"transaction": "<id>"`; it also adds `fail`, a failed attempt of processing work, and
 /// `may-with`, `may` with options (`exceptOwn`), `blockers`, what would stand in the way of a
-/// delete, and `get-with`, `get` with a choice of reference ends; with the kernel feature `seats`
+/// delete, `get-with`, `get` with a choice of reference ends, and `room-protection`, whether a
+/// room is protected against writing; with the kernel feature `seats`
 /// also `seat-holders`, `seats-of` and `may-caller`. The kernel
 /// still runs components built against 0.12 (`wit/compat/module-0.12.0.wit`), 0.11, 0.10, 0.9,
 /// 0.8, 0.7 and 0.6.
@@ -371,6 +372,13 @@ interface host {
     /// ends as `get`. Malformed options are `module.bad_get_options`. Naming fewer ends reads
     /// less: each end costs its targets' read checks.
     get-with: func(id: string, options: string) -> result<string, string>;
+    /// The protection of room `room` against writing (0.13.0, added after 0.13.0-beta.5), as
+    /// `GET /v1/rooms/{id}` answers it for the handle's identity: `{"id", "protected",
+    /// "protectedAt", "protectedBy", "_may": {"protect"}}`; `protectedBy` is the nearest protected
+    /// room on its path (the room itself first), `null` when it is not protected. Read in the
+    /// open order: a `protect` or `unprotect` it ran already counts. A room the identity cannot
+    /// read is `room.unknown`. Lets a module skip its protected rooms in repair work.
+    room-protection: func(room: string) -> result<string, string>;
   }
 }
 

@@ -83,6 +83,7 @@ export const operations: OperationDef[] = [
   { name: "findOpen" },
   { name: "refs" },
   { name: "getWith" },
+  { name: "roomProtection" },
   { name: "onEnter" },
   { name: "onLeave" },
   { name: "onContent" },

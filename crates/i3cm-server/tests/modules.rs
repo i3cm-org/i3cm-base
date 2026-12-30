@@ -11183,6 +11183,71 @@ fn get_with_reports_the_ends_asked_for() {
     });
 }
 
+/// `room-protection` (0.13.0): module code reads a room's protection as `GET /v1/rooms/{id}`
+/// answers it: unprotected, protected by itself, protected by a room above; a `protect` or
+/// `unprotect` earlier in the same run counts; a room the identity cannot read, an object that is
+/// no room and an unknown id are `room.unknown`.
+#[test]
+fn module_code_reads_a_rooms_protection() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "o", "room": rooms["root"], "types": {"base:Room": {"name": "outer"}}},
+                               {"op": "create", "ref": "i", "room": "o", "types": {"base:Room": {"name": "inner"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (outer, inner) = (v["created"]["o"].as_str().unwrap().to_string(), v["created"]["i"].as_str().unwrap().to_string());
+        let read = |room: &str, first: Value| {
+            let e = &e;
+            let room = room.to_string();
+            async move { e.op("roomProtection", json!({"room": room, "first": first})).await }
+        };
+        // not protected
+        let (code, v) = read(&inner, Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["id"], json!(inner), "{v}");
+        assert_eq!((&v["protected"], &v["protectedAt"], &v["protectedBy"]), (&json!(false), &Value::Null, &Value::Null), "{v}");
+        assert_eq!(v["_may"]["protect"], json!(true), "{v}");
+        // protected: the room itself, and the room below it through it
+        let (code, v) = e.post(&format!("/v1/rooms/{outer}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, o) = read(&outer, Value::Null).await;
+        assert_eq!(code, 200, "{o}");
+        assert_eq!((&o["protected"], &o["protectedBy"]), (&json!(true), &json!(outer)), "{o}");
+        assert!(o["protectedAt"].is_string(), "{o}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
+        // (the answer of an operation also carries the order's `_written`)
+        let mut answer = o.clone();
+        answer.as_object_mut().unwrap().remove("_written");
+        assert_eq!(answer, rest, "as GET /v1/rooms/{{id}} answers");
+        let (code, v) = read(&inner, Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"], &v["protectedAt"]), (&json!(true), &json!(outer), &o["protectedAt"]), "{v}");
+        // a lift earlier in the same run counts
+        let (code, v) = read(&inner, json!([{"op": "unprotect", "room": outer}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
+        assert_eq!(rest["protected"], json!(false), "{rest}");
+        // a room the identity cannot read, no room, no such object, no id
+        let (_, ut) = person(&e, &format!("nobody{}", rand_u128()), &[]).await;
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/roomProtection", Some(json!({"room": outer}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (400, Some("room.unknown"), Some(outer.as_str())), "{v}");
+        let note = e.note_in_room("no room", json!({})).await;
+        for id in [note, uuid::Uuid::new_v4().to_string()] {
+            let (code, v) = read(&id, Value::Null).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        }
+        let (code, v) = read("no-id", Value::Null).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("object.bad_id")), "{v}");
+    });
+}
+
 /// What one frame of module code reads is kept only until it writes, and the rights of each
 /// handle still hold on what was read: the person does not read a note the carrier read in the
 /// same frame, nor find it with `query`; after the carrier changed a note and linked a child to

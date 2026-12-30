@@ -33,6 +33,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   order. Profiles and pages may name `protect`; code that lists every art (`GET /v1/catalog`
   consumers, TypeScript `Art`) should expect it. Handle `room.protected` like `rights.denied` for
   the user, but show that the room is protected rather than that a right is missing.
+- **Module code reads a room's protection.** WIT `i3cm:module@0.13.0` adds
+  `room-protection(room)`: the same JSON as `GET /v1/rooms/{id}` (`protected`, `protectedAt`,
+  `protectedBy`, `_may.protect`) for the handle's identity, read in the open order, so a
+  `protect` or `unprotect` the run made earlier counts; read-only, also on read-only handles. A
+  room the identity cannot read is `room.unknown`. Components built against older worlds are
+  unchanged. Feature `host-room-protection` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `room-protection` needs this kernel (name the
+  feature in `kernelFeatures`).
 - **Personal tool tokens.** A person issues a token for a tool of their own with
   `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
   only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled

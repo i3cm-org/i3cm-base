@@ -973,6 +973,14 @@ impl Guest for Example {
                 };
                 conn.get_with(args["id"].as_str().unwrap_or_default(), &options)
             }
+            // 0.13: a room's protection, after the order `first` when given (in the same run)
+            #[cfg(feature = "v13")]
+            "roomProtection" => {
+                if args["first"].is_array() {
+                    conn.order(&args["first"].to_string())?;
+                }
+                conn.room_protection(args["room"].as_str().unwrap_or_default())
+            }
             // what lies in a room (only what this identity may read), page by page
             "children" => {
                 let out = conn.room_children(args["room"].as_str().unwrap_or_default(), args["limit"].as_u64().unwrap_or(100) as u32, args["cursor"].as_str().unwrap_or(""))?;

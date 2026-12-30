@@ -282,7 +282,8 @@ struct Mods {
 /// list), `folders` (`base:Structure` and `base:Folder`, the routes under `/v1/folders`, folder
 /// types in `module.ts`), `folder-supertype` (`extends base:Folder` added to a type with objects
 /// in an update; the module sync gives them the folder part and moves `itemsFrom` and `nameFrom`,
-/// `types.supertype_added` in its report), `host-trust-audit` (changed trusted
+/// `types.supertype_added` in its report), `host-room-protection` (WIT 0.13.0: `room-protection`,
+/// a room's protection against writing for module code), `host-trust-audit` (changed trusted
 /// lists or runtime of a host are audited), `keys-by-prefix` (a trusted key bound to a name
 /// prefix), `keys-reload` (the key file read at every check), `link-replace` (`replace: true`
 /// on the order operation `link` and on `POST /v1/references`: the links at a full end end in the
@@ -323,6 +324,7 @@ pub const FEATURES: &[&str] = &[
     "folders",
     "get-with",
     "host-objects",
+    "host-room-protection",
     "host-trust-audit",
     "install-dry-run",
     "install-objects",
