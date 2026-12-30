@@ -20,7 +20,6 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   no longer carries it to another host. Without the token, plain `http://` is fetched as before.
   The operator surface answers the new ids instead of `operator.install_failed`.
 - **Docs:** module code has no network access; it reaches the outside only through host functions.
-
 - **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and
   "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`
   answers each case's `reasonText` as well: the reason as a sentence in the caller's language, from
