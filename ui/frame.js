@@ -154,7 +154,7 @@ const UI_DE = {
   "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
   "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
-  "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "Actions": "Aktionen", "Keep": "Behalten",
+  "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "1 byte": "1 Byte", "Actions": "Handlungen", "Open conflicts": "Offene Konflikte", "Keep": "Behalten",
   "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
   "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
   "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
@@ -2177,15 +2177,15 @@ async function showSaveConflicts(caseId) {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
   };
   const title = (c) => c.originalName || c.filename || c.original;
-  const size = (n) => fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) });
+  const size = (n) => (n == null ? "" : Number(n) === 1 ? T("1 byte") : fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) }));
   // after a change of view the focus goes to the new heading (the pressed button is gone)
   const focusHeading = () => page.querySelector("h2")?.focus?.();
   const list = async () => {
     const cases = (await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? [];
     page.replaceChildren(
-      el("h2", { tabindex: "-1" }, T("Conflicts")),
+      el("h2", { tabindex: "-1", class: "sc-heading" }, T("Conflicts")),
       cases.length
-        ? el("table", {}, el("caption", { class: "sr-only" }, T("Conflicts")),
+        ? el("table", {}, el("caption", { class: "sr-only" }, T("Open conflicts")),
           el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
           el("tbody", {}, ...cases.map((c) => el("tr", {},
             el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, size(c.size)),
@@ -2207,7 +2207,7 @@ async function showSaveConflicts(caseId) {
     const name = el("fluent-text-field", { value: c.originalName ?? "" }, T("Name"));
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
-      el("h2", { tabindex: "-1" }, fill(T("Conflict: {name}"), { name: title(c) })),
+      el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
       el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
       el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
