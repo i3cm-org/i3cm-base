@@ -73,7 +73,7 @@ impl Store {
         time_zone: Option<&str>,
         label: Option<&str>,
     ) -> Result<TenantInit> {
-        let label = check_label(label)?;
+        let label = check_plain_label(label)?;
         let made = self.setup_tenant(name, admin_login, development && !operator, time_zone, operator).await?;
         self.with_start_token_or_undo(name, made, label.as_deref()).await
     }
@@ -441,7 +441,7 @@ impl Store {
     /// at most [`MAX_LABEL_CHARS`] characters, no control characters: `token.bad_label`).
     pub async fn create_token_labeled(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>, label: Option<&str>) -> Result<Issued> {
         let days = check_ttl(ttl_days)?;
-        let label = check_label(label)?;
+        let label = check_plain_label(label)?;
         self.issue_token(tenant, account, Some(label.as_deref().unwrap_or("command line")), Some(Utc::now() + Duration::days(days))).await
     }
 
@@ -547,7 +547,7 @@ impl Store {
             self.check_purpose(ctx, p, account, ttl_days).await?;
         }
         let days = check_ttl(ttl_days)?;
-        let label = check_label(label)?;
+        let label = if purpose.is_some() { check_label(label)? } else { check_plain_label(label)? };
         let label = match (label, purpose) {
             (None, Some(p)) => Some(crate::credentials::purpose_shown(p).to_string()),
             (l, _) => l,
@@ -681,6 +681,24 @@ pub fn check_label(label: Option<&str>) -> Result<Option<String>> {
     }
     Ok(Some(l.to_string()))
 }
+/// Whether a label reads like the name the audit trail gives a personal tool's token (`personal
+/// tool…`, any case): no other token or device takes it.
+pub fn label_reserved(label: &str) -> bool {
+    let shown = crate::credentials::purpose_shown(crate::credentials::PURPOSE_PERSONAL_TOOL);
+    label.trim_start().chars().take(shown.chars().count()).collect::<String>().to_lowercase() == shown
+}
+
+/// A label for a token without a purpose (command line, `POST /v1/tokens`): as [`check_label`],
+/// and not one that reads like a personal tool's (`token.bad_label`).
+pub fn check_plain_label(label: Option<&str>) -> Result<Option<String>> {
+    let l = check_label(label)?;
+    if l.as_deref().is_some_and(label_reserved) {
+        return Err(BaseError::invalid("token.bad_label", "only a personal tool's token has a label starting with `personal tool`")
+            .with("reason", "reserved"));
+    }
+    Ok(l)
+}
+
 /// Longest lifetime of a token.
 pub const TOKEN_TTL_MAX_DAYS: i64 = 365;
 

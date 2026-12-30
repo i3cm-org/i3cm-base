@@ -1345,7 +1345,7 @@ async fn run(cli: Cli) -> Result<()> {
                     "development tenants are not allowed on this instance (operator: I3CM_ALLOW_DEVELOPMENT=true)",
                 ));
             }
-            let label = i3cm_store::tenant::check_label(label.as_deref()).map_err(be)?;
+            let label = i3cm_store::tenant::check_plain_label(label.as_deref()).map_err(be)?;
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let mut store = connect_with(&db()?, &catalog, cli.modules_dir.as_deref(), 4).await?;
             if let Some(d) = &cli.data_dir {
@@ -1382,7 +1382,7 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::CreateToken { tenant, login, ttl, out, label } => {
-            let label = i3cm_store::tenant::check_label(label.as_deref()).map_err(be)?;
+            let label = i3cm_store::tenant::check_plain_label(label.as_deref()).map_err(be)?;
             let file = out.as_deref().map(SecretFile::create).transpose()?;
             let store = connect(&db()?, &catalog, 4).await?;
             let t = store.tenant_by_name(&tenant).await.map_err(be)?;

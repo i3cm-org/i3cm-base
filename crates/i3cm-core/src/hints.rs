@@ -188,7 +188,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("defaultView.view_duplicate", "name each view once in views"),
     ("defaultView.view_type", "name only views whose entry type is the type or a supertype"),
     ("defaultView.view_unknown", "name an aspect of the module or of a module in its requires (module.ts)"),
-    ("device.bad_name", "name the device with at most 100 characters"),
+    ("device.bad_name", "name the device with at most 100 characters, not starting with `personal tool`"),
     ("device.not_found", "list your devices with GET /v1/devices"),
     ("device.too_many", "revoke a device you no longer use (DELETE /v1/devices/{id}), then redeem a new invitation"),
     ("drone.bad_name", "name the drone with letters, digits and dashes"),
@@ -908,7 +908,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("text.not_utf8", "send texts as UTF-8"),
     ("text.unknown_type", "use a text type the catalog defines"),
     ("token.bad_ttl", "choose a lifetime within the documented limit"),
-    ("token.bad_label", "give a label of at most 200 characters without control characters (tabs, line breaks)"),
+    (
+        "token.bad_label",
+        "give a label of at most 200 characters without control characters (tabs, line breaks); only a personal tool's token has one starting with `personal tool`",
+    ),
     ("token.not_an_account", "issue tokens for accounts only"),
     ("token.not_found", "list your tokens and use one of their ids"),
     (
