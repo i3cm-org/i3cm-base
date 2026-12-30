@@ -68,6 +68,18 @@ test("the page issues on the click only, with purpose personal-tool, never on op
   // the token goes into the page once and nowhere else (no console, no address, no storage)
   assert.doesNotMatch(body, /console\.|localStorage|sessionStorage|location\.hash\s*=/);
   assert.match(body, /history\.replaceState\(null, "", location\.pathname \+ location\.search\)/, "the address goes after issuing");
+  // a page left while the token was issued: revoked at once, the address of what is shown stays
+  const left = body.indexOf("if (!page.isConnected) {"), revoke = body.indexOf('method: "DELETE"'), strip = body.indexOf("history.replaceState(");
+  assert.ok(post < left && left < revoke && revoke < strip, "connected check and revocation before the address goes");
+  assert.match(body, /if \(!t\?\.token\)/, "an answer without a token is an error, not an empty field");
+  assert.match(body, /r\.headers\?\.get\?\.\("Date"\)/, "the note on an early end counts from the server's time");
+});
+
+test("an invitation opened over the page's address brings the person back to it", () => {
+  const change = frame.slice(frame.indexOf('window.addEventListener("hashchange"'), frame.indexOf("// the tab visible again"));
+  assert.match(change, /if \(inv\) \{ const back = ev\.oldURL \? new URL\(ev\.oldURL\)\.hash : ""; return redeemInvite\(inv, toolTokenRequest\(back\) \? back : null\); \}/);
+  const redeem = frame.slice(frame.indexOf("function redeemInvite("), frame.indexOf("function showSettings"));
+  assert.match(redeem, /start: \(\) => \{ if \(back\) history\.replaceState\(null, "", location\.pathname \+ location\.search \+ back\); return runStart\(\); \}/);
 });
 
 test("start and a changed address open the page before any other address", () => {

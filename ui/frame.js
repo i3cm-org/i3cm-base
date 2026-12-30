@@ -159,11 +159,14 @@ const UI_DE = {
   "A token for a tool of your own": "Ein Token für ein eigenes Werkzeug", "Issued for": "Ausgestellt für",
   "Empty: the server names it “personal tool”.": "Leer: Der Server nennt es „personal tool“.", "Valid for (days, at most {n})": "Gültig für (Tage, höchstens {n})",
   "This token acts with your rights. Paste it only into a program of your own.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein.",
+  "This token acts with your rights. Paste it only into a program of your own; never send it to anyone.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein und schicke es nie an jemanden.",
+  "This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.": "Diese Seite wurde über einen Link geöffnet, die Bezeichnung kam mit ihm. Stelle ein Token nur aus, wenn du selbst eines wolltest.",
+  "The server sent no token.": "Der Server hat kein Token geschickt.",
   "Issue": "Ausstellen", "Copy": "Kopieren", "Copied.": "Kopiert.", "Your token": "Dein Token",
   "Enter whole days from 1 to {n}.": "Gib ganze Tage von 1 bis {n} ein.",
   "Copy the token now: it is not shown again.": "Kopiere das Token jetzt: Es wird nicht wieder angezeigt.",
   "Valid until {date}.": "Gültig bis {date}.", "The server named no end.": "Der Server hat kein Ende genannt.",
-  "That is earlier than the {n} days asked: a token issued in the browser ends no later than this browser's sign-in.": "Das ist früher als die erbetenen {n} Tage: Ein im Browser ausgestelltes Token endet spätestens mit der Anmeldung dieses Browsers.",
+  "That is earlier than the {n} days asked: a token issued here ends no later than your current sign-in.": "Das ist früher als die gewünschten {n} Tage: Ein hier ausgestelltes Token endet spätestens mit deiner aktuellen Anmeldung.",
   "This kernel cannot do that yet.": "Dieser Kern kann das noch nicht.",
   "The features of the server could not be read:": "Die Merkmale des Servers konnten nicht gelesen werden:",
   "This address asks for a kind of token this page does not issue.": "Diese Adresse verlangt eine Art Token, die diese Seite nicht ausstellt.",
@@ -2024,7 +2027,8 @@ const treeBack = () => selectInTree(treeShown?.isConnected ? treeShown : null);
 window.addEventListener("hashchange", (ev) => {
   // an invitation link opened in a tab that is already open
   const inv = inviteFromHash(location.hash);
-  if (inv) return redeemInvite(inv);
+  // a tool's address open when the invitation came: opened again after the sign-in
+  if (inv) { const back = ev.oldURL ? new URL(ev.oldURL).hash : ""; return redeemInvite(inv, toolTokenRequest(back) ? back : null); }
   // before the app runs the start opens the address
   if ($("#app").hidden) return;
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
@@ -2092,14 +2096,14 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * a running app stays as it is. Confirmed, the session is cleared and the loading screen shown
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
  */
-function redeemInvite(secret) {
+function redeemInvite(secret, back = null) {
   const refused = (e) => { show("#login"); $("#login-error").textContent = describeFailure(e, T); };
   return nav.invite(secret, {
     confirm: () => confirm(T("This browser is signed in already. Switch it to the invited account?")),
     running: () => !$("#app").hidden,
     clear: () => clearSession(),
     loading: () => show("#loading"),
-    start: runStart,
+    start: () => { if (back) history.replaceState(null, "", location.pathname + location.search + back); return runStart(); },
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
   }).catch(refused);
@@ -2309,8 +2313,8 @@ async function showAgents() {
 }
 
 /**
- * A token for a tool of the person's own (`#token=new&purpose=personal-tool&label=…`; the UI image
- * sends `/_/tokens/new?…` here). The address comes from outside, so nothing is issued on opening:
+ * A token for a tool of the person's own (`#tokens/new?purpose=personal-tool&label=…`, also
+ * `#token=new&…`; the UI image sends `/_/tokens/new?…` here). The address comes from outside, so nothing is issued on opening:
  * the page names who issues, takes label and days, and issues on "Issue" only
  * (`POST /v1/tokens` with `purpose` `personal-tool`). The token is shown once, kept nowhere, with
  * the end the server gave; the address goes, so a reload does not offer the form again.
@@ -2318,17 +2322,17 @@ async function showAgents() {
 async function showToolToken(req) {
   current = null;
   // no page of the list is shown (menus unmarked, an open still running is overtaken), no tree entry
-  nav.hide(); pageBar = null; selectInTree(null);
+  nav.hide(); pageBar = null; selectInTree(null); barMessage("open", null);
   const page = pageArea();
   markCurrent();
   const heading = el("h2", { tabindex: "-1", class: "sc-heading" }, T("A token for a tool of your own"));
   // a page left meanwhile (another address, the session ended) is not drawn again
   const done = (...body) => { if (!page.isConnected) return; page.replaceChildren(heading, ...body); heading.focus?.(); };
-  if (req.purpose !== TOOL_PURPOSE) return done(el("p", { class: "error" }, T("This address asks for a kind of token this page does not issue.")));
+  if (req.purpose !== TOOL_PURPOSE) return done(el("p", { class: "error", role: "alert" }, T("This address asks for a kind of token this page does not issue.")));
   let features;
   try { features = await serverFeatures(api); }
-  catch (e) { return done(el("p", { class: "error" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
-  if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error" }, T("This kernel cannot do that yet.")));
+  catch (e) { return done(el("p", { class: "error", role: "alert" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
+  if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error", role: "alert" }, T("This kernel cannot do that yet.")));
   const msg = el("div", { class: "error", role: "status" });
   const label = el("input", { type: "text", class: "of-input", autocomplete: "off", maxlength: String(TOOL_LABEL_MAX), value: req.label, "aria-describedby": "tt-label-note" });
   const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off" });
@@ -2336,16 +2340,28 @@ async function showToolToken(req) {
   issue.addEventListener("click", async () => {
     if (issue.disabled) return;
     const ttl = toolTtl(days.value);
+    days.toggleAttribute("aria-invalid", ttl == null);
     if (ttl == null) { msg.textContent = fill(T("Enter whole days from 1 to {n}."), { n: TOOL_TTL_MAX }); days.focus(); return; }
     msg.textContent = "";
     issue.disabled = true;
     const asked = Date.now();
-    let t;
+    let t, served = asked;
     try {
-      t = await (await api("/v1/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose: TOOL_PURPOSE, label: label.value.trim(), ttl }) })).json();
+      const r = await api("/v1/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose: TOOL_PURPOSE, label: label.value.trim(), ttl }) });
+      // the server's time of the answer, so a browser clock that is off does not move the note
+      const d = Date.parse(r.headers?.get?.("Date") ?? "");
+      if (Number.isFinite(d)) served = d;
+      t = await r.json();
     } catch (e) { issue.disabled = false; if (e?.status !== 401) msg.textContent = errText(e); return; }
+    // the page was left while it was issued (another address, the session ended): nobody saw the
+    // token and the frame lists none, so it is revoked at once; the address of what is shown stays
+    if (!page.isConnected) {
+      if (t?.id) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" }).catch(() => {});
+      return;
+    }
+    if (!t?.token) { issue.disabled = false; msg.textContent = T("The server sent no token."); return; }
     // the token in a read-only field (selectable) and on "Copy"; nowhere else in the page
-    const secret = el("input", { type: "text", class: "of-input tt-secret", readonly: true, value: t.token ?? "", "aria-label": T("Your token"), autocomplete: "off", spellcheck: "false" });
+    const secret = el("input", { type: "text", class: "of-input tt-secret", readonly: true, value: t.token ?? "", "aria-label": T("Your token"), "aria-describedby": "tt-once tt-end tt-early", autocomplete: "off", spellcheck: "false" });
     const copied = el("span", { role: "status" });
     const copy = el("fluent-button", {}, T("Copy"));
     copy.addEventListener("click", async () => {
@@ -2355,19 +2371,21 @@ async function showToolToken(req) {
     const end = Date.parse(t.expiresAt ?? "");
     history.replaceState(null, "", location.pathname + location.search);
     done(
-      el("p", { class: "tt-warning" }, T("Copy the token now: it is not shown again.")),
+      el("p", { class: "tt-warning", id: "tt-once" }, T("Copy the token now: it is not shown again.")),
       el("div", { class: "tt-row" }, secret, " ", copy, " ", copied),
-      el("p", {}, Number.isFinite(end) ? fill(T("Valid until {date}."), { date: fmtTime(end) }) : T("The server named no end.")),
-      endsEarly(t.expiresAt, ttl, asked) ? el("p", { class: "tt-note" }, fill(T("That is earlier than the {n} days asked: a token issued in the browser ends no later than this browser's sign-in."), { n: ttl })) : "",
-      el("p", {}, T("This token acts with your rights. Paste it only into a program of your own.")),
+      el("p", { id: "tt-end" }, Number.isFinite(end) ? fill(T("Valid until {date}."), { date: fmtTime(end) }) : T("The server named no end.")),
+      endsEarly(t.expiresAt, ttl, served) ? el("p", { class: "tt-note", id: "tt-early" }, fill(T("That is earlier than the {n} days asked: a token issued here ends no later than your current sign-in."), { n: ttl })) : "",
+      el("p", {}, T("This token acts with your rights. Paste it only into a program of your own; never send it to anyone.")),
     );
-    secret.select();
+    // the field takes the focus: its description reads the warning and the end
+    secret.focus(); secret.select();
   });
   done(
     el("p", {}, `${T("Issued for")}: `, el("strong", {}, $("#user").textContent || T("Account"))),
     el("p", { class: "tt-warning" }, T("This token acts with your rights. Paste it only into a program of your own.")),
+    el("p", {}, T("This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.")),
     el("div", { class: "tt-row" },
-      el("label", { class: "sc-field" }, T("Label"), " ", label, el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
+      el("div", { class: "sc-field" }, el("label", { class: "sc-field" }, T("Label"), " ", label), el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
       el("label", { class: "sc-field" }, fill(T("Valid for (days, at most {n})"), { n: TOOL_TTL_MAX }), " ", days)),
     issue,
     msg,

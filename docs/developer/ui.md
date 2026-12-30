@@ -128,6 +128,29 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   new document is then the way to keep the work. These are whole saves kept by the server, not
   the field-level conflicts of the object form, which are resolved in the form with "Take
   theirs" and "Keep mine" (see Object forms).
+* **A token for a tool of your own** (every signed-in person; in no menu and not in the server's
+  list of pages; reached by its address `#tokens/new?purpose=personal-tool&label=<text>`, see
+  [Addresses](#addresses)): a person issues a personal tool token (see [api.md](api.md#tokens))
+  for a program of their own. The page shows who issues (the name of the signed-in person), the
+  label from the address (editable; at most 100 characters, a longer one is cut; surrounding
+  blanks are dropped; empty means the server labels it `personal tool`), the days (default 90, 1
+  to 90) and the warning that the token acts with the person's rights and belongs only in a
+  program of their own. The address comes from outside, so opening the page issues nothing: only
+  "Issue" sends `POST /v1/tokens` with `{"purpose": "personal-tool", "label": …, "ttl": …}`. The
+  token is then shown once, in a read-only field with "Copy", with the note that it is not shown
+  again and the end from `expiresAt` of the answer; when that end is more than an hour earlier
+  than the days asked (by the server's time), a note says that a token issued there ends no later
+  than the current sign-in. The address is then removed from the address bar, so a reload does not
+  offer the form again; a token issued after the person left the page is revoked at once, since
+  nobody saw it. Because the label comes with the link, the page says so and asks to issue only
+  what the person asked for. A refusal (for example `token.bad_purpose` for a caller that is no person, or
+  `token.tool_cannot_issue`) is shown with the server's message and hint, and the form stays.
+  Another or a missing `purpose` shows an error and no form; without the feature
+  `personal-tool-tokens` (`GET /v1/version`) the page says that this kernel cannot do that yet, and
+  when the features cannot be read it says that instead. Signed out, the sign-in screen comes
+  first and the page opens after the sign-in (also a sign-in by an invitation link opened in the
+  same tab). The frame has no list of tokens: a tool finds and
+  revokes its own token itself (see [api.md](api.md#tokens)).
 * **Drones** (tenant administrators): the drones of the tenant (`GET /v1/drones`) with state,
   last contact, open locks, queue per filter and the number of errors, and per drone "Switch off"
   or "Switch on" (`POST /v1/drones/{id}/deactivate`, `POST /v1/drones/{id}/activate`) and "New
@@ -1810,6 +1833,7 @@ A page has an address in the fragment, so it can be linked and Back works:
 | `#o=<id>[&t=<module>/<name>]` | planned, from 0.13: the object page, with a tab (see [Object page](#object-page)) |
 | `#p=<module>/<name>&object=<id>` | planned, from 0.13: a page opened for an object as the action of a row (see [Display kinds](#display-kinds)) |
 | `#a=<aspect>&n=<node>` (no `#p=`) | the node in the tree of all aspects; planned, from 0.13: redirected to the object page (see [Start and the Inbox](#start-and-the-inbox)) |
+| `#tokens/new?purpose=personal-tool&label=<text>` | the frame's page to issue a token for a tool of one's own (see [Header and the frame's own pages](#header-and-the-frames-own-pages)); `#token=new&purpose=…&label=…` is read as well. The part after `?` is decoded like a query string (`%20` and `+` are blanks). A tool opens the path `/_/tokens/new?<query>`, which the UI image redirects to `/#tokens/new?<query>` |
 | `…&fo=<id>` | beside a page (`#p=<module>/<name>&fo=<id>`, later `#o=<id>&fo=<id>`): the folder selected in a [`<base-folder>`](#building-blocks) of the page; reserved by the frame, a page does not use the name `fo` itself |
 
 `pageKey` and `parsePageKey` in `ui/lib/pages.js` make and read the page part, `pageAddress` and

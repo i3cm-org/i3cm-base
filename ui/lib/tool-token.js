@@ -1,5 +1,5 @@
 // A person's token for a tool of their own (`purpose` `personal-tool`, feature `personal-tool-tokens`):
-// what the frame reads from the address `#token=new&purpose=…&label=…` (the UI image redirects
+// what the frame reads from the address `#tokens/new?purpose=…&label=…` (the UI image redirects
 // `/_/tokens/new?<query>` there) and how it shows the end of an issued token. The page itself is in
 // frame.js; nothing here sends a request.
 
@@ -11,8 +11,8 @@ export const TOOL_LABEL_MAX = 100;
 export const TOOL_TTL_MAX = 90;
 
 /**
- * The request in a location hash: `{purpose, label}` for `#token=new`, `#token=new&<query>` and the
- * older form `#tokens/new?<query>`, else null. The query is decoded as a query string (`%20` and `+`
+ * The request in a location hash: `{purpose, label}` for `#tokens/new`, `#tokens/new?<query>` and
+ * the other form `#token=new&<query>`, else null. The query is decoded as a query string (`%20` and `+`
  * are blanks); `purpose` is returned as given (empty when missing), so the page can refuse what it
  * does not issue. The label is cut to TOOL_LABEL_MAX characters (code points, so no character is split).
  */
