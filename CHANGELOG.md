@@ -6,6 +6,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A page to issue a personal tool token.** A tool sends the person to
+  `/_/tokens/new?purpose=personal-tool&label=…`; the UI image redirects it to the frame's page
+  (`/#tokens/new?…`, relative, so it works behind a proxy). Nothing is issued on opening; after
+  the person confirms, the token is shown once with its actual end.
 - **Personal tool tokens.** A person issues a token for a tool of their own with
   `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
   only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled
