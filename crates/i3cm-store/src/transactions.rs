@@ -497,7 +497,11 @@ async fn discard_in(
     skip: bool,
 ) -> Result<bool> {
     let c = store.client().await?;
-    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+    c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
+    // the clean-up after a side request ran into its deadline is not bound by that deadline
+    if crate::context::side_statement_ms().is_some() {
+        c.batch_execute("SET LOCAL statement_timeout TO DEFAULT").await.map_err(db)?;
+    }
     let res = async {
         let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
         let Some(r) =
@@ -704,7 +708,7 @@ impl Store {
         let owner = ctx.me();
         let id = Uuid::new_v4();
         // count and insert under one lock per account: parallel begins do not both pass the limit
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm.tx.open:' || $1::uuid::text || ':' || $2::uuid::text, 0))", &[&ctx.tenant, &owner])
                 .await
@@ -880,7 +884,7 @@ impl Store {
         let mut g = self.lock_objects(&tc, req).await?;
         let Some(lk) = g.lock.clone() else { return Ok(g) };
         let c = self.client().await?;
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute(
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \

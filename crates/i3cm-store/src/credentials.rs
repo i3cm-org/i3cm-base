@@ -629,7 +629,7 @@ impl crate::Store {
             .map(|r| r.get(0))
             .collect();
         for tenant in tenants {
-            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+            c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
             let res = self.migrate_credentials_of(c, tenant).await;
             match res {
                 Ok(n) => {
@@ -648,7 +648,7 @@ impl crate::Store {
                 }
             }
         }
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-credentials-migration', 0))", &[]).await.map_err(db)?;
             let still: bool = c.query_one("SELECT to_regclass('token') IS NOT NULL AND to_regclass('invitation') IS NOT NULL", &[]).await.map_err(db)?.get(0);
@@ -774,7 +774,7 @@ impl crate::Store {
             .collect();
         let mut total = 0;
         for t in tenants {
-            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+            c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
             let mut w = CredWrite::new(t, Uuid::nil()).function("carrierTokens");
             match w.revoke_tokens_where(c, &self.model, OF_CARRIER, &[]).await {
                 Ok(n) => {

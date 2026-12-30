@@ -6,6 +6,24 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Requests of transactions module code makes end with its deadline too.** An `order` naming an
+  explicit transaction, `begin-transaction`, `transaction-lock`, `transactions` and `fail` run in
+  a database transaction of their own beside the order. Each statement in it may now take at most
+  the time the code had left when that transaction began, as the order's own statements do since
+  0.13.0-beta.5.1: a write that waits for a row lock is cancelled at the deadline (400
+  `module.timeout`) instead of after the lock wait of 5 s, and a slow statement no longer runs on
+  for minutes. An `order` cancelled this way aborts its transaction, as any other failed `order`
+  does. The short reads before such a transaction are not bounded, nor is the kernel's own work:
+  `end-transaction` (a lock it does not get still answers `order.retry`; the hooks it sets off in
+  module code still end with the deadline of the code that ends it) and `rollback-transaction`,
+  and the abort after a failed `order`, are not cut off by that deadline.
+- **Fixed: an order whose database transaction was aborted could report success.** When a
+  statement of an order failed in the database and module code caught the error and went on, the
+  database had aborted the transaction, and the order's end answered success although nothing was
+  saved (with a write, the end failed with an internal error instead). Such an order, and its dry
+  run, now ends with 400 `order.aborted`, and further reads or writes in it answer
+  `order.aborted` instead of an internal error. Let the failed call end the operation instead of
+  catching it.
 - **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
   hook, view provider, call from other module code) writes one line `module call` with `module`,
   `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and

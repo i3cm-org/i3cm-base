@@ -535,6 +535,22 @@ placement rules) may take the time that was left until the transaction's deadlin
 started, checked after each step (a running step is not interrupted); past it, the end stops and
 the transaction is aborted as expired (`tx.expired`, see
 [Explicit transactions](transactions.md#deadlines-and-rollback)).
+The deadline covers the database work module code causes as well: each statement a host function
+runs for it (a `query`, a slow named filter, a write waiting for a row lock) may take at most the
+time the code had left when it was called (never more than a `statement_timeout` the database or
+role sets); a statement still running then is cancelled and the order ends with `module.timeout`
+(400) and is rolled back, as when the code itself runs into the deadline. The bound is per
+statement, so a host call that runs many statements can end somewhat after the deadline. The
+database transactions module code starts beside the order for its own requests (an `order` naming
+an explicit transaction, `begin-transaction`, `transaction-lock`, `transactions`, `fail`; see
+[Explicit transactions in module code](#explicit-transactions-in-module-code)) are bounded the same
+way: each statement inside such a transaction may take at most the time the code had left when the
+transaction began, so one with several statements can also end somewhat after the deadline. The
+short reads before it (the transaction's owner and state, the list of `transactions`) are not
+bounded. The kernel's own work is not bounded this way: neither an end (`end-transaction`:
+applying, checks, lock waits; a lock it does not get still answers `order.retry`, the hooks it
+runs have their own deadline as above) nor a rollback (`rollback-transaction`, and the abort of a
+transaction after a failed request), which always finish.
 Everything a handle reads or writes is checked against the rights of its identity.
 
 Within one frame of module code (one operation, hook or call), the kernel keeps the raw rows that
@@ -705,7 +721,8 @@ goes out with its own id and `status`. Only when the module returns an error wit
 `error_id` as the failed order or call (it passes it on) does the kernel's recorded error go out,
 with the kernel's status and parameters. After a failure in the database itself (a lock wait that
 ran out, a serialization failure) the database transaction is aborted, and every further read or
-write of the order fails as well. Transactions and `fail` are the exception: a failed request,
+write of the order fails as well (`order.aborted`, 400), and so does the order at its end, even
+when the module caught the error and returned a result: nothing of it is kept. Transactions and `fail` are the exception: a failed request,
 lock or end of an explicit transaction, or a failed `fail`, leaves the open order alone (see
 [Explicit transactions in module code](#explicit-transactions-in-module-code)).
 

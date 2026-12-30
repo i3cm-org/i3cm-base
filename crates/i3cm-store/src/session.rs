@@ -338,7 +338,7 @@ impl Store {
     /// and the tenant's commit number is taken right before COMMIT.
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
         let client = self.client().await?;
-        client.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        client.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
         let mut s = Session {
@@ -401,21 +401,16 @@ impl Session {
 
     /// Bound every further statement of the order's transaction to `ms` milliseconds (module
     /// code: the time left until its deadline; a statement past it ends with `module.timeout`),
-    /// or lift the bound again (`None`: the database's own setting).
+    /// or lift the bound again (`None`: the database's own setting). In a side request the
+    /// deadline of the module code that started it bounds both (see
+    /// [`crate::context::side_request`]).
     pub async fn limit_statements(&self, ms: Option<u64>) -> Result<()> {
+        let ms = match (ms, crate::context::side_statement_ms()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match ms {
-            // never looser than what the database or role sets (in ms, 0: none)
-            Some(ms) => {
-                let ms = ms.max(1) as i64;
-                self.client()
-                    .execute(
-                        "SELECT set_config('statement_timeout', (CASE WHEN s.setting::bigint = 0 OR s.setting::bigint > $1 THEN $1 ELSE s.setting::bigint END)::text, true) \
-                         FROM pg_settings s WHERE s.name = 'statement_timeout'",
-                        &[&ms],
-                    )
-                    .await
-                    .map_err(db)?;
-            }
+            Some(ms) => self.client().batch_execute(&crate::context::statement_bound_sql(ms)).await.map_err(db)?,
             None => self.client().batch_execute("SET LOCAL statement_timeout TO DEFAULT").await.map_err(db)?,
         }
         Ok(())
@@ -1538,8 +1533,12 @@ impl Session {
                     drop_staged(store);
                     return Err(e);
                 }
-                // the blobs were put in place under their rows' locks; the staging copies go
-                if let Err(e) = client.batch_execute("COMMIT").await {
+                // the blobs were put in place under their rows' locks; the staging copies go. A
+                // transaction the database aborted (a statement failed and module code caught the
+                // error) would answer COMMIT with a silent rollback: the probe before it fails
+                // instead (`order.aborted`)
+                if let Err(e) = client.batch_execute("SELECT 1; COMMIT").await {
+                    let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);
                     return Err(db(e));
@@ -1550,7 +1549,14 @@ impl Session {
                 Ok(result)
             }
             Ok(()) => {
-                client.batch_execute("ROLLBACK").await.map_err(db)?;
+                // a dry run of a transaction the database aborted does not answer as if it worked
+                // (see the commit above)
+                if let Err(e) = client.batch_execute("SELECT 1; ROLLBACK").await {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    discard(store, &promote);
+                    drop_staged(store);
+                    return Err(db(e));
+                }
                 discard(store, &promote);
                 drop_staged(store);
                 // a delete: the folders that file what it deletes, as they are before the order
