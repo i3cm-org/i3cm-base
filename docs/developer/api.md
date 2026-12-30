@@ -1685,6 +1685,21 @@ They keep their own placements in addition.
   with 409 `partOf.too_deep` (`params.reference`, `max`). Parts of other types below them do not
   count. The check counts links, whoever may read them. Existing chains that are already deeper
   stay; only new links are checked.
+* An object is a part of at most one whole. A `@partOf` reference names one whole: a list of
+  references with `@partOf` is refused when the catalog or a module is loaded (400
+  `reference.part_of_list`, `params.reference`; `typecat` refuses it with the same id). An object
+  may still carry several part references (over several types or facets, inherited ones too),
+  but at the end of an order an object that the order linked to a whole has at most one live
+  whole over all of them, of every module: otherwise the order is refused with 409
+  `object.second_whole` (`params.id` the object, `references` the part references over which it
+  hangs, `count` the number of its live wholes; the wholes are not named). A dry run answers the
+  same. Only the end state counts: to move a part to another whole, end its link to the old whole
+  and link the new one in the same order, in either sequence, or link with `"replace": true` over
+  the same reference. A link to a deleted whole does not count. Objects that were parts of several
+  wholes before this rule stay so: writes to them pass, ending one of their wholes passes, a
+  further whole is refused, and so is a clone of a whole that would hang the clone of such a part
+  at two clones again. The server counts them at every start and logs one warning per tenant
+  (`objects that are parts of more than one whole`, with `objects` and a few ids in `examples`).
 
 ### Rights
 

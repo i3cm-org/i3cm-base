@@ -939,6 +939,13 @@ a module from before the server kept one per tenant. Delete all but one of them;
 makes the index, and from then on the server refuses a second one (`config.exists`). Until then a
 second configuration can be created in every tenant for that type.
 
+A warning `objects that are parts of more than one whole` at the start (with the tenant, the
+number in `objects` and up to five ids in `examples`, logged at every start while any is left):
+these objects were linked to two or more wholes over `@partOf` references before the server kept
+an object to one whole. They stay as they are; an order that links one of them to a further whole
+is refused (`object.second_whole`). End the links to all but one whole (`unlink`) where the data
+should follow the rule.
+
 ## Removing data for good
 
 These commands bypass versioning; they record who removed what and when in `purge_log`, never content.

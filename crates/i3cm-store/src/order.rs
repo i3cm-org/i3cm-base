@@ -1751,6 +1751,30 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// An object is a part of at most one whole: at the end of the order, every live object that
+    /// this order linked to a whole (over any `@partOf` reference) has at most one live whole
+    /// (`object.second_whole`). Only the end state counts, so moving a part from one whole to
+    /// another in one order passes; a link to a deleted whole does not count. Objects that already
+    /// had several wholes before this rule and gain no new whole in the order are left alone. One
+    /// statement, and none for an order that made no link.
+    async fn check_single_whole(&self) -> Result<()> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        let Some(sql) = second_whole_sql(self.m) else { return Ok(()) };
+        let rows = self.tx.query(&sql, &[&self.tenant(), &self.links]).await.map_err(db)?;
+        let refs = crate::parts::part_refs(self.m);
+        let mut wholes: BTreeMap<Uuid, Vec<&str>> = BTreeMap::new();
+        for r in &rows {
+            let k: i32 = r.get(0);
+            wholes.entry(r.get(1)).or_default().push(refs[k as usize].name.as_str());
+        }
+        match wholes.into_iter().find(|(_, via)| via.len() > 1) {
+            Some((id, via)) => Err(second_whole(id, &via)),
+            None => Ok(()),
+        }
+    }
+
     /// Lock existing objects this operation changes, in id order, before anything about them is
     /// checked: the row lock on `object` holds until commit, so writers of other objects never
     /// wait. A newer order that already changed an object (its version is above this order's
@@ -5826,6 +5850,7 @@ impl Exec<'_> {
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
         self.check_identifying().await?;
+        self.check_single_whole().await?;
         self.check_cloned().await?;
         // nothing the order deleted is still pointed at by a live reference from outside
         self.check_referenced().await?;
@@ -5935,6 +5960,79 @@ fn held_by_deleted(t: &str, attr: &str, id: Uuid) -> BaseError {
         .with("id", id.to_string())
         .with("deleted", true)
         .hint("the value lies in the deleted: choose another value; it becomes free when the deleted object is removed for good")
+}
+
+/// `object.second_whole`: object `id` ends the order as a part of several live wholes, over the
+/// part references `via` (one entry per whole). The wholes are not named.
+fn second_whole(id: Uuid, via: &[&str]) -> BaseError {
+    BaseError::conflict("object.second_whole", "an object is a part of one whole only")
+        .with("id", id.to_string())
+        .with("references", via.join(", "))
+        .with("count", via.len())
+        .hint("end the link to its current whole in the same order (unlink, or link with replace) to move it")
+}
+
+/// The live part links (rows: part reference index, part) of the live objects that hold a current
+/// part link among the link ids `$2` (tenant `$1`), over every part reference in one statement;
+/// none without part references.
+fn second_whole_sql(m: &Model) -> Option<String> {
+    let refs = crate::parts::part_refs(m);
+    if refs.is_empty() {
+        return None;
+    }
+    let made: Vec<String> = refs
+        .iter()
+        .map(|r| format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND id = ANY($2) AND valid_to IS NULL", ref_table(r)))
+        .collect();
+    let all: Vec<String> = refs
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            format!(
+                "SELECT {k}::int4 AS k, x.a_id FROM {} x JOIN c ON c.a_id=x.a_id \
+                 JOIN object_state w ON w.tenant_id=x.tenant_id AND w.object_id=x.b_id AND w.valid_to IS NULL AND w.deleted_at IS NULL \
+                 WHERE x.tenant_id=$1 AND x.valid_to IS NULL",
+                ref_table(r)
+            )
+        })
+        .collect();
+    Some(format!(
+        "WITH c AS (SELECT DISTINCT m.a_id FROM ({}) m JOIN object_state s ON s.tenant_id=$1 AND s.object_id=m.a_id \
+         AND s.valid_to IS NULL AND s.deleted_at IS NULL) SELECT k, a_id FROM ({}) u",
+        made.join(" UNION ALL "),
+        all.join(" UNION ALL ")
+    ))
+}
+
+/// Live objects that are parts of more than one live whole, per tenant: (tenant, how many, up to
+/// `examples` of their ids), over every part reference in one statement. Such objects stem from
+/// before the kernel kept an object to one whole; they stay as they are, and an order that links
+/// one of them to yet another whole is refused (`object.second_whole`).
+pub async fn several_wholes<C: GenericClient>(c: &C, m: &Model, examples: i32) -> Result<Vec<(Uuid, i64, Vec<Uuid>)>> {
+    let refs = crate::parts::part_refs(m);
+    if refs.is_empty() {
+        return Ok(vec![]);
+    }
+    let all: Vec<String> = refs
+        .iter()
+        .map(|r| {
+            format!(
+                "SELECT x.tenant_id, x.a_id FROM {} x \
+                 JOIN object_state w ON w.tenant_id=x.tenant_id AND w.object_id=x.b_id AND w.valid_to IS NULL AND w.deleted_at IS NULL \
+                 WHERE x.valid_to IS NULL",
+                ref_table(r)
+            )
+        })
+        .collect();
+    let sql = format!(
+        "WITH l AS ({}), p AS (SELECT l.tenant_id, l.a_id FROM l \
+         JOIN object_state s ON s.tenant_id=l.tenant_id AND s.object_id=l.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+         GROUP BY l.tenant_id, l.a_id HAVING count(*) > 1) \
+         SELECT tenant_id, count(*), (array_agg(a_id ORDER BY a_id))[1:$1] FROM p GROUP BY tenant_id ORDER BY tenant_id",
+        all.join(" UNION ALL ")
+    );
+    let rows = c.query(&sql, &[&examples]).await.map_err(db)?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
 }
 
 /// One uniqueness check (`@uniqueIn("room")`): object `id`, attribute `attr` of table type `t`

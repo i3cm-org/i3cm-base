@@ -498,6 +498,7 @@ impl Store {
         }
         *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
+        store.log_several_wholes().await;
         Ok(store)
     }
 
@@ -531,6 +532,25 @@ impl Store {
             tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), profile = %r.get::<_, String>(1), "guardian flag removed from a module profile: only the module base brings guardian profiles");
         }
         Ok(())
+    }
+
+    /// Objects that are parts of more than one live whole, from before the kernel kept an object to
+    /// one whole: logged at every start, one warning per tenant with their number and a few ids.
+    /// They stay as they are; a failed count is logged and does not stop the start.
+    async fn log_several_wholes(&self) {
+        let res = async { order::several_wholes(&**self.client().await?, &self.model, 5).await }.await;
+        match res {
+            Ok(rows) => {
+                for (tenant, objects, examples) in rows {
+                    let examples: Vec<String> = examples.iter().map(|x| x.to_string()).collect();
+                    tracing::warn!(%tenant, objects, examples = %examples.join(", "),
+                        "objects that are parts of more than one whole: they stay so; an order that links one of them to another whole is refused (object.second_whole)");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error_id = %e.error_id, error = %e.description, "objects with more than one whole could not be counted")
+            }
+        }
     }
 
     /// A zone name the database knows as well (every IANA name is checked against

@@ -841,6 +841,17 @@ test("@weak: into the catalog, not on a part or a required end", () => {
   assert.deepEqual(build(`@ns("x") export class Both { @weak @mutual doc?: Ref<Doc, "boths", "1">; }\n`).errs, ["weak.required"], "the other end of a mutual one");
 });
 
+test("@partOf: one whole, never a list of references", () => {
+  const head = `import { ns, partOf, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n@ns("x") export class Box { title?: string; }\n`;
+  const errs = (src) => {
+    const issues = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return issues.filter((i) => i.severity === "error").map((i) => i.error_id);
+  };
+  assert.deepEqual(errs(`@ns("x") export class Page { @partOf docs!: Ref<Doc, "pages">[]; }\n`), ["reference.part_of_list"]);
+  assert.deepEqual(errs(`@ns("x") export class Page { @partOf doc?: Ref<Doc, "pages">; @partOf box?: Ref<Box, "pages">; }\n`), [], "several single part references stay allowed");
+});
+
 test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
   const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, unique, uniqueIn, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
   const build = (src) => {
