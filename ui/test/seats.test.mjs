@@ -2,6 +2,7 @@
 // sections of an object, and fields derived from seats in the object form.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   may, seatsAnswer, seatView, holderKind, pickerLabel, pickerCandidates, rightText, hiddenHoldersText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder,
   confirmTexts, seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, derivedSeats, derivedNote,
@@ -802,7 +803,22 @@ test("<base-room-seats>: the table is named by its heading; the description is n
   const desc = all(th).find((e) => e.getAttribute("id") === th.getAttribute("aria-describedby"));
   assert.equal(desc.hasAttribute("hidden"), true);
   assert.equal(text(desc), "Leads the project");
-  byFocus(b, "lead|tip").dispatchEvent(new Event("click"));
+  const tip = byFocus(b, "lead|tip");
+  assert.deepEqual([text(tip), tip.getAttribute("aria-label")], ["i", "About Lead"], "a plain letter (drawn as a circle by CSS), named by the seat");
+  const css = fs.readFileSync(new URL("../index.html", import.meta.url), "utf8").match(/\.rs-tip \{[^}]*\}/)?.[0] ?? "";
+  assert.match(css, /border-radius: 50%/, "the frame draws the circle");
+  assert.match(css, /border: 1px solid currentColor/);
+  const keep = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-nowrap");
+  assert.ok(keep && keep.children.includes(tip) && text(keep).startsWith("Lead"), "the last word and the circle on one line");
+  assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-nowrap \{ white-space: nowrap; \}/);
+  // a title of several words: only its last word goes with the circle
+  const b2 = block({ "GET /v1/rooms/r1/seats": { body: answer({ seats: answer().seats.map((x) => (x.name === "lead" ? { ...x, title: "Project lead" } : x)) }) } });
+  await settle(); await settle();
+  const head2 = byFocus(b2, "lead|head"), keep2 = all(head2).find((e) => e.getAttribute("class") === "rs-nowrap");
+  assert.equal(head2.children[0], "Project ");
+  assert.equal(text(keep2).startsWith("lead"), true, "the prefix wraps freely, the last word stays with the button");
+  assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-tip::after \{[^}]*inset: -5px/, "the hit area reaches 24 px beyond the 1px border");
+  tip.dispatchEvent(new Event("click"));
   const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
   assert.equal(shown.getAttribute("aria-hidden"), "true", "shown, and said by the live region");
   assert.match(text(b), /Leads the project$/);
