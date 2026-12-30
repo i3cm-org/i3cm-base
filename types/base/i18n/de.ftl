@@ -27,7 +27,7 @@ base-SaveConflict-description = Konflikt: ein Speichern, das sein Dokument nicht
 base-SaveConflict-reason-unreadable = Das Dokument ist weg oder darf nicht mehr gelesen werden
 base-SaveConflict-reason-denied = Das Recht, das Dokument zu schreiben, ist weg
 base-SaveConflict-reason-frozen = Das Dokument ist eingefroren; es darf nur angesehen werden
-base-SaveConflict-reason-lock_lost = Die Sperre des Office auf dem Dokument ist weg
+base-SaveConflict-reason-lock_lost = Das Office hielt das Dokument nicht mehr: jemand anderes hat es gesperrt, oder die Bearbeitung war beendet
 base-SaveConflict-reason-outdated = Das Dokument hat sich geändert, seit das Office es geöffnet hat
 base-SaveConflict-reason-hook = Ein Modul hat das Speichern abgelehnt
 

@@ -3007,7 +3007,7 @@ on the two types: the module check refuses a hook or filter hook on them
   "version", "original", "originalName", "reason", "reasonText", "text", "source", "savedAt",
   "versionAtOpen", "versionAtSave", "size", "mediaType", "filename"}], "next"}`. `reasonText` is
   the reason as a sentence in the caller's language (`Accept-Language`, else English), from the
-  catalog's texts `base-SaveConflict-reason-<reason>`; `text` is what the refusal said. Parameters:
+  catalog's texts `base-SaveConflict-reason-<reason>`, null if the catalog has none; `text` is what the refusal said. Parameters:
   `original` (only the cases of that document), `since` (saved at or after this point in time,
   RFC 3339), `limit` (1 to 500, default 100) and `after` (the `next` of the previous page; null
   at the end). `original` is an id, no reference: the case neither protects the document nor

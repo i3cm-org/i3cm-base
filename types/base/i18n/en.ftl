@@ -27,7 +27,7 @@ base-SaveConflict-description = Conflict: a save that did not reach its document
 base-SaveConflict-reason-unreadable = The document is gone or may no longer be read
 base-SaveConflict-reason-denied = The right to write the document is gone
 base-SaveConflict-reason-frozen = The document is frozen; it may only be viewed
-base-SaveConflict-reason-lock_lost = The office's lock on the document is gone
+base-SaveConflict-reason-lock_lost = The office no longer held the document: someone else locked it, or the edit session had ended
 base-SaveConflict-reason-outdated = The document changed since the office opened it
 base-SaveConflict-reason-hook = A module refused the save
 
