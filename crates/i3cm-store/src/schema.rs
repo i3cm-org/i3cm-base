@@ -289,6 +289,14 @@ CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT N
 -- only, no version of the object; hiding and showing again are lines in txn_audit
 CREATE TABLE IF NOT EXISTS object_hidden (tenant_id uuid NOT NULL, object_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, reason text, PRIMARY KEY (tenant_id, object_id));
 DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_hidden' AND column_name = 'txn') THEN ALTER TABLE object_hidden DROP COLUMN txn; END IF; END $$;
+-- rooms protected against writing: a path through one of them grants only reading, earlier
+-- versions, derived texts and the protection itself (to everyone but the kernel); the current
+-- state only, no version of the room; protecting and lifting are lines in txn_audit
+CREATE TABLE IF NOT EXISTS room_protect (tenant_id uuid NOT NULL, room_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, PRIMARY KEY (tenant_id, room_id));
+-- objects a placement rule passed over because its move would have gone into or out of the
+-- protected room `room_id` (or one below it): the order that lifts that protection applies the
+-- rules to them again. A row too many only makes the rules look once more.
+CREATE TABLE IF NOT EXISTS rules_deferred (tenant_id uuid NOT NULL, room_id uuid NOT NULL, object_id uuid NOT NULL, PRIMARY KEY (tenant_id, room_id, object_id));
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
@@ -483,6 +491,7 @@ CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_gran
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON person_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON token_hash FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON object_hidden FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_protect FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_carrier FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_version FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();

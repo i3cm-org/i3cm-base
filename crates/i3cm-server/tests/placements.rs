@@ -1286,3 +1286,168 @@ fn a_room_end_of_a_deleted_object_no_longer_holds_its_room() {
         assert_eq!(code, 200, "the room is free once its project is gone: {v}");
     });
 }
+
+/// A rule neither puts an object into a protected room nor takes one out of it, nor moves a
+/// protected room: the object is passed over and the order goes on. The order that lifts the
+/// protection lets the rules act on it.
+#[test]
+fn rules_wait_at_a_protected_room() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let (root, active, archive) = (e.root().await, e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        let er = &e;
+        let protect = |room: Uuid, on: bool| {
+            let path = format!("/v1/rooms/{room}/{}", if on { "protect" } else { "unprotect" });
+            async move {
+                let (code, v) = er.post(&path, json!({})).await;
+                assert_eq!(code, 200, "{v}");
+            }
+        };
+        let rule = (active, "rule:rules:openCard".to_string());
+        // into the protected room: passed over, placed once it is lifted
+        protect(active, true).await;
+        let (code, v) = e.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let c = id(&v["created"]["c"]);
+        assert_eq!(e.rooms(c).await, vec![(root, String::new())]);
+        protect(active, false).await;
+        assert!(e.rooms(c).await.contains(&rule), "placed after the lift");
+        // out of it: the placement stays while protected
+        protect(active, true).await;
+        let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"state": "closed"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.rooms(c).await.contains(&rule), "not taken out");
+        protect(active, false).await;
+        assert_eq!(e.rooms(c).await, vec![(root, String::new())], "taken out after the lift");
+        // a protected room is not moved by a rule
+        let r = e.rooms_new(&[("protected project", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+                {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let before = e.parent(r[0]).await;
+        protect(r[0], true).await;
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"status": "archived"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.parent(r[0]).await, before, "stays while protected");
+        protect(r[0], false).await;
+        assert_eq!(e.parent(r[0]).await, archive, "moved after the lift");
+    });
+}
+
+/// A rules run that would place an object into a protected room passes it over and completes:
+/// the module is not held and its rules are not pending; lifting the protection places it.
+#[test]
+fn a_rules_run_passes_over_a_protected_room() {
+    rt().block_on(async {
+        let url = db_named("rules_protect");
+        let one = Env::new(&build().0, &url).await;
+        let (active, archive) = (one.module_room("rules/active").await, one.module_room("rules/archive").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        let (code, v) = one.post(&format!("/v1/rooms/{archive}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let changed = variant("protect", |m| {
+            for p in m["placements"].as_array_mut().unwrap() {
+                if p["name"] == "openCard" {
+                    p["target"] = json!("@rules/archive");
+                }
+            }
+        });
+        let one2 = one.other(&changed, &url).await;
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        let rooms = one.rooms(card).await;
+        assert!(!rooms.iter().any(|(r, _)| *r == archive || *r == active), "passed over: {rooms:?}");
+        let (code, v) = one2.post(&format!("/v1/rooms/{archive}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(one.rooms(card).await.contains(&(archive, "rule:rules:openCard".into())), "placed after the lift");
+    });
+}
+
+/// The notes of the objects rules passed over at `room`.
+async fn deferred(e: &Env, room: Uuid) -> Vec<Uuid> {
+    let c = e.store.client().await.unwrap();
+    c.query("SELECT object_id FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &room])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+/// Lifting a protection always succeeds when its own checks pass: a rule that fails for an
+/// object it passed over there leaves that object as it was, and its note stays for the next
+/// time the rules look at it.
+#[test]
+fn a_failing_rule_does_not_hold_the_lift() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_protect_fail")).await;
+        let (root, active) = (e.root().await, e.module_room("rules/active").await);
+        let (code, v) = e.post(&format!("/v1/rooms/{active}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        assert_eq!(deferred(&e, active).await, vec![card], "noted");
+        // the database refuses the rule's placement of this card
+        let c = e.store.client().await.unwrap();
+        c.batch_execute(&format!(
+            "CREATE FUNCTION rules_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.object_id = '{card}' AND NEW.origin = 'rule:rules:openCard' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER rules_test_refuse BEFORE INSERT ON object_room FOR EACH ROW EXECUTE FUNCTION rules_test_refuse();"
+        ))
+        .await
+        .unwrap();
+        let (code, v) = e.post(&format!("/v1/rooms/{active}/unprotect"), json!({})).await;
+        c.batch_execute("DROP TRIGGER rules_test_refuse ON object_room; DROP FUNCTION rules_test_refuse()").await.unwrap();
+        assert_eq!(code, 200, "the lift succeeds: {v}");
+        let lifted: bool = c
+            .query_one("SELECT NOT EXISTS (SELECT 1 FROM room_protect WHERE tenant_id=$1 AND room_id=$2)", &[&e.tenant, &active])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(lifted, "lifted");
+        assert_eq!(e.rooms(card).await, vec![(root, String::new())], "the card stays as it was");
+        assert_eq!(deferred(&e, active).await, vec![card], "the note stays");
+        // the next write of the card lets the rule act
+        let (code, v) = e.order(json!([{"op": "update", "id": card, "types": {"rules:Card": {"title": "c2"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.rooms(card).await.contains(&(active, "rule:rules:openCard".into())), "placed at the next write");
+    });
+}
+
+/// A module version that drops a rule does not take an object out of a protected room: the
+/// placement of the dropped rule stays and is noted; lifting the protection ends it.
+#[test]
+fn a_dropped_rule_waits_at_a_protected_room() {
+    rt().block_on(async {
+        let url = db_named("rules_protect_drop");
+        let one = Env::new(&build().0, &url).await;
+        let (root, active) = (one.root().await, one.module_room("rules/active").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        let rule = (active, "rule:rules:openCard".to_string());
+        assert!(one.rooms(card).await.contains(&rule));
+        let (code, v) = one.post(&format!("/v1/rooms/{active}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let changed = variant("drop", |m| m["placements"].as_array_mut().unwrap().retain(|p| p["name"] != "openCard"));
+        let one2 = one.other(&changed, &url).await;
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        assert!(one.rooms(card).await.contains(&rule), "not taken out while protected");
+        assert_eq!(deferred(&one, active).await, vec![card], "noted");
+        let (code, v) = one2.post(&format!("/v1/rooms/{active}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(one.rooms(card).await, vec![(root, String::new())], "taken out after the lift");
+        assert!(deferred(&one, active).await.is_empty(), "the note is gone");
+    });
+}

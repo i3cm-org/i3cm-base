@@ -3101,7 +3101,8 @@ impl Store {
     pub(crate) async fn may_write_part<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, pick: impl Fn(&str) -> bool) -> Result<()> {
         let (t, path, _) = self.type_seen(c, ctx, id, pick).await?;
         if !self.may_obj(c, ctx, Art::Write, &t, &path, id).await? {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", t));
+            let e = BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("type", t);
+            return Err(crate::order::protected_refusal(e, ctx.subject.take_protect_hit()));
         }
         Ok(())
     }

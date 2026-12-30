@@ -1071,7 +1071,7 @@ const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", 
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
 const PAGE_KEYS = ["name", "level", "title", "titleKey", "icon", "requires"];
 // a page requires one art: rights are loaded art by art, `*` would never hold
-const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide"];
+const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide", "protect"];
 
 /** The page templates of module `ns` in its template file (ui/<ns>.html): `{ name, line }`, the
  *  name null for a template without `data-name` (the page `main`). */

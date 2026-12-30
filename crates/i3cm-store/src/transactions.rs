@@ -130,6 +130,12 @@ fn db_fault(e: &BaseError) -> bool {
     matches!(e.params.get("sqlstate").and_then(Value::as_str), Some(s) if s.starts_with("08") || s == "40001" || s == "53300" || s.starts_with("57P"))
 }
 
+/// Whether an error may not come again when the order is repeated: another order in the way
+/// (deadlock, lock timeout, a later version), a serialization failure, a lost connection.
+pub(crate) fn retryable(e: &BaseError) -> bool {
+    e.error_id == "order.retry" || crate::schema_ensure::is_retryable(e) || db_fault(e)
+}
+
 /// Errors about the transaction itself (not of the work in it): nothing to abort.
 fn about_tx(e: &BaseError) -> bool {
     matches!(e.error_id.as_str(), "tx.not_found" | "tx.not_open" | "tx.bad_id")

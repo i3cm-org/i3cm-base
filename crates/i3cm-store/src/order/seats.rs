@@ -250,7 +250,12 @@ impl Exec<'_> {
             && !self.store.readable_on(self.tx, self.ctx, rid).await?;
         let r = self.seat_op_inner(room, seat, holder, add).await;
         match r {
-            Err(e) if blind && (e.kind == i3cm_core::ErrorKind::NotFound || e.error_id.starts_with("seat.")) => Err(super::not_found(rid)),
+            Err(e)
+                if blind
+                    && (e.kind == i3cm_core::ErrorKind::NotFound || e.error_id.starts_with("seat.") || e.error_id == "room.protected") =>
+            {
+                Err(super::not_found(rid))
+            }
             r => r,
         }
     }
@@ -289,6 +294,10 @@ impl Exec<'_> {
         let carrier = self.carrier_of(&module).await?;
         // `fill` governs seating only: every holder takes itself off any seat
         let self_unseat = !add && holder == self.ctx.me();
+        // the seats of a protected room stay as they are: no holder takes itself off either
+        if self_unseat && let Some(p) = self.ctx.subject.protecting(Art::Grant, &places) {
+            return Err(super::protected_error(p, Art::Grant.as_str()).with("seat", seat));
+        }
         if !kernel && !self_unseat {
             if add && !sd.by_grant() && !carrier {
                 let mut e = BaseError::conflict("seat.operation_only", "only the room kind's module seats this seat")

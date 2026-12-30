@@ -700,7 +700,8 @@ struct Refused {
 fn refusal_of(e: &BaseError) -> Option<Reason> {
     match e.error_id.as_str() {
         "wopi.view_only" => Some(Reason::Frozen),
-        "rights.denied" => Some(Reason::Denied),
+        // a protected room takes the right to write as a withdrawn right does
+        "rights.denied" | "room.protected" => Some(Reason::Denied),
         "object.not_found" | "type.no_such_part" => Some(Reason::Unreadable),
         "version.changed" => Some(Reason::Outdated),
         "lock.held" | "lock.expired" | "wopi.not_locked" | "wopi.session_expired" => Some(Reason::LockLost),
