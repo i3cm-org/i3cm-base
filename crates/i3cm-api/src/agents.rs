@@ -51,10 +51,47 @@ pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
     segs.len() == 6 && segs[1] == "v1" && segs[2] == "agents" && segs[4] == "pane" && segs[5] == "keys"
 }
 
-/// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), before
-/// the handler runs. Other callers pass; a request that does not authenticate is the handler's.
+/// What a personal tool's token may do at a route that issues or ends credentials.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToolRoute {
+    /// Not such a route: the token passes.
+    Pass,
+    /// It issues a token, device or invitation (or opens an operator session): refused.
+    Refused,
+    /// It revokes the token or device with this id: only the token itself.
+    Revokes(Uuid),
+}
+
+/// What a personal tool's token may do at this route. Refused: issuing tokens, devices and
+/// invitations (`POST /v1/tokens`, `/v1/invitations`, `/v1/agent-invitations` with their renewal
+/// and reactivation, `/v1/drones` with a new token), opening an operator session, creating a
+/// tenant or a host or reissuing their credentials; revoking a token or device other than itself.
+/// Upload tokens, tickets, the token list and every other route pass.
+pub fn tool_route(method: &Method, path: &str) -> ToolRoute {
+    let segs: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
+    let post = method == Method::POST;
+    match (segs.as_slice(), post, method == Method::DELETE) {
+        (["v1", "tokens"], true, _)
+        | (["v1", "invitations"], true, _)
+        | (["v1", "agent-invitations"], true, _)
+        | (["v1", "agent-invitations", _, "renew" | "reactivate"], true, _)
+        | (["v1", "drones"], true, _)
+        | (["v1", "drones", _, "rotate-token"], true, _)
+        | (["v1", "operator", "session" | "tenants" | "hosts"], true, _)
+        | (["v1", "operator", "tenants", _, "claim"], true, _)
+        | (["v1", "operator", "hosts", _, "account"], true, _) => ToolRoute::Refused,
+        (["v1", "tokens" | "devices", id], _, true) => Uuid::parse_str(id).map_or(ToolRoute::Refused, ToolRoute::Revokes),
+        _ => ToolRoute::Pass,
+    }
+}
+
+/// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), and a
+/// personal tool's token at the routes of [`tool_route`] (`token.tool_cannot_issue`), before the
+/// handler runs. Other callers pass; a request that does not authenticate is the handler's.
 pub async fn delegated_guard(State(s): State<Store>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    if !denied_to_delegated(req.method(), req.uri().path()) {
+    let delegated = denied_to_delegated(req.method(), req.uri().path());
+    let tool = tool_route(req.method(), req.uri().path());
+    if !delegated && tool == ToolRoute::Pass {
         return next.run(req).await;
     }
     let h = req.headers();
@@ -62,10 +99,19 @@ pub async fn delegated_guard(State(s): State<Store>, req: axum::extract::Request
         Some(t) => Some(t.trim().to_string()),
         None => super::session::cookie_token(h),
     };
-    if let Some(t) = token
-        && let Ok(a) = s.authenticate(&t).await
-        && s.is_delegated(a.tenant, a.account).await.unwrap_or(true)
-    {
+    let Some(t) = token else { return next.run(req).await };
+    let Ok(a) = s.authenticate(&t).await else { return next.run(req).await };
+    if a.is_personal_tool() {
+        let refused = match tool {
+            ToolRoute::Pass => false,
+            ToolRoute::Refused => true,
+            ToolRoute::Revokes(id) => id != a.token,
+        };
+        if refused {
+            return super::ApiError::from(i3cm_store::credentials::tool_cannot_issue()).into_response();
+        }
+    }
+    if delegated && s.is_delegated(a.tenant, a.account).await.unwrap_or(true) {
         return super::ApiError::from(
             BaseError::not_found("rights.denied", "not allowed or not found")
                 .with("reason", "delegated")
@@ -181,6 +227,42 @@ pub async fn remove(State(s): State<Store>, h: HeaderMap, Path((id, a)): Path<(U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_routes_a_personal_tool_token_may_not_take() {
+        let id = Uuid::new_v4();
+        for (m, p) in [
+            (Method::POST, "/v1/tokens".to_string()),
+            (Method::POST, "/v1/invitations".into()),
+            (Method::POST, "/v1/agent-invitations".into()),
+            (Method::POST, format!("/v1/agent-invitations/{id}/renew")),
+            (Method::POST, format!("/v1/agent-invitations/{id}/reactivate")),
+            (Method::POST, "/v1/drones".into()),
+            (Method::POST, format!("/v1/drones/{id}/rotate-token")),
+            (Method::POST, "/v1/operator/session".into()),
+            (Method::POST, "/v1/operator/tenants".into()),
+            (Method::POST, format!("/v1/operator/tenants/{id}/claim")),
+            (Method::POST, "/v1/operator/hosts".into()),
+            (Method::POST, format!("/v1/operator/hosts/{id}/account")),
+            (Method::DELETE, "/v1/tokens/not-an-id".into()),
+        ] {
+            assert_eq!(tool_route(&m, &p), ToolRoute::Refused, "{m} {p}");
+        }
+        assert_eq!(tool_route(&Method::DELETE, &format!("/v1/tokens/{id}")), ToolRoute::Revokes(id));
+        assert_eq!(tool_route(&Method::DELETE, &format!("/v1/devices/{id}")), ToolRoute::Revokes(id));
+        for (m, p) in [
+            (Method::GET, "/v1/tokens".to_string()),
+            (Method::POST, "/v1/upload-tokens".into()),
+            (Method::POST, "/v1/tickets/release".into()),
+            (Method::POST, "/v1/invitations/redeem".into()),
+            (Method::DELETE, format!("/v1/invitations/{id}")),
+            (Method::DELETE, "/v1/operator/session".into()),
+            (Method::POST, "/v1/orders".into()),
+            (Method::POST, "/v1/modules/m/ops/op".into()),
+        ] {
+            assert_eq!(tool_route(&m, &p), ToolRoute::Pass, "{m} {p}");
+        }
+    }
 
     #[test]
     fn the_route_list_of_delegated_accounts() {

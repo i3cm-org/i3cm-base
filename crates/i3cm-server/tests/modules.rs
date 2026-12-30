@@ -5667,7 +5667,7 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         };
         assert!(guardian(init.token.clone()).await, "the tenant administrator is a guardian");
         for id in &ids {
-            let tok = store.create_token_unchecked(t, *id, Some(1)).await.unwrap().token;
+            let tok = store.test_token_unguarded(t, *id, Some(1)).await.unwrap().token;
             assert!(!guardian(tok).await, "no guardian through rows of an earlier version");
         }
         // a module profile marked guardian in the database is switched off at the next start
@@ -6071,7 +6071,7 @@ fn a_schedule_runs_on_demand_in_development_tenants_only() {
         assert!(code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")), "{code} {v}");
         c.execute("UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
         // an account that does not administer the tenant may not (the carrier itself here)
-        let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
+        let tok = e.store.test_token_unguarded(dev.tenant, account, Some(1)).await.unwrap().token;
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
     });

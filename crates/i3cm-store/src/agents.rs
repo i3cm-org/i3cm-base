@@ -124,6 +124,7 @@ pub(crate) fn kernel_of(ctx: &Ctx) -> Ctx {
         pane_op: None,
         module_code: None,
         session: false,
+        personal_tool: false,
         token: None,
     }
 }

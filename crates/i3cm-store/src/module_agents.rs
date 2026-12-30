@@ -70,6 +70,8 @@ pub struct Requester {
     pub account: Uuid,
     pub guardian: bool,
     pub session: bool,
+    /// The request came with a personal tool's token: no redemption code for it.
+    pub personal_tool: bool,
 }
 
 fn not_found(account: Uuid) -> BaseError {
@@ -327,6 +329,10 @@ impl Store {
     ) -> Result<Value> {
         self.check_carrier(sess.client(), h, module).await?;
         let req = self.check_requester(sess.client(), h.tenant, req).await?;
+        // a personal tool's token issues no token or invitation, also not through module code
+        if req.personal_tool {
+            return Err(crate::credentials::tool_cannot_issue());
+        }
         self.own_agent(sess.client(), h.tenant, module, account).await?;
         if !(1..=CODE_MINUTES_MAX).contains(&ttl_minutes) {
             return Err(BaseError::invalid("invitation.ttl", "ttlMinutes is 1 to 60")

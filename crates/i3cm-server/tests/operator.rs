@@ -536,7 +536,7 @@ async fn operator_routes_need_an_operator_session_not_the_cookie() {
     let mut accounts = vec![bot];
     accounts.extend(carrier);
     for acc in accounts {
-        let t = e.store.create_token_unchecked(e.ops.tenant, acc, Some(1)).await.unwrap().token;
+        let t = e.store.test_token_unguarded(e.ops.tenant, acc, Some(1)).await.unwrap().token;
         let (st, v) = e.req("GET", "/v1/operator/tenants", None, Some(&t), None).await;
         assert_eq!((st, err(&v)), (404, "rights.denied"), "{v}");
         let (st, v) = e.req("POST", "/v1/operator/session", None, Some(&t), None).await;

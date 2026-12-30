@@ -388,7 +388,7 @@ fn direct_and_human_only_operations_run_only_for_requests_of_the_right_accounts(
         assert_eq!(code, 200, "{d}");
         let drone_t = d["token"]["token"].as_str().unwrap().to_string();
         let carrier = e.store.module_carrier(e.tenant, "panes", "panes:system").await.unwrap();
-        let carrier_t = e.store.create_token_unchecked(e.tenant, carrier, Some(1)).await.unwrap().token;
+        let carrier_t = e.store.test_token_unguarded(e.tenant, carrier, Some(1)).await.unwrap().token;
         for (who, t) in [("agent", &agent_t), ("drone", &drone_t), ("carrier", &carrier_t)] {
             let (code, v) = e.call("POST", t, "/v1/modules/panes/ops/echo", Some(json!({}))).await;
             assert_eq!(code, 200, "{who}: {v}");

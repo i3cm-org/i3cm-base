@@ -47,6 +47,9 @@ pub struct Ctx {
     /// Page code of a module could send it, so it never counts as the person asking where a
     /// module makes or hands out an agent account for them.
     pub session: bool,
+    /// The request came with a personal tool's token: module code hands out no redemption code
+    /// for it (`token.tool_cannot_issue`), as the token itself issues no token or invitation.
+    pub personal_tool: bool,
     /// The order is made by an agent a person invited (a delegated account), also where module
     /// code acts for it as a carrier (`impersonate` carries it over): such an order never creates
     /// assignments, memberships or tokens, and its audit names the person (`onBehalfOf`).
@@ -555,6 +558,7 @@ impl Store {
             order: Default::default(),
             requested: false,
             session: false,
+            personal_tool: false,
             pane_op: None,
             module_code: None,
             delegated,

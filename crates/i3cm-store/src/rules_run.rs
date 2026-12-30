@@ -464,6 +464,7 @@ impl Store {
             pane_op: None,
             module_code: None,
             session: false,
+            personal_tool: false,
             token: None,
         })
     }

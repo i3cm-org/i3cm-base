@@ -118,6 +118,7 @@ async fn auth_describe(s: &Store, h: &HeaderMap) -> R<Req> {
     // the account asks itself (not module code in its name)
     ctx.requested = true;
     ctx.session = auth.taints();
+    ctx.personal_tool = auth.is_personal_tool();
     // what the order writes names the token (id and label)
     ctx.token = Some(auth.token);
     let lang = s.i18n.pick(h.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
@@ -229,6 +230,8 @@ struct TokenBody {
     account: Option<Uuid>,
     label: Option<String>,
     ttl: Option<i64>,
+    /// `personal-tool`: a person's token for a tool of their own.
+    purpose: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -331,6 +334,7 @@ pub const FEATURES: &[&str] = &[
     "module-transactions",
     "operator-tenant",
     "pane-typed",
+    "personal-tool-tokens",
     "query-room",
     "redact",
     "room-kinds",
@@ -2934,7 +2938,7 @@ async fn unassign(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) ->
 
 async fn token(State(s): State<Store>, h: HeaderMap, Json(b): Json<TokenBody>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    let t = s.create_token_with(&r.ctx, &r.auth, b.account, b.label.as_deref(), b.ttl).await?;
+    let t = s.create_token_with(&r.ctx, &r.auth, b.account, b.label.as_deref(), b.ttl, b.purpose.as_deref()).await?;
     Ok(Json(serde_json::to_value(t).unwrap_or_default()))
 }
 

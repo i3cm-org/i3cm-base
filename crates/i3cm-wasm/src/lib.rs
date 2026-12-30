@@ -1135,6 +1135,7 @@ async fn run_open(
         account: ctx.me(),
         guardian: ctx.subject.guardian,
         session: ctx.session,
+        personal_tool: ctx.personal_tool,
     });
     let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
     let res =

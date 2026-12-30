@@ -124,8 +124,8 @@ struct Env {
     tenant: Uuid,
     name: String,
     http: reqwest::Client,
-    /// A token of the rules module's carrier account (`rules:system`), made past the API (which
-    /// issues none for carriers).
+    /// A token of the rules module's carrier account (`rules:system`), made with the test hook
+    /// (the kernel issues none for carriers).
     carrier: String,
     carrier_id: Uuid,
     _rt: Option<i3cm_wasm::Runtime>,
@@ -157,7 +157,7 @@ impl Env {
             assert_eq!(code, 200, "{v}");
         }
         e.carrier_id = e.store.account_by_login(e.tenant, "rules:system").await.unwrap();
-        e.carrier = e.store.create_token_unchecked(e.tenant, e.carrier_id, None).await.unwrap().token;
+        e.carrier = e.store.test_token_unguarded(e.tenant, e.carrier_id, None).await.unwrap().token;
         e
     }
 
@@ -911,9 +911,9 @@ fn room_ends_belong_to_the_carrier() {
         refused(code, &v, "placement.end_reserved");
         assert_eq!(v["params"]["end"], json!("room"), "{v}");
         assert!(v["params"]["rule"].is_string() || v["params"]["assurance"].is_string(), "{v}");
-        // a token of the carrier's account: the API issues none, and one made anyway is no module code
+        // a token of the carrier's account: the kernel issues none, and one made anyway is no module code
         let (code, v) = e.post("/v1/tokens", json!({"account": e.carrier_id})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("token.carrier_account")), "{v}");
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("token.carrier_refused")), "{v}");
         let (code, v) = e.post_as(&e.carrier, "/v1/orders", json!({"ops": link(r[1])})).await;
         refused(code, &v, "placement.end_reserved");
         // on creation, and for a room of the same order

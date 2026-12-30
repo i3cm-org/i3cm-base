@@ -245,11 +245,17 @@ pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(
 }
 
 /// The SQL that sets the transaction-local settings naming the token `$1` (a uuid): its id and its
-/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters. The one place that knows where a
-/// token's label is kept.
+/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters; a personal tool's token is named
+/// `personal tool`, with its own label after a colon. The one place that knows where a token's
+/// label is kept.
 fn token_settings_sql() -> String {
+    let tool = crate::credentials::PURPOSE_PERSONAL_TOOL;
+    let shown = crate::credentials::purpose_shown(tool);
     format!(
-        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(x.\"label\", {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
+        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(CASE \
+         WHEN x.\"purpose\" IS DISTINCT FROM '{tool}' THEN x.\"label\" \
+         WHEN coalesce(x.\"label\", '') IN ('', '{shown}') THEN '{shown}' \
+         ELSE '{shown}: ' || x.\"label\" END, {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
         crate::tenant::MAX_LABEL_CHARS
     )
 }

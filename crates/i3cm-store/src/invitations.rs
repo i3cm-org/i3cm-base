@@ -127,6 +127,10 @@ impl Store {
         if set.is_empty() {
             return Err(BaseError::not_found("object.not_found", "no such object").with("id", account.to_string()));
         }
+        // a module's carrier acts only through the module's code
+        if crate::credentials::is_carrier(c, tenant, account).await? {
+            return Err(crate::credentials::carrier_refused(account));
+        }
         if !self.model.set_is_a(set.keys(), "base:PersonAccount") || self.model.set_is_a(set.keys(), "base:AgentAccount") {
             return Err(not_human());
         }

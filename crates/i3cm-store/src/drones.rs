@@ -1812,7 +1812,7 @@ impl Store {
             for p in profiles {
                 self.assign(ctx, p, id).await?;
             }
-            self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days).await
+            self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days, None).await
         }
         .await;
         let issued = match rest {

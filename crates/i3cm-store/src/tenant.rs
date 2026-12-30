@@ -197,6 +197,7 @@ impl Store {
                 pane_op: None,
                 module_code: None,
                 session: false,
+                personal_tool: false,
                 token: None,
             };
             let mut ops = vec![];
@@ -459,7 +460,21 @@ impl Store {
         expires_at: Option<DateTime<Utc>>,
         from_session: bool,
     ) -> Result<Issued> {
-        use crate::credentials::{self as cr, CredWrite};
+        let w = crate::credentials::CredWrite::new(tenant, Uuid::nil());
+        self.issue_token_by(w, account, label, expires_at, from_session, None).await
+    }
+
+    /// Issue a token with `w` (a write in its tenant), without rights check.
+    async fn issue_token_by(
+        &self,
+        mut w: crate::credentials::CredWrite,
+        account: Uuid,
+        label: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+        from_session: bool,
+        purpose: Option<&str>,
+    ) -> Result<Issued> {
+        use crate::credentials as cr;
         let token = new_token();
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -469,10 +484,21 @@ impl Store {
             ("label", json!(label)),
             ("expiresAt", expires_at.map(cr::ts).unwrap_or(Value::Null)),
             ("fromSession", json!(from_session)),
+            ("purpose", json!(purpose)),
         ]);
-        let id = CredWrite::new(tenant, Uuid::nil()).create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
+        let id = w.create(&*tx, &self.model, cr::TOKEN, &hash_token(&token), vals).await?;
         tx.commit().await.map_err(db)?;
         Ok(Issued { id, token, expires_at })
+    }
+
+    /// A token for any account, also for a module's carrier, which the kernel never issues one
+    /// (tests that act as a carrier the way only module code can). Its purpose `test-unguarded`
+    /// keeps it from the revocation at start in builds with the test hooks.
+    #[cfg(feature = "test-hooks")]
+    pub async fn test_token_unguarded(&self, tenant: Uuid, account: Uuid, ttl_days: Option<i64>) -> Result<Issued> {
+        let w = crate::credentials::CredWrite::new(tenant, Uuid::nil()).carriers();
+        let days = check_ttl(ttl_days)?;
+        self.issue_token_by(w, account, Some("test"), Some(Utc::now() + Duration::days(days)), false, Some("test-unguarded")).await
     }
 
     fn may_grant(ctx: &Ctx) -> bool {
@@ -488,13 +514,17 @@ impl Store {
             expires_at: None,
             kind: "bearer".into(),
             from_session: false,
+            purpose: None,
         };
-        Ok(self.create_token_with(ctx, &auth, Some(account), None, None).await?.token)
+        Ok(self.create_token_with(ctx, &auth, Some(account), None, None, None).await?.token)
     }
 
     /// Issue a token. Without `account` a caller issues one for itself (no right needed; it
     /// expires no later than the token of the request); for another account the right to grant
-    /// rights is needed. `ttl_days`: default 90, at most 365.
+    /// rights is needed. `ttl_days`: default 90, at most 365. `purpose` `personal-tool`: a
+    /// person's token for a tool of their own, for themselves only, at most 90 days, labelled
+    /// `personal tool` unless a label is given; such a token issues no token itself
+    /// (`token.tool_cannot_issue`).
     pub async fn create_token_with(
         &self,
         ctx: &Ctx,
@@ -502,13 +532,26 @@ impl Store {
         account: Option<Uuid>,
         label: Option<&str>,
         ttl_days: Option<i64>,
+        purpose: Option<&str>,
     ) -> Result<Issued> {
         if ctx.delegated.is_some() {
             // a second line behind the route guard: an agent a person invited makes no tokens or invitations
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
         }
+        // a second line behind the route guard: a personal tool's token issues none
+        if auth.is_personal_tool() {
+            return Err(crate::credentials::tool_cannot_issue());
+        }
+        let purpose = purpose.map(str::trim).filter(|p| !p.is_empty());
+        if let Some(p) = purpose {
+            self.check_purpose(ctx, p, account, ttl_days).await?;
+        }
         let days = check_ttl(ttl_days)?;
         let label = check_label(label)?;
+        let label = match (label, purpose) {
+            (None, Some(p)) => Some(crate::credentials::purpose_shown(p).to_string()),
+            (l, _) => l,
+        };
         let label = label.as_deref();
         let mut expires = Utc::now() + Duration::days(days);
         let account = match account {
@@ -522,16 +565,8 @@ impl Store {
                     return Err(BaseError::invalid("token.not_an_account", "tokens can only be issued for accounts"));
                 }
                 // a module's carrier acts only through the module's code
-                if c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&ctx.tenant, &a])
-                    .await
-                    .map_err(db)?
-                    .is_some()
-                {
-                    return Err(BaseError::invalid(
-                        "token.carrier_account",
-                        "a module's carrier acts only through the module's code; no token is issued for it",
-                    )
-                    .hint("use the module's operations"));
+                if crate::credentials::is_carrier(&**c, ctx.tenant, a).await? {
+                    return Err(crate::credentials::carrier_refused(a));
                 }
                 // a host controller's tokens come only from the operator routes for hosts
                 if crate::hosts::is_host_account(&**c, &self.model, ctx.tenant, a).await? {
@@ -550,7 +585,37 @@ impl Store {
                 ctx.me()
             }
         };
-        self.issue_token_from(ctx.tenant, account, label, Some(expires), auth.taints()).await
+        let w = crate::credentials::CredWrite::new(ctx.tenant, Uuid::nil());
+        self.issue_token_by(w, account, label, Some(expires), auth.taints(), purpose).await
+    }
+
+    /// A purpose of `POST /v1/tokens`: `personal-tool` only, for the caller itself, a person,
+    /// at most [`TOKEN_TTL_DAYS`] days.
+    async fn check_purpose(&self, ctx: &Ctx, purpose: &str, account: Option<Uuid>, ttl_days: Option<i64>) -> Result<()> {
+        use crate::credentials::PURPOSE_PERSONAL_TOOL;
+        let bad = |reason: &str, d: &str| {
+            BaseError::invalid("token.bad_purpose", d.to_string())
+                .with("purpose", purpose)
+                .with("reason", reason)
+                .with("allowed", PURPOSE_PERSONAL_TOOL)
+        };
+        if purpose != PURPOSE_PERSONAL_TOOL {
+            return Err(bad("unknown", "the purpose is unknown; the only one is `personal-tool`"));
+        }
+        if account.is_some_and(|a| a != ctx.me()) {
+            return Err(bad("another account", "a personal tool's token is issued only for oneself"));
+        }
+        let c = self.client().await?;
+        if !self.is_person_on(&**c, ctx.tenant, ctx.me()).await? {
+            return Err(bad("not a person", "only a person issues a personal tool's token"));
+        }
+        let days = ttl_days.unwrap_or(TOKEN_TTL_DAYS);
+        if days > TOKEN_TTL_DAYS {
+            return Err(BaseError::invalid("token.bad_ttl", format!("a personal tool's token lives at most {TOKEN_TTL_DAYS} days"))
+                .with("ttl", days)
+                .with("maxDays", TOKEN_TTL_DAYS));
+        }
+        Ok(())
     }
 
     /// Tokens of the caller; with the right to grant rights all tokens of the tenant (optionally
@@ -565,7 +630,7 @@ impl Store {
         let rows = c
             .query(
                 &format!(
-                    "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind FROM {} t WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
+                    "SELECT id, account, label, created_at, expires_at, revoked_at, last_used, kind, purpose FROM {} t WHERE tenant_id=$1 AND ($2::uuid IS NULL OR account=$2) ORDER BY created_at, id",
                     crate::credentials::TOKENS
                 ),
                 &[&ctx.tenant, &filter],
@@ -583,6 +648,8 @@ impl Store {
                 revoked_at: r.get(5),
                 last_used: r.get(6),
                 kind: r.get(7),
+                purpose: r.get(8),
+                current: ctx.token == Some(r.get(0)),
             })
             .collect())
     }
@@ -646,6 +713,12 @@ pub struct TokenInfo {
     /// `bearer` (a token) or `device` (the cookie of a signed-in browser).
     #[serde(default)]
     pub kind: String,
+    /// `personal-tool` for a person's token for a tool of their own; absent for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// The token (or device) the request that lists it came with.
+    #[serde(default)]
+    pub current: bool,
 }
 
 impl Store {
@@ -1801,6 +1874,7 @@ impl Store {
             pane_op: None,
             module_code: None,
             session: false,
+            personal_tool: false,
             token: None,
         };
         let mut sess =

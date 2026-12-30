@@ -208,6 +208,7 @@ pub(crate) fn kernel_ctx(tenant: Uuid, root: Uuid, operator: bool) -> Ctx {
         pane_op: None,
         module_code: None,
         session: false,
+        personal_tool: false,
         token: None,
     }
 }

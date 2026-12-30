@@ -7938,7 +7938,7 @@ async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
     assert_eq!(code(granter.assign_in("t:roomless-reader", target, root).await.unwrap_err()), "rights.denied");
     // the module's carrier: the reserved profile in the module's room, never beyond its own
     let carrier = env.store.module_carrier(env.init.tenant, "t", "t:granter").await.unwrap();
-    let tok = env.store.create_token_unchecked(env.init.tenant, carrier, Some(1)).await.unwrap().token;
+    let tok = env.store.test_token_unguarded(env.init.tenant, carrier, Some(1)).await.unwrap().token;
     let as_carrier = env.admin.with_token(&tok);
     let mut o = Order::new();
     o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:leave-mover"}}));
@@ -8177,7 +8177,7 @@ async fn park_rooms_are_the_modules_own() {
         let env = &env;
         async move {
             let id = env.store.module_carrier(env.init.tenant, module, name).await.unwrap();
-            env.admin.with_token(&env.store.create_token_unchecked(env.init.tenant, id, Some(1)).await.unwrap().token)
+            env.admin.with_token(&env.store.test_token_unguarded(env.init.tenant, id, Some(1)).await.unwrap().token)
         }
     };
     let parker = as_carrier("t:parker", "t").await;

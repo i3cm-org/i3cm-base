@@ -1958,3 +1958,203 @@ fn a_module_gives_another_modules_agent_a_profile_of_its_own() {
         let _ = p;
     });
 }
+
+/// A person's token for a tool of their own (`purpose` `personal-tool`): issued for oneself by a
+/// person only, at most 90 days, labelled `personal tool` unless a label is given; the token list
+/// marks the token of the request (`current`), the audit trail names it `personal tool`. It acts as
+/// the person (`humanOnly` operations run), stages uploads, releases tickets, lists the tokens and
+/// revokes itself; it issues no token, device or invitation, opens no operator session, revokes no
+/// other credential, and module code hands out no redemption code for it.
+#[test]
+fn a_personal_tool_token_acts_as_the_person_and_issues_nothing() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let n = Uuid::new_v4().simple().to_string();
+        let (p, pt) = e.person(&format!("tool-{n}"), &["base:agentInviter", "agents:writer"]).await;
+        let (code, t) = e.call("POST", &pt, "/v1/tokens", Some(json!({"purpose": "personal-tool", "label": "editor plugin"}))).await;
+        assert_eq!(code, 200, "{t}");
+        let tool = t["token"].as_str().unwrap().to_string();
+        let tool_id = uuid_at(&t, "id");
+        let (code, d) = e.call("POST", &pt, "/v1/tokens", Some(json!({"purpose": "personal-tool", "ttl": 90}))).await;
+        assert_eq!(code, 200, "{d}");
+        let plain = d["token"].as_str().unwrap().to_string();
+        let plain_id = uuid_at(&d, "id");
+        // the limits: a known purpose, at most 90 days, for oneself, a person
+        let (code, v) = e.call("POST", &pt, "/v1/tokens", Some(json!({"purpose": "personal-tool", "ttl": 91}))).await;
+        refused_with(code, &v, 400, "token.bad_ttl");
+        let (code, v) = e.call("POST", &pt, "/v1/tokens", Some(json!({"purpose": "robot"}))).await;
+        refused_with(code, &v, 400, "token.bad_purpose");
+        let (code, v) = e.admin("POST", "/v1/tokens", Some(json!({"account": p, "purpose": "personal-tool"}))).await;
+        refused_with(code, &v, 400, "token.bad_purpose");
+        let (_, at) = e.agent(&format!("tool-bot-{n}")).await;
+        let (code, v) = e.call("POST", &at, "/v1/tokens", Some(json!({"purpose": "personal-tool"}))).await;
+        refused_with(code, &v, 400, "token.bad_purpose");
+
+        // the list: purpose, label, and the token of the request marked current
+        let (code, list) = e.call("GET", &tool, "/v1/tokens", None).await;
+        assert_eq!(code, 200, "{list}");
+        let rows = list.as_array().unwrap();
+        let row = |id: Uuid| rows.iter().find(|r| r["id"] == json!(id)).unwrap_or_else(|| panic!("{id} not listed: {list}"));
+        assert_eq!(
+            (row(tool_id)["current"].as_bool(), row(tool_id)["purpose"].as_str(), row(tool_id)["label"].as_str()),
+            (Some(true), Some("personal-tool"), Some("editor plugin")),
+            "{list}"
+        );
+        assert_eq!((row(plain_id)["current"].as_bool(), row(plain_id)["label"].as_str()), (Some(false), Some("personal tool")), "{list}");
+        assert_eq!(rows.iter().filter(|r| r["current"] == json!(true)).count(), 1, "{list}");
+        assert!(rows.iter().all(|r| r["account"] == json!(p)), "{list}");
+        let (_, list) = e.call("GET", &pt, "/v1/tokens", None).await;
+        let current: Vec<&Value> = list.as_array().unwrap().iter().filter(|r| r["current"] == json!(true)).collect();
+        assert!(current.len() == 1 && current[0]["purpose"].is_null(), "the person's own token: {list}");
+
+        // it acts as the person: a humanOnly operation runs, a write names it in the audit trail
+        let (code, v) = e.call("POST", &tool, "/v1/modules/agents/ops/greet", Some(json!({}))).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.doc(&tool, None, "by a tool").await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.doc(&plain, None, "by another tool").await;
+        assert_eq!(code, 200, "{v}");
+        let labels: Vec<(Uuid, Option<String>)> = e
+            .store
+            .client()
+            .await
+            .unwrap()
+            .query(
+                "SELECT token_id, token_label FROM txn WHERE tenant_id=$1 AND token_id = ANY($2) ORDER BY id",
+                &[&e.tenant, &vec![tool_id, plain_id]],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert!(labels.contains(&(tool_id, Some("personal tool: editor plugin".into()))), "{labels:?}");
+        assert!(labels.contains(&(plain_id, Some("personal tool".into()))), "{labels:?}");
+
+        // it issues nothing and revokes no other credential
+        let some = Uuid::new_v4();
+        for (method, path, body) in [
+            ("POST", "/v1/tokens".to_string(), Some(json!({}))),
+            ("POST", "/v1/tokens".to_string(), Some(json!({"purpose": "personal-tool"}))),
+            ("POST", "/v1/invitations".to_string(), Some(json!({}))),
+            ("POST", "/v1/agent-invitations".to_string(), Some(json!({"label": "x", "mode": "copy"}))),
+            ("POST", format!("/v1/agent-invitations/{some}/renew"), Some(json!({}))),
+            ("POST", format!("/v1/agent-invitations/{some}/reactivate"), Some(json!({}))),
+            ("POST", "/v1/drones".to_string(), Some(json!({"name": "d", "profiles": []}))),
+            ("POST", format!("/v1/drones/{some}/rotate-token"), Some(json!({}))),
+            ("POST", "/v1/operator/session".to_string(), None),
+            ("DELETE", format!("/v1/tokens/{plain_id}"), None),
+            ("DELETE", format!("/v1/devices/{some}"), None),
+        ] {
+            let (code, v) = e.call(method, &tool, &path, body).await;
+            assert_eq!((code, v["error_id"].as_str()), (403, Some("token.tool_cannot_issue")), "{method} {path}: {v}");
+        }
+        let (code, list) = e.call("GET", &pt, "/v1/tokens", None).await;
+        assert_eq!(code, 200, "{list}");
+        assert!(list.as_array().unwrap().iter().all(|r| r["revokedAt"].is_null()), "nothing revoked: {list}");
+
+        // what it may: stage uploads, release tickets (as the person's own token does)
+        let (code, v) = e.call("POST", &tool, "/v1/upload-tokens", Some(json!({}))).await;
+        assert!(code == 200 && v["token"].is_string(), "{v}");
+        let (code, v) = e.call("POST", &tool, "/v1/tickets/release", Some(json!({"ticket": "tk_none"}))).await;
+        let (code_p, v_p) = e.call("POST", &pt, "/v1/tickets/release", Some(json!({"ticket": "tk_none"}))).await;
+        assert_eq!((code, &v["error_id"]), (code_p, &v_p["error_id"]), "{v} {v_p}");
+        assert_ne!(v["error_id"].as_str(), Some("token.tool_cannot_issue"), "{v}");
+
+        // it revokes itself
+        let (code, v) = e.call("DELETE", &tool, &format!("/v1/tokens/{tool_id}"), None).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.call("GET", &tool, "/v1/tokens", None).await;
+        refused_with(code, &v, 401, "auth.revoked_token");
+    });
+}
+
+/// Module code hands out no redemption code for a request with a personal tool's token: the
+/// token issues no invitation, also not through a module.
+#[test]
+fn no_redemption_code_for_a_personal_tool_token() {
+    rt().block_on(async {
+        let e = Env::crew().await;
+        let n = Uuid::new_v4().simple().to_string();
+        let (_, pt) = e.person(&format!("p-tool-{n}"), &[]).await;
+        let (code, t) = e.call("POST", &pt, "/v1/tokens", Some(json!({"purpose": "personal-tool"}))).await;
+        assert_eq!(code, 200, "{t}");
+        let tool = t["token"].as_str().unwrap().to_string();
+        let (code, v) = crew(&e, &pt, "agent", json!({"action": "create", "name": "helper", "room": "crew/agents"})).await;
+        assert_eq!(code, 200, "{v}");
+        let a = uuid_at(&v, "account");
+        let (code, v) = crew(&e, &tool, "agentCode", json!({"action": "code", "account": a})).await;
+        refused_with(code, &v, 403, "token.tool_cannot_issue");
+        let (code, v) = crew(&e, &pt, "agentCode", json!({"action": "code", "account": a})).await;
+        assert_eq!(code, 200, "with the person's own token: {v}");
+    });
+}
+
+/// A module's carrier never gets a token, device or invitation: `POST /v1/tokens` for it, a
+/// device invitation for it and the command line are refused (`token.carrier_refused`, 403).
+#[test]
+fn a_carrier_gets_no_token_device_or_invitation() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let carrier = e.store.module_carrier(e.tenant, "agents", "agents:system").await.unwrap();
+        let (code, v) = e.admin("POST", "/v1/tokens", Some(json!({"account": carrier}))).await;
+        refused_with(code, &v, 403, "token.carrier_refused");
+        let (code, v) = e.admin("POST", "/v1/invitations", Some(json!({"account": carrier}))).await;
+        refused_with(code, &v, 403, "token.carrier_refused");
+        assert_eq!(e.store.create_token_unchecked(e.tenant, carrier, Some(1)).await.unwrap_err().error_id, "token.carrier_refused");
+        assert_eq!(e.store.create_invitation_unchecked(e.tenant, carrier, None).await.unwrap_err().error_id, "token.carrier_refused");
+        let none: i64 = e
+            .sql_one("SELECT count(*) FROM t_base_token WHERE tenant_id=$1 AND \"account\"=$2::text", &[&e.tenant, &carrier.to_string()])
+            .await;
+        assert_eq!(none, 0);
+    });
+}
+
+/// The tokens a carrier holds from before (an account that became a module's carrier, rows of an
+/// earlier version) end: on demand and at every start, which logs how many.
+#[test]
+fn the_start_revokes_the_tokens_of_carriers() {
+    rt().block_on(async {
+        let (cat, dir) = setup();
+        let url = db_named("carrier_tokens_test");
+        let e = Env::with(cat, dir, &url, &["agents"]).await;
+        let n = Uuid::new_v4().simple().to_string();
+        let became = |account: Uuid, name: String| {
+            let e = &e;
+            async move {
+                e.store
+                    .client()
+                    .await
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'gone', $2, $3)",
+                        &[&e.tenant, &name, &account],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let (a, at) = e.person(&format!("was-a-{n}"), &[]).await;
+        let (b, bt) = e.person(&format!("was-b-{n}"), &[]).await;
+        let (_, ct) = e.person(&format!("stays-{n}"), &[]).await;
+        for t in [&at, &bt, &ct] {
+            let (code, v) = e.call("GET", t, "/v1/me", None).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        became(a, format!("gone:a-{n}")).await;
+        assert_eq!(e.store.revoke_carrier_tokens(Some(e.tenant)).await.unwrap(), 1);
+        let (code, v) = e.call("GET", &at, "/v1/me", None).await;
+        refused_with(code, &v, 401, "auth.revoked_token");
+        assert_eq!(e.store.revoke_carrier_tokens(Some(e.tenant)).await.unwrap(), 0, "a second pass revokes nothing");
+        // at start
+        became(b, format!("gone:b-{n}")).await;
+        let again = Store::connect(&url, i3cm_server::load_catalog(cat).unwrap(), 2).await.unwrap();
+        drop(again);
+        let (code, v) = e.call("GET", &bt, "/v1/me", None).await;
+        refused_with(code, &v, 401, "auth.revoked_token");
+        let (code, v) = e.call("GET", &ct, "/v1/me", None).await;
+        assert_eq!(code, 200, "another account keeps its token: {v}");
+        let by: i64 = e.sql_one("SELECT count(*) FROM txn WHERE tenant_id=$1 AND function='carrierTokens'", &[&e.tenant]).await;
+        assert_eq!(by, 2, "one transaction each");
+    });
+}

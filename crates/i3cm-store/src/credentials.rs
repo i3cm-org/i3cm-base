@@ -41,10 +41,10 @@ pub const HASH_INVITATION: &str = "invitation";
 
 /// The current tokens with the columns of the former table `token`: `hash`, `tenant_id`, `id`,
 /// `account`, `label`, `created_at`, `expires_at`, `revoked_at`, `last_used`, `kind`,
-/// `from_session`, `parent`, `provisional`. Used as `FROM {TOKENS} t`.
+/// `from_session`, `parent`, `provisional`, `purpose`. Used as `FROM {TOKENS} t`.
 pub(crate) const TOKENS: &str = "(SELECT x.\"hash\" AS hash, x.tenant_id, x.object_id AS id, x.\"account\"::uuid AS account, x.\"label\" AS label, o.created_at, \
      x.\"expiresAt\" AS expires_at, x.\"revokedAt\" AS revoked_at, u.last_used, x.\"kind\" AS kind, coalesce(x.\"fromSession\", false) AS from_session, \
-     x.\"parent\"::uuid AS parent, coalesce(x.\"provisional\", false) AS provisional \
+     x.\"parent\"::uuid AS parent, coalesce(x.\"provisional\", false) AS provisional, x.\"purpose\" AS purpose \
      FROM t_base_token x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
      LEFT JOIN token_use u ON u.tenant_id=x.tenant_id AND u.object_id=x.object_id \
      WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
@@ -60,6 +60,42 @@ pub(crate) const INVITATIONS: &str = "(SELECT x.object_id AS id, x.tenant_id, x.
      FROM t_base_invitation x JOIN object o ON o.tenant_id=x.tenant_id AND o.id=x.object_id \
      LEFT JOIN invitation_attempt a ON a.tenant_id=x.tenant_id AND a.object_id=x.object_id \
      WHERE x.valid_to IS NULL AND x.deleted_at IS NULL)";
+
+/// The purpose of a person's token for a tool of their own (`POST /v1/tokens`, `purpose`).
+pub const PURPOSE_PERSONAL_TOOL: &str = "personal-tool";
+
+/// How a purpose is shown (token list, audit trail).
+pub fn purpose_shown(purpose: &str) -> &str {
+    match purpose {
+        PURPOSE_PERSONAL_TOOL => "personal tool",
+        p => p,
+    }
+}
+
+/// Whether `account` is a module's carrier (its acting account) in `tenant`.
+pub(crate) async fn is_carrier<C: GenericClient>(c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+    Ok(c.query_opt("SELECT 1 FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&tenant, &account]).await.map_err(db)?.is_some())
+}
+
+/// A token, device, invitation or sign-in for a module's carrier: refused (403).
+pub fn carrier_refused(account: Uuid) -> BaseError {
+    BaseError::new(
+        i3cm_core::ErrorKind::Forbidden,
+        "token.carrier_refused",
+        "a module's carrier acts only through the module's code; it gets no token, device, invitation or sign-in",
+    )
+    .with("account", account.to_string())
+}
+
+/// A request with a personal tool's token that would issue a token, device or invitation, or
+/// revoke a credential other than that token: refused (403).
+pub fn tool_cannot_issue() -> BaseError {
+    BaseError::new(
+        i3cm_core::ErrorKind::Forbidden,
+        "token.tool_cannot_issue",
+        "a personal tool's token issues no tokens, devices or invitations and revokes no other credential",
+    )
+}
 
 /// A value of a date-time attribute.
 pub(crate) fn ts(t: DateTime<Utc>) -> Value {
@@ -93,12 +129,15 @@ pub(crate) struct CredWrite {
     txn: Option<i64>,
     park: Option<Uuid>,
     now: Option<DateTime<Utc>>,
+    /// A token for a module's carrier is made anyway (tests only, see
+    /// `Store::test_token_unguarded`).
+    carriers: bool,
 }
 
 impl CredWrite {
     /// A write by `by` (an account, or nil for the kernel) in `tenant`.
     pub(crate) fn new(tenant: Uuid, by: Uuid) -> Self {
-        CredWrite { tenant, by, function: "credentials", txn: None, park: None, now: None }
+        CredWrite { tenant, by, function: "credentials", txn: None, park: None, now: None, carriers: false }
     }
 
     /// A write inside the open order `sess` in its tenant: under the order's transaction once the
@@ -115,6 +154,13 @@ impl CredWrite {
 
     pub(crate) fn upgrade(tenant: Uuid) -> Self {
         CredWrite { function: "upgrade", ..Self::new(tenant, Uuid::nil()) }
+    }
+
+    /// The same write, which also makes a token for a module's carrier (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn carriers(mut self) -> Self {
+        self.carriers = true;
+        self
     }
 
     /// The transaction the write numbered, once it wrote.
@@ -218,6 +264,14 @@ impl CredWrite {
         hash: &str,
         values: Map<String, Value>,
     ) -> Result<Uuid> {
+        // a module's carrier acts only through the module's code: it never gets a token or an
+        // invitation (the move of an earlier version's rows passes here; the start revokes them)
+        if !self.carriers
+            && let Some(account) = values.get("account").and_then(Value::as_str).and_then(|s| Uuid::parse_str(s).ok())
+            && is_carrier(c, self.tenant, account).await?
+        {
+            return Err(carrier_refused(account));
+        }
         let id = Uuid::new_v4();
         self.create_with(c, m, t, id, hash, values).await?;
         Ok(id)
@@ -678,6 +732,57 @@ impl crate::Store {
             tracing::warn!(added, removed, conflicts, "token_hash did not match the tokens and invitations and was rebuilt");
         }
         Ok((added, removed, conflicts as u64))
+    }
+
+    /// Revoke the tokens of modules' carriers that are not revoked yet, of one tenant or of all:
+    /// a carrier acts only through its module's code and never signs in. At every start, after
+    /// the tokens of an earlier version became objects (a token made for a carrier before this
+    /// rule ends here). One transaction per tenant; a tenant that fails is logged and tried again
+    /// at the next start. Returns how many tokens it revoked.
+    pub async fn revoke_carrier_tokens(&self, tenant: Option<Uuid>) -> Result<u64> {
+        let c = self.client().await?;
+        self.revoke_carrier_tokens_on(&**c, tenant).await
+    }
+
+    pub(crate) async fn revoke_carrier_tokens_on<C: GenericClient>(&self, c: &C, tenant: Option<Uuid>) -> Result<u64> {
+        let have: bool = c.query_one("SELECT to_regclass('t_base_token') IS NOT NULL", &[]).await.map_err(db)?.get(0);
+        if !have {
+            return Ok(0);
+        }
+        // (tests that act as a carrier keep the tokens of the test hook: their server starts
+        // while other tests run)
+        #[cfg(not(feature = "test-hooks"))]
+        const OF_CARRIER: &str = "EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=t.tenant_id AND m.account=t.account)";
+        #[cfg(feature = "test-hooks")]
+        const OF_CARRIER: &str = "EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=t.tenant_id AND m.account=t.account) \
+                                  AND t.purpose IS DISTINCT FROM 'test-unguarded'";
+        let tenants: Vec<Uuid> = c
+            .query(
+                &format!("SELECT DISTINCT t.tenant_id FROM {TOKENS} t WHERE t.revoked_at IS NULL AND ($1::uuid IS NULL OR t.tenant_id=$1) AND {OF_CARRIER} ORDER BY 1"),
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let mut total = 0;
+        for t in tenants {
+            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+            let mut w = CredWrite::new(t, Uuid::nil()).function("carrierTokens");
+            match w.revoke_tokens_where(c, &self.model, OF_CARRIER, &[]).await {
+                Ok(n) => {
+                    c.batch_execute("COMMIT").await.map_err(db)?;
+                    tracing::warn!(tenant = %t, revoked = n, "tokens of modules' carriers revoked");
+                    total += n;
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK").await;
+                    tracing::warn!(tenant = %t, error = %e, "tokens of modules' carriers could not be revoked");
+                }
+            }
+        }
+        Ok(total)
     }
 
     /// [`Self::migrate_credentials`] after a module sync (on a connection of its own).
