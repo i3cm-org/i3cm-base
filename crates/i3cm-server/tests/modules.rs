@@ -305,6 +305,65 @@ fn operations_write_call_and_impersonate_in_one_order() {
     });
 }
 
+/// Each call of module code leaves one line in the log with module, version, kind, operation,
+/// a hook's phase and event, tenant, duration and outcome; with the threshold at 0 at `info`,
+/// never with arguments or answers.
+#[test]
+fn every_module_call_is_logged_with_its_duration() {
+    use tracing::instrument::WithSubscriber;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        e.rt.set_call_log_ms(0);
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap();
+        let ctx = e.store.ctx(e.tenant, admin).await.unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sub = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+            let sink = log.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || LogSink(sink.clone()))
+                .with_max_level(tracing::Level::INFO)
+                .finish()
+        };
+        let text = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let line_of = |text: &str, op: &str| {
+            text.lines()
+                .find(|l| l.contains("module call") && l.contains(&format!("op=\"{op}\"")))
+                .unwrap_or_else(|| panic!("no line for {op}: {text}"))
+                .to_string()
+        };
+        let v = e.rt.run_op(&ctx, "example", "greet", &json!({"name": "Secret-Ada"}), None).with_subscriber(sub(&log)).await.unwrap();
+        let all = text(&log);
+        let line = line_of(&all, "greet");
+        assert!(line.contains(" INFO "), "{line}");
+        assert!(line.contains("module=\"example\"") && line.contains("version=\"1.1.0\"") && line.contains("kind=\"operation\""), "{line}");
+        assert!(
+            line.contains(&format!("tenant={}", e.tenant)) && line.contains("duration_ms=") && line.contains("outcome=\"ok\""),
+            "{line}"
+        );
+        assert!(!all.contains("Secret-Ada"), "no arguments or answers in the log: {all} ({v})");
+        // a hook: its phase and event; a refusal: the error id the code returned
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let order: i3cm_store::order::Order =
+            serde_json::from_value(json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden-Secret-Bob"}}}]}))
+                .unwrap();
+        let mut c = ctx.clone();
+        let refused = e.rt.execute(&mut c, &order).with_subscriber(sub(&log)).await.unwrap_err();
+        assert_eq!(refused.error_id, "example.forbidden_title");
+        let all = text(&log);
+        let line = line_of(&all, "checkNote");
+        assert!(line.contains("kind=\"hook\"") && line.contains("phase=\"before\"") && line.contains("on=\"create\""), "{line}");
+        assert!(line.contains("outcome=\"example.forbidden_title\""), "{line}");
+        assert!(!all.contains("Secret-Bob"), "{all}");
+        // the default threshold: a quick call stays below `info`
+        e.rt.set_call_log_ms(i3cm_wasm::CALL_LOG_MS);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        e.rt.run_op(&ctx, "example", "greet", &json!({}), None).with_subscriber(sub(&log)).await.unwrap();
+        assert!(!text(&log).contains("module call"), "{}", text(&log));
+    });
+}
+
 /// Lifecycle hooks: activation runs `on: "activate"` as the module's carrier in the same order; a
 /// new version brought in by the sync runs `on: "upgrade"` with old and new version. The example
 /// sets templates up by purpose: a changed one stays, a missing one comes back, none twice. A failing

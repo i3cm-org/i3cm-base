@@ -6,6 +6,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
+  hook, view provider, call from other module code) writes one line `module call` with `module`,
+  `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and
+  `outcome` (`ok`, the returned error id, `trap`, `timeout` or `error`); never arguments or answers. At `info` from `I3CM_MODULE_CALL_LOG_MS` milliseconds
+  on (default 1000, `0`: every call), otherwise at `debug`; a value that is no whole number stops
+  the start.
 - **The newest registry entry by SemVer.** `module install <name>` without a version took the
   newest entry by comparing version texts, so `0.9.0` won over `0.10.0`. Versions now compare as
   SemVer, and, as when a tenant installs from the catalog, a pre-release is never chosen without
