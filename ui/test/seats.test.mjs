@@ -808,7 +808,9 @@ test("<base-room-seats>: the table is named by its heading; the description is n
   const css = fs.readFileSync(new URL("../index.html", import.meta.url), "utf8").match(/\.rs-tip \{[^}]*\}/)?.[0] ?? "";
   assert.match(css, /border-radius: 50%/, "the frame draws the circle");
   assert.match(css, /border: 1px solid currentColor/);
-  assert.ok(byFocus(b, "lead|head").children.includes("\u00a0"), "a no-break space keeps the circle with the title");
+  const keep = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-nowrap");
+  assert.ok(keep && keep.children.includes(tip) && text(keep).startsWith("Lead"), "the last word and the circle on one line");
+  assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-nowrap \{ white-space: nowrap; \}/);
   assert.match(fs.readFileSync(new URL("../index.html", import.meta.url), "utf8"), /\.rs-tip::after \{[^}]*inset: -5px/, "the hit area reaches 24 px beyond the 1px border");
   tip.dispatchEvent(new Event("click"));
   const shown = all(byFocus(b, "lead|head")).find((e) => e.getAttribute("class") === "rs-desc");
