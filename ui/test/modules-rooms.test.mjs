@@ -379,35 +379,30 @@ test("the module list shows the last sync of a module, withdrawals first, open a
   assert.equal(byClass(row("projects"), "mc-last-sync").hasAttribute("open"), true, "stays open");
 });
 
-test("a dry run that answers the browser's own reasons green keeps them red: acceptance needed and kept, no difference after", async () => {
+test("a dry run that answers the browser's own reasons green keeps them as notes; the activation goes through, no difference after", async () => {
   const green = (a) => ({ ...a, rights: a.rights.map((r) => ({ ...r, color: "green" })) });
   const granted = rightsPreview(catalog, "projects", { rooms: true }).map(({ profile, art, types, room }) => ({ profile, art, types, room: room ?? "", color: "green" }));
-  const gate = deferred();
-  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": () => gate.p.then(() => dry(green)),
+  const c = tenantConsole({ "POST /v1/modules/projects/activate?dry_run=true": dry(green),
     "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 8, rights: granted } } });
   document.connect(c);
   await settle(); await settle();
   const p = c.prepare("projects");
-  await settle();
-  assert.equal(await c.activate(), null, "red rights must be accepted first");
-  // accepted while the dry run is still out: its green answer brings no red the person had not seen
-  c.accept();
-  gate.resolve();
   await p.checked;
   const grant = p.steps[0].rights.find((r) => r.profile === "projects:manager" && r.art.join() === "grant");
   assert.deepEqual([grant.color, grant.browserRed], ["red", true]);
-  assert.deepEqual([p.accepted, p.reaccept ?? false], [true, false], "the acceptance stays");
+  const row = find(c, (x) => x.getAttribute("data-color") === "red");
+  assert.equal(row.getAttribute("class"), "mc-note", "a note, not a red warning");
   await c.activate();
   const res = byClass(c, "panel mc-result");
   assert.ok(text(res).includes("projects is active"));
-  assert.equal(byClass(res, "error mc-diff"), null, "no difference for rows only the browser kept red");
+  assert.equal(byClass(res, "mc-diff"), null, "no difference for rows only the browser kept as notes");
 });
 
 test("a refusal of the activation is shown at the action, a module's refusal named as such", async () => {
   const c = tenantConsole({ "POST /v1/modules/projects/activate": { status: 400, body: { error_id: "projects.lead_human_only", description: "only people lead", hint: "seat a person" } } });
   document.connect(c);
   await settle(); await settle();
-  await c.prepare("projects").checked; c.accept();
+  await c.prepare("projects").checked;
   const r = await c.activate();
   assert.equal(r.failed, "projects");
   const res = byClass(c, "panel mc-result");
@@ -415,7 +410,7 @@ test("a refusal of the activation is shown at the action, a module's refusal nam
   const d = tenantConsole({ "POST /v1/modules/projects/activate": { status: 409, body: { error_id: "lock.held", description: "locked by someone else", hint: "try again later" } } });
   document.connect(d);
   await settle(); await settle();
-  await d.prepare("projects").checked; d.accept();
+  await d.prepare("projects").checked;
   await d.activate();
   const t2 = text(byClass(d, "panel mc-result"));
   assert.ok(t2.includes("locked by someone else") && t2.includes("try again later") && !t2.includes("Refused by module"));
@@ -426,7 +421,7 @@ test("after activation the granted rights keep the room marks of the catalog: ro
   const c = tenantConsole({ "POST /v1/modules/projects/activate": { body: { module: "projects", txn: 7, rights: granted } } });
   document.connect(c);
   await settle(); await settle();
-  await c.prepare("projects").checked; c.accept();
+  await c.prepare("projects").checked;
   await c.activate();
   const res = text(byClass(c, "panel mc-result"));
   assert.ok(res.includes("projects is active"), res);
@@ -461,16 +456,20 @@ const installed = { body: { installed: { module: "projects" }, note: "in force a
 const secret = "s".repeat(40);
 const installs = (c) => c.operatorApi.calls.filter((x) => x.path === "/v1/operator/modules/install");
 
-test("operator: withdrawals listed and a tenant whose report could not be read: the checkbox names both", async () => {
+test("operator: withdrawals listed and a tenant whose report could not be read: both are shown, nothing to tick", async () => {
   const body = { ...dryAnswer, tenants: [...dryAnswer.tenants, { tenant: "u3", name: "gamma", report: "garbled" }] };
   const c = operatorConsole({ [DRY]: { body }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
   assert.equal((await c.reviewInstall("projects", "2.0.0")).state, "ready");
-  assert.ok(text(c).includes("I accept the withdrawals listed, each as its entry says, and that the update may withdraw more where a tenant's report could not be read."));
+  assert.ok(text(c).includes("seats.removed") && text(c).includes("The report of this tenant could not be read."));
+  const all = text(byClass(c, "panel mc-review"));
+  assert.ok(all.indexOf("The update may withdraw something where a tenant's report could not be read: gamma") < all.indexOf("Tenant acme"), "said first, naming the tenant");
+  assert.ok(!text(c).includes("I accept"));
+  assert.ok(!byFocus(byClass(c, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
 });
 
-test("operator: the dry run per tenant shows withdrawals above the confirmation, which must accept them", async () => {
+test("operator: the dry run per tenant shows withdrawals first, as notes; Install needs no ticking", async () => {
   const c = operatorConsole({ [DRY]: { body: dryAnswer }, "POST /v1/operator/modules/install": installed }, ["seats", "install-dry-run"]);
   document.connect(c);
   await c.loadRegistry(secret);
@@ -484,13 +483,13 @@ test("operator: the dry run per tenant shows withdrawals above the confirmation,
   const all = text(panel);
   assert.ok(all.includes("Withdrawals") && all.includes("seats.removed") && all.includes("Tenant acme") && all.includes("holders: 3"));
   assert.ok(all.indexOf("seats.removed") < all.indexOf("profile projects:manager updated"), "withdrawals first");
-  assert.ok(all.indexOf("Withdrawals") < all.indexOf("I accept the withdrawals listed: each acts as its entry says."), "before the confirmation");
+  assert.ok(all.indexOf("Withdrawals") < all.indexOf("It takes effect after the next start of the server."), "before the confirmation");
+  assert.ok(!all.includes("I accept"), "nothing to tick");
+  const heading = find(byClass(panel, "mc-withdrawals"), (x) => x.tagName?.toLowerCase?.() === "h4" || text(x) === "Withdrawals");
+  assert.ok(heading, "the heading is there");
+  assert.equal(heading.getAttribute("class"), null, "the heading is not in error colour");
+  assert.equal(byFocus(panel, "install-confirm").hasAttribute("disabled"), false);
   assert.ok(all.includes("Tenant beta") && all.includes("nothing to report"));
-  assert.ok(byFocus(panel, "install-confirm").hasAttribute("disabled"), "not before accepting the withdrawals");
-  assert.equal(await c.confirmReview(), null);
-  assert.equal(installs(c).length, 0);
-  c.acceptWithdrawals();
-  assert.ok(!byFocus(byClass(c, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
   await c.confirmReview();
   assert.equal(installs(c).length, 1);
   assert.equal(c.review, null);
@@ -570,13 +569,7 @@ test("operator: a dry run answered as an installation is reported as installed; 
   await d.loadRegistry(secret);
   assert.equal((await d.reviewInstall("projects")).state, "ready");
   assert.ok(text(d).includes("Tenant acme") && text(d).includes("The report of this tenant could not be read."));
-  // an unreadable report may hide withdrawals: it must be accepted like them
-  assert.ok(byFocus(byClass(d, "panel mc-review"), "install-confirm").hasAttribute("disabled"));
   assert.ok(!byClass(d, "mc-withdrawals"), "no empty group of withdrawals");
-  assert.ok(text(d).includes("I accept that the update may withdraw something where a tenant's report could not be read."), "not \"the withdrawals listed\" with none listed");
-  assert.equal(await d.confirmReview(), null);
-  assert.equal(installs(d).length, 0);
-  d.acceptWithdrawals();
   await d.confirmReview();
   assert.equal(installs(d).length, 1);
   // cancelled while the "dry run" installed: the installation is still reported
