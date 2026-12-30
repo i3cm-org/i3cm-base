@@ -4609,7 +4609,7 @@ impl HostConnection for HostState {
         // the code that ends it
         let caller = self.order.deadline_tick.load(Ordering::SeqCst);
         // the kernel's own work of the end (applying, checks, lock waits) is not bound by the
-        // deadline of the code that ends it; its hooks have their own
+        // deadline of the code that ends it; the hooks it sets off still are (END_CALLER)
         let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, None, store.end_transaction(&ctx, t, &req)).await })).await;
         Ok(res.map(|r| serde_json::to_value(r).unwrap_or_default().to_string()).map_err(err))
     }

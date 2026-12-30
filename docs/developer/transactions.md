@@ -282,8 +282,8 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   repeating it does not help while the code goes on after such an error. Let the error end the
   operation, so the caller sees `order.retry` and repeats it.
 - A request module code makes (an `order` naming the transaction, `transaction-lock`, `fail`) ends
-  with the deadline of that code: a statement still running then is cancelled (`module.timeout`)
-  and the transaction is aborted. `end-transaction` and `rollback-transaction` are the kernel's own
+  with the deadline of that code: a statement still running then is cancelled (`module.timeout`);
+  a cancelled `order` aborts the transaction, as any failed `order` does. `end-transaction` and `rollback-transaction` are the kernel's own
   work and are not bounded by it (see [modules.md](modules.md#module-code-webassembly)).
 
 | Error | Status | When | Params | Aborts |
