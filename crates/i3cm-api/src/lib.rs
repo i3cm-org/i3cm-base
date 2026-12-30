@@ -2292,7 +2292,20 @@ struct SaveConflictsQuery {
 /// `GET /v1/save-conflicts`: the caller's open save conflicts.
 async fn save_conflicts(State(s): State<Store>, h: HeaderMap, Query(q): Query<SaveConflictsQuery>) -> R<Json<Value>> {
     let r = auth(&s, &h).await?;
-    Ok(Json(s.save_conflicts(&r.ctx, q.original, q.since.as_deref(), q.limit, q.after).await?))
+    let mut list = s.save_conflicts(&r.ctx, q.original, q.since.as_deref(), q.limit, q.after).await?;
+    // each case names its reason in the caller's language too (the catalog's text, else English)
+    if let Some(cases) = list.get_mut("cases").and_then(Value::as_array_mut) {
+        for case in cases {
+            let text = case.get("reason").and_then(Value::as_str).and_then(|reason| {
+                let key = format!("base-SaveConflict-reason-{reason}");
+                s.i18n.text(&r.lang, &key).or_else(|| s.i18n.text(i3cm_core::i18n::DEFAULT_LANG, &key))
+            });
+            if let Some(o) = case.as_object_mut() {
+                o.insert("reasonText".into(), text.map(Value::from).unwrap_or(Value::Null));
+            }
+        }
+    }
+    Ok(Json(list))
 }
 
 #[derive(Deserialize, Default)]
