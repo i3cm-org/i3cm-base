@@ -299,7 +299,8 @@ struct Mods {
 /// objects placed in that room), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
-/// /v1/rooms/{id}/path`), `seats` (seats of room kinds: the order operations `seat` and
+/// /v1/rooms/{id}/path`), `room-protect` (rooms protected against writing: the art `protect`, the
+/// order operations `protect` and `unprotect`, `GET /v1/rooms/{id}`, `room.protected`), `seats` (seats of room kinds: the order operations `seat` and
 /// `unseat`, `/v1/rooms/{id}/seats`, `/v1/me/seats`, `/v1/carriers/{id}/seats`, the `seat`
 /// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`), `seat-adopt`
 /// (the order operation `adopt`: an existing group becomes a seat group),
@@ -338,6 +339,7 @@ pub const FEATURES: &[&str] = &[
     "query-room",
     "redact",
     "room-kinds",
+    "room-protect",
     "seat-adopt",
     "seats",
     "solo-http",

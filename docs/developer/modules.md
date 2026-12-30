@@ -1290,6 +1290,15 @@ export const filters: Record<string, FilterDef> = {
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
   frozen objects without the new type. Every other order still gets the error. A derived text is
   written as usual (it does not fail at a frozen object with `derive`).
+* Protected rooms bind the module's carrier as anyone (see
+  [Protected rooms](api.md#protected-rooms)): a hook or an operation that writes inside a protected
+  room fails with `room.protected`. The carrier holds `protect` on the module's own rooms (its
+  declared rooms and its park room, and what lies below them), so an `upgrade` hook that has to
+  change data there lifts the protection, writes, and sets it again in the same order:
+  `[{"op": "unprotect", "room": r}, …the changes…, {"op": "protect", "room": r}]`. Everything is
+  one transaction, so nobody else writes in between, and a failing hook leaves the protection as
+  it was. Protect again only the rooms that were protected before (`GET /v1/rooms/{id}`, field
+  `protected` with `protectedBy` the room itself).
 * A new version that adds `@requires` to a type (or changes what it requires) does not stop the
   type's existing objects: `@requires` is checked only for objects whose types an order changes
   (see [Types](types.md#when-requires-is-checked)). Attach the host in the `upgrade` hook; what it
