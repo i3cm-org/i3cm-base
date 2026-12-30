@@ -110,6 +110,7 @@ pub const NOT_IN_BACKUP: &[(&str, &str)] = &[
     ("token_hash", "derived: the restore rebuilds it from the tokens and invitations"),
     ("person_room", "derived: the restore finds each person's own room by the assignment of base:self"),
     ("object_hidden", "derived: the restore replays the lines hide and unhide of the audit trail"),
+    ("room_protect", "derived: the restore replays the lines protect and unprotect of the audit trail"),
     ("search_doc", "derived: the search index, built anew"),
     ("search_state", "derived: the progress of building the search index"),
     ("assignment", "former table: its rows were moved into objects base:Assignment"),

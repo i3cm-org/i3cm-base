@@ -499,6 +499,14 @@ impl Store {
         places: &Places,
         id: Uuid,
     ) -> Result<bool> {
+        // a protected room is written by nobody but the kernel: its own name and attributes, its
+        // placement and its delete (what lies in it is protected through its path)
+        if let Some(room) = self.protected_itself(ctx, art, id) {
+            if self.may_obj_unprotected(c, ctx, art, t, places, id).await? {
+                ctx.subject.note_protect_hit(room, art);
+            }
+            return Ok(false);
+        }
         // the part `base:Structure` (`name`) follows the right on the room part of the object,
         // else on its folder part; rights on a folder type cover the folder part
         let cands = if t == STRUCTURE || t == FOLDER {
@@ -567,13 +575,41 @@ impl Store {
                 .collect()
             }
         };
-        Ok(wholes.iter().any(|w| {
-            let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
-            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
-            mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
-                && !w.block.contains(&ctx.root)
-                && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
-        }))
+        // a placement through a protected room grants only the arts free under protection; its
+        // blocks still act
+        let protecting = |path: &Vec<Uuid>| ctx.subject.protecting(art, std::slice::from_ref(path)).is_some();
+        let decide = |free: bool| {
+            wholes.iter().any(|w| {
+                let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
+                let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
+                mine().filter(|(_, path)| !free || !protecting(path)).any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
+                    && !w.block.contains(&ctx.root)
+                    && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
+            })
+        };
+        if decide(true) {
+            return Ok(true);
+        }
+        if decide(false)
+            && let Some(room) = rows.iter().find_map(|(_, path)| ctx.subject.protecting(art, std::slice::from_ref(path)))
+        {
+            ctx.subject.note_protect_hit(room, art);
+        }
+        Ok(false)
+    }
+
+    /// The protected room `id` itself, when `art` does not count on it (see
+    /// [`i3cm_core::catalog::Art::free_under_protection`]): nobody but the kernel changes it.
+    pub(crate) fn protected_itself(&self, ctx: &Ctx, art: Art, id: Uuid) -> Option<Uuid> {
+        ctx.subject.protecting(art, &[vec![id]])
+    }
+
+    /// [`Store::may_obj_raw`] as it would answer without any protection (to tell a refusal for
+    /// the protection from one for want of a right).
+    async fn may_obj_unprotected<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        let mut free = ctx.clone();
+        free.subject.protected.clear();
+        Box::pin(self.may_obj_raw(c, &free, art, t, places, id)).await
     }
 
     /// The rights of `me` on this object's type part alone (none through wholes).

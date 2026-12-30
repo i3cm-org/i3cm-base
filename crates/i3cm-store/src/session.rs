@@ -648,6 +648,8 @@ impl Session {
             | Op::Remove { .. }
             | Op::Hide { .. }
             | Op::Unhide { .. }
+            | Op::Protect { .. }
+            | Op::Unprotect { .. }
             | Op::Hold { .. } => {
                 return Ok(FrozenGuard { saved: None });
             }
@@ -824,8 +826,9 @@ impl Session {
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
-        // order gets a commit number like any write (caches keyed on it start afresh)
-        if matches!(op, Op::Hide { .. } | Op::Unhide { .. }) {
+        // order gets a commit number like any write (caches keyed on it start afresh); so do
+        // protecting a room and lifting its protection, which change what callers may write
+        if matches!(op, Op::Hide { .. } | Op::Unhide { .. } | Op::Protect { .. } | Op::Unprotect { .. }) {
             self.state.marked = true;
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)

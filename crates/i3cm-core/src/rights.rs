@@ -143,6 +143,14 @@ pub struct Subject {
     /// own profile to one module (`None`: not narrowed). Every module frame narrows from these, so
     /// a module called from another one still sees its own settings.
     pub unnarrowed: Option<std::sync::Arc<HashMap<Uuid, Vec<EffRight>>>>,
+    /// The rooms of the tenant protected against writing: a path through one of them (the room
+    /// itself or one above it) counts only for the arts of [`Art::free_under_protection`]. Empty
+    /// for the kernel, which a protection never binds.
+    pub protected: Vec<Uuid>,
+    /// The protected room that last turned a decision from allowed into refused, with the art
+    /// (shared by the clones of one request's subject): such a refusal is reported as
+    /// `room.protected` instead of `rights.denied`.
+    pub protect_hit: std::sync::Arc<std::sync::Mutex<Option<(Uuid, Art)>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,9 +187,60 @@ impl RoomSets {
 impl Subject {
     /// Decide whether `me` may perform `art` on the type part `type_name` of an object that lies
     /// at `places`. Use `*` as type for place/remove/delete of whole objects.
+    ///
+    /// A path through a protected room grants only the arts free under protection; blocks still
+    /// act from every path. Where that turns an allowed decision into a refusal, the protecting
+    /// room is noted ([`Subject::take_protect_hit`]).
     pub fn decide(&self, art: Art, type_name: &str, places: &Places) -> Decision {
-        if self.guardian && self.reaches_as_guardian(places) {
-            let room = places.first().and_then(|p| p.first()).copied().unwrap_or_default();
+        if let Some(room) = self.protecting(art, places) {
+            let free: Vec<Vec<Uuid>> = places.iter().filter(|p| !self.on_protected(p)).cloned().collect();
+            let d = self.decide_on(art, type_name, places, &free);
+            if matches!(d, Decision::Denied) && self.decide_on(art, type_name, places, places).allowed() {
+                self.note_protect_hit(room, art);
+            }
+            return d;
+        }
+        self.decide_on(art, type_name, places, places)
+    }
+
+    /// The protected room on one of `places` that keeps `art` from counting there, if any (none
+    /// for the arts free under protection and for the kernel).
+    pub fn protecting(&self, art: Art, places: &Places) -> Option<Uuid> {
+        if self.protected.is_empty() || art.free_under_protection() || self.account.is_nil() {
+            return None;
+        }
+        places.iter().flat_map(|p| p.iter()).find(|r| self.protected.contains(r)).copied()
+    }
+
+    /// Whether the path (a room with its ancestors) runs through a protected room.
+    pub fn on_protected(&self, path: &[Uuid]) -> bool {
+        path.iter().any(|r| self.protected.contains(r))
+    }
+
+    /// Note that the protection of `room` refused `art` (see [`Subject::protect_hit`]).
+    pub fn note_protect_hit(&self, room: Uuid, art: Art) {
+        *self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()) = Some((room, art));
+    }
+
+    /// The protected room (with the art) that last refused, taken out.
+    pub fn take_protect_hit(&self) -> Option<(Uuid, Art)> {
+        self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Put back a protected room noted before (see [`Subject::take_protect_hit`]).
+    pub fn restore_protect_hit(&self, hit: Option<(Uuid, Art)>) {
+        if hit.is_some() {
+            *self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()) = hit;
+        }
+    }
+
+    /// [`Subject::decide`] with blocks taken from `places` and plus rights (and the guardian
+    /// role) from `free`, the paths a protection leaves.
+    fn decide_on(&self, art: Art, type_name: &str, places: &Places, free: &Places) -> Decision {
+        // every path protected: nothing is left for the guardian role either
+        let reach = !(free.is_empty() && !places.is_empty()) && self.reaches_as_guardian(free);
+        if self.guardian && reach {
+            let room = free.first().and_then(|p| p.first()).copied().unwrap_or_default();
             return Decision::Allowed { carrier: self.account, profile: "guardian".into(), room };
         }
         let lies_below = |room: &Uuid| places.iter().any(|p| p.contains(room));
@@ -196,9 +255,10 @@ impl Subject {
                 }
             }
         }
+        let free_below = |room: &Uuid| free.iter().any(|p| p.contains(room));
         for c in &self.carriers {
             for r in self.rights.get(c).into_iter().flatten() {
-                if r.sign == Sign::Plus && lies_below(&r.room) && r.covers(art, type_name) {
+                if r.sign == Sign::Plus && free_below(&r.room) && r.covers(art, type_name) {
                     return Decision::Allowed { carrier: *c, profile: r.profile.clone(), room: r.room };
                 }
             }
@@ -451,6 +511,34 @@ mod tests {
         let none = s.for_module("c");
         assert!(!none.rights[&f.me].iter().any(|r| r.profile == crate::catalog::SELF_PROFILE), "no settings type of c: no own right");
         assert!(none.for_module("a").may(Art::Read, "a:Settings", &in_own));
+    }
+
+    #[test]
+    fn a_protected_path_grants_only_reading() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, protected: vec![f.sub], ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::All], &["*"], f.root)]);
+        let in_sub = one(&[f.root, f.sub]);
+        for art in [Art::Read, Art::History, Art::Derive, Art::Protect] {
+            assert!(s.may(art, "x:T", &in_sub), "{art:?} stays");
+        }
+        for art in [Art::Write, Art::Create, Art::Place, Art::Remove, Art::Delete, Art::Grant, Art::Freeze] {
+            assert_eq!(s.decide(art, "x:T", &in_sub), Decision::Denied, "{art:?} is refused");
+            assert_eq!(s.take_protect_hit(), Some((f.sub, art)), "the protecting room is noted");
+        }
+        // another, unprotected placement still counts
+        let two = vec![vec![f.root, f.sub], vec![f.root, f.other]];
+        assert!(s.may(Art::Write, "x:T", &two));
+        assert!(s.may(Art::Write, "x:T", &one(&[f.root])), "the room above is free");
+        // the guardian role is bound as well, the kernel is not
+        s.guardian = true;
+        assert!(!s.may(Art::Write, "x:T", &in_sub));
+        s.account = Uuid::nil();
+        assert!(s.may(Art::Write, "x:T", &in_sub), "the kernel is never bound");
+        // a refusal for want of a right is not the protection's
+        let s = Subject { account: f.me, carriers: vec![f.me], protected: vec![f.sub], ..Default::default() };
+        assert!(!s.may(Art::Write, "x:T", &in_sub));
+        assert_eq!(s.take_protect_hit(), None);
     }
 
     #[test]

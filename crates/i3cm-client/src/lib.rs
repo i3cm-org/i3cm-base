@@ -231,6 +231,17 @@ impl Order {
         self.ops.push(json!({"op": "unhide", "id": id.id_ref()}));
         self
     }
+    /// Protect room `room` against writing: a path through it grants only reading, earlier
+    /// versions and derived texts until the protection is lifted.
+    pub fn protect(&mut self, room: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "protect", "room": room.id_ref()}));
+        self
+    }
+    /// Lift the protection of room `room`.
+    pub fn unprotect(&mut self, room: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unprotect", "room": room.id_ref()}));
+        self
+    }
     /// Hold the object until the order ends, without writing it (serializes orders on it).
     pub fn hold(&mut self, id: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "hold", "id": id.id_ref()}));

@@ -852,6 +852,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "the placement comes with the object's whole or with a placement rule (params name it); take the whole out of the room or detach the part, or change what triggers the rule",
     ),
     ("room.not_empty", "move or delete the room's objects first"),
+    (
+        "room.protected",
+        "the room named in room is protected against writing; reading, earlier versions and derived texts stay. Lift the protection with POST /v1/rooms/{id}/unprotect (the right protect on rooms), or write through a room that is not protected",
+    ),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),
     ("saveconflict.bad_after", "pass as after the next marker of the previous page of GET /v1/save-conflicts, or leave it out"),

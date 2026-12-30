@@ -448,6 +448,8 @@ impl Store {
                 root: Uuid::nil(),
                 personal: Uuid::nil(),
                 unnarrowed: None,
+                protected: vec![],
+                protect_hit: Default::default(),
             },
             root,
             inactive,

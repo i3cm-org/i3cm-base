@@ -610,6 +610,9 @@ fn base_router(store: Store) -> Router {
         .route("/v1/me/groups", get(my_groups))
         .route("/v1/groups/{id}/members", get(members))
         .route("/v1/rooms", get(rooms))
+        .route("/v1/rooms/{id}", get(room_get))
+        .route("/v1/rooms/{id}/protect", post(room_protect))
+        .route("/v1/rooms/{id}/unprotect", post(room_unprotect))
         .route("/v1/rooms/{id}/children", get(room_children))
         .route("/v1/rooms/{id}/objects", get(room_objects))
         .route("/v1/rooms/{id}/path", get(room_path))
@@ -2822,6 +2825,24 @@ async fn unseat_holder(
     Query(d): Query<DryRun>,
 ) -> R<Json<Value>> {
     let op = Op::Unseat { room: id.to_string(), seat, holder: holder.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// A room's protection against writing (`GET /v1/rooms/{id}`).
+async fn room_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>) -> R<Json<Value>> {
+    let r = auth(&s, &h).await?;
+    Ok(Json(s.room_protection(&r.ctx, id).await?))
+}
+
+/// Protect a room against writing (`POST /v1/rooms/{id}/protect`): the order op `protect`.
+async fn room_protect(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
+    let op = Op::Protect { room: id.to_string() };
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
+}
+
+/// Lift the protection of a room (`POST /v1/rooms/{id}/unprotect`): the order op `unprotect`.
+async fn room_unprotect(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
+    let op = Op::Unprotect { room: id.to_string() };
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![op], ..Default::default() }).await
 }
 

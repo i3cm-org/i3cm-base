@@ -146,6 +146,17 @@ pub enum Op {
     Unhide {
         id: String,
     },
+    /// Protect room `room` against writing: from then on a path through it grants only reading,
+    /// earlier versions and derived texts, to everyone but the kernel. No version; protecting a
+    /// protected room changes nothing.
+    Protect {
+        room: String,
+    },
+    /// Lift the protection of room `room` (the only write a protected room allows). Lifting the
+    /// protection of a room that is not protected changes nothing.
+    Unprotect {
+        room: String,
+    },
     /// Hold the object until the end of the order, without writing it: orders that hold or write
     /// the same object run one after another. No version, also on a frozen object.
     Hold {
@@ -1152,6 +1163,31 @@ fn no_freeze_error(m: &Model, x: Uuid, whole: Option<Uuid>, t: &str, set: &BTree
 
 fn denied(art: Art, t: &str) -> BaseError {
     BaseError::not_found("rights.denied", "not allowed or not found").with("art", art.as_str()).with("type", t)
+}
+
+/// The refusal of a write inside a protected room: `room` is the protecting room (the room itself
+/// or one above it), `art` what was refused.
+pub(crate) fn protected_error(room: Uuid, art: &str) -> BaseError {
+    BaseError::new(i3cm_core::ErrorKind::Forbidden, "room.protected", "the room is protected against writing")
+        .with("room", room.to_string())
+        .with("art", art)
+}
+
+/// A `rights.denied` that a protection caused (`hit`, see
+/// [`i3cm_core::rights::Subject::take_protect_hit`]) becomes `room.protected`; any other error
+/// stays as it is.
+pub(crate) fn protected_refusal(e: BaseError, hit: Option<(Uuid, Art)>) -> BaseError {
+    match hit {
+        Some((room, art)) if e.error_id == "rights.denied" => {
+            let named = e.params.get("art").and_then(Value::as_str).unwrap_or(art.as_str()).to_string();
+            let mut out = protected_error(room, &named);
+            for (k, v) in e.params.into_iter().filter(|(k, _)| k != "art" && k != "room") {
+                out = out.with(&k, v);
+            }
+            out
+        }
+        _ => e,
+    }
 }
 
 impl Store {
@@ -2639,6 +2675,14 @@ impl Exec<'_> {
         if !self.store.may_hide(self.tx, self.ctx, id, &path, &types).await? {
             return Err(denied(Art::Hide, ANY));
         }
+        // seeing hidden objects stays under a protection, hiding and showing again do not: the
+        // right has to come from a room no protection lies on
+        if let Some(room) = self.ctx.subject.protecting(Art::Write, &path) {
+            let free: Vec<Vec<Uuid>> = path.iter().filter(|p| !self.ctx.subject.on_protected(p)).cloned().collect();
+            if free.is_empty() || !self.store.may_hide(self.tx, self.ctx, id, &free, &types).await? {
+                return Err(protected_error(room, Art::Hide.as_str()));
+            }
+        }
         // what shapes rights and rooms never hides: rights would act from objects nobody sees
         if let Some(t) = types.keys().find(|t| i3cm_core::rights::STRUCTURAL.contains(&t.as_str())) {
             return Err(BaseError::conflict("hide.structural", "objects that shape rights, rooms and modules cannot be hidden")
@@ -2688,6 +2732,54 @@ impl Exec<'_> {
         let n = self.tx.execute("DELETE FROM object_hidden WHERE tenant_id=$1 AND object_id=$2", &[&tenant, &id]).await.map_err(db)?;
         if n > 0 {
             crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, self.ctx.me(), "unhide", Some(&id.to_string())).await?;
+        }
+        Ok(())
+    }
+
+    /// Protect room `id` against writing (`on`) or lift its protection: a row in `room_protect`
+    /// and a line in the audit trail (`protect`, `unprotect`), no version of the room. Needs read
+    /// on the room and `protect` on rooms at the room itself; the root is never protected. The
+    /// rights of the order act with the new state at once.
+    async fn protect(&mut self, id: Uuid, on: bool) -> Result<()> {
+        let tenant = self.tenant();
+        if !self.new_objects.contains(&id) && !self.store.readable_on(self.tx, self.ctx, id).await? {
+            return Err(not_found(id));
+        }
+        if !types_of(self.tx, tenant, id, None).await?.contains_key(ROOM) {
+            return Err(BaseError::invalid("room.unknown", "unknown room").with("room", id.to_string()));
+        }
+        if id == self.ctx.root {
+            return Err(BaseError::invalid("room.root_fixed", "the root room cannot be protected").with("room", id.to_string()));
+        }
+        self.lock_placing(&[id]).await?;
+        self.live(id).await?;
+        let path = anc_path(self.tx, tenant, id).await?;
+        if !self.ctx.subject.kernel() && !self.ctx.subject.may(Art::Protect, ROOM, &one(&path)) {
+            return Err(denied(Art::Protect, ROOM).with("room", id.to_string()));
+        }
+        let me = self.ctx.me();
+        let n = if on {
+            let behalf = self.ctx.order.holder.filter(|h| *h != me);
+            self.tx
+                .execute(
+                    "INSERT INTO room_protect (tenant_id, room_id, by_account, on_behalf_of) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                    &[&tenant, &id, &me, &behalf],
+                )
+                .await
+                .map_err(db)?
+        } else {
+            self.tx.execute("DELETE FROM room_protect WHERE tenant_id=$1 AND room_id=$2", &[&tenant, &id]).await.map_err(db)?
+        };
+        if n > 0 {
+            let action = if on { "protect" } else { "unprotect" };
+            crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, action, Some(&id.to_string())).await?;
+        }
+        // the rest of the order (and its hooks) acts with the new state
+        let protected = &mut self.ctx.subject.protected;
+        protected.retain(|r| *r != id);
+        if on {
+            protected.push(id);
+            protected.sort();
         }
         Ok(())
     }
@@ -3928,13 +4020,24 @@ impl Exec<'_> {
     /// and after an operation that can change it, also when its read check ran already before the
     /// hooks of module code (the `before` hooks' own operations may have filled it since) and
     /// whatever the operation applied in between (operations it applies in turn, a cascade).
+    ///
+    /// A `rights.denied` that only a protected room caused is answered as `room.protected`.
     pub(crate) async fn apply(&mut self, op: &Op) -> Result<()> {
         let changes = forget_seen(self.m, op, &mut self.seen);
+        // a protected room noted by an enclosing operation is kept for it
+        let outer = self.ctx.subject.take_protect_hit();
         let r = self.apply_op(op).await;
         if changes {
             self.seen.clear();
         }
-        r
+        let hit = self.ctx.subject.take_protect_hit();
+        match r {
+            Ok(()) => {
+                self.ctx.subject.restore_protect_hit(outer);
+                Ok(())
+            }
+            Err(e) => Err(protected_refusal(e, hit.or(outer))),
+        }
     }
 
     async fn apply_op(&mut self, op: &Op) -> Result<()> {
@@ -4650,6 +4753,14 @@ impl Exec<'_> {
             Op::Unhide { id } => {
                 let id = self.resolve(id)?;
                 self.unhide(id).await?;
+            }
+            Op::Protect { room } => {
+                let id = self.resolve(room)?;
+                self.protect(id, true).await?;
+            }
+            Op::Unprotect { room } => {
+                let id = self.resolve(room)?;
+                self.protect(id, false).await?;
             }
             Op::Hold { id } => {
                 let id = self.resolve(id)?;
@@ -5385,6 +5496,10 @@ impl Exec<'_> {
         }
         if !self.new_objects.contains(&child) && !self.store.readable_on(self.tx, self.ctx, child).await? {
             return Err(BaseError::not_found("object.not_found", "object not found").with("id", child.to_string()));
+        }
+        // a protected room stays where it hangs
+        if let Some(room) = self.store.protected_itself(self.ctx, Art::Remove, child) {
+            return Err(protected_error(room, Art::Remove.as_str()));
         }
         let (_, places) = self.live(child).await?;
         let to = one(&anc_path(self.tx, tenant, parent).await?);

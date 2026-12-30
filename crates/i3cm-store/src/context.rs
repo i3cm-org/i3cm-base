@@ -84,6 +84,10 @@ pub struct Delegated {
 pub const AGENT_EXCLUDED_PROFILES: [&str; 5] =
     ["base:admin", "base:operator", "base:installer", crate::agents::AGENT_INVITER, "base:backupReader"];
 
+/// The profile named by the right a module's carrier holds on its own: `protect` on the module's
+/// own rooms (no profile of a package; the kernel adds it when it loads the carrier's rights).
+pub const MODULE_ROOMS_PROFILE: &str = "base:moduleRooms";
+
 /// A right of a profile at the room an assignment lies in (`Some`), or at the right's fixed room
 /// (`None`, `profileRooms`; a right without one gives nothing then).
 fn placed(mut e: EffRight, at: Option<Uuid>) -> Option<EffRight> {
@@ -476,6 +480,28 @@ impl Store {
             }
         }
         subject.assigned_rooms.sort();
+        // a module's carrier may protect the module's own rooms (and lift the protection), so that
+        // its upgrade can lift and set again a protection in one order
+        if acting_as_module {
+            let modules: Vec<String> = c
+                .query("SELECT DISTINCT module FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&tenant, &account])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            for module in modules {
+                for room in self.module_rooms_on(c, tenant, &module).await?.into_values() {
+                    subject.rights.entry(account).or_default().push(EffRight {
+                        sign: Sign::Plus,
+                        arts: vec![Art::Protect],
+                        types: vec![i3cm_core::catalog::ROOM.to_string()],
+                        room,
+                        profile: MODULE_ROOMS_PROFILE.to_string(),
+                    });
+                }
+            }
+        }
 
         // a delegated account: never a guardian, never `grant`, and every block that hits the
         // person (through the person's own assignments or a group the person is in) hits it too
@@ -531,16 +557,26 @@ impl Store {
                 }
             }
         }
-        // whether the tenant hides anything: one index lookup in the same round trip
-        let (development, time_zone, configs, operator, hides): (bool, Option<String>, Option<Vec<String>>, bool, bool) = c
+        // whether the tenant hides anything (one index lookup) and the rooms it protects against
+        // writing, in the same round trip
+        let (development, time_zone, configs, operator, hides, protected): (
+            bool,
+            Option<String>,
+            Option<Vec<String>>,
+            bool,
+            bool,
+            Vec<Uuid>,
+        ) = c
             .query_opt(
-                "SELECT development, time_zone, search_configs, operator, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1) FROM tenant WHERE id=$1",
+                "SELECT development, time_zone, search_configs, operator, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1), \
+                 ARRAY(SELECT p.room_id FROM room_protect p WHERE p.tenant_id=$1 ORDER BY p.room_id) FROM tenant WHERE id=$1",
                 &[&tenant],
             )
             .await
             .map_err(db)?
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-            .unwrap_or((false, None, None, false, false));
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+            .unwrap_or((false, None, None, false, false, vec![]));
+        subject.protected = protected;
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
         Ok(Ctx {

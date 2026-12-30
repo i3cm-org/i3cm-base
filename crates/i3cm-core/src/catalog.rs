@@ -755,6 +755,9 @@ pub enum Art {
     History,
     /// Hide an object and show it again, and see hidden objects.
     Hide,
+    /// Protect a room against writing and lift the protection again (a right on `base:Room`,
+    /// checked at the room itself).
+    Protect,
     /// Read the backup of tenants (the routes under `/v1/backup/` and contents named with
     /// `tenant`); never part of the joker `*`.
     Backup,
@@ -765,7 +768,7 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 11] = [
+    pub const EVERY: [Art; 12] = [
         Art::Read,
         Art::Write,
         Art::Create,
@@ -777,11 +780,20 @@ impl Art {
         Art::Derive,
         Art::History,
         Art::Hide,
+        Art::Protect,
     ];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
         matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
+    }
+
+    /// Arts a path through a protected room still grants: reading, earlier versions, derived
+    /// texts (they change no data), the protection itself, and reading the backup. Hiding counts
+    /// here too, because the same right lets a caller see hidden objects; hiding and showing again
+    /// under a protection are refused by the order operation itself.
+    pub fn free_under_protection(&self) -> bool {
+        matches!(self, Art::Read | Art::History | Art::Derive | Art::Protect | Art::Backup | Art::Hide)
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -805,6 +817,7 @@ impl Art {
             Art::Derive => "derive",
             Art::History => "history",
             Art::Hide => "hide",
+            Art::Protect => "protect",
             Art::Backup => "backup",
             Art::All => "*",
         }

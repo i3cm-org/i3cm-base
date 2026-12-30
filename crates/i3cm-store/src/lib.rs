@@ -32,6 +32,7 @@ pub mod pages;
 pub mod pane;
 pub mod park;
 pub(crate) mod parts;
+pub mod protect;
 pub mod purge;
 pub mod read;
 pub mod redact;

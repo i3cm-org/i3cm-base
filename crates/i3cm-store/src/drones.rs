@@ -1181,6 +1181,15 @@ impl Store {
         let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
             return Ok(Some(ANY.to_string()));
         };
+        // a protected room itself is neither deleted nor frozen
+        if let Some(room) = self.protected_itself(ctx, art, id) {
+            let mut free = ctx.clone();
+            free.subject.protected.clear();
+            if Box::pin(self.whole_right(c, &free, art, id, fresh, except_own)).await?.is_none() {
+                ctx.subject.note_protect_hit(room, art);
+            }
+            return Ok(Some(i3cm_core::catalog::ROOM.to_string()));
+        }
         // every live placement counts: modules place objects by rule and parts through their
         // whole only
         if ctx.subject.may(art, ANY, &st.places) {
