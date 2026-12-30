@@ -113,19 +113,21 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   link for another device, valid for 72 hours, and copies it to the clipboard where the browser
   allows it; the open invitations (`GET /v1/invitations`) with their expiry and "Revoke"
   (`DELETE /v1/invitations/{id}`).
-* **Conflicts** (every account, "Save conflicts" in the person menu): the person's open conflicts,
-  saves the server refused and kept for them (`GET /v1/save-conflicts`), with document, reason,
-  time, size and "Open". One conflict shows its reason, "Download"
+* **Conflicts** (every signed-in person; not drones or invited agents; "Save conflicts" in the
+  person menu): the person's open conflicts, regular saves of the online office that the server
+  refused and kept for them (see [api.md](api.md#save-conflicts); `GET /v1/save-conflicts`), with
+  document, reason, time, size and "Open". One conflict shows its reason, "Download"
   (`GET /v1/objects/{id}/content`) and the document's version now, and offers "Accept"
   (`POST /v1/save-conflicts/{id}/accept` with `expectVersion`; it makes the conflict the
   document's next version and replaces the current content), "Discard"
   (`POST /v1/save-conflicts/{id}/discard`) and "Keep as a new document"
   (`POST /v1/save-conflicts/{id}/keep` with room, types and name). Accept and Discard ask first.
+  Each of the three ends the conflict; a refused one leaves it open and shows why.
   A conflict cannot be edited: to merge, download it, work the changes into the document and
   discard the conflict. When the document cannot be read there is no "Accept"; keeping it as a
   new document is then the way to keep the work. These are whole saves kept by the server, not
   the field-level conflicts of the object form, which are resolved in the form with "Take
-  theirs" (see Object forms).
+  theirs" and "Keep mine" (see Object forms).
 * **Drones** (tenant administrators): the drones of the tenant (`GET /v1/drones`) with state,
   last contact, open locks, queue per filter and the number of errors, and per drone "Switch off"
   or "Switch on" (`POST /v1/drones/{id}/deactivate`, `POST /v1/drones/{id}/activate`) and "New
