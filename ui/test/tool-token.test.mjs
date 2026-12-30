@@ -69,8 +69,10 @@ test("the page issues on the click only, with purpose personal-tool, never on op
   assert.doesNotMatch(body, /console\.|localStorage|sessionStorage|location\.hash\s*=/);
   assert.match(body, /history\.replaceState\(null, "", location\.pathname \+ location\.search\)/, "the address goes after issuing");
   // a page left while the token was issued: revoked at once, the address of what is shown stays
-  const left = body.indexOf("if (!page.isConnected) {"), revoke = body.indexOf('method: "DELETE"'), strip = body.indexOf("history.replaceState(");
+  const left = body.indexOf("if (!page.isConnected || location.hash !== shownAt || nav.session !== session) {"), revoke = body.indexOf('method: "DELETE"'), strip = body.indexOf("history.replaceState(");
   assert.ok(post < left && left < revoke && revoke < strip, "connected check and revocation before the address goes");
+  assert.match(body, /if \(t\?\.id && nav\.session === session\)/, "revoked only in the session that issued it");
+  assert.match(body, /days\.setAttribute\("aria-invalid", String\(ttl == null\)\)/, "aria-invalid true or false, never empty");
   assert.match(body, /if \(!t\?\.token\)/, "an answer without a token is an error, not an empty field");
   assert.match(body, /r\.headers\?\.get\?\.\("Date"\)/, "the note on an early end counts from the server's time");
 });

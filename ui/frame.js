@@ -2340,11 +2340,11 @@ async function showToolToken(req) {
   issue.addEventListener("click", async () => {
     if (issue.disabled) return;
     const ttl = toolTtl(days.value);
-    days.toggleAttribute("aria-invalid", ttl == null);
+    days.setAttribute("aria-invalid", String(ttl == null));
     if (ttl == null) { msg.textContent = fill(T("Enter whole days from 1 to {n}."), { n: TOOL_TTL_MAX }); days.focus(); return; }
     msg.textContent = "";
     issue.disabled = true;
-    const asked = Date.now();
+    const asked = Date.now(), shownAt = location.hash, session = nav.session;
     let t, served = asked;
     try {
       const r = await api("/v1/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose: TOOL_PURPOSE, label: label.value.trim(), ttl }) });
@@ -2353,10 +2353,11 @@ async function showToolToken(req) {
       if (Number.isFinite(d)) served = d;
       t = await r.json();
     } catch (e) { issue.disabled = false; if (e?.status !== 401) msg.textContent = errText(e); return; }
-    // the page was left while it was issued (another address, the session ended): nobody saw the
-    // token and the frame lists none, so it is revoked at once; the address of what is shown stays
-    if (!page.isConnected) {
-      if (t?.id) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" }).catch(() => {});
+    // the page was left while it was issued (another address, also one still opening, or the
+    // session ended): nobody saw the token and the frame lists none, so in the same session it is
+    // revoked at once; the address of what is shown stays
+    if (!page.isConnected || location.hash !== shownAt || nav.session !== session) {
+      if (t?.id && nav.session === session) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" }).catch(() => {});
       return;
     }
     if (!t?.token) { issue.disabled = false; msg.textContent = T("The server sent no token."); return; }
@@ -2383,7 +2384,7 @@ async function showToolToken(req) {
   done(
     el("p", {}, `${T("Issued for")}: `, el("strong", {}, $("#user").textContent || T("Account"))),
     el("p", { class: "tt-warning" }, T("This token acts with your rights. Paste it only into a program of your own.")),
-    el("p", {}, T("This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.")),
+    req.label ? el("p", {}, T("This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.")) : "",
     el("div", { class: "tt-row" },
       el("div", { class: "sc-field" }, el("label", { class: "sc-field" }, T("Label"), " ", label), el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
       el("label", { class: "sc-field" }, fill(T("Valid for (days, at most {n})"), { n: TOOL_TTL_MAX }), " ", days)),

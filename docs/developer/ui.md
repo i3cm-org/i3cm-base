@@ -141,9 +141,9 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   again and the end from `expiresAt` of the answer; when that end is more than an hour earlier
   than the days asked (by the server's time), a note says that a token issued there ends no later
   than the current sign-in. The address is then removed from the address bar, so a reload does not
-  offer the form again; a token issued after the person left the page is revoked at once, since
-  nobody saw it. Because the label comes with the link, the page says so and asks to issue only
-  what the person asked for. A refusal (for example `token.bad_purpose` for a caller that is no person, or
+  offer the form again; a token issued after the person left the page is revoked at once while
+  the same sign-in lasts, since nobody saw it. When the link brings a label, the page says so and
+  asks to issue only what the person asked for. A refusal (for example `token.bad_purpose` for a caller that is no person, or
   `token.tool_cannot_issue`) is shown with the server's message and hint, and the form stays.
   Another or a missing `purpose` shows an error and no form; without the feature
   `personal-tool-tokens` (`GET /v1/version`) the page says that this kernel cannot do that yet, and
