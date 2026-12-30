@@ -2195,7 +2195,7 @@ async function showSaveConflicts(caseId) {
     );
     focusHeading();
   };
-  const one = async (id) => {
+  const one = async (id, typed = null) => {
     msg.textContent = "";
     const c = ((await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? []).find((x) => x.id === id);
     if (!c) return list();
@@ -2204,9 +2204,10 @@ async function showSaveConflicts(caseId) {
     try { orig = await (await api(`/v1/objects/${encodeURIComponent(c.original)}`)).json(); } catch { orig = null; }
     // plain inputs with a visible label (the frame registers no text-field element)
     const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", autocomplete: "off", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
-    const [room, roomField] = field(T("Room (id)"), orig?.room ?? "");
-    const [types, typesField] = field(T("Types (comma-separated)"), (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
-    const [name, nameField] = field(T("Name"), c.originalName ?? "");
+    // shown anew after a refusal, the fields keep what was typed
+    const [room, roomField] = field(T("Room (id)"), typed?.room ?? orig?.room ?? "");
+    const [types, typesField] = field(T("Types (comma-separated)"), typed?.types ?? (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
+    const [name, nameField] = field(T("Name"), typed?.name ?? c.originalName ?? "");
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
       el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
@@ -2223,7 +2224,7 @@ async function showSaveConflicts(caseId) {
           const text = errText(e);
           // only a changed document needs the version anew; otherwise the view (and what was
           // typed into the fields) stays
-          if (e?.error_id === "version.changed") try { await one(c.id); } catch { /* the message below still says why */ }
+          if (e?.error_id === "version.changed") try { await one(c.id, { room: room.value, types: types.value, name: name.value }); } catch { /* the message below still says why */ }
           msg.textContent = text;
           return;
         }
