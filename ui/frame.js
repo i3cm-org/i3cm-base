@@ -2203,7 +2203,7 @@ async function showSaveConflicts(caseId) {
     let orig = null;
     try { orig = await (await api(`/v1/objects/${encodeURIComponent(c.original)}`)).json(); } catch { orig = null; }
     // plain inputs with a visible label (the frame registers no text-field element)
-    const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
+    const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", autocomplete: "off", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
     const [room, roomField] = field(T("Room (id)"), orig?.room ?? "");
     const [types, typesField] = field(T("Types (comma-separated)"), (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
     const [name, nameField] = field(T("Name"), c.originalName ?? "");
@@ -2211,7 +2211,7 @@ async function showSaveConflicts(caseId) {
     page.replaceChildren(
       el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
       el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
-      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && uiLang !== "de" ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
+      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
       orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
@@ -2221,7 +2221,9 @@ async function showSaveConflicts(caseId) {
           // refused (for instance the document changed meanwhile): show the conflict anew with the
           // document's version now, and the reason
           const text = errText(e);
-          try { await one(c.id); } catch { /* the message below still says why */ }
+          // only a changed document needs the version anew; otherwise the view (and what was
+          // typed into the fields) stays
+          if (e?.error_id === "version.changed") try { await one(c.id); } catch { /* the message below still says why */ }
           msg.textContent = text;
           return;
         }
@@ -2254,7 +2256,7 @@ async function showAgents() {
   current = null;
   const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
-  const label = el("input", { type: "text", class: "of-input", placeholder: T("Label"), "aria-label": T("Label"), maxlength: "100" });
+  const label = el("input", { type: "text", class: "of-input", maxlength: "100" });
   const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
   const run = (f) => async () => {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
@@ -2275,7 +2277,7 @@ async function showAgents() {
             el("fluent-button", { size: "small", onclick: run(async () => { await api(`/v1/agent-invitations/${i.id}`, { method: "DELETE" }); msg.textContent = ""; render(); }) }, T("Revoke")))))),
       el("h2", {}, T("Invite an agent")),
       el("p", {}, T("The agent gets a copy of your rights as they are now, never administration or the right to grant.")),
-      label, " ", mode, " ",
+      el("label", { class: "sc-field" }, T("Label"), " ", label), " ", mode, " ",
       el("fluent-button", { appearance: "primary", onclick: run(async () => {
         const i = await (await post("/v1/agent-invitations", { label: label.value, mode: mode.value })).json();
         // the secret is shown once and kept nowhere in the page
