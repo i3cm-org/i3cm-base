@@ -5443,10 +5443,9 @@ async fn wopi_save_in_a_protected_room_becomes_a_save_conflict() {
     assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
     // a new pass opens for viewing only
     assert_eq!(session(&person, doc, "edit").await.1["mode"], "view");
+    // lifted: the office's next save under its lock goes through
     env.admin.post_value(&format!("/rooms/{room}/unprotect"), &json!({})).await.unwrap();
-    let t = token(&person, doc, "edit").await;
-    assert_eq!(office.post(doc, &t, "LOCK", "Q", &[]).await.status().as_u16(), 200);
-    assert_eq!(office.put(doc, &t, "Q", b"v2", &[]).await.status().as_u16(), 200);
+    assert_eq!(office.put(doc, &t, "P", b"v2", &[]).await.status().as_u16(), 200);
     assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
 }
 
