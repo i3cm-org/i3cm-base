@@ -18,10 +18,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   there stay as they are, freezing is refused, and a save of an online office there becomes a save
   conflict with the reason `denied`. `GET /v1/rooms/{id}` answers `protected`, `protectedAt`,
   `protectedBy` and `_may.protect`. The root room is never protected (`room.root_fixed`, 400).
-  Placement rules pass over objects whose move would cross a protection and place them once it is
-  lifted; deleting or deactivating an account still ends its assignments in a protected area. New
-  tables `room_protect` (created at start; the restore rebuilds it from the audit trail) and
-  `rules_deferred` (objects a rule passed over, not in backups). New feature `room-protect` in `GET /v1/version`.
+  Placement rules (also the withdrawal of a rule a module version drops) pass over objects whose
+  move would cross a protection and place them once it is lifted; a rule that fails then leaves
+  the object as it was and never holds up the lift. Deleting an account still ends its
+  assignments and seats in a protected area; deactivating one ends nothing. New tables
+  `room_protect` (created at start; the restore rebuilds it from the audit trail) and
+  `rules_deferred` (objects a rule passed over, not in backups: after a restore such rules apply
+  again only when the object is written or the module's rules change). New feature `room-protect` in `GET /v1/version`.
   **Upgrade note for clients and modules:** there is a new art `protect` (on `base:Room`, checked
   at the room). `*` includes it, the guardian role holds it, and a module's carrier holds it on
   the module's own rooms, so an `upgrade` hook can lift a protection, write and set it again in one

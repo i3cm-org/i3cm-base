@@ -219,11 +219,14 @@ is never protected (`room.root_fixed`).
 - **Assignments stay.** Assignments in the protected area keep giving reading, but none is made,
   ended, or filled or emptied as a seat until the protection is lifted; a holder cannot take
   itself off a seat there either. The life of an account goes on, though: when an account or a
-  group is deleted or deactivated, its assignments and memberships in a protected area end with
-  it, as they would anywhere.
+  group is deleted, its assignments, memberships and seats end with it, also in a protected area.
+  Deactivating an account ends none of them.
 - **Placement rules wait.** A module's placement rule that would move an object into or out of
   the protected area, or move a room there, passes the object over; lifting the protection lets
-  the rules place it then.
+  the rules place it then. Should a rule fail for such an object at that point, the object stays
+  where it is and the protection is lifted all the same; the rule acts again the next time the
+  object is written. After a restore from a backup, the objects passed over are no longer known:
+  the rules act on them only when they are next written or the module's rules change.
 - **Orders already running.** Rights are read when an order starts: an order that began before the
   protection was set may still finish its writes, as after a right withdrawn while it ran.
 - **Frozen stays frozen.** Freezing is refused under the protection; objects frozen before stay

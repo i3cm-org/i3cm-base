@@ -677,6 +677,9 @@ pub(crate) struct Exec<'a> {
     /// [`crate::session::Session::reserve_create`]), for a `delete` the parts whose hooks ran
     /// (see [`crate::session::Session::cascade_parts`]).
     pub(crate) reserved: Option<Prepared>,
+    /// Rooms whose protection this order lifted: the objects placement rules passed over there
+    /// get the rules again after the order's own rules, each in a savepoint of its own.
+    pub(crate) released: Vec<Uuid>,
 }
 
 /// What the session laid out for an operation before its hooks ran.
@@ -2833,18 +2836,11 @@ impl Exec<'_> {
             let action = if on { "protect" } else { "unprotect" };
             crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, action, Some(&id.to_string())).await?;
         }
-        // the objects placement rules passed over at this room: the rules look at them again at
-        // the end of this order
-        if !on {
-            let back: Vec<Uuid> = self
-                .tx
-                .query("DELETE FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2 RETURNING object_id", &[&tenant, &id])
-                .await
-                .map_err(db)?
-                .iter()
-                .map(|r| r.get(0))
-                .collect();
-            self.ends.extend(back);
+        // the objects placement rules passed over at this room: the rules look at them again
+        // after the order's own rules, each on its own (see `Session::settle_rules`); their notes
+        // stay until then
+        if !on && !self.released.contains(&id) {
+            self.released.push(id);
         }
         // the rest of the order (and its hooks) acts with the new state
         let protected = &mut self.ctx.subject.protected;

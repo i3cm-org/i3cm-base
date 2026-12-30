@@ -1615,16 +1615,23 @@ lifts in an `order()` call acts with the new state in its later calls of the sam
 * Assignments, memberships and seats in the protected area stay and keep acting; creating,
   ending, seating and unseating there are refused (`art` `grant`) until the protection is lifted,
   also a holder taking itself off a seat. The life of an account is not held up by a protection:
-  when an account (or group) is deleted or deactivated elsewhere, its memberships and assignments
-  in a protected area end with it, as they would anywhere.
+  when an account (or group) is deleted, its assignments, memberships and seats end with it, also
+  in a protected area. Deactivating an account ends none of them, here or anywhere.
 * Attaching or detaching a type on the protected room itself is refused like writing it; ending
   its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting a whole
   elsewhere does not take its parts out of a protected area: a part that lies there by a placement
   of its own (not only through its whole), and nowhere unprotected by one, refuses the delete.
 * Placement rules neither put an object into a protected area nor take one out of it, nor move a
   protected room or a room below it (rule `parent`): the rule passes the object over (logged at
-  info with rule, room and object) and the order or rules run goes on. The order that lifts the
-  protection applies the rules to the objects passed over at that room again, at its end.
+  info with rule, room and object) and the order or rules run goes on; so does a module version
+  that drops a rule, for the placements of that rule. The objects passed over are noted (table
+  `rules_deferred`). The order that lifts the protection applies the rules to the objects passed
+  over at that room again, after its own rules, each object on its own: a rule or assurance that
+  fails for one of them (its target was deleted meanwhile, say) leaves that object as it was,
+  keeps its note and is logged at warn with room, object, rule and error id; lifting the
+  protection succeeds anyway. The rules act on such an object again when it is next written or
+  its module's rules change. The notes are not in backups: after a restore, deferred rules apply
+  again only when the object is written or the module's rules change.
 * Rights are read when an order starts: an order that loaded them before another order protected
   a room may still commit its writes there, the same as an order whose right was withdrawn while
   it ran.
