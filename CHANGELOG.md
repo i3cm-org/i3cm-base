@@ -14,6 +14,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Rights beyond its own tree in a module preview are notes, not errors.** The module console
   and the operator UI show a right a module asks for outside its own tree as a yellow note
   instead of a red error; it never blocks an activation.
+- **The online office's refused saves are called conflicts in the UI.** The page of saves the
+  kernel refused but kept is headed "Conflicts" ("Konflikte"); a single case reads "Conflict:"
+  with the document's name, and its note says the save did not reach the document and can be
+  accepted as the next version, discarded or kept as a new document. The page keeps the typed
+  fields when it shows a conflict anew and reads it anew after a newer save. Routes and actions
+  are unchanged.
+- **The help mark at a seat is drawn by CSS**, a letter in a circle, so that it shows the same
+  with every font.
 
 ## 0.13.0-beta.5.1 (2026-12-29)
 
