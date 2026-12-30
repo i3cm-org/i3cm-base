@@ -154,6 +154,7 @@ const UI_DE = {
   "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
   "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
+  "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "Actions": "Aktionen", "Keep": "Behalten",
   "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
   "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
   "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
@@ -161,8 +162,8 @@ const UI_DE = {
   "someone else held the document, or your session had ended": "jemand anderes hatte das Dokument in Arbeit, oder deine Sitzung war abgelaufen",
   "someone else saved the document in between": "jemand anderes hat das Dokument zwischendurch gespeichert",
   "a module refused the content": "ein Modul hat den Inhalt abgelehnt",
-  "Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document.":
-    "Dein Speichern ist nicht im Dokument angekommen: Das ist ein Konflikt. Der Kern bewahrt ihn hier für dich auf; bearbeiten lässt er sich nicht. Übernimm ihn als nächste Fassung des Dokuments (der aktuelle Inhalt wird dabei ersetzt) oder verwirf ihn. Willst du beides zusammenführen, lade ihn herunter, arbeite deine Änderungen in das Dokument ein und verwirf dann den Konflikt. Du kannst ihn auch als neues Dokument behalten.",
+  "Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.":
+    "Deine Änderungen sind nicht im Dokument angekommen: Das ist ein Konflikt. Dein gespeicherter Stand wird hier aufbewahrt; bearbeiten lässt er sich nicht. Übernimm ihn als nächste Fassung des Dokuments (der aktuelle Inhalt wird dabei ersetzt) oder verwirf ihn. Willst du beides zusammenführen, lade ihn herunter, arbeite deine Änderungen in das Dokument ein und verwirf dann den Konflikt. Du kannst ihn auch als neues Dokument behalten; ist das Dokument nicht mehr lesbar, bewahrst du so deine Arbeit.",
   "Accept": "Übernehmen", "Keep as a new document": "Als neues Dokument behalten", "Discard": "Verwerfen",
   "Room (id)": "Raum (ID)", "Types (comma-separated)": "Typen (durch Komma getrennt)",
   "Accept this conflict as the document's next version? It replaces the current content.": "Diesen Konflikt als nächste Fassung übernehmen? Er ersetzt den aktuellen Inhalt.",
@@ -2176,18 +2177,23 @@ async function showSaveConflicts(caseId) {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
   };
   const title = (c) => c.originalName || c.filename || c.original;
+  const size = (n) => fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) });
+  // after a change of view the focus goes to the new heading (the pressed button is gone)
+  const focusHeading = () => page.querySelector("h2")?.focus?.();
   const list = async () => {
     const cases = (await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? [];
     page.replaceChildren(
-      el("h2", {}, T("Conflicts")),
+      el("h2", { tabindex: "-1" }, T("Conflicts")),
       cases.length
-        ? el("table", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), ""].map((h) => el("th", {}, h))),
-          ...cases.map((c) => el("tr", {},
-            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, `${c.size} bytes`),
-            el("td", {}, el("fluent-button", { size: "small", onclick: () => one(c.id) }, T("Open"))))))
+        ? el("table", {}, el("caption", { class: "sr-only" }, T("Conflicts")),
+          el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
+          el("tbody", {}, ...cases.map((c) => el("tr", {},
+            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, size(c.size)),
+            el("td", {}, el("fluent-button", { size: "small", "aria-label": fill(T("Open conflict: {name}"), { name: title(c) }), onclick: () => one(c.id) }, T("Open")))))))
         : el("p", { class: "empty" }, T("No open conflicts.")),
       msg,
     );
+    focusHeading();
   };
   const one = async (id) => {
     msg.textContent = "";
@@ -2201,33 +2207,34 @@ async function showSaveConflicts(caseId) {
     const name = el("fluent-text-field", { value: c.originalName ?? "" }, T("Name"));
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
-      el("h2", {}, fill(T("Conflict: {name}"), { name: title(c) })),
-      el("p", {}, T("Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document.")),
-      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${c.size} bytes `,
+      el("h2", { tabindex: "-1" }, fill(T("Conflict: {name}"), { name: title(c) })),
+      el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
+      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
       orig ? el("fluent-button", { appearance: "primary", onclick: run(async () => {
         if (!confirm(T("Accept this conflict as the document's next version? It replaces the current content."))) return;
         await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version }));
         done();
-      }) }, T("Accept")) : "",
-      el("h3", {}, T("Keep as a new document")),
-      room, " ", types, " ", name, " ",
-      el("fluent-button", { onclick: run(async () => {
-        const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
-        if (name.value.trim()) body.name = name.value.trim();
-        await api(`/v1/save-conflicts/${c.id}/keep`, json(body));
-        done();
-      }) }, T("Keep as a new document")),
-      el("h3", {}, ""),
+      }) }, T("Accept")) : "", " ",
       el("fluent-button", { onclick: run(async () => {
         if (!confirm(T("Discard this conflict for good?"))) return;
         await api(`/v1/save-conflicts/${c.id}/discard`, json());
         done();
-      }) }, T("Discard")), " ",
+      }) }, T("Discard")),
+      el("div", { role: "group", "aria-labelledby": "sc-keep" },
+        el("h3", { id: "sc-keep" }, T("Keep as a new document")),
+        room, " ", types, " ", name, " ",
+        el("fluent-button", { onclick: run(async () => {
+          const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
+          if (name.value.trim()) body.name = name.value.trim();
+          await api(`/v1/save-conflicts/${c.id}/keep`, json(body));
+          done();
+        }) }, T("Keep"))),
       el("fluent-button", { onclick: () => list() }, T("Back")),
       msg,
     );
+    focusHeading();
   };
   try { await (caseId ? one(caseId) : list()); } catch (e) { page.replaceChildren(errorView(e)); }
 }
