@@ -153,7 +153,8 @@ const UI_DE = {
   "Search results for “{q}” in all types": "Suchergebnisse für „{q}“ in allen Typen", "Only types that have a default view are searched.": "Durchsucht werden nur Typen mit einer Standardansicht.",
   "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
-  "Save conflicts": "Speicherkonflikte", "No open save conflicts.": "Keine offenen Speicherkonflikte.",
+  "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
+  "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "1 byte": "1 Byte", "Actions": "Handlungen", "Open conflicts": "Offene Konflikte", "Keep": "Behalten",
   "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
   "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
   "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
@@ -161,12 +162,12 @@ const UI_DE = {
   "someone else held the document, or your session had ended": "jemand anderes hatte das Dokument in Arbeit, oder deine Sitzung war abgelaufen",
   "someone else saved the document in between": "jemand anderes hat das Dokument zwischendurch gespeichert",
   "a module refused the content": "ein Modul hat den Inhalt abgelehnt",
-  "Your save was not stored in the document. The kernel kept it here for you; it cannot be edited. Accept it as the document's new version, keep it as a new document, or discard it.":
-    "Dein Speichern ist nicht im Dokument angekommen. Der Kern hat es hier für dich aufbewahrt; bearbeiten lässt es sich nicht. Übernimm es als neue Fassung des Dokuments, behalte es als neues Dokument oder verwirf es.",
+  "Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.":
+    "Deine Änderungen sind nicht im Dokument angekommen: Das ist ein Konflikt. Dein gespeicherter Stand wird hier aufbewahrt; bearbeiten lässt er sich nicht. Übernimm ihn als nächste Fassung des Dokuments (der aktuelle Inhalt wird dabei ersetzt) oder verwirf ihn. Willst du beides zusammenführen, lade ihn herunter, arbeite deine Änderungen in das Dokument ein und verwirf dann den Konflikt. Du kannst ihn auch als neues Dokument behalten; ist das Dokument nicht mehr lesbar, bewahrst du so deine Arbeit.",
   "Accept": "Übernehmen", "Keep as a new document": "Als neues Dokument behalten", "Discard": "Verwerfen",
   "Room (id)": "Raum (ID)", "Types (comma-separated)": "Typen (durch Komma getrennt)",
-  "Write this save over the document's current version?": "Dieses Speichern über die aktuelle Fassung des Dokuments schreiben?",
-  "Discard this save for good?": "Dieses Speichern endgültig verwerfen?",
+  "Accept this conflict as the document's next version? It replaces the current content.": "Diesen Konflikt als nächste Fassung übernehmen? Er ersetzt den aktuellen Inhalt.",
+  "Discard this conflict for good?": "Diesen Konflikt endgültig verwerfen?",
   "Version of the document now:": "Fassung des Dokuments jetzt:", "The document cannot be read.": "Das Dokument ist nicht lesbar.",
 };
 /** A text of the frame in its language (English is the key). */
@@ -2165,8 +2166,8 @@ const SAVE_REASONS = {
   outdated: "someone else saved the document in between",
   hook: "a module refused the content",
 };
-/** The person's open save conflicts (refused saves the kernel kept), and one of them with
- *  accept, keep and discard. A case cannot be edited: the page says so. */
+/** The person's open conflicts (refused saves the kernel kept), and one of them with
+ *  accept, keep and discard. A conflict cannot be edited: the page says so. */
 async function showSaveConflicts(caseId) {
   current = null;
   const page = pageArea();
@@ -2176,58 +2177,77 @@ async function showSaveConflicts(caseId) {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
   };
   const title = (c) => c.originalName || c.filename || c.original;
+  const size = (n) => (n == null ? "" : Number(n) === 1 ? T("1 byte") : fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) }));
+  // after a change of view the focus goes to the new heading (the pressed button is gone)
+  const focusHeading = () => page.querySelector("h2")?.focus?.();
   const list = async () => {
     const cases = (await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? [];
     page.replaceChildren(
-      el("h2", {}, T("Save conflicts")),
+      el("h2", { tabindex: "-1", class: "sc-heading" }, T("Conflicts")),
       cases.length
-        ? el("table", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), ""].map((h) => el("th", {}, h))),
-          ...cases.map((c) => el("tr", {},
-            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", {}, `${c.size} bytes`),
-            el("td", {}, el("fluent-button", { size: "small", onclick: () => one(c.id) }, T("Open"))))))
-        : el("p", { class: "empty" }, T("No open save conflicts.")),
+        ? el("table", {}, el("caption", { class: "sr-only" }, T("Open conflicts")),
+          el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
+          el("tbody", {}, ...cases.map((c) => el("tr", {},
+            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", { class: "sc-size" }, size(c.size)),
+            el("td", {}, el("fluent-button", { size: "small", "aria-label": fill(T("Open conflict: {name}"), { name: title(c) }), onclick: () => one(c.id) }, T("Open")))))))
+        : el("p", { class: "empty" }, T("No open conflicts.")),
       msg,
     );
+    focusHeading();
   };
-  const one = async (id) => {
+  const one = async (id, typed = null) => {
     msg.textContent = "";
     const c = ((await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? []).find((x) => x.id === id);
     if (!c) return list();
     // the original as the person may read it now: its version (for accept), rooms and types
     let orig = null;
     try { orig = await (await api(`/v1/objects/${encodeURIComponent(c.original)}`)).json(); } catch { orig = null; }
-    const room = el("fluent-text-field", { value: orig?.room ?? "" }, T("Room (id)"));
-    const types = el("fluent-text-field", { value: (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", ") }, T("Types (comma-separated)"));
-    const name = el("fluent-text-field", { value: c.originalName ?? "" }, T("Name"));
+    // plain inputs with a visible label (the frame registers no text-field element)
+    const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", autocomplete: "off", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
+    // shown anew after a refusal, the fields keep what was typed
+    const [room, roomField] = field(T("Room (id)"), typed?.room ?? orig?.room ?? "");
+    const [types, typesField] = field(T("Types (comma-separated)"), typed?.types ?? (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
+    const [name, nameField] = field(T("Name"), typed?.name ?? c.originalName ?? "");
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
-      el("h2", {}, title(c)),
-      el("p", {}, T("Your save was not stored in the document. The kernel kept it here for you; it cannot be edited. Accept it as the document's new version, keep it as a new document, or discard it.")),
-      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${c.size} bytes `,
+      el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
+      el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
+      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
-      orig ? el("fluent-button", { appearance: "primary", onclick: run(async () => {
-        if (!confirm(T("Write this save over the document's current version?"))) return;
-        await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version }));
+      orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
+        if (!confirm(T("Accept this conflict as the document's next version? It replaces the current content."))) return;
+        try { await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version })); }
+        catch (e) {
+          // refused (for instance the document changed meanwhile): show the conflict anew with the
+          // document's version now, and the reason
+          const text = errText(e);
+          // a changed document, a newer save in the conflict or an ended conflict: read it anew
+          // (an ended one goes back to the list); otherwise the view and what was typed stay
+          if (["version.changed", "order.retry", "saveconflict.not_found"].includes(e?.error_id)) try { await one(c.id, { room: room.value, types: types.value, name: name.value }); } catch { /* the message below still says why */ }
+          msg.textContent = text;
+          return;
+        }
         done();
-      }) }, T("Accept")) : "",
-      el("h3", {}, T("Keep as a new document")),
-      room, " ", types, " ", name, " ",
+      } }, T("Accept")) : "", " ",
       el("fluent-button", { onclick: run(async () => {
-        const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
-        if (name.value.trim()) body.name = name.value.trim();
-        await api(`/v1/save-conflicts/${c.id}/keep`, json(body));
-        done();
-      }) }, T("Keep as a new document")),
-      el("h3", {}, ""),
-      el("fluent-button", { onclick: run(async () => {
-        if (!confirm(T("Discard this save for good?"))) return;
+        if (!confirm(T("Discard this conflict for good?"))) return;
         await api(`/v1/save-conflicts/${c.id}/discard`, json());
         done();
-      }) }, T("Discard")), " ",
+      }) }, T("Discard")),
+      el("div", { role: "group", "aria-labelledby": "sc-keep" },
+        el("h3", { id: "sc-keep" }, T("Keep as a new document")),
+        roomField, " ", typesField, " ", nameField, " ",
+        el("fluent-button", { onclick: run(async () => {
+          const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
+          if (name.value.trim()) body.name = name.value.trim();
+          await api(`/v1/save-conflicts/${c.id}/keep`, json(body));
+          done();
+        }) }, T("Keep"))),
       el("fluent-button", { onclick: () => list() }, T("Back")),
       msg,
     );
+    focusHeading();
   };
   try { await (caseId ? one(caseId) : list()); } catch (e) { page.replaceChildren(errorView(e)); }
 }
@@ -2237,7 +2257,7 @@ async function showAgents() {
   current = null;
   const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
-  const label = el("fluent-text-field", { placeholder: T("Label"), maxlength: "100" });
+  const label = el("input", { type: "text", class: "of-input", maxlength: "100" });
   const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
   const run = (f) => async () => {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
@@ -2258,7 +2278,7 @@ async function showAgents() {
             el("fluent-button", { size: "small", onclick: run(async () => { await api(`/v1/agent-invitations/${i.id}`, { method: "DELETE" }); msg.textContent = ""; render(); }) }, T("Revoke")))))),
       el("h2", {}, T("Invite an agent")),
       el("p", {}, T("The agent gets a copy of your rights as they are now, never administration or the right to grant.")),
-      label, " ", mode, " ",
+      el("label", { class: "sc-field" }, T("Label"), " ", label), " ", mode, " ",
       el("fluent-button", { appearance: "primary", onclick: run(async () => {
         const i = await (await post("/v1/agent-invitations", { label: label.value, mode: mode.value })).json();
         // the secret is shown once and kept nowhere in the page
