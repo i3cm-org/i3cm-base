@@ -107,7 +107,7 @@ async fn env() -> Env {
     Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant }
 }
 
-fn one(f: impl FnOnce(&mut Order)) -> Order {
+fn one(f: impl FnOnce(&mut Order) -> &mut Order) -> Order {
     let mut o = Order::new();
     f(&mut o);
     o
@@ -244,9 +244,9 @@ async fn protect_and_unprotect_are_idempotent_and_shown() {
     let (code, v) = env.protect(&env.admin, d).await;
     assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
     // the order operations do the same
-    env.admin.order(&one(|o| { o.protect(a).protect(a); })).await.unwrap();
+    env.admin.order(&one(|o| o.protect(a).protect(a))).await.unwrap();
     assert_eq!(env.audit("protect", a).await, 2);
-    env.admin.order(&one(|o| { o.unprotect(a); })).await.unwrap();
+    env.admin.order(&one(|o| o.unprotect(a))).await.unwrap();
     assert_eq!(env.room_get(&env.admin, a).await["protected"], false);
 }
 
@@ -264,22 +264,22 @@ async fn every_writing_art_is_refused_under_protection() {
     let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
     assert_eq!(env.protect(&env.admin, a).await.0, 200);
     let refused: Vec<(&str, Order, Uuid)> = vec![
-        ("write", one(|o| { o.update(d, json!({"rp:Doc": {"title": "x"}})); }), a),
-        ("write", one(|o| { o.update(deep, json!({"rp:Doc": {"title": "x"}})); }), a),
-        ("write", one(|o| { o.text(d, "rp:note", "changed"); }), a),
-        ("write", one(|o| { o.content(d, b"v2", "text/plain", None); }), a),
-        ("create", one(|o| { o.create("n", Some(a), json!({"rp:Doc": {"title": "n"}})); }), a),
-        ("create", one(|o| { o.create("n", Some(sub), json!({"base:Room": {"name": "n"}})); }), a),
-        ("delete", one(|o| { o.delete(d); }), a),
-        ("freeze", one(|o| { o.freeze(d); }), a),
-        ("hide", one(|o| { o.hide(d, None); }), a),
-        ("place", one(|o| { o.place(outside, a); }), a),
-        ("remove", one(|o| { o.move_to(d, other); }), a),
+        ("write", one(|o| o.update(d, json!({"rp:Doc": {"title": "x"}}))), a),
+        ("write", one(|o| o.update(deep, json!({"rp:Doc": {"title": "x"}}))), a),
+        ("write", one(|o| o.text(d, "rp:note", "changed")), a),
+        ("write", one(|o| o.content(d, b"v2", "text/plain", None)), a),
+        ("create", one(|o| o.create("n", Some(a), json!({"rp:Doc": {"title": "n"}}))), a),
+        ("create", one(|o| o.create("n", Some(sub), json!({"base:Room": {"name": "n"}}))), a),
+        ("delete", one(|o| o.delete(d)), a),
+        ("freeze", one(|o| o.freeze(d)), a),
+        ("hide", one(|o| o.hide(d, None)), a),
+        ("place", one(|o| o.place(outside, a)), a),
+        ("remove", one(|o| o.move_to(d, other)), a),
         // the protected room itself: renamed, deleted, moved; its sub room
-        ("write", one(|o| { o.update(a, json!({"base:Room": {"name": "renamed"}})); }), a),
-        ("delete", one(|o| { o.delete(sub); }), a),
-        ("remove", one(|o| { o.move_to(a, other); }), a),
-        ("remove", one(|o| { o.move_to(sub, other); }), a),
+        ("write", one(|o| o.update(a, json!({"base:Room": {"name": "renamed"}}))), a),
+        ("delete", one(|o| o.delete(sub)), a),
+        ("remove", one(|o| o.move_to(a, other)), a),
+        ("remove", one(|o| o.move_to(sub, other)), a),
     ];
     for (art, o, room) in refused {
         let what = format!("{art}: {:?}", o.ops);
@@ -289,27 +289,17 @@ async fn every_writing_art_is_refused_under_protection() {
     // reading, earlier versions and derived texts stay
     assert_eq!(p.get_object(d, None).await.unwrap().attr("title"), Some(&json!("d")));
     assert!(!p.versions(d).await.unwrap().is_empty());
-    p.order(&one(|o| {
-        o.text(d, "rp:ocr", "recognised");
-    }))
-    .await
-    .unwrap();
+    p.order(&one(|o| o.text(d, "rp:ocr", "recognised"))).await.unwrap();
     assert_eq!(p.get_text(d, "rp:ocr").await.unwrap(), "recognised");
     // an object outside the protection, and placing an object from the protection elsewhere
-    p.order(&one(|o| {
-        o.update(outside, json!({"rp:Doc": {"title": "free"}}));
-    }))
-    .await
-    .unwrap();
+    p.order(&one(|o| o.update(outside, json!({"rp:Doc": {"title": "free"}})))).await.unwrap();
     // `_may` tells it
     let v = p.get_q_value(&format!("/objects/{d}"), &[]).await.unwrap();
     assert_eq!((v["_may"]["write"].clone(), v["_may"]["delete"].clone()), (json!(false), json!(false)), "{v}");
     // lifted: everything as before, and it writes again
     assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
     p.order(&one(|o| {
-        o.update(d, json!({"rp:Doc": {"title": "x"}}));
-        o.create("n", Some(sub), json!({"base:Room": {"name": "n"}}));
-        o.freeze(deep);
+        o.update(d, json!({"rp:Doc": {"title": "x"}})).create("n", Some(sub), json!({"base:Room": {"name": "n"}})).freeze(deep)
     }))
     .await
     .unwrap();
@@ -324,10 +314,10 @@ async fn freezing_and_protection() {
     let a = env.room(env.root, "a").await;
     let frozen = env.doc(a, "frozen").await;
     let open = env.doc(a, "open").await;
-    env.admin.order(&one(|o| { o.freeze(frozen); })).await.unwrap();
+    env.admin.order(&one(|o| o.freeze(frozen))).await.unwrap();
     let before = env.admin.get_q_value(&format!("/objects/{open}"), &[]).await.unwrap();
     assert_eq!(env.protect(&env.admin, a).await.0, 200);
-    let e = env.admin.order(&one(|o| { o.freeze(open); })).await.unwrap_err();
+    let e = env.admin.order(&one(|o| o.freeze(open))).await.unwrap_err();
     assert_protected(e, a, "freeze", "freeze");
     assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
     let v = env.admin.get_q_value(&format!("/objects/{frozen}"), &[]).await.unwrap();
@@ -343,12 +333,12 @@ async fn administrators_are_bound() {
     let a = env.room(env.root, "a").await;
     let d = env.doc(a, "d").await;
     assert_eq!(env.protect(&env.admin, a).await.0, 200);
-    let e = env.admin.order(&one(|o| { o.update(d, json!({"rp:Doc": {"title": "x"}})); })).await.unwrap_err();
+    let e = env.admin.order(&one(|o| o.update(d, json!({"rp:Doc": {"title": "x"}})))).await.unwrap_err();
     assert_protected(e, a, "write", "update");
-    let e = env.admin.order(&one(|o| { o.delete(a); })).await.unwrap_err();
+    let e = env.admin.order(&one(|o| o.delete(a))).await.unwrap_err();
     assert_protected(e, a, "delete", "delete the room");
     assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
-    env.admin.order(&one(|o| { o.update(d, json!({"rp:Doc": {"title": "x"}})); })).await.unwrap();
+    env.admin.order(&one(|o| o.update(d, json!({"rp:Doc": {"title": "x"}})))).await.unwrap();
 }
 
 /// An object in two rooms: the rights of the unprotected room still count; through the protected
@@ -359,12 +349,12 @@ async fn an_unprotected_room_of_the_object_still_counts() {
     let a = env.room(env.root, "a").await;
     let o2 = env.room(env.root, "o").await;
     let d = env.doc(a, "d").await;
-    env.admin.order(&one(|o| { o.place(d, o2); })).await.unwrap();
+    env.admin.order(&one(|o| o.place(d, o2))).await.unwrap();
     let (_, via_other) = env.person("o", &[("rp:writer", o2)]).await;
     let (_, via_a) = env.person("a", &[("rp:writer", a)]).await;
     assert_eq!(env.protect(&env.admin, a).await.0, 200);
-    via_other.order(&one(|o| { o.update(d, json!({"rp:Doc": {"title": "via o"}})); })).await.unwrap();
-    let e = via_a.order(&one(|o| { o.update(d, json!({"rp:Doc": {"title": "via a"}})); })).await.unwrap_err();
+    via_other.order(&one(|o| o.update(d, json!({"rp:Doc": {"title": "via o"}})))).await.unwrap();
+    let e = via_a.order(&one(|o| o.update(d, json!({"rp:Doc": {"title": "via a"}})))).await.unwrap_err();
     assert_protected(e, a, "write", "through the protected room");
     assert_eq!(via_a.get_object(d, None).await.unwrap().attr("title"), Some(&json!("via o")), "reading through it stays");
 }
@@ -400,14 +390,14 @@ async fn a_modules_carrier_lifts_and_sets_again_in_one_order() {
     assert_eq!(env.protect(&env.admin, desk).await.0, 200);
     let update = json!({"op": "update", "id": d.to_string(), "types": {"rp:Doc": {"title": "migrated"}}});
     let e = env.as_carrier(vec![update.clone()]).await.unwrap_err();
-    assert_eq!((e.error_id.as_str(), e.params["room"].as_str(), e.params["art"].as_str()), ("room.protected", Some(desk.to_string().as_str()), Some("write")), "{e:?}");
-    env.as_carrier(vec![
-        json!({"op": "unprotect", "room": desk.to_string()}),
-        update,
-        json!({"op": "protect", "room": desk.to_string()}),
-    ])
-    .await
-    .unwrap();
+    assert_eq!(
+        (e.error_id.as_str(), e.params["room"].as_str(), e.params["art"].as_str()),
+        ("room.protected", Some(desk.to_string().as_str()), Some("write")),
+        "{e:?}"
+    );
+    env.as_carrier(vec![json!({"op": "unprotect", "room": desk.to_string()}), update, json!({"op": "protect", "room": desk.to_string()})])
+        .await
+        .unwrap();
     assert_eq!(env.admin.get_object(d, None).await.unwrap().attr("title"), Some(&json!("migrated")));
     assert_eq!(env.room_get(&env.admin, desk).await["protected"], true, "protected again");
     let elsewhere = env.room(env.root, "elsewhere").await;

@@ -559,24 +559,17 @@ impl Store {
         }
         // whether the tenant hides anything (one index lookup) and the rooms it protects against
         // writing, in the same round trip
-        let (development, time_zone, configs, operator, hides, protected): (
-            bool,
-            Option<String>,
-            Option<Vec<String>>,
-            bool,
-            bool,
-            Vec<Uuid>,
-        ) = c
+        let row = c
             .query_opt(
                 "SELECT development, time_zone, search_configs, operator, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1), \
                  ARRAY(SELECT p.room_id FROM room_protect p WHERE p.tenant_id=$1 ORDER BY p.room_id) FROM tenant WHERE id=$1",
                 &[&tenant],
             )
             .await
-            .map_err(db)?
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
-            .unwrap_or((false, None, None, false, false, vec![]));
-        subject.protected = protected;
+            .map_err(db)?;
+        let (development, time_zone, configs, operator, hides): (bool, Option<String>, Option<Vec<String>>, bool, bool) =
+            row.as_ref().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).unwrap_or((false, None, None, false, false));
+        subject.protected = row.map(|r| r.get(5)).unwrap_or_default();
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
         Ok(Ctx {
