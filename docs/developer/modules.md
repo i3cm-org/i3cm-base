@@ -535,12 +535,17 @@ runs for it (a `query`, a slow named filter, a write waiting for a row lock) may
 time the code had left when it was called (never more than a `statement_timeout` the database or
 role sets); a statement still running then is cancelled and the order ends with `module.timeout`
 (400) and is rolled back, as when the code itself runs into the deadline. The bound is per
-statement, so a host call that runs many statements can end somewhat after the deadline. The same
-bound holds for the database transactions module code starts beside the order (requests, locks,
-ends and rollbacks of explicit transactions, `fail`; see
-[Explicit transactions in module code](#explicit-transactions-in-module-code)): their statements
-end with the deadline of the code that started them. The kernel's own work outside module code is
-not bounded this way.
+statement, so a host call that runs many statements can end somewhat after the deadline. The
+database transactions module code starts beside the order for its own requests (an `order` naming
+an explicit transaction, `begin-transaction`, `transaction-lock`, `transactions`, `fail`; see
+[Explicit transactions in module code](#explicit-transactions-in-module-code)) are bounded the same
+way: each statement inside such a transaction may take at most the time the code had left when the
+transaction began, so one with several statements can also end somewhat after the deadline. The
+short reads before it (the transaction's owner and state, the list of `transactions`) are not
+bounded. The kernel's own work is not bounded this way: neither an end (`end-transaction`:
+applying, checks, lock waits; a lock it does not get still answers `order.retry`, the hooks it
+runs have their own deadline as above) nor a rollback (`rollback-transaction`, and the abort of a
+transaction after a failed request), which always finish.
 Everything a handle reads or writes is checked against the rights of its identity.
 
 Within one frame of module code (one operation, hook or call), the kernel keeps the raw rows that

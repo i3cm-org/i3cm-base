@@ -3533,7 +3533,7 @@ impl HostState {
         let audit = Audit { module: ctx.order.module.clone(), function: Some("order".into()), tool: None };
         let order = Order { ops, ..Default::default() };
         let (inner, store) = (self.rt.clone(), self.order.store.clone());
-        let until = self.until();
+        let until = Some(self.until());
         let res = Box::pin(side(&store, until, async {
             let session = store.begin(&ctx, &audit).await?;
             execute_session(&inner, &store, session, &mut ctx, &order).await
@@ -4578,7 +4578,7 @@ impl HostConnection for HostState {
             Err(e) => return Ok(Err(err(e))),
         };
         let store = self.order.store.clone();
-        Ok(side(&store, self.until(), store.begin_transaction(&tx_ctx(&c), &req)).await.map(|v| v.to_string()).map_err(err))
+        Ok(side(&store, Some(self.until()), store.begin_transaction(&tx_ctx(&c), &req)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn end_transaction(
@@ -4608,8 +4608,9 @@ impl HostConnection for HostState {
         // the end runs the hooks it sets off in module code of its own, not past the deadline of
         // the code that ends it
         let caller = self.order.deadline_tick.load(Ordering::SeqCst);
-        let until = self.until();
-        let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, until, store.end_transaction(&ctx, t, &req)).await })).await;
+        // the kernel's own work of the end (applying, checks, lock waits) is not bound by the
+        // deadline of the code that ends it; its hooks have their own
+        let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, None, store.end_transaction(&ctx, t, &req)).await })).await;
         Ok(res.map(|r| serde_json::to_value(r).unwrap_or_default().to_string()).map_err(err))
     }
 
@@ -4623,7 +4624,8 @@ impl HostConnection for HostState {
         if let Err(e) = self.refuse_written(store.pending_objects(ctx.tenant, t).await.unwrap_or_default()).await {
             return Ok(Err(err(e)));
         }
-        Ok(side(&store, self.until(), store.rollback_transaction(&ctx, t)).await.map(|v| v.to_string()).map_err(err))
+        // a rollback is clean-up: it always finishes, not bound by the deadline
+        Ok(side(&store, None, store.rollback_transaction(&ctx, t)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn transaction_lock(
@@ -4645,7 +4647,7 @@ impl HostConnection for HostState {
             return Ok(Err(err(e)));
         }
         let store = self.order.store.clone();
-        Ok(side(&store, self.until(), store.lock_for_transaction(&tx_ctx(&c), t, &req))
+        Ok(side(&store, Some(self.until()), store.lock_for_transaction(&tx_ctx(&c), t, &req))
             .await
             .map(|g| serde_json::to_value(g).unwrap_or_default().to_string())
             .map_err(err))
@@ -4658,7 +4660,7 @@ impl HostConnection for HostState {
             Err(e) => return Ok(Err(err(e))),
         };
         let store = self.order.store.clone();
-        Ok(side(&store, self.until(), store.transactions(&tx_ctx(&c), false, req.state.as_deref()))
+        Ok(side(&store, Some(self.until()), store.transactions(&tx_ctx(&c), false, req.state.as_deref()))
             .await
             .map(|items| json!({ "items": items }).to_string())
             .map_err(err))
@@ -4688,7 +4690,7 @@ impl HostConnection for HostState {
             .with("id", uid.to_string()))));
         }
         let store = self.order.store.clone();
-        Ok(side(&store, self.until(), store.fail(&tx_ctx(&c), uid, &req))
+        Ok(side(&store, Some(self.until()), store.fail(&tx_ctx(&c), uid, &req))
             .await
             .map(|a| serde_json::to_value(a).unwrap_or_default().to_string())
             .map_err(err))
@@ -4757,11 +4759,12 @@ fn read_only(c: &ConnRep) -> Option<BaseError> {
 }
 
 /// Run a side request of module code (see [`i3cm_store::context::side_request`]) in a slot of
-/// its own (`server.busy` when none comes free in time); its statements end with `until`, the
-/// deadline of the module code that started it.
-async fn side<T, F: std::future::Future<Output = IResult<T>>>(store: &Store, until: std::time::Instant, f: F) -> IResult<T> {
+/// its own (`server.busy` when none comes free in time); the statements of its database
+/// transactions end with `until`, the deadline of the module code that started it (`None`: the
+/// kernel's own work, an end or a rollback, which is not bound by that deadline).
+async fn side<T, F: std::future::Future<Output = IResult<T>>>(store: &Store, until: Option<std::time::Instant>, f: F) -> IResult<T> {
     let _slot = store.side_slot().await?;
-    i3cm_store::context::side_request(Some(until), f).await
+    i3cm_store::context::side_request(until, f).await
 }
 
 /// Every string in `v` that is an object id.

@@ -276,6 +276,15 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   it comes back to the code, which may catch it and go on; the operation, schedule run or worker
   that made the call is not aborted by it (a schedule run that catches it and returns normally
   succeeds).
+- A temporary conflict that module code catches is not temporary for the order the code runs in:
+  a lock wait that ran out (`order.retry`) or any other failure in the database aborts that
+  order's database transaction, and its end answers `order.aborted` (400) instead of committing;
+  repeating it does not help while the code goes on after such an error. Let the error end the
+  operation, so the caller sees `order.retry` and repeats it.
+- A request module code makes (an `order` naming the transaction, `transaction-lock`, `fail`) ends
+  with the deadline of that code: a statement still running then is cancelled (`module.timeout`)
+  and the transaction is aborted. `end-transaction` and `rollback-transaction` are the kernel's own
+  work and are not bounded by it (see [modules.md](modules.md#module-code-webassembly)).
 
 | Error | Status | When | Params | Aborts |
 |---|---|---|---|---|
@@ -297,6 +306,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
 | `version.changed` | 409 | an expected version differs at the end | as for orders | yes |
 | `order.retry` | 409 | an object is busy; at `end`: a lock the end runs into (its locks not free within 5 s, a deadlock, an object committed meanwhile) | `id` (where known) | no (at `end`: no, unless module code made a side request during the end) |
+| `order.aborted` | 400 | an earlier statement of the order failed in the database and module code went on; at the order's end or any further statement of it | `sqlstate` | as any other error |
 | `rights.denied` | 404 | `?all=true` or `DELETE` without `grant` in the root room | `art` | no |
 
 ## Data model

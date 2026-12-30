@@ -6,13 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
-- **Transactions module code starts end with its deadline too.** A request, lock, end or
-  rollback of an explicit transaction that module code makes, and `fail`, run in a database
-  transaction of their own beside the order. Their statements now end with the deadline of the
-  code that started them, as the order's own statements do since 0.13.0-beta.5.1: a write that
-  waits for a row lock is cancelled at the deadline (400 `module.timeout`) instead of after the
-  lock wait of 5 s, and a slow statement no longer runs on for minutes. A request cancelled this
-  way aborts its transaction, as any other failed request does.
+- **Requests of transactions module code makes end with its deadline too.** An `order` naming an
+  explicit transaction, `begin-transaction`, `transaction-lock`, `transactions` and `fail` run in
+  a database transaction of their own beside the order. Each statement in it may now take at most
+  the time the code had left when that transaction began, as the order's own statements do since
+  0.13.0-beta.5.1: a write that waits for a row lock is cancelled at the deadline (400
+  `module.timeout`) instead of after the lock wait of 5 s, and a slow statement no longer runs on
+  for minutes. A request cancelled this way aborts its transaction, as any other failed request
+  does. The short reads before such a transaction are not bounded, nor is the kernel's own work:
+  `end-transaction` (a lock it does not get still answers `order.retry`; its hooks have their own
+  deadline) and `rollback-transaction`, and the abort after a failed request, always finish.
 - **Fixed: an order whose database transaction was aborted could report success.** When a
   statement of an order failed in the database and module code caught the error and went on, the
   database had aborted the transaction, and the order's end answered success although nothing was

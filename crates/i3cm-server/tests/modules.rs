@@ -10271,6 +10271,41 @@ fn a_statement_of_a_transaction_from_module_code_ends_with_its_deadline() {
     });
 }
 
+/// `end-transaction` called by module code is the kernel's own work: not bound by that code's
+/// deadline. An end that waits for a row lock past the deadline of the code that called it still
+/// gets the lock when it comes free (within the lock wait) and commits the transaction; only the
+/// code itself runs into its deadline afterwards.
+#[test]
+fn an_end_from_module_code_is_not_bound_by_its_deadline() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("end-locked", json!({})).await;
+        let (code, t) = e.tx(json!({"action": "begin", "request": {"ttl": 600}})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "write", "transaction": t, "id": id, "title": "ended late"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (h, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        h.batch_execute("BEGIN").await.unwrap();
+        let oid: uuid::Uuid = id.parse().unwrap();
+        h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&e.tenant, &oid]).await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            h.batch_execute("ROLLBACK").await.unwrap();
+        });
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let (code, v) = e.tx(json!({"action": "end", "transaction": t})).await;
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        release.await.unwrap();
+        // the answer is the code's own (it may have run into its deadline after the end returned)
+        assert!(code == 200 || v["error_id"] == "module.timeout", "{code} {v}");
+        let (code, v) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((code, v["state"].as_str()), (200, Some("committed")), "{v}");
+        assert!(e.notes().await.contains(&"ended late".to_string()));
+    });
+}
+
 /// After a failed `order` module code may still read and answer with an error of its own: that
 /// error goes out (the order is discarded all the same). Only an error with the id of the failed
 /// order goes out as the kernel's, with the kernel's status.
