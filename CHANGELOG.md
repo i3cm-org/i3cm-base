@@ -11,6 +11,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   fixed (a test server now reads a whole request before it closes the connection; a test of a
   module update asks a server with the new catalog). Nothing in the kernel changed; the notes of
   0.13.0-beta.5.1 below apply to this release.
+- **Rights beyond its own tree in a module preview are notes, not errors.** The module console
+  and the operator UI show a right a module asks for outside its own tree as a yellow note
+  instead of a red error; it never blocks an activation.
 
 ## 0.13.0-beta.5.1 (2026-12-29)
 
