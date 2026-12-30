@@ -2438,6 +2438,42 @@ async fn upload_assignment_needs_rights_and_a_commit() {
     assert_eq!(v["sha256"], sha_hex(b"a"));
 }
 
+/// A failed statement leaves the order's database transaction aborted. When the error was caught
+/// and the order went on (module code that catches it), the end does not report success, as the
+/// database's silent rollback on COMMIT would: it answers `order.aborted` (400) and nothing of the
+/// order stays, with or without a write before, and for a dry run too.
+#[tokio::test]
+async fn an_order_the_database_aborted_does_not_commit() {
+    let env = env().await;
+    let (id, _) = env.person("abby", &[]).await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let upd: i3cm_store::Op =
+        serde_json::from_value(json!({"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "aborted"}}})).unwrap();
+    for (write, commit) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut c = ctx.clone();
+        let mut s = env.store.begin(&c, &i3cm_store::session::Audit::default()).await.unwrap();
+        if write {
+            s.apply(&env.store, &mut c, &upd).await.unwrap();
+        }
+        assert!(s.client().batch_execute("SELECT 1/0").await.is_err());
+        let e = s.finish(&env.store, &mut c, commit).await.unwrap_err();
+        assert_eq!(
+            (e.error_id.as_str(), e.kind),
+            ("order.aborted", i3cm_core::ErrorKind::Invalid),
+            "write {write}, commit {commit}: {e:?}"
+        );
+    }
+    let cur = env.admin.get_object(id, None).await.unwrap();
+    assert_ne!(cur.attr("lastName"), Some(&json!("aborted")));
+    // an order without a failed statement commits as before
+    let mut c = ctx.clone();
+    let mut s = env.store.begin(&c, &i3cm_store::session::Audit::default()).await.unwrap();
+    s.apply(&env.store, &mut c, &upd).await.unwrap();
+    s.finish(&env.store, &mut c, true).await.unwrap();
+    let cur = env.admin.get_object(id, None).await.unwrap();
+    assert_eq!(cur.attr("lastName"), Some(&json!("aborted")));
+}
+
 /// Versions stay consistent when orders overlap: an order that began earlier but writes later must
 /// not close a version that a later order already committed (no row with `valid_to < valid_from`,
 /// exactly one open row per part); it is told to repeat instead (`order.retry`).

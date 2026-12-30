@@ -497,6 +497,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("claim.redeemed", "a claim of this tenant was redeemed already, or it was created without one: its administrators invite people"),
     ("signin.not_local", "open the installation on this machine (http://localhost); people sign in over plain HTTP only from here"),
     ("operator.install_note", "the installation is in force after the next start of the server"),
+    ("order.aborted", "let a failed call of module code end the operation instead of catching it and going on"),
     ("order.bad_expect", "use the id and _version of an object read earlier"),
     ("order.bad_local", "give the object another ref; this name is reserved"),
     ("order.bad_ops", "send ops as a list of operations"),
