@@ -386,8 +386,8 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   the signature is read from `<file>.sig`.
 * From the registry: `i3cm-server module install <name>[@<version>] --registry <url or file>`; the
   checksum must match the registry entry and the signature one of the trusted keys. Without a
-  version the newest entry by SemVer is installed (`0.10.0` after `0.9.0`; an entry whose version
-  is no SemVer version only when named). Set `I3CM_REGISTRY_TOKEN` for private release assets;
+  version the newest release by SemVer is installed (`0.10.0` after `0.9.0`); a pre-release, or
+  an entry whose version is no SemVer version, only when named. Set `I3CM_REGISTRY_TOKEN` for private release assets;
   it is sent only over `https://`, and a plain `http://` URL that would receive it is refused
   (`registry.insecure`), loopback hosts (`localhost`, `127.0.0.1`, `::1`) aside.
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.

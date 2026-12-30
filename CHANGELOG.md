@@ -8,8 +8,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 - **The newest registry entry by SemVer.** `module install <name>` without a version took the
   newest entry by comparing version texts, so `0.9.0` won over `0.10.0`. Versions now compare as
-  SemVer (a pre-release before its release); an entry whose version is no SemVer version is taken
-  only when named, and when no entry of the module has one the installation stops with
+  SemVer, and, as when a tenant installs from the catalog, a pre-release is never chosen without
+  its version being named; nor is an entry whose version is no SemVer version. A module with only
+  pre-releases stops with `registry.only_prereleases`, one without any SemVer version with
   `registry.bad_version`.
 - **`I3CM_REGISTRY_TOKEN` never over plain http.** A registry, package or signature URL on
   `http://`, or a redirect to one, that would receive the token is refused with

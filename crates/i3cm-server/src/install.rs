@@ -1899,9 +1899,9 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     text
 }
 
-/// The registry entry for `name`: the named `version`, or else the newest by SemVer
-/// (`0.10.0` after `0.9.0`, a pre-release before its release). Entries whose version is no
-/// SemVer version are never taken as the newest.
+/// The registry entry for `name`: the named `version`, or else the newest release by SemVer
+/// (`0.10.0` after `0.9.0`). A pre-release (`0.10.0-rc.1`) and an entry whose version is no
+/// SemVer version are never taken as the newest; they are installed only when named.
 fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<&str>) -> Result<&'a RegistryEntry> {
     let named = entries.iter().filter(|e| e.name == name);
     if let Some(v) = version {
@@ -1911,17 +1911,23 @@ fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<
     if all.is_empty() {
         bail!("{name} not in the registry");
     }
-    all.iter()
-        .filter_map(|e| semver::Version::parse(&e.version).ok().map(|v| (v, *e)))
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, e)| e)
-        .with_context(|| {
-            let found: Vec<&str> = all.iter().map(|e| e.version.as_str()).collect();
-            format!(
-                "registry.bad_version: no entry of {name} has a SemVer version ({}), so none is the newest; name the version to install",
-                found.join(", ")
-            )
-        })
+    let readable: Vec<(semver::Version, &RegistryEntry)> =
+        all.iter().filter_map(|e| semver::Version::parse(&e.version).ok().map(|v| (v, *e))).collect();
+    if let Some((_, e)) = readable.iter().filter(|(v, _)| v.pre.is_empty()).max_by(|a, b| a.0.cmp(&b.0)) {
+        return Ok(e);
+    }
+    if !readable.is_empty() {
+        let pre: Vec<&str> = readable.iter().map(|(_, e)| e.version.as_str()).collect();
+        bail!(
+            "registry.only_prereleases: only pre-releases of {name} are in the registry ({}); name the version to install one",
+            pre.join(", ")
+        );
+    }
+    let found: Vec<&str> = all.iter().map(|e| e.version.as_str()).collect();
+    bail!(
+        "registry.bad_version: no entry of {name} has a SemVer version ({}), so none is the newest; name the version to install",
+        found.join(", ")
+    )
 }
 
 /// Read the registry (URL or file) and return its module entries.
@@ -2800,16 +2806,23 @@ mod bundle_tests {
         };
         assert_eq!(newest(&["0.9.0", "0.10.0"]).unwrap(), "0.10.0");
         assert_eq!(newest(&["0.10.0", "0.9.0"]).unwrap(), "0.10.0");
-        // a pre-release sorts before its release, after the release before it
+        // a pre-release is never the newest, also when it is above every release
         assert_eq!(newest(&["0.10.0-rc.2", "0.10.0", "0.10.0-rc.10"]).unwrap(), "0.10.0");
-        assert_eq!(newest(&["0.9.0", "0.10.0-rc.2", "0.10.0-rc.10"]).unwrap(), "0.10.0-rc.10");
-        assert_eq!(newest(&["0.10.0-alpha", "0.10.0-alpha.1", "0.10.0-beta"]).unwrap(), "0.10.0-beta");
+        assert_eq!(newest(&["0.10.0-rc.1", "0.9.0"]).unwrap(), "0.9.0");
+        assert_eq!(newest(&["0.9.0", "1.0.0-beta+build.5", "0.10.0-rc.10"]).unwrap(), "0.9.0");
+        let e = newest(&["0.10.0-alpha", "0.10.0-beta", "latest"]).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.starts_with("registry.only_prereleases:") && e.contains("0.10.0-alpha, 0.10.0-beta") && e.contains("name the version"),
+            "{e}"
+        );
         // an unreadable version is skipped for the newest, but can still be named
         assert_eq!(newest(&["latest", "0.2.0", "1.0"]).unwrap(), "0.2.0");
         let e = newest(&["latest", "1.0"]).unwrap_err();
         assert!(format!("{e:#}").starts_with("registry.bad_version:") && format!("{e:#}").contains("latest, 1.0"), "{e:#}");
-        let entries = vec![entry("crm", "latest"), entry("crm", "0.9.0")];
+        let entries = vec![entry("crm", "latest"), entry("crm", "0.9.0"), entry("crm", "0.10.0-rc.1")];
         assert_eq!(registry_entry(&entries, "crm", Some("latest")).unwrap().version, "latest");
+        assert_eq!(registry_entry(&entries, "crm", Some("0.10.0-rc.1")).unwrap().version, "0.10.0-rc.1");
         assert!(format!("{:#}", registry_entry(&entries, "crm", Some("0.10.0")).unwrap_err()).contains("crm@0.10.0 not in the registry"));
         assert!(format!("{:#}", registry_entry(&entries, "none", None).unwrap_err()).contains("none not in the registry"));
     }

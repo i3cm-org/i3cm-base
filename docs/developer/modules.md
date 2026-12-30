@@ -1920,10 +1920,11 @@ from the operator's keys, never from the registry:
 `package` and `signature` are URLs or file paths. The installer refuses a package whose checksum
 differs from the entry or whose signature matches none of the trusted keys (see below).
 
-Without a version, the installer takes the newest entry of the module by SemVer (`0.10.0` after
-`0.9.0`, a pre-release such as `0.10.0-rc.1` before its release `0.10.0`). An entry whose version
-is no SemVer version is never taken as the newest; it is installed only when named. When no entry
-of the module has a SemVer version, the installation stops with `registry.bad_version`.
+Without a version, the installer takes the newest release of the module by SemVer (`0.10.0` after
+`0.9.0`). A pre-release such as `0.10.0-rc.1` and an entry whose version is no SemVer version are
+never taken as the newest; they are installed only when named. When the module has only
+pre-releases, the installation stops with `registry.only_prereleases`; when no entry of it has a
+SemVer version, with `registry.bad_version`. Both name the versions found.
 
 ## Activation
 
