@@ -13,6 +13,11 @@ most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as ba
 limited yet; use `put-upload`. All limits of the API with value, reason and
 error: [api.md](api.md#limits).
 
+Each call of module code leaves a line `module call` in the kernel's log with its duration
+(`duration_ms`) and outcome, at `info` from 1 s on (`I3CM_MODULE_CALL_LOG_MS`, see
+[configuration.md](../operator/configuration.md)), so an operator sees which operations and hooks
+come close to the deadline. Arguments and answers are never logged.
+
 Module code has no network access: the kernel offers no `wasi:http`, and the WASI socket
 interfaces refuse every address and every name lookup. It reaches the outside only through the
 host functions of its connection.

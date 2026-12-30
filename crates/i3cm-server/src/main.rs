@@ -873,6 +873,7 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
             i3cm_api::backup::downloads_limit().map_err(|e| anyhow::anyhow!("{}", e.description))?;
+            i3cm_wasm::call_log_ms().map_err(|e| anyhow::anyhow!("{}", e.description))?;
             if i3cm_api::session::dev_http() {
                 tracing::warn!(
                     "I3CM_DEV_HTTP is set: device cookies of development tenants go without Secure (plain HTTP); never on a production instance"
