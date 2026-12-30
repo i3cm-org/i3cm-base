@@ -278,7 +278,7 @@ impl Store {
         tally: &mut BTreeMap<String, Moved>,
     ) -> Result<Option<Uuid>> {
         let c = self.client().await?;
-        c.batch_execute(begin_sql()).await.map_err(db)?;
+        c.batch_execute(&begin_sql()).await.map_err(db)?;
         let mut page = BTreeMap::new();
         let res = self.move_page_in(&**c, tenant, module, t, olds, after, &mut page).await;
         match res {

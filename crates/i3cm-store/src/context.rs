@@ -202,17 +202,21 @@ impl Ctx {
 pub const SIDE_LOCK_TIMEOUT_SECS: u64 = 5;
 
 tokio::task_local! {
-    /// Set while a side request runs (see [`side_request`]).
-    static SIDE: ();
+    /// Set while a side request runs (see [`side_request`]), with the deadline of the module code
+    /// that started it.
+    static SIDE: Option<std::time::Instant>;
 }
 
 /// Run `f` as a side request: a database transaction that module code starts beside the order it
 /// runs in (explicit transactions, `fail`). The order waits while the side request runs, so a
 /// row the order holds would never come free: every transaction the side request begins waits at
-/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`.
-pub async fn side_request<F: std::future::Future>(f: F) -> F::Output {
+/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`. With `until`
+/// (the deadline of the module code that started it) every statement of those transactions also
+/// ends then (cancelled, `module.timeout` inside module code), as the statements of the order
+/// itself do (`Session::limit_statements`).
+pub async fn side_request<F: std::future::Future>(until: Option<std::time::Instant>, f: F) -> F::Output {
     let _ = SIDE_SEEN.try_with(|s| s.store(true, std::sync::atomic::Ordering::SeqCst));
-    SIDE.scope((), f).await
+    SIDE.scope(until, f).await
 }
 
 tokio::task_local! {
@@ -232,9 +236,32 @@ pub(crate) fn in_side_request() -> bool {
     SIDE.try_with(|_| ()).is_ok()
 }
 
-/// How a transaction begins: in a side request with its lock timeout.
-pub(crate) fn begin_sql() -> &'static str {
-    if in_side_request() { "BEGIN; SET LOCAL lock_timeout = '5s'" } else { "BEGIN" }
+/// The milliseconds left until the deadline of the module code that started the side request
+/// running in this task (at least 1; `None`: no side request, or one without a deadline).
+pub(crate) fn side_statement_ms() -> Option<u64> {
+    SIDE.try_with(|u| *u).ok().flatten().map(|u| (u.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).max(1))
+}
+
+/// The statement setting `statement_timeout` for the rest of the transaction to `ms`, never
+/// looser than what the database or role sets (in ms, 0: none).
+pub(crate) fn statement_bound_sql(ms: u64) -> String {
+    let ms = ms.max(1);
+    format!(
+        "SELECT set_config('statement_timeout', (CASE WHEN s.setting::bigint = 0 OR s.setting::bigint > {ms} THEN {ms} ELSE s.setting::bigint END)::text, true) \
+         FROM pg_settings s WHERE s.name = 'statement_timeout'"
+    )
+}
+
+/// How a transaction begins: in a side request with its lock timeout and the deadline of the
+/// module code that started it as the bound of each statement.
+pub(crate) fn begin_sql() -> String {
+    if !in_side_request() {
+        return "BEGIN".into();
+    }
+    match side_statement_ms() {
+        Some(ms) => format!("BEGIN; SET LOCAL lock_timeout = '5s'; {}", statement_bound_sql(ms)),
+        None => "BEGIN; SET LOCAL lock_timeout = '5s'".into(),
+    }
 }
 
 /// The lock timeout after a wait with a timeout of its own (the tenant clock): none, or that of a
@@ -272,6 +299,12 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
         // (`Session::limit_statements`); elsewhere a cancel stays what it is
         if dbe.code().code() == "57014" && in_module_frame() {
             return BaseError::invalid("module.timeout", "a statement of module code ran past its deadline").with("sqlstate", "57014");
+        }
+        // an earlier statement of the transaction failed and the database aborted it (module code
+        // caught that error and went on): nothing more runs in it, and nothing of it is kept
+        if dbe.code().code() == "25P02" {
+            return BaseError::invalid("order.aborted", "an earlier statement of the order failed; the database aborted its transaction")
+                .with("sqlstate", "25P02");
         }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")

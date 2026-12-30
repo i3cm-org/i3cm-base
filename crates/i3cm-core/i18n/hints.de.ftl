@@ -193,6 +193,7 @@ settings-not_personal = Einstellungen einer Person liegen nur in ihrem eigenen R
 signin-not_local = öffne die Installation auf diesem Rechner (http://localhost); über einfaches HTTP meldet man sich nur hier an
 signin-not_local--description = auf dieser Installation meldet man sich nur von diesem Rechner aus an
 operator-install_note = die Installation gilt nach dem nächsten Start des Servers
+order-aborted = lass einen fehlgeschlagenen Aufruf im Modulcode die Operation beenden, statt ihn abzufangen und weiterzumachen
 order-bad_expect = nimm Kennung und _version eines vorher gelesenen Objekts
 order-bad_local = gib dem Objekt einen anderen Namen; dieser ist reserviert
 order-bad_ops = sende ops als Liste von Operationen

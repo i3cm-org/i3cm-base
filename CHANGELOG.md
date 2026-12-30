@@ -6,6 +6,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Transactions module code starts end with its deadline too.** A request, lock, end or
+  rollback of an explicit transaction that module code makes, and `fail`, run in a database
+  transaction of their own beside the order. Their statements now end with the deadline of the
+  code that started them, as the order's own statements do since 0.13.0-beta.5.1: a write that
+  waits for a row lock is cancelled at the deadline (400 `module.timeout`) instead of after the
+  lock wait of 5 s, and a slow statement no longer runs on for minutes. A request cancelled this
+  way aborts its transaction, as any other failed request does.
+- **Fixed: an order whose database transaction was aborted could report success.** When a
+  statement of an order failed in the database and module code caught the error and went on, the
+  database had aborted the transaction, and the order's end answered success although nothing was
+  saved (with a write, the end failed with an internal error instead). Such an order, and its dry
+  run, now ends with 400 `order.aborted`, and further reads or writes in it answer
+  `order.aborted` instead of an internal error. Let the failed call end the operation instead of
+  catching it.
 - **The newest registry entry by SemVer.** `module install <name>` without a version took the
   newest entry by comparing version texts, so `0.9.0` won over `0.10.0`. Versions now compare as
   SemVer, and, as when a tenant installs from the catalog, a pre-release is never chosen without
