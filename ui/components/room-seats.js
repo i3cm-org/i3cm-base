@@ -500,7 +500,8 @@ export class BaseRoomSeats extends HTMLElement {
     // the description describes the row header from a hidden element (not part of the header's
     // name); opened, the toggletip shows it and the live region says it
     const headCell = el("th", { scope: "row", tabindex: "-1", "data-focus": `${seat.name}|head`, "aria-describedby": v.description ? `${rid}-desc` : null },
-      v.title, tip ? " " : null, tip,
+      // a no-break space keeps the toggletip with the last word of the title on narrow screens
+      v.title, tip ? "\u00a0" : null, tip,
       v.description ? el("span", { id: `${rid}-desc`, hidden: true }, v.description) : null,
       v.description && f.tip ? el("span", { class: "rs-desc", "aria-hidden": "true" }, v.description) : null);
     const profiles = el("td", {}, v.profiles.map((p) => p.title).join(", "),
