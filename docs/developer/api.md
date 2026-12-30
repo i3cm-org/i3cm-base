@@ -2626,11 +2626,12 @@ gets no token, device or invitation: `POST /v1/tokens` for it, a device invitati
 (`POST /v1/invitations`), the command line (`create-token`, `invite`) and every other way a token or
 invitation is made refuse it with `token.carrier_refused` (403). It acts only through its module's
 code. The sign-in refuses any token or session of a carrier as an unknown token
-(`auth.invalid_token`, 401), so one issued by an earlier version keeps no way in. Nor does it get
-an office session (`wopi.person_only`, see [Online office](#online-office-wopi)). Such tokens are
+(`auth.invalid_token`, 401), so one issued by an earlier version keeps no way in. Such tokens are
 also revoked whenever the server, or a command of `i3cm-server` that opens the database, starts
 (the log names how many, `tokens of modules' carriers revoked at start`; one transaction per
-tenant, `function` `carrierTokens`) and by a restore.
+tenant, `function` `carrierTokens`) and by a restore. A carrier gets no office session either
+(`wopi.person_only`, 403, see [Online office](#online-office-wopi)); one it holds from an earlier
+version is ended at the same start.
 
 **Personal tool tokens.** A person issues a token for a tool of their own (an editor plugin, a
 command line helper, an assistant on their machine) with `POST /v1/tokens`
@@ -2939,8 +2940,8 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   `rights.denied` when the caller may not read the content. Only a person's own account opens a
   session: an agent (one a person invited included), a drone or a module's carrier gets 403
   `wopi.person_only` in either mode, before the object is looked at; it reads and writes the
-  content through the API. The answer always names the `mode` of
-  the pass; a client offers editing only when it is `edit`. An edit pass issued before the object
+  content through the API. A person's personal tool token or browser session opens it as before.
+  The answer always names the `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before the object
   was frozen can no longer lock or save (`wopi.view_only`). Freezing waits for the office: while an
   office lock runs or an autosave buffer waits, `freeze` is refused with 409 `object.office_session`
   (take the buffer over or drop it first).
@@ -2951,7 +2952,9 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   pass was issued to; a withdrawn right or a deactivated account counts at once. A pass of an
   account that is not a person's (issued by an earlier version) answers 401 `wopi.bad_token`, and
   every start ends such passes (the log names how many, `office sessions of accounts that are not
-  persons ended at start`). A pass for another file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
+  persons ended at start`, field `ended`). A lock such a pass held is not released; it runs out
+  (at most 30 minutes), and content writes may answer 409 `lock.held` until then. A pass for
+  another file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
   call (Lock, Unlock, RefreshLock, UnlockAndRelock, PutFile), also for someone who may write. The
   token is stored as a hash only and never logged (the shipped nginx configuration logs `/wopi/`
   without its query). The browser is outside that: Chromium writes the whole address of a refused

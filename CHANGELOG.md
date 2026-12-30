@@ -9,11 +9,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **The online office is for persons only.** `POST /v1/objects/{id}/wopi-session` for an agent
   (one a person invited included), a drone or a module's carrier answers 403 `wopi.person_only`
   in either mode, before the object is looked at; such accounts read and write content through
-  the API. A pass such an account holds from an earlier version is refused as unknown (401
-  `wopi.bad_token`) and ended at every start (`office sessions of accounts that are not persons
-  ended at start`, info, with the count). Clients that opened office sessions with an agent's
-  token switch to the content routes. A lock such a pass held stays until it runs out (at most 30
-  minutes), so content writes may answer `lock.held` until then.
+  the API; a person's personal tool token or browser session opens it as before. A pass such an
+  account holds from an earlier version is refused as unknown (401 `wopi.bad_token`) and ended
+  whenever the server, or a command that opens the database, starts (info: `office sessions of
+  accounts that are not persons ended at start`, `ended` = the count). A lock such a pass held
+  stays until it runs out (at most 30 minutes), so content writes may answer 409 `lock.held`
+  until then. Clients that opened office sessions with an agent's token switch to the content
+  routes (`GET …/content`, upload tokens and tickets).
 - **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
   hook, view provider, call from other module code) writes one line `module call` with `module`,
   `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and

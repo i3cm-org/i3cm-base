@@ -35,6 +35,17 @@ documents from 2.24 on).
 clear (`JWT_SECRET`): do not paste its output into tickets or chats. Where this page only needs
 the image, `dc config --images` prints the image names alone.
 
+## Persons only
+
+Only a person's own account opens the office (in the browser, also with a personal tool token).
+Agents (those a person invited included), drones and the accounts modules act as get 403
+`wopi.person_only` and read and write content through the API. Sessions such accounts hold from
+an earlier version are refused (401 `wopi.bad_token`) and deleted whenever the server, or a
+command that opens the database, starts; the log has `office sessions of accounts that are not
+persons ended at start` (info, `ended` = how many). A lock of such a session is not removed: it
+runs out by itself within 30 minutes, and until then writes to that document may answer 409
+`lock.held`.
+
 ## Running `offers enable`
 
 `offers enable` needs no database and starts nothing. It writes below `offers/` in the directory
@@ -788,10 +799,9 @@ When the user overwrites in the office and the bytes are exactly the case's, the
 is kept for a view pass, an autosave, an unknown token, a deactivated account, a bad proof, a body
 over `MAX_FILE_BYTES` and errors that are no refusal (busy, retry); an autosave and a view pass
 get the answers they had before. Saves of a person at the limit keep nothing but get the answers
-of the table. Agents, drones and modules' carriers get no office session at all (403
-`wopi.person_only`); passes such accounts hold from an earlier version are refused as unknown and
-ended at every start (log: `office sessions of accounts that are not persons ended at start`). For every save a lost lock now comes before an outdated state (409 with
-`X-WOPI-Lock` instead of 1010). Past 100 open cases or 2 GiB
+of the table. Agents, drones and modules' carriers get no office session at all (see
+[Persons only](#persons-only)). For every save a lost lock now comes before an outdated state (409
+with `X-WOPI-Lock` instead of 1010). Past 100 open cases or 2 GiB
 per person, the office gets its answer without the header and nothing is kept; for a refusal
 known before the body (frozen, denied, an expired pass) the count is checked before the body is
 read. Deleting an account with open cases is refused (409
