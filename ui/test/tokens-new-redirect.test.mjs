@@ -7,7 +7,7 @@ import fs from "node:fs";
 const conf = fs.readFileSync(new URL("../../deploy/ui/nginx.conf", import.meta.url), "utf8");
 
 test("/_/tokens/new redirects to the frame's #tokens/new with its query", () => {
-  const loc = /location = \/_\/tokens\/new \{([^}]*)\}/.exec(conf);
+  const loc = /^\s*location = \/_\/tokens\/new \{([^}]*)\}/m.exec(conf);
   assert.ok(loc, "an exact location for /_/tokens/new");
   assert.match(loc[1], /^\s*return 302 \/#tokens\/new\?\$args;\s*$/);
 });
