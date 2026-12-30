@@ -161,12 +161,12 @@ const UI_DE = {
   "someone else held the document, or your session had ended": "jemand anderes hatte das Dokument in Arbeit, oder deine Sitzung war abgelaufen",
   "someone else saved the document in between": "jemand anderes hat das Dokument zwischendurch gespeichert",
   "a module refused the content": "ein Modul hat den Inhalt abgelehnt",
-  "Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (merge it with the current one first, if needed) or discard it; you can also keep it as a new document.":
-    "Dein Speichern ist nicht im Dokument angekommen: Das ist ein Konflikt. Der Kern bewahrt es hier für dich auf; bearbeiten lässt es sich nicht. Übernimm es als nächste Fassung des Dokuments (wenn nötig, führe es vorher mit der aktuellen zusammen) oder verwirf es; du kannst es auch als neues Dokument behalten.",
+  "Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document.":
+    "Dein Speichern ist nicht im Dokument angekommen: Das ist ein Konflikt. Der Kern bewahrt ihn hier für dich auf; bearbeiten lässt er sich nicht. Übernimm ihn als nächste Fassung des Dokuments (der aktuelle Inhalt wird dabei ersetzt) oder verwirf ihn. Willst du beides zusammenführen, lade ihn herunter, arbeite deine Änderungen in das Dokument ein und verwirf dann den Konflikt. Du kannst ihn auch als neues Dokument behalten.",
   "Accept": "Übernehmen", "Keep as a new document": "Als neues Dokument behalten", "Discard": "Verwerfen",
   "Room (id)": "Raum (ID)", "Types (comma-separated)": "Typen (durch Komma getrennt)",
-  "Write this save over the document's current version?": "Dieses Speichern über die aktuelle Fassung des Dokuments schreiben?",
-  "Discard this save for good?": "Dieses Speichern endgültig verwerfen?",
+  "Accept this conflict as the document's next version? It replaces the current content.": "Diesen Konflikt als nächste Fassung übernehmen? Er ersetzt den aktuellen Inhalt.",
+  "Discard this conflict for good?": "Diesen Konflikt endgültig verwerfen?",
   "Version of the document now:": "Fassung des Dokuments jetzt:", "The document cannot be read.": "Das Dokument ist nicht lesbar.",
 };
 /** A text of the frame in its language (English is the key). */
@@ -2202,12 +2202,12 @@ async function showSaveConflicts(caseId) {
     const done = () => { msg.textContent = ""; list(); };
     page.replaceChildren(
       el("h2", {}, fill(T("Conflict: {name}"), { name: title(c) })),
-      el("p", {}, T("Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (merge it with the current one first, if needed) or discard it; you can also keep it as a new document.")),
+      el("p", {}, T("Your save did not reach the document: this is a conflict. The kernel keeps it here for you; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document.")),
       el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${c.size} bytes `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
       orig ? el("fluent-button", { appearance: "primary", onclick: run(async () => {
-        if (!confirm(T("Write this save over the document's current version?"))) return;
+        if (!confirm(T("Accept this conflict as the document's next version? It replaces the current content."))) return;
         await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version }));
         done();
       }) }, T("Accept")) : "",
@@ -2221,7 +2221,7 @@ async function showSaveConflicts(caseId) {
       }) }, T("Keep as a new document")),
       el("h3", {}, ""),
       el("fluent-button", { onclick: run(async () => {
-        if (!confirm(T("Discard this save for good?"))) return;
+        if (!confirm(T("Discard this conflict for good?"))) return;
         await api(`/v1/save-conflicts/${c.id}/discard`, json());
         done();
       }) }, T("Discard")), " ",
