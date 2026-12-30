@@ -97,6 +97,12 @@ pub fn tool_cannot_issue() -> BaseError {
     )
 }
 
+/// `token.tool_cannot_issue` when the request came with a personal tool's token (the store's own
+/// check behind the route guard).
+pub fn refuse_personal_tool(ctx: &crate::context::Ctx) -> Result<()> {
+    if ctx.personal_tool { Err(tool_cannot_issue()) } else { Ok(()) }
+}
+
 /// A value of a date-time attribute.
 pub(crate) fn ts(t: DateTime<Utc>) -> Value {
     Value::String(t.to_rfc3339_opts(SecondsFormat::Micros, true))

@@ -139,6 +139,15 @@ pub enum OperatorCaller {
 }
 
 impl OperatorCaller {
+    /// `token.tool_cannot_issue` for a person calling with a personal tool's token: it opens no
+    /// operator session and makes no tenant, claim or host credential.
+    pub fn refuse_personal_tool(&self) -> Result<()> {
+        match self {
+            OperatorCaller::Person { auth, .. } if auth.is_personal_tool() => Err(crate::credentials::tool_cannot_issue()),
+            _ => Ok(()),
+        }
+    }
+
     /// The actor as the other tenants' audit names it.
     pub fn actor(&self) -> String {
         match self {
@@ -264,6 +273,7 @@ impl Store {
     /// and only at operator routes. Opened with the person's own token (the confirmation), never
     /// with a session (`operator.session_required`).
     pub async fn open_operator_session(&self, caller: &OperatorCaller) -> Result<Issued> {
+        caller.refuse_personal_tool()?;
         let OperatorCaller::Person { ctx, auth, .. } = caller else {
             return Err(denied().hint("an operator session is for a person holding base:operator; the operator secret needs none"));
         };
@@ -349,6 +359,7 @@ impl Store {
         admin_claim: &str,
         time_zone: Option<&str>,
     ) -> Result<TenantCreated> {
+        caller.refuse_personal_tool()?;
         let name = name.trim();
         let admin_login = admin_login.trim();
         if name.is_empty() || admin_login.is_empty() {
@@ -428,6 +439,7 @@ impl Store {
     /// lost): the open claims of the tenant end, the new one is valid 7 days. A tenant claimed
     /// already, or created otherwise, is `claim.redeemed`.
     pub async fn operator_reissue_claim(&self, caller: &OperatorCaller, tenant: Uuid, admin_claim: &str) -> Result<TenantCreated> {
+        caller.refuse_personal_tool()?;
         let claim = self.check_claim(admin_claim).await?;
         let (name, root): (String, Uuid) = {
             let c = self.client().await?;

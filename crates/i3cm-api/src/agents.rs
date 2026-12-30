@@ -65,7 +65,8 @@ pub enum ToolRoute {
 /// What a personal tool's token may do at this route. Refused: issuing tokens, devices and
 /// invitations (`POST /v1/tokens`, `/v1/invitations`, `/v1/agent-invitations` with their renewal
 /// and reactivation, `/v1/drones` with a new token), opening an operator session, creating a
-/// tenant or a host or reissuing their credentials; revoking a token or device other than itself.
+/// tenant or a host or reissuing their credentials; revoking a token or device other than itself,
+/// an invitation or an invited agent.
 /// Upload tokens, tickets, the token list and every other route pass.
 pub fn tool_route(method: &Method, path: &str) -> ToolRoute {
     let segs: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
@@ -81,13 +82,17 @@ pub fn tool_route(method: &Method, path: &str) -> ToolRoute {
         | (["v1", "operator", "tenants", _, "claim"], true, _)
         | (["v1", "operator", "hosts", _, "account"], true, _) => ToolRoute::Refused,
         (["v1", "tokens" | "devices", id], _, true) => Uuid::parse_str(id).map_or(ToolRoute::Refused, ToolRoute::Revokes),
+        // revoking an invitation, or an invited agent with all its tokens
+        (["v1", "invitations" | "agent-invitations", _], _, true) => ToolRoute::Refused,
         _ => ToolRoute::Pass,
     }
 }
 
 /// Refuse a delegated account at the routes of [`denied_to_delegated`] (`rights.denied`), and a
 /// personal tool's token at the routes of [`tool_route`] (`token.tool_cannot_issue`), before the
-/// handler runs. Other callers pass; a request that does not authenticate is the handler's.
+/// handler runs. A request without a credential, or with one that is no token of a tenant (the
+/// operator secret), passes on to the handler; any other failure to authenticate (a revoked or
+/// expired token, the database) is answered here (the guard fails closed).
 pub async fn delegated_guard(State(s): State<Store>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let delegated = denied_to_delegated(req.method(), req.uri().path());
     let tool = tool_route(req.method(), req.uri().path());
@@ -100,7 +105,13 @@ pub async fn delegated_guard(State(s): State<Store>, req: axum::extract::Request
         None => super::session::cookie_token(h),
     };
     let Some(t) = token else { return next.run(req).await };
-    let Ok(a) = s.authenticate(&t).await else { return next.run(req).await };
+    let a = match s.authenticate(&t).await {
+        Ok(a) => a,
+        // no token of a tenant (the operator secret, or nothing known): the handler decides; it
+        // can be neither a personal tool's token nor a delegated account's
+        Err(e) if e.error_id == "auth.invalid_token" => return next.run(req).await,
+        Err(e) => return super::ApiError::from(e).into_response(),
+    };
     if a.is_personal_tool() {
         let refused = match tool {
             ToolRoute::Pass => false,
@@ -245,6 +256,8 @@ mod tests {
             (Method::POST, "/v1/operator/hosts".into()),
             (Method::POST, format!("/v1/operator/hosts/{id}/account")),
             (Method::DELETE, "/v1/tokens/not-an-id".into()),
+            (Method::DELETE, format!("/v1/invitations/{id}")),
+            (Method::DELETE, format!("/v1/agent-invitations/{id}")),
         ] {
             assert_eq!(tool_route(&m, &p), ToolRoute::Refused, "{m} {p}");
         }
@@ -255,8 +268,8 @@ mod tests {
             (Method::POST, "/v1/upload-tokens".into()),
             (Method::POST, "/v1/tickets/release".into()),
             (Method::POST, "/v1/invitations/redeem".into()),
-            (Method::DELETE, format!("/v1/invitations/{id}")),
             (Method::DELETE, "/v1/operator/session".into()),
+            (Method::DELETE, format!("/v1/agent-invitations/{id}/assignments/{id}")),
             (Method::POST, "/v1/orders".into()),
             (Method::POST, "/v1/modules/m/ops/op".into()),
         ] {

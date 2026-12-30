@@ -462,6 +462,8 @@ impl Store {
     /// person invited (`grant.reserved`): such an order ends no token, as it creates none.
     pub async fn module_revoke_agent_tokens(&self, sess: &mut Session, h: &Ctx, module: &str, account: Uuid) -> Result<u64> {
         self.check_carrier(sess.client(), h, module).await?;
+        // a request with a personal tool's token ends no credential, also not through module code
+        crate::credentials::refuse_personal_tool(h)?;
         if h.delegated.is_some() {
             return Err(BaseError::not_found(
                 "grant.reserved",
