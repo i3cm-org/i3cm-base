@@ -4,6 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## 0.13.0-beta.5.2 (2026-12-30)
+
+- **The kernel of 0.13.0-beta.5.1, published.** The tag v0.13.0-beta.5.1 was never released: its
+  release run failed on two tests that depended on timing on slow build machines. Both tests are
+  fixed (a test server now reads a whole request before it closes the connection; a test of a
+  module update asks a server with the new catalog). Nothing in the kernel changed; the notes of
+  0.13.0-beta.5.1 below apply to this release.
+
 ## 0.13.0-beta.5.1 (2026-12-29)
 
 - **A database statement module code causes ends with the deadline of that code.** Before, the
