@@ -2222,9 +2222,9 @@ async function showSaveConflicts(caseId) {
           // refused (for instance the document changed meanwhile): show the conflict anew with the
           // document's version now, and the reason
           const text = errText(e);
-          // only a changed document needs the version anew; otherwise the view (and what was
-          // typed into the fields) stays
-          if (e?.error_id === "version.changed") try { await one(c.id, { room: room.value, types: types.value, name: name.value }); } catch { /* the message below still says why */ }
+          // a changed document, a newer save in the conflict or an ended conflict: read it anew
+          // (an ended one goes back to the list); otherwise the view and what was typed stay
+          if (["version.changed", "order.retry", "saveconflict.not_found"].includes(e?.error_id)) try { await one(c.id, { room: room.value, types: types.value, name: name.value }); } catch { /* the message below still says why */ }
           msg.textContent = text;
           return;
         }
