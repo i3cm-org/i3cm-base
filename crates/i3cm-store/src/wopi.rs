@@ -132,6 +132,48 @@ impl Store {
         self.may_obj(c, ctx, Art::Write, &t, &path, id).await
     }
 
+    /// Only a person's own account opens an office session: an agent (one a person invited
+    /// included), a drone and a module's carrier get `wopi.person_only` (403).
+    pub async fn wopi_check_person(&self, ctx: &Ctx) -> Result<()> {
+        let c = self.client().await?;
+        self.wopi_person_in(&**c, ctx).await
+    }
+
+    async fn wopi_person_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx) -> Result<()> {
+        if self.wopi_person(c, ctx.tenant, ctx.me()).await? && ctx.delegated.is_none() {
+            return Ok(());
+        }
+        Err(person_only())
+    }
+
+    /// Whether `account` may hold an office session: a person's account, not a module's carrier.
+    async fn wopi_person<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+        Ok(!account.is_nil() && self.is_person_on(c, tenant, account).await? && !crate::credentials::is_carrier(c, tenant, account).await?)
+    }
+
+    /// End the office sessions of accounts that are not persons (agents, drones, modules'
+    /// carriers, accounts of other types): at every start, as such an account never holds one.
+    /// Returns how many it ended.
+    pub async fn end_wopi_sessions_of_non_persons(&self) -> Result<u64> {
+        let c = self.client().await?;
+        self.end_wopi_sessions_of_non_persons_on(&**c).await
+    }
+
+    pub(crate) async fn end_wopi_sessions_of_non_persons_on<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<u64> {
+        let persons = self.model.subtypes_closure("base:PersonAccount");
+        let agents = self.model.subtypes_closure("base:AgentAccount");
+        // an account without live types (deleted) is left to the sign-in, which refuses it
+        c.execute(
+            "DELETE FROM wopi_session w WHERE EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL) \
+             AND (NOT EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL AND y.type_name = ANY($1)) \
+                  OR EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL AND y.type_name = ANY($2)) \
+                  OR EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=w.tenant_id AND m.account=w.account))",
+            &[&persons, &agents],
+        )
+        .await
+        .map_err(db)
+    }
+
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
     /// the right to write it. A frozen object, or a caller who may read the content but not
     /// write it, only gets a `view` pass, also when `edit` was asked for. Answers the token, its
@@ -144,6 +186,7 @@ impl Store {
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
+        self.wopi_person_in(&**c, ctx).await?;
         // read first: an object the caller cannot read is unknown, before its parts or rights
         let (t, path, _) = self.type_seen(&**c, ctx, id, has_content(self)).await?;
         let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
@@ -217,6 +260,10 @@ impl Store {
         // the account as it is now: deactivated accounts and withdrawn rights count at once
         if !self.account_active(&**c, pass.tenant, pass.account).await? {
             return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "auth.account_inactive", "the account is deactivated"));
+        }
+        // only a person holds a pass (one of another account that the start missed is unknown)
+        if !self.wopi_person(&**c, pass.tenant, pass.account).await? {
+            return Err(unknown());
         }
         let ctx = self.ctx_on(&**c, pass.tenant, pass.account).await?;
         Ok(((pass, ctx), expired))
@@ -954,6 +1001,15 @@ pub(crate) fn live_buffer(b: &str) -> String {
 }
 
 /// The answer for an expired pass (WOPI: 401).
+/// An office session for an account that is not a person's own (403).
+pub fn person_only() -> BaseError {
+    BaseError::new(
+        i3cm_core::ErrorKind::Forbidden,
+        "wopi.person_only",
+        "only a person's own account opens an online office session; agents, drones and modules' carriers read and write content through the API",
+    )
+}
+
 pub fn session_expired() -> BaseError {
     BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired")
         .hint("open the document again (POST /v1/objects/{id}/wopi-session)")

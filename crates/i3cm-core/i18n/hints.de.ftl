@@ -405,6 +405,7 @@ wopi-no_action--description = das Online-Office öffnet diesen Dateityp nicht
 wopi-no_buffer = nichts wiederherzustellen: das Office hat regulär gespeichert, oder der Puffer ist älter als sieben Tage
 wopi-not_configured = der Betreiber setzt I3CM_WOPI_DISCOVERY und I3CM_PUBLIC_URL
 wopi-not_locked = sperre die Datei (WOPI Lock), bevor du speicherst; eine beendete oder ersetzte Sperre muss neu gesetzt werden
+wopi-person_only = öffne das Dokument als Person im Office; ein Agent, eine Drohne oder ein Modul liest und schreibt den Inhalt über die API
 wopi-session_expired = öffne das Dokument neu
 wopi-view_only = öffne das Dokument zum Bearbeiten (Modus `edit`)
 worker-bad_component = baue den Worker für wasm32-wasip2 gegen wit/worker/worker.wit dieses Kerns

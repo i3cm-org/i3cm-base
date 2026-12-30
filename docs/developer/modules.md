@@ -899,6 +899,10 @@ export const filters: Record<string, FilterDef> = {
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
   the order of someone else (module code after `impersonate`, a hook acting as the carrier) needs
   the carrier's rights only, not those of the identity of the whole order.
+  A carrier never signs in: it gets no token, device, invitation or office session
+  (`token.carrier_refused`, 403; `wopi.person_only`, 403), the sign-in refuses any token it holds,
+  and the start revokes its tokens and ends its office sessions. It acts only through the module's
+  code.
   Every assignment created in an order of module code (an operation, a hook, also one inside a
   plain request's order, a schedule) carries `origin` `module:<m>`. The kernel sets it, and module
   code cannot set or change `origin` (`base.managed`). Such assignments are module state: they are

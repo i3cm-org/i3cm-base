@@ -787,8 +787,10 @@ one case; a later refused save of it is a new version of the case, the same byte
 When the user overwrites in the office and the bytes are exactly the case's, the case ends. Nothing
 is kept for a view pass, an autosave, an unknown token, a deactivated account, a bad proof, a body
 over `MAX_FILE_BYTES` and errors that are no refusal (busy, retry); an autosave and a view pass
-get the answers they had before. Saves of agents and of a person at the limit keep nothing but get
-the answers of the table. For every save a lost lock now comes before an outdated state (409 with
+get the answers they had before. Saves of a person at the limit keep nothing but get the answers
+of the table. Agents, drones and modules' carriers get no office session at all (403
+`wopi.person_only`); passes such accounts hold from an earlier version are refused as unknown and
+ended at every start (log: `office sessions of accounts that are not persons ended at start`). For every save a lost lock now comes before an outdated state (409 with
 `X-WOPI-Lock` instead of 1010). Past 100 open cases or 2 GiB
 per person, the office gets its answer without the header and nothing is kept; for a refusal
 known before the body (frozen, denied, an expired pass) the count is checked before the body is
