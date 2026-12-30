@@ -6,6 +6,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **The newest registry entry by SemVer.** `module install <name>` without a version took the
+  newest entry by comparing version texts, so `0.9.0` won over `0.10.0`. Versions now compare as
+  SemVer (a pre-release before its release); an entry whose version is no SemVer version is taken
+  only when named, and when no entry of the module has one the installation stops with
+  `registry.bad_version`.
+- **`I3CM_REGISTRY_TOKEN` never over plain http.** A registry, package or signature URL on
+  `http://`, or a redirect to one, that would receive the token is refused with
+  `registry.insecure` instead of sending the token unencrypted; loopback hosts (`localhost`,
+  `127.0.0.1`, `::1`) stay allowed. Without the token, plain `http://` is fetched as before.
+- **Docs:** module code has no network access; it reaches the outside only through host functions.
+
 - **A page to issue a personal tool token.** A tool sends the person to
   `/_/tokens/new?purpose=personal-tool&label=…`; the UI image redirects it to the frame's page
   (`/#tokens/new?…`, relative, so it works behind a proxy). Nothing is issued on opening; after

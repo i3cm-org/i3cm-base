@@ -1821,22 +1821,63 @@ fn token_allowed(url: &str, registry_src: &str) -> bool {
         || extra.split(',').map(|x| x.trim().to_ascii_lowercase()).any(|x| !x.is_empty() && x == h)
 }
 
+/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+fn loopback(url: &str) -> bool {
+    host_of(url).is_some_and(|h| {
+        h == "localhost" || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+/// Whether a request to `url` may carry the registry token: over `https://`, or over plain
+/// `http://` to a loopback host only.
+fn token_transport_ok(url: &str) -> bool {
+    url.starts_with("https://") || (url.starts_with("http://") && loopback(url))
+}
+
+/// Whether the request to `url` carries `token`: only where [`token_allowed`] says. A token that
+/// would go out over plain `http://` to another host than loopback is refused, never sent
+/// unencrypted.
+fn bearer_for<'t>(url: &str, registry_src: &str, token: Option<&'t str>) -> Result<Option<&'t str>> {
+    let Some(t) = token.filter(|t| !t.is_empty()) else { return Ok(None) };
+    if !token_allowed(url, registry_src) {
+        return Ok(None);
+    }
+    if !token_transport_ok(url) {
+        bail!(
+            "registry.insecure: {url} is plain http, and I3CM_REGISTRY_TOKEN would go to it unencrypted; use an https:// URL, or unset I3CM_REGISTRY_TOKEN for this registry"
+        );
+    }
+    Ok(Some(t))
+}
+
 async fn fetch(src: &str) -> Result<Vec<u8>> {
     fetch_from(src, src).await
 }
 
 /// Fetch `src` (URL or file) for the registry `registry_src`: its token only where
-/// [`token_allowed`] says.
+/// [`bearer_for`] says. A request carrying the token follows no redirect to plain `http://`.
 async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        let mut req = reqwest::Client::new().get(src);
+        let token = std::env::var("I3CM_REGISTRY_TOKEN").ok();
+        let bearer = bearer_for(src, registry_src, token.as_deref())?;
+        let mut client = reqwest::Client::builder();
+        if bearer.is_some() {
+            client = client.redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if !token_transport_ok(attempt.url().as_str()) {
+                    attempt.error("registry.insecure: a redirect to plain http while the request carries I3CM_REGISTRY_TOKEN")
+                } else if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
+            }));
+        }
+        let mut req = client.build()?.get(src);
         // private registries: a token for GitHub release assets, given by the operator
-        if let Ok(t) = std::env::var("I3CM_REGISTRY_TOKEN")
-            && token_allowed(src, registry_src)
-        {
+        if let Some(t) = bearer {
             req = req.bearer_auth(t).header("Accept", "application/octet-stream");
         }
-        let r = req.send().await?;
+        let r = req.send().await.map_err(|e| anyhow::anyhow!("fetching {src}: {}", error_chain(&e)))?;
         if !r.status().is_success() {
             bail!("fetching {src}: HTTP {}", r.status());
         }
@@ -1844,6 +1885,43 @@ async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
     } else {
         Ok(std::fs::read(src.strip_prefix("file://").unwrap_or(src)).with_context(|| format!("cannot read {src}"))?)
     }
+}
+
+/// An error with its sources, so the reason of a refused redirect is shown.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut next = e.source();
+    while let Some(s) = next {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        next = s.source();
+    }
+    text
+}
+
+/// The registry entry for `name`: the named `version`, or else the newest by SemVer
+/// (`0.10.0` after `0.9.0`, a pre-release before its release). Entries whose version is no
+/// SemVer version are never taken as the newest.
+fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<&str>) -> Result<&'a RegistryEntry> {
+    let named = entries.iter().filter(|e| e.name == name);
+    if let Some(v) = version {
+        return named.clone().find(|e| e.version == v).with_context(|| format!("{name}@{v} not in the registry"));
+    }
+    let all: Vec<&RegistryEntry> = named.collect();
+    if all.is_empty() {
+        bail!("{name} not in the registry");
+    }
+    all.iter()
+        .filter_map(|e| semver::Version::parse(&e.version).ok().map(|v| (v, *e)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, e)| e)
+        .with_context(|| {
+            let found: Vec<&str> = all.iter().map(|e| e.version.as_str()).collect();
+            format!(
+                "registry.bad_version: no entry of {name} has a SemVer version ({}), so none is the newest; name the version to install",
+                found.join(", ")
+            )
+        })
 }
 
 /// Read the registry (URL or file) and return its module entries.
@@ -1878,12 +1956,7 @@ pub async fn install_from_registry_with(
     trust: &Trust,
 ) -> Result<Installed> {
     let entries = registry(registry_src).await?;
-    let e = entries
-        .iter()
-        .filter(|e| e.name == name && version.is_none_or(|v| e.version == v))
-        .max_by(|a, b| a.version.cmp(&b.version))
-        .with_context(|| format!("{name}{} not in the registry", version.map(|v| format!("@{v}")).unwrap_or_default()))?
-        .clone();
+    let e = registry_entry(&entries, name, version)?.clone();
     let pkg = fetch_from(&e.package, registry_src).await?;
     if hex_sha(&pkg) != e.sha256 {
         bail!("package checksum differs from the registry entry");
@@ -1909,12 +1982,7 @@ pub async fn dry_install_from_registry_with(
     trust: &Trust,
 ) -> Result<(String, DryInstall)> {
     let entries = registry(registry_src).await?;
-    let e = entries
-        .iter()
-        .filter(|e| e.name == name && version.is_none_or(|v| e.version == v))
-        .max_by(|a, b| a.version.cmp(&b.version))
-        .with_context(|| format!("{name}{} not in the registry", version.map(|v| format!("@{v}")).unwrap_or_default()))?
-        .clone();
+    let e = registry_entry(&entries, name, version)?.clone();
     let pkg = fetch_from(&e.package, registry_src).await?;
     if hex_sha(&pkg) != e.sha256 {
         bail!("package checksum differs from the registry entry");
@@ -2710,6 +2778,67 @@ mod bundle_tests {
         assert_eq!(loaded, vec!["dev"]);
         assert_eq!(m.catalog.modules[0].mandatory, i3cm_core::catalog::Mandatory::Development);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn entry(name: &str, version: &str) -> RegistryEntry {
+        RegistryEntry {
+            name: name.into(),
+            version: version.into(),
+            requires: vec![],
+            sha256: String::new(),
+            package: String::new(),
+            signature: String::new(),
+            key: None,
+        }
+    }
+
+    #[test]
+    fn the_newest_registry_entry_is_chosen_by_semver_not_by_text() {
+        let newest = |list: &[&str]| {
+            let entries: Vec<RegistryEntry> = list.iter().map(|v| entry("crm", v)).chain([entry("other", "9.0.0")]).collect();
+            registry_entry(&entries, "crm", None).map(|e| e.version.clone())
+        };
+        assert_eq!(newest(&["0.9.0", "0.10.0"]).unwrap(), "0.10.0");
+        assert_eq!(newest(&["0.10.0", "0.9.0"]).unwrap(), "0.10.0");
+        // a pre-release sorts before its release, after the release before it
+        assert_eq!(newest(&["0.10.0-rc.2", "0.10.0", "0.10.0-rc.10"]).unwrap(), "0.10.0");
+        assert_eq!(newest(&["0.9.0", "0.10.0-rc.2", "0.10.0-rc.10"]).unwrap(), "0.10.0-rc.10");
+        assert_eq!(newest(&["0.10.0-alpha", "0.10.0-alpha.1", "0.10.0-beta"]).unwrap(), "0.10.0-beta");
+        // an unreadable version is skipped for the newest, but can still be named
+        assert_eq!(newest(&["latest", "0.2.0", "1.0"]).unwrap(), "0.2.0");
+        let e = newest(&["latest", "1.0"]).unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.bad_version:") && format!("{e:#}").contains("latest, 1.0"), "{e:#}");
+        let entries = vec![entry("crm", "latest"), entry("crm", "0.9.0")];
+        assert_eq!(registry_entry(&entries, "crm", Some("latest")).unwrap().version, "latest");
+        assert!(format!("{:#}", registry_entry(&entries, "crm", Some("0.10.0")).unwrap_err()).contains("crm@0.10.0 not in the registry"));
+        assert!(format!("{:#}", registry_entry(&entries, "none", None).unwrap_err()).contains("none not in the registry"));
+    }
+
+    #[test]
+    fn the_registry_token_never_goes_out_over_plain_http() {
+        let reg = "https://registry.example/registry.json";
+        let tok = Some("secret");
+        // https: sent to the registry's host, not to another one
+        assert_eq!(bearer_for("https://registry.example/a.tar.gz", reg, tok).unwrap(), Some("secret"));
+        assert_eq!(bearer_for("https://elsewhere.example/a.tar.gz", reg, tok).unwrap(), None);
+        // plain http to the registry's host: refused, not sent
+        let http = "http://registry.example/registry.json";
+        let e = bearer_for(http, http, tok).unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.insecure:"), "{e:#}");
+        assert!(bearer_for("http://registry.example/a.tar.gz", reg, tok).is_err());
+        // without a token plain http is fetched as before; a host the token never goes to is no matter
+        assert_eq!(bearer_for(http, http, None).unwrap(), None);
+        assert_eq!(bearer_for(http, http, Some("")).unwrap(), None);
+        assert_eq!(bearer_for("http://elsewhere.example/a.tar.gz", reg, tok).unwrap(), None);
+        // loopback (tests and local mirrors) may use plain http
+        for local in ["http://127.0.0.1:8080/registry.json", "http://localhost/registry.json", "http://[::1]:9/registry.json"] {
+            assert_eq!(bearer_for(local, local, tok).unwrap(), Some("secret"), "{local}");
+        }
+        // what a redirect of a request with the token may lead to
+        assert!(token_transport_ok("https://objects.example/x"));
+        assert!(token_transport_ok("http://127.0.0.2/x"));
+        assert!(!token_transport_ok("http://objects.example/x"));
+        assert!(!token_transport_ok("http://127.0.0.1.example/x"));
     }
 
     #[test]
