@@ -2336,7 +2336,7 @@ async function showToolToken(req) {
   try { features = await serverFeatures(api); }
   catch (e) { return done(el("p", { class: "error", role: "alert" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
   if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error", role: "alert" }, T("This kernel cannot do that yet.")));
-  const msg = el("div", { class: "error", role: "status", id: "tt-msg" });
+  const msg = el("div", { class: "error", role: "alert", id: "tt-msg" });
   const label = el("input", { type: "text", class: "of-input", autocomplete: "off", maxlength: String(TOOL_LABEL_MAX), value: req.label, "aria-describedby": "tt-label-note" });
   const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off", "aria-describedby": "tt-msg" });
   const issue = el("fluent-button", { appearance: "primary" }, T("Issue"));

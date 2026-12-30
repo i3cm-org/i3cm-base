@@ -72,6 +72,7 @@ test("the page issues on the click only, with purpose personal-tool, never on op
   const left = body.indexOf("if (!page.isConnected || location.hash !== shownAt || nav.session !== session) {"), revoke = body.indexOf('method: "DELETE"'), strip = body.indexOf("history.replaceState(");
   assert.ok(post < left && left < revoke && revoke < strip, "connected check and revocation before the address goes");
   assert.match(body, /if \(t\?\.id && nav\.session === session\)/, "revoked only in the session that issued it");
+  assert.match(body, /role: "alert", id: "tt-msg"/, "a refusal and a wrong day count are announced at once");
   assert.match(body, /days\.setAttribute\("aria-invalid", String\(ttl == null\)\)/, "aria-invalid true or false, never empty");
   assert.match(body, /if \(!t\?\.token\)/, "an answer without a token is an error, not an empty field");
   assert.match(body, /r\.headers\?\.get\?\.\("Date"\)/, "the note on an early end counts from the server's time");
