@@ -563,7 +563,7 @@ impl Store {
                             "objects that are parts of more than one whole: they stay so; an order that links one of them to another whole is refused (object.second_whole)");
                     }
                 }
-                Err(e) if e.description.contains("statement timeout") => {
+                Err(e) if e.params.get("sqlstate").and_then(serde_json::Value::as_str) == Some("57014") => {
                     tracing::warn!(
                         timeout_ms = SEVERAL_WHOLES_TIMEOUT_MS,
                         "objects with more than one whole were not counted: the count gave up"
