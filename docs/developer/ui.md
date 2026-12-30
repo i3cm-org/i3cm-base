@@ -107,12 +107,12 @@ person menu, **Modules** (see Module console) and **Drones** under **Administrat
 tree, for the callers the server lists them for; the server checks every request of these pages.
 Like every page they are shown in the place of the detail pane, beside the tree.
 
-* **Devices** (every account but drones): the devices of the account (`GET /v1/devices`, revoked ones left
-  out) with name, sign-in time, last use and expiry, the current browser marked, each with
-  "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link" (`POST /v1/invitations`) shows a
-  link for another device, valid for 72 hours, and copies it to the clipboard where the browser
-  allows it; the open invitations (`GET /v1/invitations`) with their expiry and "Revoke"
-  (`DELETE /v1/invitations/{id}`).
+* **Devices** (every signed-in person; not drones or invited agents): the devices of the account
+  (`GET /v1/devices`, revoked ones left out) with name, sign-in time, last use and expiry, the
+  current browser marked, each with "Revoke" (`DELETE /v1/devices/{id}`); "Create a sign-in link"
+  (`POST /v1/invitations`) shows a link for another device, valid for 72 hours, and copies it to
+  the clipboard where the browser allows it; the open invitations (`GET /v1/invitations`) with
+  their expiry and "Revoke" (`DELETE /v1/invitations/{id}`).
 * **Conflicts** (every signed-in person; not drones or invited agents; "Save conflicts" in the
   person menu): the person's open conflicts, regular saves of the online office that the server
   refused and kept for them (see [api.md](api.md#save-conflicts); `GET /v1/save-conflicts`), with
