@@ -12,7 +12,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the API. A pass such an account holds from an earlier version is refused as unknown (401
   `wopi.bad_token`) and ended at every start (`office sessions of accounts that are not persons
   ended at start`, info, with the count). Clients that opened office sessions with an agent's
-  token switch to the content routes.
+  token switch to the content routes. A lock such a pass held stays until it runs out (at most 30
+  minutes), so content writes may answer `lock.held` until then.
 - **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
   hook, view provider, call from other module code) writes one line `module call` with `module`,
   `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and

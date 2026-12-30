@@ -1000,7 +1000,6 @@ pub(crate) fn live_buffer(b: &str) -> String {
     )
 }
 
-/// The answer for an expired pass (WOPI: 401).
 /// An office session for an account that is not a person's own (403).
 pub fn person_only() -> BaseError {
     BaseError::new(
@@ -1010,6 +1009,7 @@ pub fn person_only() -> BaseError {
     )
 }
 
+/// The answer for an expired pass (WOPI: 401).
 pub fn session_expired() -> BaseError {
     BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired")
         .hint("open the document again (POST /v1/objects/{id}/wopi-session)")

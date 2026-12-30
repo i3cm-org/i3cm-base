@@ -3006,8 +3006,8 @@ of the kernel types `base:SavedDocument` (the bytes as its content) and `base:Sa
 (why) in the person's own room, one per account, document and pass; a later refused save of
 the pass becomes a new version of it. The reason is the first that holds of `unreadable`,
 `denied`, `frozen`, `lock_lost`, `outdated` and `hook`. The office gets its usual answer with
-`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of agents and of a
-person at the limit keep nothing but get the new answers (a hook refusal: 500
+`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of a person at the limit
+keep nothing but get the new answers (a hook refusal: 500
 `wopi.save_refused`). For every save a lost lock is now answered before an outdated state (409
 with `X-WOPI-Lock` instead of 1010). Only the kernel creates, changes or ends a case; the person reads it
 and its earlier versions and ends it with one of the routes below. No hook of module code runs
