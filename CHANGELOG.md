@@ -7,9 +7,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## Unreleased
 
 - **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
-  hook, view provider, call from other module code) writes one line `module call` with module,
-  version, kind, operation, tenant, `duration_ms` and outcome (`ok`, the returned error id, `trap`
-  or `timeout`); never arguments or answers. At `info` from `I3CM_MODULE_CALL_LOG_MS` milliseconds
+  hook, view provider, call from other module code) writes one line `module call` with `module`,
+  `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and
+  `outcome` (`ok`, the returned error id, `trap`, `timeout` or `error`); never arguments or answers. At `info` from `I3CM_MODULE_CALL_LOG_MS` milliseconds
   on (default 1000, `0`: every call), otherwise at `debug`; a value that is no whole number stops
   the start.
 - **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and

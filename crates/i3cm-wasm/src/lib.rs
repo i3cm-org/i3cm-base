@@ -1052,7 +1052,7 @@ impl Runtime {
             session.abort().await;
             return Err(e.with("op", op));
         }
-        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, "operation").await?;
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, "operation", "").await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it; an answer with a
         // secret only as the marker (a repeat answers `idempotency.secret_result`)
@@ -1161,6 +1161,7 @@ async fn run_open(
     op: &str,
     params: &Value,
     kind: &'static str,
+    on: &str,
 ) -> IResult<(Session, Value)> {
     let order = shared_with(inner, store, session);
     // the person who made the request (not an agent a person invited, not the kernel)
@@ -1180,7 +1181,7 @@ async fn run_open(
         0,
         true,
         "",
-        kind,
+        (kind, "", on),
         params.to_string(),
         asked,
     )
@@ -1488,7 +1489,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         0,
         false,
         "data source",
-        "view provider",
+        ("view provider", "", ""),
         params.to_string(),
         Asked::default(),
     )
@@ -1650,7 +1651,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                         session.abort().await;
                         return Err(e);
                     }
-                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle").await?;
+                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle", on).await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
                         break;
@@ -3073,7 +3074,7 @@ async fn hook_frame(
         depth + 1,
         writable,
         "hook",
-        "hook",
+        ("hook", params["phase"].as_str().unwrap_or_default(), params["on"].as_str().unwrap_or_default()),
         params.to_string(),
         Asked::default(),
     ))
@@ -3092,10 +3093,11 @@ async fn hook_frame(
     }
 }
 
-/// One frame (see [`frame`]), timed: a line of the log per call of module code (`kind`:
-/// `operation`, `lifecycle`, `hook`, `view provider` or `call` from other module code), at
-/// `info` from the threshold of [`call_log_ms`] on, else at `debug`. A nested call has its own
-/// line; its time counts in its caller's as well.
+/// One frame (see [`frame`]), timed: a line of the log per call of module code, at `info` from
+/// the threshold of [`call_log_ms`] on, else at `debug`. `call` is the kind (`operation`,
+/// `lifecycle`, `hook`, `view provider` or `call` from other module code) with the phase and
+/// event of a hook (empty for the others). A nested call has its own line; its time counts in
+/// its caller's as well.
 #[allow(clippy::too_many_arguments)]
 async fn run_frame(
     rt: Arc<Inner>,
@@ -3106,47 +3108,50 @@ async fn run_frame(
     depth: u32,
     writable: bool,
     reason: &'static str,
-    kind: &'static str,
+    call: (&'static str, &str, &str),
     params: String,
     asked: Asked,
 ) -> wasmtime::Result<std::result::Result<String, String>> {
     let started = std::time::Instant::now();
-    let (tenant, logged) = (ctx.tenant, (rt.clone(), module.clone(), op.clone()));
-    let r = frame(rt, order, ctx, module, op, depth, writable, reason, params, asked).await;
-    let (rt, module, op) = logged;
-    log_call(&rt, &module, &op, kind, tenant, started.elapsed(), &r);
+    let tenant = ctx.tenant;
+    let r = frame(&rt, order, ctx, &module, &op, depth, writable, reason, params, asked).await;
+    log_call(&rt, &module, &op, call, tenant, started.elapsed(), &r);
     r
 }
 
-/// The line of [`run_frame`]: module and its version, kind and operation (a hook's event as
-/// `on`), tenant, `duration_ms` and `outcome` (`ok`, the error id the code returned, `trap` or
-/// `timeout`); never arguments, answers or other data. Fields are only computed for a line
-/// that is written.
+/// An error id as a module returned it, if it looks like one (`[a-z0-9_.:-]`, at most 100
+/// characters, case ignored); anything else is logged as `invalid_id` (no data of the module's
+/// in the log).
+fn id_shaped(id: &str) -> &str {
+    let ok = !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+    if ok { id } else { "invalid_id" }
+}
+
+/// The line of [`run_frame`]: module and its version, kind, operation, a hook's phase and event,
+/// tenant, `duration_ms` and `outcome` (`ok`, the error id the code returned, `trap`, `timeout`,
+/// or `error` when the code did not start or a host call failed); never arguments, answers or
+/// other data. Fields are only computed for a line that is written.
 fn log_call(
     rt: &Inner,
     module: &str,
     op: &str,
-    kind: &'static str,
+    (kind, phase, on): (&'static str, &str, &str),
     tenant: Uuid,
     took: Duration,
     r: &wasmtime::Result<std::result::Result<String, String>>,
 ) {
     let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-    let def = || rt.model.catalog.modules.iter().find(|m| m.name == module);
-    let version = || def().and_then(|m| m.version.clone()).unwrap_or_default();
-    let on = || match kind {
-        "hook" | "lifecycle" => def().and_then(|m| m.hooks.iter().find(|h| h.op == op)).map(|h| h.on.clone()).unwrap_or_default(),
-        _ => String::new(),
-    };
+    let version = || rt.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.version.clone()).unwrap_or_default();
     let outcome = || match r {
         Ok(Ok(_)) => "ok".to_string(),
-        Ok(Err(e)) => module_error(e).error_id,
+        Ok(Err(e)) => id_shaped(&module_error(e).error_id).to_string(),
         Err(trap) if is_timeout(trap) => "timeout".to_string(),
-        Err(_) => "trap".to_string(),
+        Err(e) if e.downcast_ref::<wasmtime::Trap>().is_some() => "trap".to_string(),
+        Err(_) => "error".to_string(),
     };
     macro_rules! line {
         ($level:ident) => {
-            tracing::$level!(module, version = %version(), kind, op, on = %on(), tenant = %tenant, duration_ms = ms, outcome = %outcome(), "module call")
+            tracing::$level!(module, version = ?version(), kind, op, phase, on, tenant = %tenant, duration_ms = ms, outcome = ?outcome(), "module call")
         };
     }
     if ms >= rt.call_log_ms.load(Ordering::Relaxed) {
@@ -3159,18 +3164,18 @@ fn log_call(
 /// One frame: fresh store and instance of the module, a new handle, call `run`.
 #[allow(clippy::too_many_arguments)]
 async fn frame(
-    rt: Arc<Inner>,
+    rt: &Arc<Inner>,
     order: Arc<Shared>,
     ctx: Ctx,
-    module: String,
-    op: String,
+    module: &str,
+    op: &str,
     depth: u32,
     writable: bool,
     reason: &'static str,
     params: String,
     asked: Asked,
 ) -> wasmtime::Result<std::result::Result<String, String>> {
-    let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
+    let pre = rt.pres.get(module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let limits = match order.memory {
         Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
         None => wasmtime::StoreLimits::default(),
@@ -3205,7 +3210,7 @@ async fn frame(
     {
         let mut g = order.session.lock().await;
         if let Some(s) = g.as_mut() {
-            let _ = s.audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None).await;
+            let _ = s.audit(&ctx, depth as i32, Some(module), Some(op), "run", None).await;
         }
     }
     // a data source only reads, whoever called it; what it calls inherits that
@@ -3214,10 +3219,11 @@ async fn frame(
     let writable = writable && !source;
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
-    ctx.subject = ctx.subject.for_module(&module);
+    ctx.subject = ctx.subject.for_module(module);
     // bare end names this code reads mean the ends of its module's own types
-    ctx.module_code = Some(module.clone());
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
+    ctx.module_code = Some(module.to_string());
+    let conn =
+        store.data_mut().table.push(ConnRep { ctx, module: module.to_string(), op: op.to_string(), depth, writable, read_only, asked })?;
     // local names (`ref`) belong to the frame: it starts with none, and the caller's come back
     // when it returns (a module called twice may name its objects the same)
     // what this code makes the database do ends with its deadline too: a statement still
@@ -3235,7 +3241,7 @@ async fn frame(
             None => None,
         }
     };
-    let r = i3cm_store::context::MODULE_FRAME.scope(true, inst.call_run(&mut store, conn, &op, &params)).await;
+    let r = i3cm_store::context::MODULE_FRAME.scope(true, inst.call_run(&mut store, conn, op, &params)).await;
     // back in the caller's frame: what is left of its time now (never more than it had), none
     // for the kernel's own work
     let back = (prev_ms > 0).then(|| {
@@ -3706,7 +3712,7 @@ impl HostState {
             depth,
             writable,
             reason,
-            "call",
+            ("call", "", ""),
             params,
             asked,
         ))
@@ -5775,7 +5781,17 @@ impl v12::i3cm::module::host::HostConnection for HostState {
 
 #[cfg(test)]
 mod call_log_tests {
-    use super::{CALL_LOG_MS, parse_call_log_ms};
+    use super::{CALL_LOG_MS, id_shaped, parse_call_log_ms};
+
+    /// Only an id reaches the log: nothing a module could hide data or a line break in.
+    #[test]
+    fn only_id_shaped_errors_are_logged() {
+        assert_eq!(id_shaped("example.forbidden_title"), "example.forbidden_title");
+        assert_eq!(id_shaped("acme:Bad-Thing_2"), "acme:Bad-Thing_2");
+        for bad in ["", "a b", "x\nINFO forged", "x=\"y\"", &"a".repeat(101)] {
+            assert_eq!(id_shaped(bad), "invalid_id", "{bad}");
+        }
+    }
 
     /// Unset or empty: the default; a whole number (0 included): that; anything else stops the
     /// start with `config.bad_value` naming the setting.
