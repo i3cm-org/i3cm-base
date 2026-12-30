@@ -1,8 +1,10 @@
 //! An object is a part of at most one whole: a `@partOf` reference names one whole (a list is
 //! refused when the catalog is loaded), and an order that leaves an object a part of two live
 //! wholes, over one part reference or several, is refused at its end (`object.second_whole`).
-//! Moving a part from one whole to another in one order passes, a deleted whole does not count,
-//! and objects that already had several wholes stay as they are and are counted at the start.
+//! The same whole over two part references is one whole. Moving a part from one whole to another
+//! in one order passes, a deleted whole does not count, and objects that already had several
+//! wholes stay as they are and are counted at the start. An explicit transaction is checked at its
+//! end, with the links of all its requests.
 
 use i3cm_client::{Client, ClientError, Order};
 use i3cm_core::Model;
@@ -67,7 +69,7 @@ fn part_ref(name: &str, holder: &str, end: &str, max: Option<u32>, target: &str,
 }
 
 /// The kernel catalog plus a module `wh`: notes that may be a part of a document or of a box,
-/// over two part references.
+/// over two part references, and of a document over a third one (`main`).
 fn catalog() -> Catalog {
     let mut c = kernel_catalog();
     for t in ["wh:Doc", "wh:Box", "wh:Note"] {
@@ -75,6 +77,7 @@ fn catalog() -> Catalog {
     }
     c.references.push(serde_json::from_value(part_ref("wh:Note.doc", "wh:Note", "doc", Some(1), "wh:Doc", "notes")).unwrap());
     c.references.push(serde_json::from_value(part_ref("wh:Note.box", "wh:Note", "box", Some(1), "wh:Box", "notes")).unwrap());
+    c.references.push(serde_json::from_value(part_ref("wh:Note.main", "wh:Note", "main", Some(1), "wh:Doc", "mainNotes")).unwrap());
     c.modules.push(
         serde_json::from_value(json!({"name": "wh", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
             .unwrap(),
@@ -133,12 +136,28 @@ impl Env {
         (r.created["n"], r.links[0])
     }
 
-    /// The live wholes of `id`, over both part references.
+    async fn begin(&self) -> Uuid {
+        let v = self.admin.post_value("/transactions", &json!({})).await.unwrap();
+        v["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// A request of transaction `t` with `ops`.
+    async fn in_tx(&self, t: Uuid, ops: Value) -> Value {
+        self.admin.post_value("/orders", &json!({"ops": ops, "transaction": t.to_string()})).await.unwrap()
+    }
+
+    /// The end of transaction `t`, a dry run or for real.
+    async fn end(&self, t: Uuid, dry_run: bool) -> Result<Value, ClientError> {
+        self.admin.post_value(&format!("/transactions/{t}/end"), &json!({"dry_run": dry_run})).await
+    }
+
+    /// The live wholes of `id`, over the part references to documents and boxes.
     async fn wholes(&self, id: Uuid) -> Vec<Uuid> {
         let c = sql().await;
         let rows = c
             .query(
-                "SELECT x.b_id FROM (SELECT b_id, a_id FROM r_wh_note_doc WHERE valid_to IS NULL UNION ALL SELECT b_id, a_id FROM r_wh_note_box WHERE valid_to IS NULL) x \
+                "SELECT x.b_id FROM (SELECT b_id, a_id FROM r_wh_note_doc WHERE valid_to IS NULL UNION ALL SELECT b_id, a_id FROM r_wh_note_box WHERE valid_to IS NULL \
+                 UNION ALL SELECT b_id, a_id FROM r_wh_note_main WHERE valid_to IS NULL) x \
                  JOIN object_state s ON s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL WHERE x.a_id=$1",
                 &[&id],
             )
@@ -245,6 +264,72 @@ async fn moving_a_part_in_one_order_passes() {
     assert_eq!(env.wholes(copy).await, vec![c]);
 }
 
+/// The rule is about wholes, not links: the same whole over two part references is one whole.
+#[tokio::test]
+async fn the_same_whole_twice_is_one_whole() {
+    let env = env().await;
+    let doc = env.make("wh:Doc").await;
+    let (n, _) = env.note_in("wh:Note.doc", doc).await;
+    let mut o = Order::new();
+    o.link("wh:Note.main", n, doc);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.wholes(n).await, vec![doc, doc]);
+    // a second, other whole is still refused, with the count of wholes
+    let doc2 = env.make("wh:Doc").await;
+    let mut o = Order::new();
+    o.link_replace("wh:Note.main", n, doc2);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e}");
+    assert_eq!(params(&e)["count"], 2);
+}
+
+/// An explicit transaction is checked at its end with the links of all its requests: a second
+/// whole linked in an earlier request, or the two links in two requests, are refused at the end
+/// (its dry run alike); a move over two requests, in either sequence, passes.
+#[tokio::test]
+async fn a_transaction_is_checked_at_its_end() {
+    let env = env().await;
+    let doc = env.make("wh:Doc").await;
+    let bx = env.make("wh:Box").await;
+
+    // the second whole in an earlier request
+    let (n, _) = env.note_in("wh:Note.doc", doc).await;
+    let t = env.begin().await;
+    env.in_tx(t, json!([{"op": "link", "reference": "wh:Note.box", "from": n.to_string(), "to": bx.to_string()}])).await;
+    let e = env.end(t, true).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "dry run: {e}");
+    let e = env.end(t, false).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e}");
+    assert_eq!(e.status(), Some(409));
+    assert_eq!(params(&e)["id"], n.to_string());
+    assert_eq!(env.wholes(n).await, vec![doc], "nothing changed");
+
+    // both links in two requests
+    let m = env.make("wh:Note").await;
+    let t = env.begin().await;
+    env.in_tx(t, json!([{"op": "link", "reference": "wh:Note.doc", "from": m.to_string(), "to": doc.to_string()}])).await;
+    env.in_tx(t, json!([{"op": "link", "reference": "wh:Note.box", "from": m.to_string(), "to": bx.to_string()}])).await;
+    assert_eq!(err_id(&env.end(t, true).await.unwrap_err()), "object.second_whole");
+    assert_eq!(err_id(&env.end(t, false).await.unwrap_err()), "object.second_whole");
+    assert!(env.wholes(m).await.is_empty());
+
+    // a move over two requests: the old link ended first, then the new one
+    let (p, l) = env.note_in("wh:Note.doc", doc).await;
+    let t = env.begin().await;
+    env.in_tx(t, json!([{"op": "unlink", "reference": "wh:Note.doc", "id": l}])).await;
+    let v = env.in_tx(t, json!([{"op": "link", "reference": "wh:Note.box", "from": p.to_string(), "to": bx.to_string()}])).await;
+    let lb: Uuid = v["links"][0].as_str().unwrap().parse().unwrap();
+    env.end(t, true).await.unwrap();
+    env.end(t, false).await.unwrap();
+    assert_eq!(env.wholes(p).await, vec![bx]);
+    // and back: the new link first, then the old one ended
+    let t = env.begin().await;
+    env.in_tx(t, json!([{"op": "link", "reference": "wh:Note.doc", "from": p.to_string(), "to": doc.to_string()}])).await;
+    env.in_tx(t, json!([{"op": "unlink", "reference": "wh:Note.box", "id": lb}])).await;
+    env.end(t, false).await.unwrap();
+    assert_eq!(env.wholes(p).await, vec![doc]);
+}
+
 /// A link to a deleted whole is not live: the part may get a new whole. The kernel deletes the
 /// parts with their whole, so such a part stems from data the kernel did not write; it is made
 /// here by marking the whole deleted in the database.
@@ -303,7 +388,8 @@ async fn several_wholes_from_before_stay_and_are_counted() {
     let mut o = Order::new();
     o.update(n, json!({"wh:Note": {"title": "still two"}}));
     env.admin.order(&o).await.unwrap();
-    // a further whole is refused (over a reference it already holds, with replace, it is moved)
+    // replacing one of its wholes by a new one is refused: the object gains a whole and still
+    // ends the order with two
     let mut o = Order::new();
     o.link_replace("wh:Note.box", n, bx2);
     let e = env.admin.order(&o).await.unwrap_err();

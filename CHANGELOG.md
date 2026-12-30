@@ -11,11 +11,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refuses it too). Several single part references on one type, or inherited ones, stay allowed,
   but an order that leaves an object it linked to a whole with two or more live wholes, over any
   part references of any modules, is refused at its end with 409 `object.second_whole` (the
-  object and the part references; a dry run alike). Only the end state of the order counts, so
+  object and the part references; a dry run alike). The same whole over two part references is
+  one whole; an explicit transaction is checked at its end with the links of all its requests. Only the end state of the order counts, so
   moving a part from one whole to another in one order passes, and a link to a deleted whole does
   not count. Existing data is not changed: objects that already have several wholes keep them
   (a clone of one of their wholes that would give the cloned part two wholes is refused), and the
-  server logs one warning per tenant at every start with their number and a few ids
+  server logs one warning per tenant at every start (counted in the background) with their number and a few ids
   (`objects that are parts of more than one whole`). An installed module that declares a list of
   `@partOf` references is left out at the start with `reference.part_of_list`, like any module
   part the catalog check refuses, until a version without it is installed.

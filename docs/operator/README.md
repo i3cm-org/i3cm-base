@@ -944,7 +944,11 @@ number in `objects` and up to five ids in `examples`, logged at every start whil
 these objects were linked to two or more wholes over `@partOf` references before the server kept
 an object to one whole. They stay as they are; an order that links one of them to a further whole
 is refused (`object.second_whole`). End the links to all but one whole (`unlink`) where the data
-should follow the rule.
+should follow the rule. Such objects can also arise later: when a module update adds `@partOf` to
+an existing reference, objects that already hang at a whole over another part reference and are
+linked over this one now have two wholes; the warning at the next start counts them. The count
+runs in the background and does not hold up the start; it gives up after 60 seconds with a warning
+`objects with more than one whole were not counted`.
 
 ## Removing data for good
 

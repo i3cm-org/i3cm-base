@@ -141,6 +141,10 @@ pub trait OrderRunner: Send + Sync {
 /// Seconds a request waits for a database connection before it fails.
 pub const POOL_WAIT_SECS: u64 = 30;
 
+/// Milliseconds the count of objects with more than one whole may take at the start before it
+/// gives up (it runs in the background; see `Store::log_several_wholes`).
+pub const SEVERAL_WHOLES_TIMEOUT_MS: u64 = 60_000;
+
 /// Seconds module code waits for a slot of side requests before `server.busy`.
 pub const SIDE_SLOT_WAIT_SECS: u64 = 2;
 
@@ -498,7 +502,7 @@ impl Store {
         }
         *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
-        store.log_several_wholes().await;
+        store.log_several_wholes();
         Ok(store)
     }
 
@@ -535,22 +539,41 @@ impl Store {
     }
 
     /// Objects that are parts of more than one live whole, from before the kernel kept an object to
-    /// one whole: logged at every start, one warning per tenant with their number and a few ids.
-    /// They stay as they are; a failed count is logged and does not stop the start.
-    async fn log_several_wholes(&self) {
-        let res = async { order::several_wholes(&**self.client().await?, &self.model, 5).await }.await;
-        match res {
-            Ok(rows) => {
-                for (tenant, objects, examples) in rows {
-                    let examples: Vec<String> = examples.iter().map(|x| x.to_string()).collect();
-                    tracing::warn!(%tenant, objects, examples = %examples.join(", "),
-                        "objects that are parts of more than one whole: they stay so; an order that links one of them to another whole is refused (object.second_whole)");
+    /// one whole: counted at every start in a background task (the start does not wait for it),
+    /// one warning per tenant with their number and a few ids. They stay as they are; a count that
+    /// fails or runs past [`SEVERAL_WHOLES_TIMEOUT_MS`] is logged and does not stop the server.
+    fn log_several_wholes(&self) {
+        let (pool, model) = (self.pool.clone(), self.model.clone());
+        tokio::spawn(async move {
+            let res = async {
+                let c = pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))?;
+                c.batch_execute(&format!("BEGIN READ ONLY; SET LOCAL statement_timeout = {SEVERAL_WHOLES_TIMEOUT_MS}"))
+                    .await
+                    .map_err(db)?;
+                let res = order::several_wholes(&**c, &model, 5).await;
+                let _ = c.batch_execute("ROLLBACK").await;
+                res
+            }
+            .await;
+            match res {
+                Ok(rows) => {
+                    for (tenant, objects, examples) in rows {
+                        let examples: Vec<String> = examples.iter().map(|x| x.to_string()).collect();
+                        tracing::warn!(%tenant, objects, examples = %examples.join(", "),
+                            "objects that are parts of more than one whole: they stay so; an order that links one of them to another whole is refused (object.second_whole)");
+                    }
+                }
+                Err(e) if e.description.contains("statement timeout") => {
+                    tracing::warn!(
+                        timeout_ms = SEVERAL_WHOLES_TIMEOUT_MS,
+                        "objects with more than one whole were not counted: the count gave up"
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!(error_id = %e.error_id, error = %e.description, "objects with more than one whole could not be counted")
                 }
             }
-            Err(e) => {
-                tracing::warn!(error_id = %e.error_id, error = %e.description, "objects with more than one whole could not be counted")
-            }
-        }
+        });
     }
 
     /// A zone name the database knows as well (every IANA name is checked against

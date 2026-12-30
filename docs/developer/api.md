@@ -1692,8 +1692,10 @@ They keep their own placements in addition.
   but at the end of an order an object that the order linked to a whole has at most one live
   whole over all of them, of every module: otherwise the order is refused with 409
   `object.second_whole` (`params.id` the object, `references` the part references over which it
-  hangs, `count` the number of its live wholes; the wholes are not named). A dry run answers the
-  same. Only the end state counts: to move a part to another whole, end its link to the old whole
+  hangs, `count` the number of its live wholes; the wholes are not named, nor the object when the
+  caller may not read it). A dry run answers the
+  same. The same whole over two part references is one whole. An explicit transaction is checked
+  at its end (and its dry run), with the links of all its requests. Only the end state counts: to move a part to another whole, end its link to the old whole
   and link the new one in the same order, in either sequence, or link with `"replace": true` over
   the same reference. A link to a deleted whole does not count. Objects that were parts of several
   wholes before this rule stay so: writes to them pass, ending one of their wholes passes, a
@@ -2101,7 +2103,8 @@ attribute values, the content (by its hash, without a copy), the texts as they a
 the source holds itself (open, to the current state of their targets; links only the other side
 holds are not; of a `@mutual` reference too, only the links the object holds), and the parts
 (`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
-(over two part references) is cloned once and hangs at both their clones. A link between two objects
+(over two part references; only data from before an object was kept to one whole has such a part)
+would hang at both their clones: such a clone is refused with 409 `object.second_whole`. A link between two objects
 of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
 that points to the next page points to the clone of that page in the clone. Each of these links (a
 clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
@@ -2200,7 +2203,8 @@ whole is 409 `object.frozen`. When the clone leaves out the type that holds the 
 read), the clone stands on its own: it hangs at no whole and lies in the rooms of the source's
 whole with placements of its own. `room` and `sameRoomsAs` are refused all the same. The type is
 reported in `omitted.noClone` or `omitted.prerequisite`, or counted in `omitted.unreadable`. A
-source with several wholes loses only the links whose type went.
+source with several wholes loses only the links whose type went; cloning such a part (or one of its
+wholes) is refused with 409 `object.second_whole` unless all but one of those links drop out.
 
 **Checks, in this order.** First everything the kernel checks while it reads the source, before
 any hook runs:
