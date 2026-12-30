@@ -101,8 +101,8 @@ and the administration tree the pages of the administration (see
 
 The header shows the application name, one button per `work` page (see [Pages](#pages)),
 the search field (see [Search](#search)), **New…** (see Object forms) and the name of the person (`displayName` of `GET /v1/me`), which
-opens the person menu: own settings, Devices, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
-are listed by the server like the pages of modules and placed the same way: **Devices** in the
+opens the person menu: own settings, Devices, Save conflicts, Invite an agent (where listed), Light/Dark and **Sign out**. The frame's own pages
+are listed by the server like the pages of modules and placed the same way: **Devices** and **Save conflicts** in the
 person menu, **Modules** (see Module console) and **Drones** under **Administration** in the
 tree, for the callers the server lists them for; the server checks every request of these pages.
 Like every page they are shown in the place of the detail pane, beside the tree.
@@ -113,6 +113,19 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   link for another device, valid for 72 hours, and copies it to the clipboard where the browser
   allows it; the open invitations (`GET /v1/invitations`) with their expiry and "Revoke"
   (`DELETE /v1/invitations/{id}`).
+* **Conflicts** (every account, "Save conflicts" in the person menu): the person's open conflicts,
+  saves the server refused and kept for them (`GET /v1/save-conflicts`), with document, reason,
+  time, size and "Open". One conflict shows its reason, "Download"
+  (`GET /v1/objects/{id}/content`) and the document's version now, and offers "Accept"
+  (`POST /v1/save-conflicts/{id}/accept` with `expectVersion`; it makes the conflict the
+  document's next version and replaces the current content), "Discard"
+  (`POST /v1/save-conflicts/{id}/discard`) and "Keep as a new document"
+  (`POST /v1/save-conflicts/{id}/keep` with room, types and name). Accept and Discard ask first.
+  A conflict cannot be edited: to merge, download it, work the changes into the document and
+  discard the conflict. When the document cannot be read there is no "Accept"; keeping it as a
+  new document is then the way to keep the work. These are whole saves kept by the server, not
+  the field-level conflicts of the object form, which are resolved in the form with "Take
+  theirs" (see Object forms).
 * **Drones** (tenant administrators): the drones of the tenant (`GET /v1/drones`) with state,
   last contact, open locks, queue per filter and the number of errors, and per drone "Switch off"
   or "Switch on" (`POST /v1/drones/{id}/deactivate`, `POST /v1/drones/{id}/activate`) and "New
