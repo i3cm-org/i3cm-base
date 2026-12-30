@@ -907,6 +907,18 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         let ex = v["packages"].as_array().unwrap().iter().find(|p| p["name"] == "example").cloned().unwrap_or_default();
         assert_eq!((ex["version"].as_str(), ex["sha256"].as_str()), (Some("0.6.0"), entry["sha256"].as_str()), "{v}");
         assert!(ex["installedAt"].as_str().is_some_and(|t| t.ends_with('Z')) && ex["history"].as_array().is_some_and(|h| !h.is_empty()), "{v}");
+        // without a version: only pre-releases, or no SemVer version, keep their own error ids
+        for (versions, id) in [(["0.7.0-rc.1", "0.7.0-rc.2"], "registry.only_prereleases"), (["latest", "1.0"], "registry.bad_version")] {
+            let modules: Vec<Value> = versions
+                .iter()
+                .map(|v| json!({"name": "example", "version": v, "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())}))
+                .collect();
+            std::fs::write(&reg, json!({"format": 1, "modules": modules}).to_string()).unwrap();
+            for q in ["?dry_run=true", ""] {
+                let (code, v) = install(q, json!({"name": "example"})).await;
+                assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{q}: {v}");
+            }
+        }
         // a registry entry with a wrong checksum is refused before anything is installed
         std::fs::write(&reg, json!({"format": 1, "modules": [{
             "name": "example", "version": "0.6.0", "sha256": "00", "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())

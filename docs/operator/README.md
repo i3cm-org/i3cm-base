@@ -656,7 +656,12 @@ signature is missing; package and signature are written under temporary names an
 Development instances do not fetch: they load such modules marked untrusted; install them again to
 have them trusted. `I3CM_REGISTRY_TOKEN` is sent only to the registry's own host and to the hosts
 listed in `I3CM_REGISTRY_TOKEN_HOSTS` (comma separated, for example the host serving release assets),
-never to another host a registry entry points to.
+never to another host a registry entry points to, and only over `https://`: a plain `http://` URL
+(registry, package, signature, or the target of a redirect) that would receive it is refused with
+`registry.insecure`, unless its host is loopback (`localhost`, `127.0.0.1`, `::1`). Redirects
+(at most 10) are followed one by one, and each one gets the token only when its own host is one of
+these. Fetches honour `HTTPS_PROXY` and `HTTP_PROXY` as usual (the token reaches an `https://` host
+through the proxy's tunnel, encrypted); loopback hosts are always reached directly.
 
 The server refuses to start when the catalog names a module with operations whose code is not in
 the modules directory (`module code missing … <module>.wasm`); it never runs such a module without

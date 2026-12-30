@@ -494,6 +494,9 @@ pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router 
                                 i3cm_wasm::CODE_INVALID,
                                 install::KERNEL_FEATURE_MISSING,
                                 install::KERNEL_TOO_OLD,
+                                "registry.insecure",
+                                "registry.bad_version",
+                                "registry.only_prereleases",
                             ]
                             .into_iter()
                             .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
