@@ -2181,7 +2181,8 @@ async function showDevices() {
   try { await render(); } catch (e) { page.replaceChildren(errorView(e)); }
 }
 
-/** Why the kernel refused a save, as the person reads it. */
+/** Why the kernel refused a save, as the person reads it: the frame's own words, for a
+ *  kernel that sends no `reasonText` (or none for this reason). */
 const SAVE_REASONS = {
   unreadable: "the document is gone or you may no longer read it",
   denied: "you may no longer write the document",
@@ -2201,6 +2202,8 @@ async function showSaveConflicts(caseId) {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
   };
   const title = (c) => c.originalName || c.filename || c.original;
+  // the kernel's sentence in the person's language, so page and API say the same
+  const why = (c) => (typeof c.reasonText === "string" && c.reasonText.trim() ? c.reasonText : T(SAVE_REASONS[c.reason] ?? c.reason));
   const size = (n) => (n == null ? "" : Number(n) === 1 ? T("1 byte") : fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) }));
   // after a change of view the focus goes to the new heading (the pressed button is gone)
   const focusHeading = () => page.querySelector("h2")?.focus?.();
@@ -2212,7 +2215,7 @@ async function showSaveConflicts(caseId) {
         ? el("table", {}, el("caption", { class: "sr-only" }, T("Open conflicts")),
           el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
           el("tbody", {}, ...cases.map((c) => el("tr", {},
-            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", { class: "sc-size" }, size(c.size)),
+            el("td", {}, title(c)), el("td", {}, why(c)), el("td", {}, fmtTime(c.savedAt)), el("td", { class: "sc-size" }, size(c.size)),
             el("td", {}, el("fluent-button", { size: "small", "aria-label": fill(T("Open conflict: {name}"), { name: title(c) }), onclick: () => one(c.id) }, T("Open")))))))
         : el("p", { class: "empty" }, T("No open conflicts.")),
       msg,
@@ -2236,7 +2239,7 @@ async function showSaveConflicts(caseId) {
     page.replaceChildren(
       el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
       el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
-      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
+      el("p", {}, `${T("Why")}: ${why(c)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
         el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
       el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
       orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
