@@ -14,14 +14,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Rights beyond its own tree in a module preview are notes, not errors.** The module console
   and the operator UI show a right a module asks for outside its own tree as a yellow note
   instead of a red error; it never blocks an activation.
-- **The online office's refused saves are called conflicts in the UI.** The page of saves the
-  kernel refused but kept is headed "Conflicts" ("Konflikte"); a single case reads "Conflict:"
-  with the document's name, and its note says the save did not reach the document and can be
-  accepted as the next version, discarded or kept as a new document. The page keeps the typed
-  fields when it shows a conflict anew and reads it anew after a newer save. Routes and actions
-  are unchanged.
-- **The help mark at a seat is drawn by CSS**, a letter in a circle, so that it shows the same
-  with every font.
+- **The online office's refused saves are called conflicts in the UI.** The page (still "Save
+  conflicts" in the person menu) is headed "Conflicts" ("Konflikte"), one conflict "Conflict:"
+  with the document's name. Its note says the changes did not reach the document, that Accept
+  replaces the current content, and how to merge: download, work the changes in, discard. After
+  a refused Accept the page keeps what was typed, and reads the conflict anew when the document
+  or the conflict changed. A module's reason is shown in every language, the kernel's English
+  text only in the English UI. Routes are unchanged.
+- **Fixed: the fields for keeping a conflict as a new document, and the label of "Invite an
+  agent", could not be filled in.** They are plain inputs with visible labels now.
+- **The help mark at a seat is a letter in a circle drawn by CSS**: the symbol "ⓘ" is missing
+  from many fonts. It has a larger area to click and stays on one line with the title's last word.
 
 ## 0.13.0-beta.5.1 (2026-12-29)
 
