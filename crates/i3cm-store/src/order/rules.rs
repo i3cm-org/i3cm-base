@@ -375,6 +375,18 @@ impl Exec<'_> {
         if add.is_empty() && drop.is_empty() && leave.is_empty() {
             return Ok(());
         }
+        // a rule takes no object into a protected area and none out of one: it passes the object
+        // over until the protection is lifted (the fallback room counts where it may be needed)
+        let mut rooms: Vec<Uuid> = add.iter().chain(&drop).chain(&leave).copied().collect();
+        if !drop.is_empty()
+            && let Some(fb) = &rule.fallback
+            && let Ok(fb) = self.module_room(&rule.module, fb).await
+        {
+            rooms.push(fb);
+        }
+        if let Some(p) = self.rule_protected(carrier, &rooms).await? {
+            return self.defer_rule(rule, id, p).await;
+        }
         self.lock_placing(&[id]).await?;
         if !add.is_empty() && !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, add[0]));
@@ -496,6 +508,13 @@ impl Exec<'_> {
                 .with("room", room.to_string())
                 .with("rule", rule.qualified()));
         }
+        // a protected room (itself or below one) is never moved by a rule, and no room is moved
+        // into a protected one: passed over until the protection is lifted
+        let from = anc_path(self.tx, self.tenant(), room).await?;
+        let into = anc_path(self.tx, self.tenant(), to).await?;
+        if let Some(p) = self.rule_protected_paths(carrier, &[from, into]) {
+            return self.defer_rule(rule, id, p).await;
+        }
         if !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, room));
         }
@@ -534,6 +553,38 @@ impl Exec<'_> {
         }
         self.reparent(room, to).await?;
         self.bump_moved(1);
+        Ok(())
+    }
+
+    /// The protected room that one of `rooms` (or a room above it) is, for the rule's carrier.
+    async fn rule_protected(&self, carrier: &Ctx, rooms: &[Uuid]) -> Result<Option<Uuid>> {
+        if carrier.subject.protected.is_empty() {
+            return Ok(None);
+        }
+        let mut paths = vec![];
+        for r in rooms {
+            paths.push(anc_path(self.tx, self.tenant(), *r).await?);
+        }
+        Ok(self.rule_protected_paths(carrier, &paths))
+    }
+
+    /// The protected room on one of `paths` (rooms with their ancestors), for the rule's carrier.
+    fn rule_protected_paths(&self, carrier: &Ctx, paths: &[Vec<Uuid>]) -> Option<Uuid> {
+        paths.iter().find_map(|p| carrier.subject.protecting(Art::Place, &one(p)))
+    }
+
+    /// Pass object `id` over for rule `rule`: a move would go into or out of the protected area
+    /// of `room`. Noted in `rules_deferred`; the order that lifts the protection of `room` applies
+    /// the rules to the object again.
+    async fn defer_rule(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
+        tracing::info!(rule = %rule.qualified(), room = %room, object = %id, "a placement rule passed over an object at a protected room");
+        self.tx
+            .execute(
+                "INSERT INTO rules_deferred (tenant_id, room_id, object_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                &[&self.tenant(), &room, &id],
+            )
+            .await
+            .map_err(db)?;
         Ok(())
     }
 

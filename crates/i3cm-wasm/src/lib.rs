@@ -3459,6 +3459,11 @@ impl HostState {
                     return Ok(Err(err(e.with("op_index", i))));
                 }
             }
+            // a protection set or lifted acts at once for the frame: its later reads and orders
+            // see the new state (each order() starts from the frame's context)
+            if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
+                self.table.get_mut(&s)?.ctx.subject.protected = ctx.subject.protected.clone();
+            }
             let mut g = self.order.session.lock().await;
             if let Some(sess) = g.as_mut() {
                 let target = serde_json::to_value(op).ok().and_then(|v| v.get("op").and_then(|x| x.as_str()).map(String::from));

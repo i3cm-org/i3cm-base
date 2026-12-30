@@ -418,6 +418,13 @@ pub(crate) async fn purge_rows<C: tokio_postgres::GenericClient>(
     if n > 0 {
         counts.insert("room_protect".into(), n);
     }
+    let n = tx
+        .execute("DELETE FROM rules_deferred WHERE tenant_id=$1 AND (room_id = ANY($2) OR object_id = ANY($2))", &[&tenant, &ids])
+        .await
+        .map_err(db)?;
+    if n > 0 {
+        counts.insert("rules_deferred".into(), n);
+    }
     // what a purged account still held or left: locks, uploads (files after the commit),
     // drone errors, idempotent answers
     let uploads: Vec<String> = tx

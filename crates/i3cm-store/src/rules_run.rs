@@ -324,8 +324,18 @@ impl Store {
             return Err(e);
         }
         if sess.written().is_empty() {
-            sess.abort().await;
-            return Ok(());
+            // objects a rule passed over at a protected room are noted for the order that lifts
+            // the protection: such a batch commits what it noted
+            let noted: bool = sess
+                .client()
+                .query_one("SELECT EXISTS (SELECT 1 FROM rules_deferred WHERE tenant_id=$1 AND object_id = ANY($2))", &[&ctx.tenant, &ids])
+                .await
+                .map_err(db)?
+                .get(0);
+            if !noted {
+                sess.abort().await;
+                return Ok(());
+            }
         }
         sess.finish(self, ctx, true).await?;
         Ok(())

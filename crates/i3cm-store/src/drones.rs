@@ -1178,6 +1178,25 @@ impl Store {
         fresh: bool,
         except_own: Option<&str>,
     ) -> Result<Option<String>> {
+        // one check: what a protection refused in it is noted for this refusal alone
+        let scope = ctx.subject.check_scope(art);
+        let r = self.whole_right_in(c, ctx, art, id, fresh, except_own).await?;
+        if let Some(s) = scope {
+            s.done(r.is_none());
+        }
+        Ok(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn whole_right_in<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        fresh: bool,
+        except_own: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
             return Ok(Some(ANY.to_string()));
         };
@@ -1269,6 +1288,23 @@ impl Store {
     /// what the caller already read of the object (see [`Placing`]). Blocks are checked by the
     /// callers.
     pub(crate) async fn placing_right<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        at: &Places,
+        obj: Placing<'_>,
+    ) -> Result<Option<String>> {
+        let scope = ctx.subject.check_scope(art);
+        let r = self.placing_right_in(c, ctx, art, id, at, obj).await?;
+        if let Some(s) = scope {
+            s.done(r.is_none());
+        }
+        Ok(r)
+    }
+
+    async fn placing_right_in<C: GenericClient>(
         &self,
         c: &C,
         ctx: &Ctx,

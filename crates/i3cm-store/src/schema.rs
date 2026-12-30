@@ -293,6 +293,10 @@ DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_sche
 -- versions, derived texts and the protection itself (to everyone but the kernel); the current
 -- state only, no version of the room; protecting and lifting are lines in txn_audit
 CREATE TABLE IF NOT EXISTS room_protect (tenant_id uuid NOT NULL, room_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, PRIMARY KEY (tenant_id, room_id));
+-- objects a placement rule passed over because its move would have gone into or out of the
+-- protected room `room_id` (or one below it): the order that lifts that protection applies the
+-- rules to them again. A row too many only makes the rules look once more.
+CREATE TABLE IF NOT EXISTS rules_deferred (tenant_id uuid NOT NULL, room_id uuid NOT NULL, object_id uuid NOT NULL, PRIMARY KEY (tenant_id, room_id, object_id));
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);

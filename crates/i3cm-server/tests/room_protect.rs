@@ -48,9 +48,12 @@ fn db_url() -> String {
 }
 
 /// The kernel catalog plus a module `rp` with a room `desk`: documents with content, a text and
-/// a derived text. Profiles: `rp:writer` (every art on documents and rooms but `grant`) and
-/// `rp:keeper` (`protect` on rooms) act where they are assigned, `rp:all` (`*` on `*`) at the
-/// root; the carrier `rp:system` writes documents and rooms in `desk`.
+/// a derived text, parts of other documents (`whole`) and pointing to others (`see`, both ends
+/// data), a type `rp:Tag` without attributes, and a room kind `rp:box` with a seat `member` filled
+/// by grant. Profiles: `rp:writer` (every art on documents and rooms but `grant`), `rp:keeper`
+/// (`protect` on rooms), `rp:reader` (reading) and `rp:editor` (reading and writing, no
+/// `derive`) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
+/// `rp:system` writes documents and rooms in `desk`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -61,6 +64,18 @@ fn model() -> Model {
             "textTypes": ["rp:note", "rp:ocr"]}))
         .unwrap(),
     );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Tag", "ns": "rp", "local": "Tag", "abstract": false, "extends": null,
+            "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    for (name, end, back, part, mutual) in [("rp:Doc.whole", "whole", "parts", true, false), ("rp:Doc.see", "see", "seenBy", false, true)] {
+        c.references.push(
+            serde_json::from_value(json!({"name": name, "holder": {"type": "rp:Doc", "end": end, "min": 0, "max": 1},
+                "target": {"type": "rp:Doc", "end": back, "min": 0, "max": null}, "partOf": part, "mutual": mutual, "ordered": false}))
+            .unwrap(),
+        );
+    }
     for (name, derived) in [("rp:note", false), ("rp:ocr", true)] {
         c.text_types.push(
             serde_json::from_value(json!({"name": name, "mediaType": "text/plain", "owner": "rp:Doc", "grep": false, "derived": derived}))
@@ -71,8 +86,12 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "rp", "requires": ["base"], "rooms": ["desk"], "mandatory": true,
             "i18n": {"en": "rp-Doc-name = { $title }\n"},
+            "roomKinds": [{"name": "box", "title": {"en": "Box"},
+                "seats": [{"name": "member", "title": {"en": "Member"}, "profiles": ["rp:reader"], "fill": "grant"}]}],
             "profiles": [
-                {"name": "rp:writer", "rights": [{"sign": "+", "art": all, "types": ["rp:Doc", "base:Room"]}]},
+                {"name": "rp:writer", "rights": [{"sign": "+", "art": all, "types": ["rp:Doc", "rp:Tag", "base:Room"]}]},
+                {"name": "rp:reader", "rights": [{"sign": "+", "art": ["read"], "types": ["rp:Doc", "base:Room"]}]},
+                {"name": "rp:editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["rp:Doc", "base:Room"]}]},
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
@@ -164,6 +183,18 @@ impl Env {
         let resp = self.http.request(method, format!("{}/v1{path}", self.base)).bearer_auth(c.token()).send().await.unwrap();
         let status = resp.status().as_u16();
         (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// `POST` of a JSON body as `c`.
+    async fn post(&self, c: &Client, path: &str, body: Value) -> (u16, Value) {
+        let resp = self.http.post(format!("{}/v1{path}", self.base)).bearer_auth(c.token()).json(&body).send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    /// An order of raw operations as `c`.
+    async fn raw(&self, c: &Client, ops: Value) -> (u16, Value) {
+        self.post(c, "/orders", json!({ "ops": ops })).await
     }
 
     async fn protect(&self, c: &Client, room: Uuid) -> (u16, Value) {
@@ -427,4 +458,177 @@ async fn the_refusal_names_room_and_art_with_a_hint() {
     assert_eq!(v["error_id"], "room.protected", "{v}");
     assert_eq!((v["params"]["room"].as_str(), v["params"]["art"].as_str()), (Some(a.to_string().as_str()), Some("write")), "{v}");
     assert!(v["hint"].as_str().is_some_and(|h| h.contains("schreibgeschützt")), "{v}");
+}
+
+/// `(status, error id, room, art)` of an answer.
+type Answer = (u16, String, String, String);
+
+fn answer(r: (u16, Value)) -> Answer {
+    let (code, v) = r;
+    let s = |x: &Value| x.as_str().unwrap_or_default().to_string();
+    (code, s(&v["error_id"]), s(&v["params"]["room"]), s(&v["params"]["art"]))
+}
+
+/// The protected room itself takes no type and keeps its parent link; inside it nothing is
+/// attached, detached, linked or unlinked. Linking to an object outside stays.
+#[tokio::test]
+async fn attach_detach_link_and_unlink_at_a_protected_room() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let d = env.doc(a, "d").await;
+    let out = env.doc(other, "out").await;
+    let out2 = env.doc(other, "out2").await;
+    // a room that is a document as well, and a link from inside to outside, made before
+    let w = env
+        .admin
+        .order(&one(|o| o.create("b", Some(a), json!({"base:Room": {"name": "b"}, "rp:Doc": {"title": "b"}})).link("rp:Doc.see", d, out)))
+        .await
+        .unwrap();
+    let b = w.created["b"];
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let p = |art: &str| (403, "room.protected".to_string(), a.to_string(), art.to_string());
+    let cases: Vec<(&str, Value, Answer)> = vec![
+        ("attach to the room", json!([{"op": "attach", "id": a, "type": "rp:Tag", "values": {}}]), p("create")),
+        ("attach to a room below", json!([{"op": "attach", "id": b, "type": "rp:Tag", "values": {}}]), p("create")),
+        ("detach from a room below", json!([{"op": "detach", "id": b, "type": "rp:Doc"}]), p("delete")),
+        ("attach inside", json!([{"op": "attach", "id": d, "type": "rp:Tag", "values": {}}]), p("create")),
+        ("unlink the parent of the room", json!([{"op": "unlink", "id": a, "end": "parent"}]), p("remove")),
+        ("link the room elsewhere", json!([{"op": "link", "reference": "base:Room.parent", "from": a, "to": other}]), p("remove")),
+        ("link from inside", json!([{"op": "link", "reference": "rp:Doc.see", "from": d, "to": out2}]), p("write")),
+        ("link to inside", json!([{"op": "link", "reference": "rp:Doc.see", "from": out2, "to": d}]), p("write")),
+        ("unlink inside", json!([{"op": "unlink", "id": d, "end": "see"}]), p("write")),
+    ];
+    for (what, ops, want) in cases {
+        assert_eq!(answer(env.raw(&env.admin, ops).await), want, "{what}");
+    }
+    // the protected room b itself: its own types stay
+    let (code, v) = env.raw(&env.admin, json!([{"op": "update", "id": b, "types": {"rp:Doc": {"title": "x"}}}])).await;
+    assert_eq!((code, v["error_id"].as_str()), (403, Some("room.protected")), "{v}");
+    // outside: as before
+    let (code, v) = env.raw(&env.admin, json!([{"op": "link", "reference": "rp:Doc.see", "from": out2, "to": out}])).await;
+    assert_eq!(code, 200, "{v}");
+    // lifted: all of it again
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    let (code, v) = env
+        .raw(
+            &env.admin,
+            json!([{"op": "attach", "id": a, "type": "rp:Tag", "values": {}}, {"op": "detach", "id": b, "type": "rp:Doc"},
+                   {"op": "unlink", "id": d, "end": "see"}]),
+        )
+        .await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// The seats of a protected room stay as they are: nobody is seated or unseated, a holder does
+/// not take itself off either. Deleting an account elsewhere still ends its seats, memberships
+/// and assignments there (the life of an account is not held up by a protection).
+#[tokio::test]
+async fn seats_stay_and_accounts_still_end() {
+    let env = env().await;
+    let desk = env.admin.rooms().await.unwrap()["desk"];
+    let w = env
+        .as_carrier(vec![
+            json!({"op": "create", "ref": "r", "room": desk.to_string(), "types": {"base:Room": {"name": "box", "kind": "rp:box"}}}),
+        ])
+        .await
+        .unwrap();
+    let bx = w.created["r"];
+    let a = env.room(env.root, "a").await;
+    let d = env.doc(a, "d").await;
+    let (pid, p) = env.person("p", &[]).await;
+    let (qid, _) = env.person("q", &[]).await;
+    let (holder, h) = env.person("h", &[("rp:writer", a)]).await;
+    env.admin.order(&one(|o| o.seat(bx, "member", pid))).await.unwrap();
+    assert!(h.get_object(d, None).await.is_ok());
+    assert_eq!(env.protect(&env.admin, bx).await.0, 200);
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let e = env.admin.order(&one(|o| o.seat(bx, "member", qid))).await.unwrap_err();
+    assert_protected(e, bx, "grant", "seat");
+    let e = env.admin.order(&one(|o| o.unseat(bx, "member", pid))).await.unwrap_err();
+    assert_protected(e, bx, "grant", "unseat");
+    let e = p.order(&one(|o| o.unseat(bx, "member", pid))).await.unwrap_err();
+    assert_protected(e, bx, "grant", "the holder takes itself off");
+    let (code, v) = env.call(&p, reqwest::Method::GET, "/me/seats").await;
+    assert_eq!(code, 200, "{v}");
+    assert!(v.to_string().contains(&bx.to_string()), "still seated: {v}");
+    // deleting the accounts ends their seat and their assignment in the protected rooms
+    env.admin.order(&one(|o| o.delete(pid))).await.unwrap();
+    env.admin.order(&one(|o| o.delete(holder))).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let left: i64 = c
+        .query_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder = ANY($2)", &[&env.tenant, &vec![pid, holder]])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(left, 0, "nothing acts for the deleted accounts");
+    assert_eq!(env.unprotect(&env.admin, bx).await.0, 200);
+    env.admin.order(&one(|o| o.seat(bx, "member", qid))).await.unwrap();
+}
+
+/// Deleting a whole outside does not take its parts out of a protected area: a part that lies
+/// there by a placement of its own refuses the delete, unless it lies by one of its own in an
+/// unprotected room as well.
+#[tokio::test]
+async fn a_whole_outside_does_not_take_its_parts_out() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let free = env.room(env.root, "free").await;
+    let whole = env.doc(other, "whole").await;
+    let part = env.doc(a, "part").await;
+    let whole2 = env.doc(other, "whole2").await;
+    let part2 = env.doc(a, "part2").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", part, whole).link("rp:Doc.whole", part2, whole2).place(part2, free))).await.unwrap();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let e = env.admin.order(&one(|o| o.delete(whole))).await.unwrap_err();
+    assert_protected(e, a, "delete", "a part only in the protected room");
+    assert!(env.admin.get_object(part, None).await.is_ok());
+    env.admin.order(&one(|o| o.delete(whole2))).await.unwrap();
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    env.admin.order(&one(|o| o.delete(whole))).await.unwrap();
+}
+
+/// A refusal is `room.protected` only where the protection caused it: a caller without the
+/// right gets `rights.denied`, inside and outside the protection.
+#[tokio::test]
+async fn a_missing_right_stays_rights_denied() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let d = env.doc(a, "d").await;
+    let out = env.doc(other, "out").await;
+    let (_, reader) = env.person("r", &[("rp:reader", a), ("rp:reader", other), ("rp:writer", a)]).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let e = reader.order(&one(|o| o.update(d, json!({"rp:Doc": {"title": "x"}})))).await.unwrap_err();
+    assert_protected(e, a, "write", "the protection took the right");
+    // the same request right after, on an object outside it may only read
+    let (code, id, room, _) = answer(env.raw(&reader, json!([{"op": "update", "id": out, "types": {"rp:Doc": {"title": "x"}}}])).await);
+    assert_eq!((code, id.as_str(), room.as_str()), (404, "rights.denied", ""), "a missing right names no room");
+    // both in one order: the first refusal is told, and it is the missing right
+    let (code, id, room, _) = answer(
+        env.raw(&reader, json!([{"op": "update", "id": out, "types": {"rp:Doc": {"title": "x"}}}, {"op": "update", "id": d, "types": {"rp:Doc": {"title": "y"}}}]))
+            .await,
+    );
+    assert_eq!((code, id.as_str(), room.as_str()), (404, "rights.denied", ""));
+}
+
+/// A lock for writing inside a protection is refused as `room.protected`; one for derived texts
+/// (`derive` stays) and one outside are not.
+#[tokio::test]
+async fn a_lock_inside_is_refused_as_protected() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let d = env.doc(a, "d").await;
+    let d2 = env.doc(a, "d2").await;
+    let (_, editor) = env.person("e", &[("rp:editor", a)]).await;
+    let (_, writer) = env.person("w", &[("rp:writer", a)]).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let r = env.post(&editor, "/locks", json!({"objects": [d], "ttl": 60})).await;
+    assert_eq!(answer(r), (403, "room.protected".into(), a.to_string(), "write".into()));
+    let (code, v) = env.post(&writer, "/locks", json!({"objects": [d], "ttl": 60})).await;
+    assert_eq!(code, 200, "a lock for derived texts: {v}");
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    let (code, v) = env.post(&editor, "/locks", json!({"objects": [d2], "ttl": 60})).await;
+    assert_eq!(code, 200, "lifted: {v}");
 }

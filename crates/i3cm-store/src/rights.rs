@@ -449,13 +449,10 @@ impl Store {
     /// for a caller who may hide it (whatever `show_hidden` says: this is about one object), for
     /// every art: who may not hide it can neither read nor write it.
     pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
-        if !self.may_obj_raw(c, ctx, art, t, places, id).await? {
-            return Ok(false);
-        }
-        if art == Art::Hide || !ctx.hides {
-            return Ok(true);
-        }
-        self.hidden_seen(c, ctx, id, places).await
+        let scope = ctx.subject.check_scope(art);
+        let may = self.may_obj_raw(c, ctx, art, t, places, id).await?
+            && (art == Art::Hide || !ctx.hides || self.hidden_seen(c, ctx, id, places).await?);
+        Ok(scope.map_or(may, |s| s.done(may)))
     }
 
     /// Whether object `id` (lying at `places`) is not hidden, or the caller may see it hidden.
@@ -499,6 +496,13 @@ impl Store {
         places: &Places,
         id: Uuid,
     ) -> Result<bool> {
+        // one check: what a protection refused in it is noted for this refusal alone
+        let scope = ctx.subject.check_scope(art);
+        let may = self.may_obj_raw_in(c, ctx, art, t, places, id).await?;
+        Ok(scope.map_or(may, |s| s.done(may)))
+    }
+
+    async fn may_obj_raw_in<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         // a protected room is written by nobody but the kernel: its own name and attributes, its
         // placement and its delete (what lies in it is protected through its path)
         if let Some(room) = self.protected_itself(ctx, art, id) {

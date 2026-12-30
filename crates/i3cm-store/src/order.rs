@@ -1313,6 +1313,42 @@ impl Exec<'_> {
         }
     }
 
+    /// A delete takes no part out of a protected area: a part that lies in a protected room (or
+    /// below one) by a placement of its own, not only through a whole, and has no placement of
+    /// its own outside a protection is refused (`room.protected`, the room named where the caller
+    /// reads it).
+    async fn part_not_protected(&self, x: Uuid) -> Result<()> {
+        if self.ctx.subject.protected.is_empty() || self.ctx.subject.kernel() {
+            return Ok(());
+        }
+        let mut hit = None;
+        for (room, origin) in self.placements(x).await? {
+            if origin.starts_with("whole:") {
+                continue;
+            }
+            let path = anc_path(self.tx, self.tenant(), room).await?;
+            match self.ctx.subject.protecting(Art::Delete, &one(&path)) {
+                Some(p) => hit = hit.or(Some(p)),
+                None => return Ok(()),
+            }
+        }
+        let Some(room) = hit else { return Ok(()) };
+        let mut e = protected_error(room, Art::Delete.as_str());
+        if !self.store.readable_on(self.tx, self.ctx, room).await? {
+            e.params.remove("room");
+        }
+        Err(e)
+    }
+
+    /// A protected room itself is changed by nobody but the kernel: `room.protected` for `art` on
+    /// object `id` when it is one (a check on its path alone does not see it).
+    fn not_protected_itself(&self, art: Art, id: Uuid) -> Result<()> {
+        match self.store.protected_itself(self.ctx, art, id) {
+            Some(room) if !self.kernel_folders => Err(protected_error(room, art.as_str())),
+            _ => Ok(()),
+        }
+    }
+
     /// Like `check_part`, for an existing object (rights inherited from a whole count too).
     async fn allowed_on(&self, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
         self.store.may_obj(self.tx, self.ctx, art, t, places, id).await
@@ -1354,6 +1390,23 @@ impl Exec<'_> {
     /// the types `types`, as this order read them: the original types of an object from before
     /// the order are read once per order and object (until the order changes its types).
     pub(crate) async fn placing_right(
+        &self,
+        ctx: &Ctx,
+        art: Art,
+        x: Uuid,
+        at: &Places,
+        types: &BTreeMap<String, bool>,
+        fresh: crate::drones::Fresh,
+    ) -> Result<Option<String>> {
+        let scope = ctx.subject.check_scope(art);
+        let r = self.placing_right_in(ctx, art, x, at, types, fresh).await?;
+        if let Some(s) = scope {
+            s.done(r.is_none());
+        }
+        Ok(r)
+    }
+
+    async fn placing_right_in(
         &self,
         ctx: &Ctx,
         art: Art,
@@ -2780,6 +2833,19 @@ impl Exec<'_> {
             let action = if on { "protect" } else { "unprotect" };
             crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, action, Some(&id.to_string())).await?;
         }
+        // the objects placement rules passed over at this room: the rules look at them again at
+        // the end of this order
+        if !on {
+            let back: Vec<Uuid> = self
+                .tx
+                .query("DELETE FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2 RETURNING object_id", &[&tenant, &id])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            self.ends.extend(back);
+        }
         // the rest of the order (and its hooks) acts with the new state
         let protected = &mut self.ctx.subject.protected;
         protected.retain(|r| *r != id);
@@ -4042,7 +4108,8 @@ impl Exec<'_> {
                 self.ctx.subject.restore_protect_hit(outer);
                 Ok(())
             }
-            Err(e) => Err(protected_refusal(e, hit.or(outer))),
+            // only a refusal the protection caused in this operation's last refused check
+            Err(e) => Err(protected_refusal(e, hit)),
         }
     }
 
@@ -4287,6 +4354,8 @@ impl Exec<'_> {
                 need.extend(vals.keys());
                 for t in need {
                     let r = self.check_part(create_art(t), t, &closure, &path);
+                    // the protected room itself takes no new part (its path lies above it)
+                    let r = r.and_then(|()| self.not_protected_itself(create_art(t), id));
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
@@ -4611,6 +4680,7 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Delete, x, &p).await? {
                         return Err(denied(Art::Delete, &t));
                     }
+                    self.part_not_protected(x).await?;
                 }
                 // open save conflicts end with the account only when the order confirms it; asked
                 // after every right and block, so that the refusal names cases only to a caller
@@ -4663,7 +4733,12 @@ impl Exec<'_> {
                 let r = self.check_delegated_ending(&ending).await;
                 self.hidden(id, r).await?;
                 if !cascade.is_empty() {
-                    self.check_cascade(&cascade, &all).await?;
+                    // the life of an account or a group is not held up by a protection: what
+                    // ends with it ends in a protected area as well
+                    let protected = std::mem::take(&mut self.ctx.subject.protected);
+                    let r = self.check_cascade(&cascade, &all).await;
+                    self.ctx.subject.protected = protected;
+                    r?;
                 }
                 // holders taken off seats with their memberships (not where the seat goes too)
                 let seats_ended = self.cascaded_seats(&cascade, &all).await?;
@@ -5180,7 +5255,10 @@ impl Exec<'_> {
             self.lock_room_tree().await?;
             if a != self.ctx.root && !self.new_objects.contains(&a) {
                 let (_, places) = self.live(a).await?;
-                if !self.ctx.subject.may(Art::Remove, ROOM, &places) {
+                // a protected room stays where it hangs
+                if self.ctx.subject.may(Art::Remove, ROOM, &places) {
+                    self.not_protected_itself(Art::Remove, a)?;
+                } else {
                     return Err(denied(Art::Remove, ROOM).hint("taking a room out of its parent needs `remove` on rooms (`base:Room`) in that parent; a module usually moves rooms as its carrier"));
                 }
             }

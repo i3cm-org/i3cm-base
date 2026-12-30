@@ -217,7 +217,15 @@ is never protected (`room.root_fixed`).
   refused, as are creating a room below it and renaming, moving or deleting the protected room or
   a room below it. A room above it may still be moved; the protection goes with the room.
 - **Assignments stay.** Assignments in the protected area keep giving reading, but none is made,
-  ended, or filled or emptied as a seat until the protection is lifted.
+  ended, or filled or emptied as a seat until the protection is lifted; a holder cannot take
+  itself off a seat there either. The life of an account goes on, though: when an account or a
+  group is deleted or deactivated, its assignments and memberships in a protected area end with
+  it, as they would anywhere.
+- **Placement rules wait.** A module's placement rule that would move an object into or out of
+  the protected area, or move a room there, passes the object over; lifting the protection lets
+  the rules place it then.
+- **Orders already running.** Rights are read when an order starts: an order that began before the
+  protection was set may still finish its writes, as after a right withdrawn while it ran.
 - **Frozen stays frozen.** Freezing is refused under the protection; objects frozen before stay
   frozen, and lifting the protection changes no object. Hidden objects stay visible to who may
   hide them; hiding and showing again are refused.

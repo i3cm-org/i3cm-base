@@ -11347,3 +11347,42 @@ fn bound_filters_hold_for_subtypes() {
         assert!(e.notes().await.contains(&format!("leave {n}")), "the leave hook of @done ran for the subtype");
     });
 }
+
+/// Module code that protects a room or lifts its protection in one `order()` acts with the new
+/// state in its next `order()` of the same run: lifted, it writes there; protected again, it is
+/// refused (and the whole order is rolled back).
+#[test]
+fn a_protection_set_by_module_code_acts_in_its_next_order() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "room": rooms["root"], "types": {"base:Room": {"name": "vault"}}},
+                               {"op": "create", "ref": "n", "room": "r", "types": {"example:Note": {"title": "kept"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (r, n) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e.post(&format!("/v1/rooms/{r}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let update = |title: &str| json!([{"op": "update", "id": n, "types": {"example:Note": {"title": title}}}]);
+        // lifted in the first order(), written in the second
+        let (code, v) = e.op("orderRaw", json!({"first": [{"op": "unprotect", "room": r}], "order": update("changed")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(
+            o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").unwrap()["attributes"]["title"],
+            "changed",
+            "{o}"
+        );
+        // protected in the first order(), refused in the second
+        let (code, v) = e.op("orderRaw", json!({"first": [{"op": "protect", "room": r}], "order": update("again")})).await;
+        // (module code hands the refusal back as its own error: 400)
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (400, Some("room.protected"), Some(r.as_str())), "{v}");
+        let (_, s) = e.get(&format!("/v1/rooms/{r}")).await;
+        assert_eq!(s["protected"], false, "the refused order took its protect back: {s}");
+    });
+}

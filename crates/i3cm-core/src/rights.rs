@@ -147,10 +147,44 @@ pub struct Subject {
     /// itself or one above it) counts only for the arts of [`Art::free_under_protection`]. Empty
     /// for the kernel, which a protection never binds.
     pub protected: Vec<Uuid>,
-    /// The protected room that last turned a decision from allowed into refused, with the art
-    /// (shared by the clones of one request's subject): such a refusal is reported as
-    /// `room.protected` instead of `rights.denied`.
-    pub protect_hit: std::sync::Arc<std::sync::Mutex<Option<(Uuid, Art)>>>,
+    /// The protected room that turned the last refused check from allowed into refused, with the
+    /// art (shared by the clones of one request's subject): such a refusal is reported as
+    /// `room.protected` instead of `rights.denied`. Each check starts afresh (see
+    /// [`Subject::check_scope`]).
+    pub protect_hit: std::sync::Arc<std::sync::Mutex<ProtectHits>>,
+}
+
+/// What the rights checks of one request noted about protected rooms: the protected room (with
+/// the art) that refused within the last outermost check, and how deep checks are nested now.
+#[derive(Debug, Default)]
+pub struct ProtectHits {
+    depth: u32,
+    hit: Option<(Uuid, Art)>,
+}
+
+/// One rights check (see [`Subject::check_scope`]): the outermost one forgets what an earlier
+/// check noted when it starts, and when it allows; checks inside it add to what it notes.
+#[derive(Debug)]
+pub struct CheckScope {
+    state: std::sync::Arc<std::sync::Mutex<ProtectHits>>,
+    outer: bool,
+}
+
+impl CheckScope {
+    /// The check ends with `allowed`: an allowed outermost check leaves nothing noted.
+    pub fn done(self, allowed: bool) -> bool {
+        if allowed && self.outer {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).hit = None;
+        }
+        allowed
+    }
+}
+
+impl Drop for CheckScope {
+    fn drop(&mut self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.depth = s.depth.saturating_sub(1);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,15 +226,38 @@ impl Subject {
     /// act from every path. Where that turns an allowed decision into a refusal, the protecting
     /// room is noted ([`Subject::take_protect_hit`]).
     pub fn decide(&self, art: Art, type_name: &str, places: &Places) -> Decision {
-        if let Some(room) = self.protecting(art, places) {
-            let free: Vec<Vec<Uuid>> = places.iter().filter(|p| !self.on_protected(p)).cloned().collect();
-            let d = self.decide_on(art, type_name, places, &free);
-            if matches!(d, Decision::Denied) && self.decide_on(art, type_name, places, places).allowed() {
-                self.note_protect_hit(room, art);
+        let scope = self.check_scope(art);
+        let d = match self.protecting(art, places) {
+            Some(room) => {
+                let free: Vec<Vec<Uuid>> = places.iter().filter(|p| !self.on_protected(p)).cloned().collect();
+                let d = self.decide_on(art, type_name, places, &free);
+                if matches!(d, Decision::Denied) && self.decide_on(art, type_name, places, places).allowed() {
+                    self.note_protect_hit(room, art);
+                }
+                d
             }
-            return d;
+            None => self.decide_on(art, type_name, places, places),
+        };
+        if let Some(scope) = scope {
+            scope.done(d.allowed());
         }
-        self.decide_on(art, type_name, places, places)
+        d
+    }
+
+    /// Open a rights check of `art` (none where no protection can refuse it): the outermost check
+    /// forgets the protected room an earlier check noted, so that a refusal is reported as
+    /// `room.protected` only when the protection caused that very refusal. Checks made of several
+    /// decisions hold one scope over all of them; end it with [`CheckScope::done`].
+    pub fn check_scope(&self, art: Art) -> Option<CheckScope> {
+        if self.protected.is_empty() || art.free_under_protection() || self.account.is_nil() {
+            return None;
+        }
+        let mut s = self.protect_hit.lock().unwrap_or_else(|e| e.into_inner());
+        if s.depth == 0 {
+            s.hit = None;
+        }
+        s.depth += 1;
+        Some(CheckScope { state: self.protect_hit.clone(), outer: s.depth == 1 })
     }
 
     /// The protected room on one of `places` that keeps `art` from counting there, if any (none
@@ -219,18 +276,22 @@ impl Subject {
 
     /// Note that the protection of `room` refused `art` (see [`Subject::protect_hit`]).
     pub fn note_protect_hit(&self, room: Uuid, art: Art) {
-        *self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()) = Some((room, art));
+        let mut s = self.protect_hit.lock().unwrap_or_else(|e| e.into_inner());
+        // within one check the first protected room that refused is named
+        if s.hit.is_none() {
+            s.hit = Some((room, art));
+        }
     }
 
-    /// The protected room (with the art) that last refused, taken out.
+    /// The protected room (with the art) that caused the last refused check, taken out.
     pub fn take_protect_hit(&self) -> Option<(Uuid, Art)> {
-        self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).hit.take()
     }
 
     /// Put back a protected room noted before (see [`Subject::take_protect_hit`]).
     pub fn restore_protect_hit(&self, hit: Option<(Uuid, Art)>) {
         if hit.is_some() {
-            *self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()) = hit;
+            self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).hit = hit;
         }
     }
 
@@ -270,15 +331,21 @@ impl Subject {
     /// [`crate::catalog::Model::rights_types`]): a block on any of `types` stops it, a plus right
     /// on any of them allows it.
     pub fn may_part(&self, art: Art, types: &[String], places: &Places) -> bool {
+        let scope = self.check_scope(art);
         let mut allowed = false;
         for t in types {
             match self.decide(art, t, places) {
-                Decision::Blocked { .. } => return false,
+                Decision::Blocked { .. } => {
+                    // a block refuses for itself, not for a protection
+                    self.take_protect_hit();
+                    allowed = false;
+                    break;
+                }
                 Decision::Allowed { .. } => allowed = true,
                 Decision::Denied => {}
             }
         }
-        allowed
+        scope.map_or(allowed, |s| s.done(allowed))
     }
 
     /// The guardian role reaches what lies under the root (or nowhere yet), never a park room;
@@ -539,6 +606,32 @@ mod tests {
         let s = Subject { account: f.me, carriers: vec![f.me], protected: vec![f.sub], ..Default::default() };
         assert!(!s.may(Art::Write, "x:T", &in_sub));
         assert_eq!(s.take_protect_hit(), None);
+    }
+
+    #[test]
+    fn a_protection_names_only_the_refusal_it_caused() {
+        let f = fx();
+        let mut s = Subject { account: f.me, carriers: vec![f.me], root: f.root, protected: vec![f.sub], ..Default::default() };
+        s.rights.insert(f.me, vec![r(Sign::Plus, &[Art::All], &["x:T"], f.sub)]);
+        let in_sub = one(&[f.root, f.sub]);
+        let elsewhere = one(&[f.root, f.other]);
+        // a check the protection refused, then one refused for want of a right: not the protection's
+        assert!(!s.may(Art::Write, "x:T", &in_sub));
+        assert!(!s.may(Art::Write, "x:T", &elsewhere));
+        assert_eq!(s.take_protect_hit(), None);
+        // reading in between keeps what the refused check noted
+        assert!(!s.may(Art::Write, "x:T", &in_sub));
+        assert!(s.may(Art::Read, "x:T", &in_sub));
+        assert_eq!(s.take_protect_hit(), Some((f.sub, Art::Write)));
+        // a check over several types keeps what the protection refused in it
+        assert!(!s.may_part(Art::Write, &["x:T".into(), "x:U".into()], &in_sub));
+        assert_eq!(s.take_protect_hit(), Some((f.sub, Art::Write)));
+        // an allowed check leaves nothing noted
+        let two = vec![vec![f.root, f.sub], vec![f.root, f.other]];
+        s.rights.get_mut(&f.me).unwrap().push(r(Sign::Plus, &[Art::Write], &["x:U"], f.other));
+        assert!(!s.may(Art::Write, "x:T", &in_sub));
+        assert!(s.may_part(Art::Write, &["x:T".into(), "x:U".into()], &two));
+        assert_eq!(s.take_protect_hit(), None, "an allowed check notes nothing");
     }
 
     #[test]

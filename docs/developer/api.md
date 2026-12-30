@@ -1596,7 +1596,8 @@ protect is `object.not_found`. An object that is no room is `room.unknown`, the 
 `room.root_fixed`. Protecting a protected room, or lifting the protection of one that is not, changes
 nothing. Each change writes an audit line (`protect` or `unprotect`, the room as target) and no
 version of the room; the order takes a transaction number as for [hiding](#hiding). The rest of
-the order, its hooks included, acts with the new state at once.
+the order, its hooks included, acts with the new state at once; module code that protects or
+lifts in an `order()` call acts with the new state in its later calls of the same run.
 
 * **A protected room on the path of a placement** (the room itself or a room above it) makes that
   placement count for `read`, `history` and `derive` only (and for `protect`, so the protection can
@@ -1612,10 +1613,26 @@ the order, its hooks included, acts with the new state at once.
   (an operation of a hook that writes inside a protection fails with `room.protected`), but not
   the kernel itself (tenant setup, module sync, the kernel's scheduled work).
 * Assignments, memberships and seats in the protected area stay and keep acting; creating,
-  ending, seating and unseating there are refused (`art` `grant`) until the protection is lifted.
+  ending, seating and unseating there are refused (`art` `grant`) until the protection is lifted,
+  also a holder taking itself off a seat. The life of an account is not held up by a protection:
+  when an account (or group) is deleted or deactivated elsewhere, its memberships and assignments
+  in a protected area end with it, as they would anywhere.
+* Attaching or detaching a type on the protected room itself is refused like writing it; ending
+  its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting a whole
+  elsewhere does not take its parts out of a protected area: a part that lies there by a placement
+  of its own (not only through its whole), and nowhere unprotected by one, refuses the delete.
+* Placement rules neither put an object into a protected area nor take one out of it, nor move a
+  protected room or a room below it (rule `parent`): the rule passes the object over (logged at
+  info with rule, room and object) and the order or rules run goes on. The order that lifts the
+  protection applies the rules to the objects passed over at that room again, at its end.
+* Rights are read when an order starts: an order that loaded them before another order protected
+  a room may still commit its writes there, the same as an order whose right was withdrawn while
+  it ran.
 * Freezing is refused; frozen objects stay frozen; lifting the protection changes no object.
 * A save of an [online office](#online-office-wopi) into a protected room becomes a save conflict
   with the reason `denied`, as after a withdrawn right to write.
+* Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
+  `room.protected` as well where the protection takes the right away.
 * `GET /v1/rooms/{id}` answers `protected`, `protectedBy` (the nearest protected room on the
   room's path, the room itself first; `null` when none), `protectedAt` (since when) and
   `_may.protect` (whether the caller may protect the room or lift its protection; never at the
