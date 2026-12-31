@@ -1429,7 +1429,7 @@ export class BaseFolder extends HTMLElement {
     return el("div", { class: "bf-head" }, crumbs,
       el("h3", { class: "bf-title" }, f.title),
       f.frozen ? el("span", { class: "bf-badge" }, T("Frozen")) : null,
-      this.#locked(f.id, f.coincident) ? el("span", { class: "bf-badge" }, el("span", { "aria-hidden": "true" }, "🔒 "), T("write-protected")) : null,
+      this.#locked(f.id, f.coincident) ? el("span", { class: "bf-badge" }, el("span", { "aria-hidden": "true" }, "🔒 "), T("Write-protected")) : null,
       // the mark of a room: reached with Tab, its text as the description (the tooltip for the pointer)
       f.coincident ? el("span", { class: "bf-badge", role: "img", tabindex: "0", "aria-label": T("Room"), "aria-describedby": desc, title: roomText }, T("Room")) : null,
       f.coincident ? el("span", { id: desc, class: "sr-only" }, roomText) : null,
