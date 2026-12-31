@@ -114,6 +114,11 @@
   @media (max-width: 720px) { base-folder .bf-body, base-folder[data-detail="pane"] .bf-body { grid-template-columns: 1fr; } }
   .more { color: var(--colorBrandForeground1); font-style: italic; }
   .count { color: var(--colorNeutralForeground3); margin-left: 6px; }
+  /* a room protected against writing: the lock in the trees (clicks go to the entry) and the line in its details */
+  .protect-mark, base-folder .bf-lock { color: var(--colorNeutralForeground3); margin-left: 6px; pointer-events: none; }
+  base-room-protect { display: block; margin: 12px 0; }
+  base-room-protect .rp-line { margin: 0 0 6px; }
+  base-room-protect .rp-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
   section#detail { overflow: auto; padding: 16px 24px; min-width: 0; }
   #detail h2 { margin: 0 0 4px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
   #detail .meta { color: var(--colorNeutralForeground3); margin-bottom: 12px; word-break: break-all; }

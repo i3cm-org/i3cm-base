@@ -158,3 +158,13 @@ export const SEATS_DE = {
   "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
   "a room you cannot read": "ein für dich nicht lesbarer Raum", "via a group you cannot read": "über eine für dich nicht lesbare Gruppe", "a room you cannot read ({kind})": "ein für dich nicht lesbarer Raum ({kind})", "{heading}: table, scrolls sideways": "{heading}: Tabelle, seitlich verschiebbar", "Rights of {module}": "Rechte von {module}", "every right": "alle Rechte", "blocked:": "gesperrt:", "all types": "alle Typen",
 };
+// Rooms protected against writing (<base-room-protect>, the marks in the trees).
+export const PROTECT_DE = {
+  "Write-protected since {time}.": "Schreibgeschützt seit {time}.",
+  "Write-protected through {room} since {time}.": "Schreibgeschützt durch {room} seit {time}.",
+  "Protect room": "Raum schützen", "Remove protection": "Schutz aufheben", "Remove protection of {room}": "Schutz von {room} aufheben",
+  "Remove the protection of {room}?": "Schutz von {room} aufheben?",
+  "This lifts the write protection of {room} and of everything below it.": "Damit wird der Schreibschutz von {room} und von allem darunter aufgehoben.",
+  "The room is no longer write-protected.": "Der Raum ist nicht mehr schreibgeschützt.",
+  "write-protected": "schreibgeschützt", "Cancel": "Abbrechen", "Write protection": "Schreibschutz",
+};

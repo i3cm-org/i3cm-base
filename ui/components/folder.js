@@ -4,6 +4,7 @@ import { frameTexts, fill } from "../lib/frame-texts.js";
 import { serverFeatures } from "../lib/features.js";
 import { listSearch, loadedFilter, aborted } from "../lib/search-slot.js";
 import { describeFailure } from "../lib/failure.js";
+import { ProtectionCache, PROTECT_FEATURE } from "../lib/room-protect.js";
 import { deleteSummary, deleteLines, folderCount, folderLine } from "../lib/deleting.js";
 import { referencedRefusal } from "../lib/blockers.js";
 import { blockersList, objectGone, readAnswer } from "../lib/delete-dialog.js";
@@ -70,6 +71,8 @@ export class BaseFolder extends HTMLElement {
   #supported = null;      // null: not known yet; false: the server has no folders
   #featureError = null;   // the version could not be read
   #seats = false;         // the server has seats (the link "Seats" of a coincident folder with a kind)
+  #protect = null;        // the server has protected rooms: their protection, read once per room shown (lib/room-protect.js)
+  #lockDraw = false;      // a drawing for marks read meanwhile is queued
   #search = false;        // the server's lists take `q`
   #root = null;           // the id of the attribute `folder`, or null (the roots)
   #roots = null;          // without `folder`: { rows, next, pages, q, error, loading }
@@ -193,6 +196,7 @@ export class BaseFolder extends HTMLElement {
     this.#undo = null; this.#status = ""; this.#actionError = null; this.#menu = null; this.#pane = null; this.#context = null;
     this.#closeDialog();
     this.#supported = null; this.#featureError = null;
+    this.#protect = null;
   }
 
   // ---- start and the address ----------------------------------------------------------------------
@@ -218,6 +222,7 @@ export class BaseFolder extends HTMLElement {
     if (!live()) return;
     const ok = features.has(FOLDER_FEATURE);
     this.#seats = features.has("seats");
+    this.#protect = features.has(PROTECT_FEATURE) ? new ProtectionCache(this.#api, async () => true) : null;
     this.#supported = ok;
     if (!ok) { this.render(); return; }
     listSearch(this.#api).then((s) => { if (gen === this.#gen) { this.#search = s; this.render(); } });
@@ -318,7 +323,7 @@ export class BaseFolder extends HTMLElement {
       if (gen !== this.#gen) return f;
       this.#folders.set(f.id, f);
       this.#fail.delete(f.id);
-      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.hasChildren || f.children.length > 0, may: f.may, of: f.of });
+      this.#node({ id: f.id, title: f.title, compartment: f.compartment, hasChildren: f.hasChildren || f.children.length > 0, may: f.may, of: f.of, coincident: f.coincident });
       for (const c of f.children) this.#node(c);
       return f;
     } catch (e) {
@@ -422,6 +427,8 @@ export class BaseFolder extends HTMLElement {
   async #reload() {
     const id = this.#sel, nav = this.#nav;
     const live = () => this.#sel === id && nav === this.#nav && this.isConnected;
+    // the marks of protected rooms are read anew with the folders
+    this.#protect?.clear();
     if (!id) { if (!this.#root && this.isConnected) this.#loadRoots(true); return; }
     let f = null, error = null;
     try { f = await this.#read(id); } catch (e) { error = e; }
@@ -1422,11 +1429,32 @@ export class BaseFolder extends HTMLElement {
     return el("div", { class: "bf-head" }, crumbs,
       el("h3", { class: "bf-title" }, f.title),
       f.frozen ? el("span", { class: "bf-badge" }, T("Frozen")) : null,
+      this.#locked(f.id, f.coincident) ? el("span", { class: "bf-badge" }, el("span", { "aria-hidden": "true" }, "🔒 "), T("write-protected")) : null,
       // the mark of a room: reached with Tab, its text as the description (the tooltip for the pointer)
       f.coincident ? el("span", { class: "bf-badge", role: "img", tabindex: "0", "aria-label": T("Room"), "aria-describedby": desc, title: roomText }, T("Room")) : null,
       f.coincident ? el("span", { id: desc, class: "sr-only" }, roomText) : null,
       // the seats of the room: on the room's object (a coincident folder is its room)
       seats ? el("a", { class: "bf-seats", href: seats }, T("Seats")) : null);
+  }
+
+  /**
+   * Whether the room of folder `id` (a folder that is also a room) is protected against writing:
+   * read once per room while the block shows it (only on a server with protected rooms); until the
+   * answer comes, and when it fails, no mark. The block is drawn again once answers came.
+   */
+  #locked(id, coincident) {
+    const cache = this.#protect;
+    if (!cache || !coincident) return false;
+    const v = cache.peek(id);
+    if (v === undefined) {
+      cache.get(id).then(() => {
+        if (cache !== this.#protect || this.#lockDraw) return;
+        this.#lockDraw = true;
+        setTimeout(() => { this.#lockDraw = false; if (cache === this.#protect && this.isConnected) this.render(); }, 0);
+      });
+      return false;
+    }
+    return !!v && v.state !== "none";
   }
 
   #tree() {
@@ -1468,6 +1496,7 @@ export class BaseFolder extends HTMLElement {
         ondrop: (ev) => this.#drop(ev, v.id) },
       el("span", { class: "bf-expander", "aria-hidden": "true", onclick: (ev) => { ev.stopPropagation?.(); if (exp) this.#toggle(v.id); } }, exp ? (open ? "⌄" : "›") : ""),
       el("span", { class: "bf-node-title" }, n.title || "…"), n.of?.title ? el("span", { class: "bf-of" }, ` · ${n.of.title}`) : null,
+      this.#locked(v.id, n.coincident || this.#folders.get(v.id)?.coincident) ? el("span", { class: "bf-lock", title: T("write-protected") }, el("span", { "aria-hidden": "true" }, "🔒"), el("span", { class: "sr-only" }, ` ${T("write-protected")}`)) : null,
       this.#fail.has(v.id) && v.id !== this.#sel && open ? el("span", { class: "error" }, ` ${this.#describe(this.#fail.get(v.id))}`) : null);
       tree.append(li);
     }
