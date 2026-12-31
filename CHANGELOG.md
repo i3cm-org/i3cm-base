@@ -7,8 +7,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 ## Unreleased
 
 - **A deactivated account takes no seat.** `seat` refuses it with `seat.holder_invalid`
-  (`reason: deactivated`). `adopt` keeps the members of the group it adopts, deactivated ones
-  included.
+  (`reason: deactivated`). A seat it already holds stays (seating it again changes nothing), and
+  `adopt` keeps the members of the group it adopts, deactivated ones included.
 - **A module's carrier can move assignments of the module's own profiles** (feature
   `assignment-move` in `GET /v1/version` and the image label). When a new version of a module
   renames or reorganizes its rooms, its code, acting as the module's carrier, may now create an
@@ -98,7 +98,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **One broken registry entry no longer breaks the registry.** An entry without `signature` made
   the whole registry unreadable, so no module could be installed from it. Now such an entry is
   refused only when it is installed (`registry.no_signature`, 400), and an entry the server cannot
-  read is left out with a warning in the log (`registry entry left out`).
+  read is left out with a warning in the log (`registry entry left out`); when it is the version
+  named, or newer than the one that would be installed, the installation stops with
+  `registry.bad_entry` instead of falling back to an older version.
 - **Docs:** module code has no network access; it reaches the outside only through host functions.
 - **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and
   "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`

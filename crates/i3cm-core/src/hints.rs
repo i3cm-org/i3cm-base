@@ -780,7 +780,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("seat.unknown", "GET /v1/rooms/{id}/seats lists the seats of the room's kind"),
     ("seat.operation_only", "run the operation the seat names (params.operation); the room kind's module seats it"),
     ("seat.single_taken", "unseat the holder first, in the same order, then seat the new one"),
-    ("seat.holder_invalid", "seat a live account or group; a seat with single takes an account, and seat groups hold no seats"),
+    (
+        "seat.holder_invalid",
+        "seat a live account that is not deactivated, or a group; a seat with single takes an account, and seat groups hold no seats",
+    ),
     ("seat.not_holder", "GET /v1/rooms/{id}/seats lists the holders of each seat"),
     ("seat.kernel_only", "seat and unseat holders with the seat routes or the order operations seat and unseat"),
     ("seat.retired", "the room kind is retired: its seats take no new holders"),

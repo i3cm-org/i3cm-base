@@ -324,10 +324,6 @@ impl Exec<'_> {
         let group = self.seat_group(room, seat).await?;
         if add {
             self.check_holder(holder, &ht, &sd).await?;
-            // a deactivated account takes no new seat; `adopt` keeps the members it finds
-            if self.m.set_is_a(ht.keys(), "base:Account") && !self.store.account_active(self.tx, self.tenant(), holder).await? {
-                return Err(holder_invalid(holder, "deactivated"));
-            }
             let saved = self.enter_kernel();
             let r = match group {
                 Some(g) => self.lock(&[g]).await.map(|_| g),
@@ -338,6 +334,11 @@ impl Exec<'_> {
             let members = self.memberships_of(group).await?;
             if members.iter().any(|(_, x)| *x == holder) {
                 return Ok(());
+            }
+            // a deactivated account takes no new seat; one it holds stays, and `adopt` keeps the
+            // members it finds
+            if self.m.set_is_a(ht.keys(), "base:Account") && !self.store.account_active(self.tx, self.tenant(), holder).await? {
+                return Err(holder_invalid(holder, "deactivated"));
             }
             if sd.single
                 && let Some((_, other)) = members.first()

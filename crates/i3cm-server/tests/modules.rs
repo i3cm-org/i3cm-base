@@ -978,8 +978,8 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
                 assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{q}: {v}");
             }
         }
-        // an entry without a signature is listed but not installed, and an unreadable entry is
-        // left out: neither hides the others
+        // an entry without a signature is not installed, and an unreadable entry is left out:
+        // neither hides the others
         let good = json!({"name": "example", "version": "0.6.0", "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())});
         let unsigned = json!({"name": "unsigned", "version": "1.0.0", "sha256": entry["sha256"], "package": pkg.display().to_string()});
         let broken = json!({"name": "broken", "version": "1.0.0"});
@@ -988,6 +988,14 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         assert_eq!(code, 200, "{v}");
         let (code, v) = install("?dry_run=true", json!({"name": "unsigned"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("registry.no_signature")), "{v}");
+        // an unreadable entry newer than a readable one, or named, is refused: no silent fallback
+        let older = json!({"name": "example", "version": "0.5.0", "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())});
+        let newer = json!({"name": "example", "version": "0.7.0"});
+        std::fs::write(&reg, json!({"format": 1, "modules": [older, newer]}).to_string()).unwrap();
+        for b in [json!({"name": "example"}), json!({"name": "example", "version": "0.7.0"})] {
+            let (code, v) = install("?dry_run=true", b.clone()).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("registry.bad_entry")), "{b}: {v}");
+        }
         // a registry entry with a wrong checksum is refused before anything is installed
         std::fs::write(&reg, json!({"format": 1, "modules": [{
             "name": "example", "version": "0.6.0", "sha256": "00", "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
