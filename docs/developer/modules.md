@@ -1084,13 +1084,15 @@ export const filters: Record<string, FilterDef> = {
   module itself only runs no hooks of that module. Such a link the module guards with its own
   link hooks on its part reference (who may attach what to which whole), and the `delete` hook of
   the whole may read the whole's parts: **a module protects its own whole-part structures
-  itself**, and a folder of a document module with ten thousand documents filed over the
-  module's own reference costs nothing extra. Every other reference counts as foreign: one of
+  itself**, and a folder of a document module with ten thousand documents hung as parts over
+  the module's own reference costs nothing extra. Every other reference counts as foreign: one of
   another module, and the kernel's (`base:Folder.of`, `base:Folder.parent`), whatever types the
   object deleted carries. So an account that may attach a type of another module to your object,
   or a type of your module to a throwaway whole, and link your object as a part over a reference
-  you do not guard cannot bypass your delete guard by deleting the whole. A document of your
-  module filed in a kernel folder runs your `delete` hooks when the folder is deleted. The hooks
+  you do not guard cannot bypass your delete guard by deleting the whole. Filing in a folder
+  (`base:Folder.items`) is no part reference: deleting a folder deletes its sub-folders, never the
+  objects filed in it, and runs no `delete` hooks for them; a sub-folder of your folder type is a
+  part and runs yours. The hooks
   run also for a part the caller cannot read; a refusal for such a part (in `before`, `after` or
   `commit`, and a transaction hook refusing over it) is answered with the generic 409
   `delete.part_refused`, which names neither the part nor anything of the hook's error (a
