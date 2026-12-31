@@ -390,7 +390,10 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   an entry whose version is no SemVer version (such as `1.0`), only when named. Set
   `I3CM_REGISTRY_TOKEN` for private release assets; it is sent only over `https://`, and a plain
   `http://` URL that would receive it is refused (`registry.insecure`), loopback hosts
-  (`localhost`, `127.0.0.1`, `::1`) aside.
+  (`localhost`, `127.0.0.1`, `::1`) aside. An entry without `signature` is refused
+  (`registry.no_signature`). An entry the server cannot read is left out with a warning in the
+  log; when it is the version named, or newer than the one that would be installed, the
+  installation stops (`registry.unreadable_entry`).
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.
   customisations of your own) with `--trusted`, `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`.
   Your keys add to the built-in key and never replace it; the built-in key itself changes only with

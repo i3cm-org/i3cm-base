@@ -335,6 +335,11 @@ impl Exec<'_> {
             if members.iter().any(|(_, x)| *x == holder) {
                 return Ok(());
             }
+            // a deactivated account takes no new seat; one it holds stays, and `adopt` keeps the
+            // members it finds
+            if self.m.set_is_a(ht.keys(), "base:Account") && !self.store.account_active(self.tx, self.tenant(), holder).await? {
+                return Err(holder_invalid(holder, "deactivated"));
+            }
             if sd.single
                 && let Some((_, other)) = members.first()
             {

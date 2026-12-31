@@ -1488,7 +1488,8 @@ export const filters: Record<string, FilterDef> = {
   * a group a module's sync registered answers as for a write on it (`base.managed`).
   * per member the checks of `seat`: `seat.holder_invalid` (`seat`, `assign`, `delegated`,
     `carrier`; also for a group that is a seat group already), and `seat.unknown`,
-    `seat.retired` as for `seat`.
+    `seat.retired` as for `seat`. A deactivated member is kept: `deactivated` is checked by
+    `seat` only.
 * A lifecycle hook with much to do (tens of thousands of objects) works in sections, each within
   the order's time limit: it answers `{"more": true, "state": …}`; the kernel commits what it did
   so far and calls it again in an order of its own, with `state` (what it handed on, at most 1 MiB
@@ -2022,7 +2023,14 @@ from the operator's keys, never from the registry:
 ```
 
 `package` and `signature` are URLs or file paths. The installer refuses a package whose checksum
-differs from the entry or whose signature matches none of the trusted keys (see below).
+differs from the entry or whose signature matches none of the trusted keys (see below). An entry
+without `signature` is not installed (`registry.no_signature`), also on a development instance
+that allows unsigned packages (install such a package from its file); an entry the server cannot read
+(a field missing or of the wrong kind) is left out with a warning in the log. Neither keeps the
+other entries from being listed and installed. An unreadable entry that is the version named, or
+a newer release than the one the installer would take, or the module has no other release that
+can be installed, stops the installation with `registry.unreadable_entry`, so it never falls back
+to an older version unnoticed.
 
 Without a version, the installer takes the newest release of the module by SemVer (`0.10.0` after
 `0.9.0`). A pre-release such as `0.10.0-rc.1` and an entry whose version is no SemVer version are

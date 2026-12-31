@@ -479,6 +479,29 @@ async fn seating_grants_the_profiles_and_derives_the_references() {
     assert_eq!(env.seat(&env.admin, room, "owner", g).await, Err("seat.holder_invalid".into()));
     env.seat(&env.admin, room, "reader", g).await.unwrap();
     anna_c.get_object(mailbox, None).await.unwrap();
+    // a deactivated account takes no seat
+    let (carl, _) = env.person("carl", &[]).await;
+    let mut o = Order::new();
+    o.update(carl, json!({"base:Account": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.seat(room, "reader", carl);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("seat.holder_invalid"), "{e:?}");
+    match &e {
+        i3cm_client::ClientError::Api { params, .. } => assert_eq!(params["reason"], "deactivated", "{params}"),
+        other => panic!("{other:?}"),
+    }
+    // a seat it already holds stays: seating it again changes nothing
+    let (dora, _) = env.person("dora", &[]).await;
+    env.seat(&env.admin, room, "reader", dora).await.unwrap();
+    let mut o = Order::new();
+    o.update(dora, json!({"base:Account": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    env.seat(&env.admin, room, "reader", dora).await.unwrap();
+    let mut o = Order::new();
+    o.unseat(room, "reader", dora);
+    env.admin.order(&o).await.unwrap();
     let mut want = vec![bert, g];
     want.sort();
     assert_eq!(env.ends(mailbox, "readers").await, want);
@@ -1144,6 +1167,26 @@ impl Env {
 
 fn adopt(room: Uuid, seat: &str, group: Uuid) -> Value {
     json!({"op": "adopt", "room": room.to_string(), "seat": seat, "group": group.to_string()})
+}
+
+/// `adopt` keeps a deactivated member of the group it adopts, and seating that member again
+/// afterwards changes nothing.
+#[tokio::test]
+async fn adopt_keeps_deactivated_members() {
+    let env = env().await;
+    let (room, _) = env.mailbox("eve").await;
+    let (anna, _) = env.person("anna", &[]).await;
+    let (bert, _) = env.person("bert", &[]).await;
+    let (g, _) = env.group_in(room, "readers of eve", &[anna, bert], &[("sx:reader", room)]).await;
+    let mut o = Order::new();
+    o.update(bert, json!({"base:Account": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    env.as_mover(vec![adopt(room, "reader", g)]).await.unwrap();
+    let v = env.get(&env.admin, &format!("/rooms/{room}/seats")).await;
+    let mut both = vec![anna, bert];
+    both.sort();
+    assert_eq!(holder_ids(seat_of(&v, "reader")), both);
+    env.seat(&env.admin, room, "reader", bert).await.unwrap();
 }
 
 /// `adopt`: a group whose assignments are exactly a seat's profiles at the room becomes that

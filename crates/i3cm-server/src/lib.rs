@@ -497,6 +497,8 @@ pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router 
                                 "registry.insecure",
                                 "registry.bad_version",
                                 "registry.only_prereleases",
+                                "registry.no_signature",
+                                "registry.unreadable_entry",
                             ]
                             .into_iter()
                             .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
