@@ -78,7 +78,7 @@ because it changes rights.
 ## Profile assignments
 
 `POST /v1/assignments` gives a profile to a group or an account; `GET /v1/assignments` lists the
-current assignments (optionally `?carrier=<id>`, each with `mask` and `origin`),
+current assignments (optionally `?carrier=<id>`, each with `mask`, `origin` and `movedFrom`),
 `DELETE /v1/assignments/{id}` ends one. All three need the right to grant rights.
 
 ## Deactivating accounts and the last administrator

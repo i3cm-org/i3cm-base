@@ -6,6 +6,27 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A module's carrier can move assignments of the module's own profiles** (feature
+  `assignment-move` in `GET /v1/version` and the image label). When a new version of a module
+  renames or reorganizes its rooms, its code, acting as the module's carrier, may now create an
+  assignment of one of the module's own profiles beyond the carrier's own rights, if the same
+  order ends an assignment of the same profile for the same holder (one ended for one new, either
+  order of the steps). Both rooms lie in the module's own rooms; the old room may also be a room
+  an earlier version of the module declared (the tenant keeps it). Within them the new one may be
+  broader, so the holder may hold the profile over more of the module's rooms, and blocks and
+  minus rights at the old room do not reach the new one. The new mask is no wider than the old,
+  neither has `profileRooms`, the new assignment keeps its holder and lives at the end of the
+  order, and a group as holder gains no member in the same order (also not through a group below
+  it). The carrier's own assignments, and those of groups it belongs to (directly or through
+  groups), move only to the old room or below it: the carrier widens no right of its own. A move
+  also works when a person calls the module operation that impersonates the carrier. Otherwise
+  the order is refused with `grant.beyond_own` as before; a refused move names its `reason`
+  (`partner`, `widening`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within
+  the carrier's own rights needs no partner. Only module code gets this: not a request made
+  directly as the carrier's account, not persons, not explicit transactions. The new assignment
+  records the room of the ended one in the new attribute `movedFrom` of `base:Assignment`, which
+  only the kernel sets (`base.managed`); `GET /v1/assignments` lists it. See
+  [moving assignments](docs/developer/modules.md#moving-assignments).
 - **An object is a part of at most one whole.** A `@partOf` reference that is a list of
   references is refused when a catalog or a module is loaded (`reference.part_of_list`; `typecat`
   refuses it too). Several single part references on one type, or inherited ones, stay allowed,

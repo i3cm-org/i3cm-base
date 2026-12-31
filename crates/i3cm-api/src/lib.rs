@@ -274,7 +274,9 @@ struct Mods {
 /// `POST /v1/installs` and `POST /v1/operator/modules/install`: every check, nothing kept, per
 /// tenant a report `{changes, withdraws, warnings}`), `operator-tenant` (operator tenant,
 /// `base:operator`, operator sessions), `ui-pages` (`GET /v1/ui/pages`), `agent-panes`
-/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `audit-token` (every transaction names the
+/// (`GET /v1/agents/{a}/pane`, `POST …/pane/keys`), `assignment-move` (a module's carrier, through
+/// the module's code, moves an assignment of the module's own profile in the module's rooms beyond
+/// its own rights; `movedFrom` of `base:Assignment`), `audit-token` (every transaction names the
 /// token's id and label), `cli-audit` (an audit line per command of the command line), `cli-json`
 /// (`--json` and fixed exit codes), `db-url-file` (`I3CM_DATABASE_URL_FILE`), `events` (the
 /// controller's long poll `GET /v1/operator/hosts/me/events`), `failures` (`POST
@@ -311,6 +313,7 @@ struct Mods {
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
+    "assignment-move",
     "audit-token",
     "blockers",
     "cli-audit",

@@ -2233,3 +2233,53 @@ fn the_start_revokes_the_tokens_of_carriers() {
         assert_eq!(by, 2, "one transaction each");
     });
 }
+
+/// A move of an assignment through module code: a person calls an operation that impersonates
+/// the module's carrier, which ends an assignment of the module's own profile and makes one in
+/// another of the module's rooms for the same holder. The end of the order, which runs as the
+/// person, pairs them and the new one names the old room in `movedFrom`; without the old one
+/// ending, `grant.beyond_own` (`partner`) and nothing stays.
+#[test]
+fn carrier_moves_through_an_operation_a_person_calls() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        let (_, pt) = e.person("move-caller", &["agents:writer"]).await;
+        let (holder, _) = e.person("move-holder", &[]).await;
+        let mroom = e.module_room().await;
+        let mut rooms = vec![];
+        for name in ["move-a", "move-b"] {
+            let (code, v) = e
+                .order(
+                    &e.token,
+                    json!([{"op": "create", "ref": "r", "room": mroom, "types": {"base:Room": {"name": name}}},
+                        {"op": "link", "reference": "base:Room.parent", "from": "r", "to": mroom}]),
+                )
+                .await;
+            assert_eq!(code, 200, "{v}");
+            rooms.push(Env::created(&v, "r"));
+        }
+        let (a, b) = (rooms[0], rooms[1]);
+        // the carrier does not hold the profile's rights
+        let old = e.assign("agents:outsider", holder, Some(a), false).await;
+        let create = json!({"op": "create", "ref": "n", "room": b, "types": {"base:Assignment": {"profile": "agents:outsider"}}});
+        let link = json!({"op": "link", "reference": "base:Assignment.holder", "from": "n", "to": holder});
+        let outsider = |list: &Value| -> Vec<Value> {
+            list.as_array().unwrap().iter().filter(|x| x["profile"] == "agents:outsider").cloned().collect()
+        };
+        let (code, v) =
+            e.call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": [create.clone(), link.clone()]}))).await;
+        assert_eq!((v["error_id"].as_str(), v["params"]["reason"].as_str()), (Some("grant.beyond_own"), Some("partner")), "{code} {v}");
+        let (code, list) = e.admin("GET", &format!("/v1/assignments?carrier={holder}"), None).await;
+        assert_eq!(code, 200, "{list}");
+        assert_eq!(outsider(&list).len(), 1, "nothing stayed: {list}");
+        let (code, v) = e
+            .call("POST", &pt, "/v1/modules/agents/ops/orderAsSystem", Some(json!({"order": [{"op": "delete", "id": old}, create, link]})))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, list) = e.admin("GET", &format!("/v1/assignments?carrier={holder}"), None).await;
+        let moved = outsider(&list);
+        assert_eq!(moved.len(), 1, "{list}");
+        assert_ne!(moved[0]["id"], json!(old), "{list}");
+        assert_eq!((moved[0]["room"].clone(), moved[0]["movedFrom"].clone()), (json!(b), json!(a.to_string())), "{list}");
+    });
+}
