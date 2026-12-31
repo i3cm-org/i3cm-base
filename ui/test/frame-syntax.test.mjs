@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,4 +10,13 @@ test("frame.js is a valid module", () => {
   const f = join(mkdtempSync(join(tmpdir(), "frame-")), "frame.mjs");
   copyFileSync(new URL("../frame.js", import.meta.url), f);
   assert.doesNotThrow(() => execFileSync(process.execPath, ["--check", f], { stdio: "pipe" }));
+});
+
+test("what the frame calls on the page's <base-aspect-tree> is a method of the element", () => {
+  const src = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("class BaseAspectTree"), src.indexOf("customElements.define(\"base-aspect-tree\""));
+  assert.ok(body.length > 0, "class BaseAspectTree found");
+  const calls = [...src.matchAll(/pageTree\(\)\?\.(\w+)\(/g)].map((m) => m[1]);
+  assert.ok(calls.length > 0);
+  for (const name of calls) assert.match(body, new RegExp(`^\\s+${name}\\(`, "m"), `BaseAspectTree.${name}() exists`);
 });

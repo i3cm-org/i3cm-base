@@ -70,6 +70,8 @@ pub struct Requester {
     pub account: Uuid,
     pub guardian: bool,
     pub session: bool,
+    /// The request came with a personal tool's token: no redemption code for it.
+    pub personal_tool: bool,
 }
 
 fn not_found(account: Uuid) -> BaseError {
@@ -248,14 +250,16 @@ impl Store {
         }
         let room = self.module_tree_room(sess.client(), h.tenant, module, room).await?;
         // at most so many per sponsor and module, counted under the person's lock: switched-off
-        // accounts count (they can come back), deleted ones not (a delete ends their sponsor link)
+        // accounts count (they can come back), deleted ones not (their sponsor link stays, but
+        // their state carries the delete)
         let at = type_table(self.model.require_type(AGENT_ACCOUNT)?);
         let sr = ref_table(self.model.ref_def(SPONSOR).ok_or_else(|| BaseError::internal("no sponsor reference"))?);
         let c = sess.client();
         c.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&h.tenant, &req.account]).await.map_err(db)?;
         let n: i64 = c
             .query_one(
-                &format!("SELECT count(DISTINCT s.a_id) FROM {sr} s JOIN {at} a ON a.tenant_id=s.tenant_id AND a.object_id=s.a_id AND a.valid_to IS NULL AND a.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.b_id=$2 AND s.valid_to IS NULL AND a.\"origin\"=$3"),
+                &format!("SELECT count(DISTINCT s.a_id) FROM {sr} s JOIN {at} a ON a.tenant_id=s.tenant_id AND a.object_id=s.a_id AND a.valid_to IS NULL AND a.deleted_at IS NULL \
+                 JOIN object_state o ON o.tenant_id=s.tenant_id AND o.object_id=s.a_id AND o.valid_to IS NULL AND o.deleted_at IS NULL WHERE s.tenant_id=$1 AND s.b_id=$2 AND s.valid_to IS NULL AND a.\"origin\"=$3"),
                 &[&h.tenant, &req.account, &format!("{ORIGIN_PREFIX}{module}")],
             )
             .await
@@ -279,7 +283,7 @@ impl Store {
                 same_rooms_as: None,
                 same_whole_as: None,
             },
-            Op::Link { reference: SPONSOR.into(), from: local.clone(), to: req.account.to_string(), rank: None },
+            Op::Link { reference: SPONSOR.into(), from: local.clone(), to: req.account.to_string(), rank: None, replace: false },
         ];
         let mut kctx = kernel_of(h);
         for op in &ops {
@@ -325,6 +329,10 @@ impl Store {
     ) -> Result<Value> {
         self.check_carrier(sess.client(), h, module).await?;
         let req = self.check_requester(sess.client(), h.tenant, req).await?;
+        // a personal tool's token issues no token or invitation, also not through module code
+        if req.personal_tool {
+            return Err(crate::credentials::tool_cannot_issue());
+        }
         self.own_agent(sess.client(), h.tenant, module, account).await?;
         if !(1..=CODE_MINUTES_MAX).contains(&ttl_minutes) {
             return Err(BaseError::invalid("invitation.ttl", "ttlMinutes is 1 to 60")
@@ -454,6 +462,8 @@ impl Store {
     /// person invited (`grant.reserved`): such an order ends no token, as it creates none.
     pub async fn module_revoke_agent_tokens(&self, sess: &mut Session, h: &Ctx, module: &str, account: Uuid) -> Result<u64> {
         self.check_carrier(sess.client(), h, module).await?;
+        // a request with a personal tool's token ends no credential, also not through module code
+        crate::credentials::refuse_personal_tool(h)?;
         if h.delegated.is_some() {
             return Err(BaseError::not_found(
                 "grant.reserved",
@@ -551,7 +561,7 @@ impl Store {
         if current.is_some() {
             ops.push(Op::Unlink { reference: Some(SPONSOR.into()), id: account.to_string(), end: Some("sponsor".into()), target: None });
         }
-        ops.push(Op::Link { reference: SPONSOR.into(), from: account.to_string(), to: sponsor.to_string(), rank: None });
+        ops.push(Op::Link { reference: SPONSOR.into(), from: account.to_string(), to: sponsor.to_string(), rank: None, replace: false });
         let mut kctx = kernel_of(h);
         for op in &ops {
             sess.apply(self, &mut kctx, op).await?;

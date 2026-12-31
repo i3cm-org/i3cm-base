@@ -55,7 +55,12 @@ pub(crate) fn hooks<'a>(model: &'a Model, inactive: &BTreeSet<String>) -> Vec<(&
     let depth = |name: &str| depth.get(name).copied().unwrap_or(0);
     let mut out: Vec<(usize, &str, usize, &HookDef)> = vec![];
     for m in mods {
-        for (i, h) in m.hooks.iter().enumerate().filter(|(_, h)| h.phase == TRANSACTION_PHASE) {
+        for (i, h) in m
+            .hooks
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.phase == TRANSACTION_PHASE && !i3cm_core::checker::is_save_conflict_type(&h.type_name))
+        {
             out.push((depth(&m.name), m.name.as_str(), i, h));
         }
     }
@@ -118,7 +123,7 @@ pub(crate) fn record(model: &Model, inactive: &BTreeSet<String>) -> Record {
 /// The kind of change an operation makes at its object, for transaction hooks.
 fn kind_of(op: &Op) -> Option<&'static str> {
     Some(match op {
-        Op::Create { .. } => "create",
+        Op::Create { .. } | Op::CloneOne { .. } => "create",
         Op::Update { .. } => "update",
         Op::Delete { .. } => "delete",
         Op::Attach { .. } => "attach",
@@ -165,10 +170,7 @@ async fn wholes(shared: &Shared, ctx: &Ctx, ids: &[Uuid]) -> IResult<Vec<Uuid>> 
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     // per object: the holder of a link to its whole names the whole even when the whole is one
     // of `ids` itself (both ends of a part link are data)
-    let mut out = BTreeSet::new();
-    for id in ids {
-        out.extend(shared.store.wholes_deep(s.client(), ctx.tenant, &[*id]).await?);
-    }
+    let out: BTreeSet<Uuid> = shared.store.wholes_deep_each(s.client(), ctx.tenant, ids).await?.into_iter().collect();
     Ok(out.into_iter().collect())
 }
 
@@ -288,6 +290,24 @@ pub(crate) async fn note_op(
     Ok(())
 }
 
+/// The parts a delete took along whose modules' delete hooks ran for them (see
+/// `super::cascade_events`): deleted for transaction hooks as well, with the types of those
+/// modules only (the cascade within the module of the object named stays as before).
+pub(crate) fn note_parts_deleted(rt: &Inner, shared: &Shared, ctx: &Ctx, parts: &[super::PartEvent]) {
+    if parts.is_empty() || record(&rt.model, &ctx.inactive) == Record::Nothing {
+        return;
+    }
+    let me = ctx.me();
+    let mut g = shared.changes.lock().unwrap_or_else(|e| e.into_inner());
+    for p in parts {
+        let e = g.entry(p.id).or_default();
+        e.by.insert(me);
+        e.types.extend(p.types.iter().filter(|t| p.modules.contains(Model::module_of(t))).cloned());
+        e.kinds.insert("delete");
+        e.deleted = true;
+    }
+}
+
 /// The context a transaction hook of `module` reads with: its first carrier, in the order's
 /// transaction.
 async fn carrier_ctx(rt: &Inner, shared: &Shared, ctx: &Ctx, module: &str) -> IResult<Ctx> {
@@ -341,17 +361,151 @@ fn merge_changes(into: &mut Changes, v: &Value) {
 /// what it changed with its pending work.
 pub(crate) async fn step_phase(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     super::run_commit_hooks(rt, shared, ctx).await?;
-    // kept only when an active module declares a transaction hook (one entry per object)
-    if hooks(&rt.model, &ctx.inactive).is_empty() {
-        return Ok(());
+    // the changes are kept only when an active module declares a transaction hook (one entry per
+    // object); what the request deleted out of a bound filter always, for the filter hooks of the
+    // end
+    let mut changes = if hooks(&rt.model, &ctx.inactive).is_empty() {
+        json!({})
+    } else {
+        changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()))
+    };
+    let mut gone = gone_json(rt, shared);
+    let mut g = shared.session.lock().await;
+    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    if gone.values().any(|v| !v["old"].is_null()) {
+        // the states the earlier requests kept count against the transaction's limit
+        let kept: i64 = match s.tx_call() {
+            Some((t, _)) => s
+                .client()
+                .query_one(
+                    "SELECT count(*) FROM tx_call c, jsonb_each(c.changes->'_gone') g \
+                     WHERE c.tenant_id=$1 AND c.tx=$2 AND jsonb_typeof(g.value->'old') = 'object'",
+                    &[&ctx.tenant, &t],
+                )
+                .await
+                .map_err(|e| BaseError::internal(e.to_string()))?
+                .get(0),
+            None => 0,
+        };
+        cap_old(&mut gone, TX_OLD_MAX.saturating_sub(usize::try_from(kept).unwrap_or(usize::MAX)));
     }
-    let changes = changes_json(&shared.changes.lock().unwrap_or_else(|e| e.into_inner()));
+    if !gone.is_empty() {
+        changes[GONE] = Value::Object(gone);
+    }
+    // the wholes the request linked new objects to: the end's answers name none of them either
+    let unnamed: serde_json::Map<String, Value> =
+        shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(w, id)| (w.to_string(), json!(id))).collect();
+    if !unnamed.is_empty() {
+        changes[UNNAMED] = Value::Object(unnamed);
+    }
     if changes.as_object().is_some_and(|m| m.is_empty()) {
         return Ok(());
     }
-    let mut g = shared.session.lock().await;
-    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
     s.set_tx_changes(changes);
+    Ok(())
+}
+
+/// The most states before a delete (`old`) the requests of one long transaction keep for the
+/// `leave` hooks of its end: as many objects as one delete may take with it (the parts of a
+/// whole); the hooks of further deleted objects get `deleted` without `old`, the transaction
+/// does not fail for it.
+pub(crate) const TX_OLD_MAX: usize = 10_000;
+
+/// Keep at most `allowed` states (`old`) in `gone`, in the order of the ids; the others become
+/// `null`.
+fn cap_old(gone: &mut serde_json::Map<String, Value>, allowed: usize) {
+    let mut n = 0usize;
+    for v in gone.values_mut() {
+        if v["old"].is_null() {
+            continue;
+        }
+        if n >= allowed {
+            v["old"] = Value::Null;
+        } else {
+            n += 1;
+        }
+    }
+}
+
+/// The key in `tx_call.changes` under which a request of a long transaction keeps the wholes it
+/// linked new objects to that no answer names (`Shared::unnamed`), with their generic refusal.
+const UNNAMED: &str = "_unnamed";
+
+/// At the end of a long transaction: the wholes its requests kept under [`UNNAMED`], named by no
+/// answer of the end either.
+pub(crate) async fn take_unnamed(shared: &Shared) -> IResult<()> {
+    let kept = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.tx_kept_changes().await?
+    };
+    let mut g = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+    for v in &kept {
+        for (w, id) in v.get(UNNAMED).and_then(Value::as_object).into_iter().flatten() {
+            let Ok(w) = Uuid::parse_str(w) else { continue };
+            let id = super::GENERIC_REFUSALS.iter().find(|g| id.as_str() == Some(**g)).copied().unwrap_or("create.link_refused");
+            g.entry(w).or_insert(id);
+        }
+    }
+    Ok(())
+}
+
+/// The key in `tx_call.changes` under which a request of a long transaction keeps the objects it
+/// deleted out of bound filters (no object id: [`merge_changes`] passes over it).
+const GONE: &str = "_gone";
+
+/// The objects this request deleted (its parts included) that belonged to bound filters when the
+/// request first touched them: the filters (name and type), the object as the request could read
+/// it before the delete (`old`, null if it could not, and beyond [`super::OLD_MAX`] per request
+/// and [`TX_OLD_MAX`] per transaction) and its types then: what the `leave` hooks of the end
+/// need, nothing else.
+fn gone_json(rt: &Inner, shared: &Shared) -> serde_json::Map<String, Value> {
+    let old = shared.old.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let trans = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let types = shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut out = serde_json::Map::new();
+    for (id, o) in old {
+        let filters: Vec<Value> =
+            trans.get(&id).into_iter().flatten().filter_map(|i| rt.bound.get(*i)).map(|b| json!([b.name, b.type_name])).collect();
+        if filters.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), json!({"filters": filters, "old": o, "types": types.get(&id)}));
+    }
+    out
+}
+
+/// The end of a long transaction, before it applies the transaction: an object a request deleted
+/// counts as belonging, before the transaction, also to the bound filters it belonged to just
+/// before that request, so it leaves them at the end (with `deleted` and `old`), also when an
+/// earlier request of the transaction created it. Within one request, as within an order, out and
+/// back is nothing.
+pub(crate) async fn take_gone(rt: &Inner, shared: &Shared) -> IResult<()> {
+    let kept = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.tx_kept_changes().await?
+    };
+    for v in &kept {
+        for (id, g) in v.get(GONE).and_then(Value::as_object).into_iter().flatten() {
+            let Ok(id) = Uuid::parse_str(id) else { continue };
+            let filters: BTreeSet<usize> = g["filters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| rt.bound.iter().position(|b| f[0] == json!(b.name) && f[1] == json!(b.type_name)))
+                .collect();
+            if filters.is_empty() {
+                continue;
+            }
+            shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default().extend(filters);
+            shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert_with(|| g["old"].clone());
+            if let Some(t) = g["types"].as_array() {
+                let t: Vec<String> = t.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                shared.types_before.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(t);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -434,7 +588,12 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
         let pages = list.len().div_ceil(PAGE);
         for (i, page) in list.chunks(PAGE).enumerate() {
             let params = json!({ "phase": TRANSACTION_PHASE, "type": h.type_name, "changed": page, "page": i, "pages": pages });
-            hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params).await?;
+            // naming no whole the kernel linked a new object to (also of an earlier request)
+            // and over a part a delete took along that the caller cannot read, the generic
+            // `delete.part_refused` (as for the part's delete hooks)
+            if let Err(e) = hook_frame(rt, shared, &cctx, module, &h.op, 0, false, params.clone()).await {
+                return Err(super::tx_hook_refusal(shared, e, &params));
+            }
         }
     }
     Ok(())
@@ -442,8 +601,25 @@ async fn run_transaction_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut 
 
 #[cfg(test)]
 mod tests {
-    use super::module_depths;
+    use super::{cap_old, module_depths};
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    /// Beyond the allowed number the states before a delete become `null`; entries without one
+    /// stay as they are and do not count.
+    #[test]
+    fn states_before_a_delete_are_capped() {
+        let mut gone = serde_json::Map::new();
+        for (k, old) in [("a", json!({"id": "a"})), ("b", Value::Null), ("c", json!({"id": "c"})), ("d", json!({"id": "d"}))] {
+            gone.insert(k.into(), json!({"filters": [["m:f", "m:T"]], "old": old}));
+        }
+        cap_old(&mut gone, 2);
+        let olds: Vec<bool> = gone.values().map(|v| v["old"].is_null()).collect();
+        assert_eq!(olds, [false, true, false, true]);
+        assert_eq!(gone.len(), 4, "every entry stays: its hooks still run, with deleted");
+        cap_old(&mut gone, 0);
+        assert!(gone.values().all(|v| v["old"].is_null() && v["filters"].is_array()));
+    }
 
     /// R requires A, A requires B, B requires C; M requires all four directly: the longest chain
     /// decides, so M runs last, after R, although it names C directly.

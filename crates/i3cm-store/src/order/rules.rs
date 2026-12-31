@@ -192,27 +192,40 @@ impl Exec<'_> {
 
     /// The rooms an expression of `rule` names for object `id`.
     async fn rooms_of(&self, rule: &Rule, e: &RoomExpr, id: Uuid) -> Result<BTreeSet<Uuid>> {
-        Ok(match e {
+        Ok(self.reached_rooms(rule, e, id).await?.unwrap_or_default())
+    }
+
+    /// Like [`Self::rooms_of`], but `None` for a step whose first end reaches objects of which
+    /// none carries the type of the second end (an attached type declaring it, say): the rule
+    /// then counts as not holding, as without the link.
+    async fn reached_rooms(&self, rule: &Rule, e: &RoomExpr, id: Uuid) -> Result<Option<BTreeSet<Uuid>>> {
+        Ok(Some(match e {
             RoomExpr::Room(p) => [self.module_room(&rule.module, p).await?].into(),
             RoomExpr::End(x) => self.at_end(x, id).await?.into_iter().collect(),
             RoomExpr::Step(a, via, b) => {
                 let mut out = BTreeSet::new();
-                for x in self.at_end(a, id).await? {
+                let mut carried = false;
+                let reached = self.at_end(a, id).await?;
+                for &x in &reached {
                     // a reached object without the type of the second end is passed over; one
                     // with it but without a room there stops the order
                     let ts = types_of(self.tx, self.tenant(), x, None).await?;
                     if !self.m.set_is_a(ts.keys(), via) {
                         continue;
                     }
+                    carried = true;
                     let rooms = self.at_end(b, x).await?;
                     if rooms.is_empty() {
                         return Err(no_target(rule, id).with("via", x.to_string()));
                     }
                     out.extend(rooms);
                 }
+                if !carried && !reached.is_empty() {
+                    return Ok(None);
+                }
                 out
             }
-        })
+        }))
     }
 
     /// Does the rule's trigger hold for object `id`?
@@ -250,8 +263,8 @@ impl Exec<'_> {
     /// The carrier of a rule's module (its first) may put object `id` with types `types` into
     /// `room`: the room exists, lies on the object's side of the boundary of park and personal
     /// rooms (settings never leave the person's own room), and the carrier
-    /// has `place` there for each explicit type (a facet marked `@movesWithHost` goes with its
-    /// host), without a block.
+    /// has `place` there on `*` or on one original type of the object it reads (as
+    /// [`crate::Store::placing_right`] decides it), without a block on any type.
     async fn rule_may_place(&self, rule: &Rule, id: Uuid, room: Uuid, carrier: &Ctx, types: &BTreeMap<String, bool>) -> Result<()> {
         let tenant = self.tenant();
         self.tx.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR SHARE", &[&tenant, &room]).await.map_err(db)?;
@@ -268,12 +281,7 @@ impl Exec<'_> {
         if !alive {
             return Err(no_target(rule, id).with("room", room.to_string()));
         }
-        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
-        if from != to {
-            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
-                .with("id", id.to_string())
-                .with("rule", rule.qualified()));
-        }
+        self.rule_keeps_boundary(rule, id, room).await?;
         self.check_settings_personal(&[room], types.keys()).await?;
         let to = self.parks_of_rooms(&[room]).await?;
         for module in &to {
@@ -292,12 +300,31 @@ impl Exec<'_> {
                 }
             }
         }
-        for t in self.m.placing_types(types) {
-            if !carrier.subject.may(Art::Place, t, &places) {
-                return Err(placement_denied(rule, Art::Place, room));
-            }
+        // `place` there on `*` or on one original type of the object the carrier reads; types
+        // attached later (by other modules) and facets go along
+        if self.placing_right(carrier, Art::Place, id, &places, types, self.fresh_for_rule(id)).await?.is_some() {
+            return Err(placement_denied(rule, Art::Place, room));
         }
         Ok(())
+    }
+
+    /// A rule does not put object `id` into `room` across the boundary of park and personal
+    /// rooms (`room.park_boundary`). An object in a person's own room never gets here: the rule
+    /// passes it over (see [`Self::apply_rule`]).
+    async fn rule_keeps_boundary(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
+        let (from, to) = (self.zones_of_objects(&[id]).await?, self.zones_of_rooms(&[room]).await?);
+        if from != to {
+            return Err(BaseError::conflict("room.park_boundary", "an object does not cross between the tree and a park room")
+                .with("id", id.to_string())
+                .with("rule", rule.qualified()));
+        }
+        Ok(())
+    }
+
+    /// How an object stands to this order when a rule's carrier moves it: one created in it
+    /// carries only types of its first version, but `create` never serves the carrier as `place`.
+    fn fresh_for_rule(&self, id: Uuid) -> crate::drones::Fresh {
+        if self.new_objects.contains(&id) { crate::drones::Fresh::Created } else { crate::drones::Fresh::No }
     }
 
     /// Bring the placements of rule `rule` for object `id` to what it asks for now.
@@ -306,9 +333,14 @@ impl Exec<'_> {
             Some(st) if st.deleted.is_none() => {}
             _ => return Ok(()),
         }
+        // an object in a person's own room stays private: no rule places or moves it (nor the
+        // room at its end), and the order goes on
+        if !self.personal_of_objects(&[id]).await?.is_empty() {
+            return Ok(());
+        }
         let types = types_of(self.tx, self.tenant(), id, None).await?;
         let carries = self.m.set_is_a(types.keys(), &rule.def.type_name);
-        let holds = carries && self.rule_holds(rule, id).await?;
+        let mut holds = carries && self.rule_holds(rule, id).await?;
         if rule.reparent {
             if mode == Mode::Withdraw || !carries {
                 return Ok(());
@@ -316,8 +348,13 @@ impl Exec<'_> {
             return self.apply_reparent(rule, id, holds, carrier).await;
         }
         let want: BTreeSet<Uuid> = if holds {
-            match self.rooms_of(rule, &rule.target, id).await {
-                Ok(w) if !w.is_empty() => w,
+            match self.reached_rooms(rule, &rule.target, id).await {
+                // the step reaches no object of the second end's type: as without the link
+                Ok(None) => {
+                    holds = false;
+                    BTreeSet::new()
+                }
+                Ok(Some(w)) if !w.is_empty() => w,
                 Ok(_) | Err(_) if mode == Mode::Withdraw => return Ok(()),
                 Ok(_) => return Err(no_target(rule, id)),
                 Err(e) => return Err(e),
@@ -337,6 +374,18 @@ impl Exec<'_> {
         let drop: Vec<Uuid> = have.difference(&want).copied().collect();
         if add.is_empty() && drop.is_empty() && leave.is_empty() {
             return Ok(());
+        }
+        // a rule takes no object into a protected area and none out of one: it passes the object
+        // over until the protection is lifted (the fallback room counts where it may be needed)
+        let mut rooms: Vec<Uuid> = add.iter().chain(&drop).chain(&leave).copied().collect();
+        if !drop.is_empty()
+            && let Some(fb) = &rule.fallback
+            && let Ok(fb) = self.module_room(&rule.module, fb).await
+        {
+            rooms.push(fb);
+        }
+        if let Some(p) = self.rule_protected(carrier, &rooms).await? {
+            return self.defer_rule(rule, id, p).await;
         }
         self.lock_placing(&[id]).await?;
         if !add.is_empty() && !self.store.readable_on(self.tx, carrier, id).await? {
@@ -373,21 +422,17 @@ impl Exec<'_> {
         for room in &leave {
             let path = anc_path(self.tx, self.tenant(), *room).await?;
             let places = one(&path);
-            // a facet that moves with its host needs no `remove` of its own, but a block on it
-            // (or on any other type of the object) still stops it
-            if types.keys().any(|t| self.m.moves_with_host(t, types.keys())) {
-                for t in types.keys() {
-                    for a in self.m.ancestors(t) {
-                        if matches!(carrier.subject.decide(Art::Remove, &a.name, &places), Decision::Blocked { .. }) {
-                            return Err(placement_denied(rule, Art::Remove, *room));
-                        }
+            // `remove` there on `*` or on one original type of the object the carrier reads (types
+            // attached later and facets go along); a block on any type of the object still stops it
+            for t in types.keys() {
+                for a in self.m.ancestors(t) {
+                    if matches!(carrier.subject.decide(Art::Remove, &a.name, &places), Decision::Blocked { .. }) {
+                        return Err(placement_denied(rule, Art::Remove, *room));
                     }
                 }
             }
-            for t in self.m.placing_types(&types).into_iter().filter(|t| *t != i3cm_core::catalog::ANY) {
-                if !carrier.subject.may(Art::Remove, t, &places) {
-                    return Err(placement_denied(rule, Art::Remove, *room));
-                }
+            if self.placing_right(carrier, Art::Remove, id, &places, &types, self.fresh_for_rule(id)).await?.is_some() {
+                return Err(placement_denied(rule, Art::Remove, *room));
             }
             if self.close_placement(id, *room, "").await? {
                 moved += 1;
@@ -411,13 +456,22 @@ impl Exec<'_> {
 
     /// A rule `reparent` for object `id`: while it holds, the room at the end `room` hangs under
     /// the target; once it no longer holds, a room still hanging there goes to the fallback.
-    async fn apply_reparent(&mut self, rule: &Rule, id: Uuid, holds: bool, carrier: &Ctx) -> Result<()> {
+    async fn apply_reparent(&mut self, rule: &Rule, id: Uuid, mut holds: bool, carrier: &Ctx) -> Result<()> {
         let Some(end) = &rule.room else { return Ok(()) };
         let Some(room) = self.at_end(end, id).await?.into_iter().next() else {
             return Ok(());
         };
-        let targets = match self.rooms_of(rule, &rule.target, id).await {
-            Ok(t) => t,
+        // a room in a person's own room stays there: passed over, as the object itself
+        if !self.personal_of_rooms(&[room]).await?.is_empty() {
+            return Ok(());
+        }
+        let targets = match self.reached_rooms(rule, &rule.target, id).await {
+            Ok(Some(t)) => t,
+            // the step reaches no object of the second end's type: as without the link
+            Ok(None) => {
+                holds = false;
+                BTreeSet::new()
+            }
             Err(e) if holds => return Err(e),
             Err(_) => BTreeSet::new(),
         };
@@ -453,6 +507,13 @@ impl Exec<'_> {
             return Err(BaseError::invalid("room.cycle", "rooms must form a tree")
                 .with("room", room.to_string())
                 .with("rule", rule.qualified()));
+        }
+        // a protected room (itself or below one) is never moved by a rule, and no room is moved
+        // into a protected one: passed over until the protection is lifted
+        let from = anc_path(self.tx, self.tenant(), room).await?;
+        let into = anc_path(self.tx, self.tenant(), to).await?;
+        if let Some(p) = self.rule_protected_paths(carrier, &[from, into]) {
+            return self.defer_rule(rule, id, p).await;
         }
         if !self.store.readable_on(self.tx, carrier, id).await? {
             return Err(placement_denied(rule, Art::Read, room));
@@ -492,6 +553,43 @@ impl Exec<'_> {
         }
         self.reparent(room, to).await?;
         self.bump_moved(1);
+        Ok(())
+    }
+
+    /// The protected room that one of `rooms` (or a room above it) is, for the rule's carrier.
+    async fn rule_protected(&self, carrier: &Ctx, rooms: &[Uuid]) -> Result<Option<Uuid>> {
+        if carrier.subject.protected.is_empty() {
+            return Ok(None);
+        }
+        let mut paths = vec![];
+        for r in rooms {
+            paths.push(anc_path(self.tx, self.tenant(), *r).await?);
+        }
+        Ok(self.rule_protected_paths(carrier, &paths))
+    }
+
+    /// The protected room on one of `paths` (rooms with their ancestors), for the rule's carrier.
+    fn rule_protected_paths(&self, carrier: &Ctx, paths: &[Vec<Uuid>]) -> Option<Uuid> {
+        paths.iter().find_map(|p| carrier.subject.protecting(Art::Place, &one(p)))
+    }
+
+    /// Pass object `id` over for rule `rule`: a move would go into or out of the protected area
+    /// of `room`. Noted in `rules_deferred`; the order that lifts the protection of `room` applies
+    /// the rules to the object again.
+    async fn defer_rule(&self, rule: &Rule, id: Uuid, room: Uuid) -> Result<()> {
+        self.defer_origin(&rule.qualified(), id, room).await
+    }
+
+    /// Like [`Self::defer_rule`] for the rule named `rule` (also one its module no longer has).
+    async fn defer_origin(&self, rule: &str, id: Uuid, room: Uuid) -> Result<()> {
+        tracing::info!(rule = %rule, room = %room, object = %id, "a placement rule passed over an object at a protected room");
+        self.tx
+            .execute(
+                "INSERT INTO rules_deferred (tenant_id, room_id, object_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+                &[&self.tenant(), &room, &id],
+            )
+            .await
+            .map_err(db)?;
         Ok(())
     }
 
@@ -1089,11 +1187,17 @@ impl Exec<'_> {
                 continue;
             };
             // the room is at the side of the reference that points at rooms
-            let col_room = if def.target.type_name == ROOM { "b_id" } else { "a_id" };
+            let (col_room, col_other) = if def.target.type_name == ROOM { ("b_id", "a_id") } else { ("a_id", "b_id") };
+            // only links whose other end still lives: a deleted holder keeps its links for its
+            // history, but no longer sets the end
             let linked = self
                 .tx
                 .query_opt(
-                    &format!("SELECT 1 FROM {} WHERE tenant_id=$1 AND {col_room}=$2 AND valid_to IS NULL LIMIT 1", ref_table(def)),
+                    &format!(
+                        "SELECT 1 FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.{col_other} AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                         WHERE x.tenant_id=$1 AND x.{col_room}=$2 AND x.valid_to IS NULL LIMIT 1",
+                        ref_table(def)
+                    ),
                     &[&self.tenant(), &room],
                 )
                 .await
@@ -1128,22 +1232,93 @@ impl Exec<'_> {
             // placements of rules the module no longer has: they end; the last one of an object
             // stays as an ordinary placement
             if mode == Mode::Withdraw {
-                let gone: Vec<(Uuid, String)> =
-                    self.placements(*id).await?.into_iter().filter(|(_, o)| o.starts_with(&prefix) && !known.contains(o)).collect();
-                for (room, origin) in gone {
-                    let rest = self.placements(*id).await?.into_iter().filter(|(r, o)| !(*r == room && *o == origin)).count();
-                    self.lock_placing(&[*id]).await?;
-                    if rest == 0 {
-                        self.add_placement(*id, room, "").await?;
-                    }
-                    self.close_placement(*id, room, &origin).await?;
-                    self.touched.insert(*id);
-                }
+                self.withdraw_gone(*id, &prefix, &known, &carrier).await?;
             }
             for r in &rules {
                 self.apply_rule(r, *id, &carrier, mode).await?;
             }
         }
         Ok(())
+    }
+
+    /// End the placements of object `id` by rules the module (origins with `prefix`) no longer
+    /// has (`known`: the origins of those it has); the last one of the object stays as an
+    /// ordinary placement. One in a protected area (for the module's carrier) is passed over and
+    /// noted, as a rule passes over an object there.
+    async fn withdraw_gone(&mut self, id: Uuid, prefix: &str, known: &BTreeSet<String>, carrier: &Ctx) -> Result<()> {
+        let gone: Vec<(Uuid, String)> =
+            self.placements(id).await?.into_iter().filter(|(_, o)| o.starts_with(prefix) && !known.contains(o)).collect();
+        for (room, origin) in gone {
+            if let Some(p) = self.rule_protected(carrier, &[room]).await? {
+                self.defer_origin(origin.strip_prefix("rule:").unwrap_or(&origin), id, p).await?;
+                continue;
+            }
+            let rest = self.placements(id).await?.into_iter().filter(|(r, o)| !(*r == room && *o == origin)).count();
+            self.lock_placing(&[id]).await?;
+            if rest == 0 {
+                self.add_placement(id, room, "").await?;
+            }
+            self.close_placement(id, room, &origin).await?;
+            self.touched.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Object `id`, which placement rules passed over at room `room`, after this order lifted
+    /// the protection of the room: its note goes, and the rules of the modules whose rules are
+    /// in effect look at it again (also ending the placements of rules a module no longer has),
+    /// then the assurances. Runs in a savepoint of its own (see `Session::settle_released`): an
+    /// error undoes only this, and the note with it.
+    pub(crate) async fn settle_released(&mut self, room: Uuid, id: Uuid) -> Result<()> {
+        let tenant = self.tenant();
+        self.tx
+            .execute("DELETE FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2 AND object_id=$3", &[&tenant, &room, &id])
+            .await
+            .map_err(db)?;
+        match state_of(self.tx, tenant, id, None).await? {
+            Some(st) if st.deleted.is_none() => {}
+            _ => return Ok(()),
+        }
+        let m: &Model = self.m;
+        let ix = m.rules();
+        if ix.is_empty() {
+            return Ok(());
+        }
+        let state = self.rule_state().await?;
+        if state.ready.is_empty() {
+            return Ok(());
+        }
+        let before = self.touched.clone();
+        let types = types_of(self.tx, tenant, id, None).await?;
+        let held: BTreeSet<String> = self.placements(id).await?.into_iter().map(|(_, o)| o).filter(|o| o.starts_with("rule:")).collect();
+        let mut carriers: HashMap<String, Ctx> = HashMap::new();
+        for module in &state.ready {
+            let rules: Vec<&Rule> = ix.rules.iter().filter(|r| r.module == *module).collect();
+            let prefix = format!("rule:{module}:");
+            let known: BTreeSet<String> = rules.iter().map(|r| r.origin.clone()).collect();
+            let gone = held.iter().any(|o| o.starts_with(&prefix) && !known.contains(o));
+            let mine: Vec<&Rule> =
+                rules.into_iter().filter(|r| m.set_is_a(types.keys(), &r.def.type_name) || held.contains(&r.origin)).collect();
+            if !gone && mine.is_empty() {
+                continue;
+            }
+            if !carriers.contains_key(module) {
+                let c = self.carrier_ctx(module).await?;
+                carriers.insert(module.clone(), c);
+            }
+            let c = carriers.get(module).cloned().expect("just loaded");
+            if gone {
+                self.withdraw_gone(id, &prefix, &known, &c).await?;
+            }
+            for r in mine {
+                self.apply_rule(r, id, &c, Mode::Full).await?;
+            }
+        }
+        // the assurances for the object and what the rules changed with it
+        let mut after: BTreeSet<Uuid> = self.touched.difference(&before).copied().collect();
+        after.insert(id);
+        let after: Vec<Uuid> = after.into_iter().collect();
+        let types = self.types_of_many(&after).await?;
+        self.check_assurances(&state, &types).await
     }
 }

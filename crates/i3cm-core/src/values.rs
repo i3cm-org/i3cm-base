@@ -284,6 +284,7 @@ mod tests {
             unique_in: None,
             identifying: false,
             searchable: None,
+            no_clone: false,
         }
     }
 

@@ -324,8 +324,18 @@ impl Store {
             return Err(e);
         }
         if sess.written().is_empty() {
-            sess.abort().await;
-            return Ok(());
+            // objects a rule passed over at a protected room are noted for the order that lifts
+            // the protection: such a batch commits what it noted
+            let noted: bool = sess
+                .client()
+                .query_one("SELECT EXISTS (SELECT 1 FROM rules_deferred WHERE tenant_id=$1 AND object_id = ANY($2))", &[&ctx.tenant, &ids])
+                .await
+                .map_err(db)?
+                .get(0);
+            if !noted {
+                sess.abort().await;
+                return Ok(());
+            }
         }
         sess.finish(self, ctx, true).await?;
         Ok(())
@@ -448,6 +458,8 @@ impl Store {
                 root: Uuid::nil(),
                 personal: Uuid::nil(),
                 unnarrowed: None,
+                protected: vec![],
+                protect_hit: Default::default(),
             },
             root,
             inactive,
@@ -462,7 +474,9 @@ impl Store {
             requested: false,
             delegated: None,
             pane_op: None,
+            module_code: None,
             session: false,
+            personal_tool: false,
             token: None,
         })
     }
@@ -506,7 +520,7 @@ impl Store {
             if types.is_empty() {
                 return Err(BaseError::not_found("object.not_found", "object not found").with("id", object.to_string()));
             }
-            let st = crate::read::end_step(&self.model, types.keys(), end, None)?;
+            let st = crate::read::end_step(&self.model, types.keys(), end, None, None)?;
             if !self.model.rules().reserved.contains_key(&st.reference) {
                 return Err(BaseError::invalid("repair.not_a_room_end", "the end is not a room end of a placement rule or assurance")
                     .with("end", end));
@@ -548,7 +562,13 @@ impl Store {
                 sess.apply(
                     self,
                     &mut ctx,
-                    &crate::order::Op::Link { reference: st.reference.clone(), from: from.to_string(), to: to.to_string(), rank: None },
+                    &crate::order::Op::Link {
+                        reference: st.reference.clone(),
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        rank: None,
+                        replace: false,
+                    },
                 )
                 .await?;
             }

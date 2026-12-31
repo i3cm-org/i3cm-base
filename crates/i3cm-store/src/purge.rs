@@ -159,16 +159,10 @@ impl Store {
             all.extend(rooms);
             let mut todo: Vec<Uuid> = all.iter().copied().collect();
             while let Some(x) = todo.pop() {
-                for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                    for row in tx
-                        .query(&format!("SELECT DISTINCT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2", ref_table(r)), &[&tenant, &x])
-                        .await
-                        .map_err(db)?
-                    {
-                        let p: Uuid = row.get(0);
-                        if all.insert(p) {
-                            todo.push(p);
-                        }
+                use crate::parts::{By, Other, Valid};
+                for l in crate::parts::links(&*tx, &self.model, tenant, By::Whole, &[x], Other::Any, Valid::Ever).await? {
+                    if all.insert(l.part) {
+                        todo.push(l.part);
                     }
                 }
             }
@@ -418,6 +412,18 @@ pub(crate) async fn purge_rows<C: tokio_postgres::GenericClient>(
     let n = tx.execute("DELETE FROM person_room WHERE tenant_id=$1 AND account = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
     if n > 0 {
         counts.insert("person_room".into(), n);
+    }
+    // the protection of a purged room goes with it
+    let n = tx.execute("DELETE FROM room_protect WHERE tenant_id=$1 AND room_id = ANY($2)", &[&tenant, &ids]).await.map_err(db)?;
+    if n > 0 {
+        counts.insert("room_protect".into(), n);
+    }
+    let n = tx
+        .execute("DELETE FROM rules_deferred WHERE tenant_id=$1 AND (room_id = ANY($2) OR object_id = ANY($2))", &[&tenant, &ids])
+        .await
+        .map_err(db)?;
+    if n > 0 {
+        counts.insert("rules_deferred".into(), n);
     }
     // what a purged account still held or left: locks, uploads (files after the commit),
     // drone errors, idempotent answers

@@ -127,6 +127,10 @@ impl Store {
         if set.is_empty() {
             return Err(BaseError::not_found("object.not_found", "no such object").with("id", account.to_string()));
         }
+        // a module's carrier acts only through the module's code
+        if crate::credentials::is_carrier(c, tenant, account).await? {
+            return Err(crate::credentials::carrier_refused(account));
+        }
         if !self.model.set_is_a(set.keys(), "base:PersonAccount") || self.model.set_is_a(set.keys(), "base:AgentAccount") {
             return Err(not_human());
         }
@@ -160,6 +164,8 @@ impl Store {
         ttl_hours: Option<i64>,
         caller_expires: Option<DateTime<Utc>>,
     ) -> Result<InvitationIssued> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         if ctx.delegated.is_some() {
             // a second line behind the route guard: an agent a person invited makes no tokens or invitations
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("reason", "delegated"));
@@ -250,6 +256,8 @@ impl Store {
 
     /// Revoke an open invitation: one for the caller's account, or any with the right to grant rights.
     pub async fn revoke_invitation(&self, ctx: &Ctx, id: Uuid) -> Result<()> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         let mut c = self.client().await?;
         let owner: Option<Uuid> = c
             .query_opt(&format!("SELECT account FROM {INVITATIONS} i WHERE tenant_id=$1 AND id=$2"), &[&ctx.tenant, &id])
@@ -287,6 +295,10 @@ impl Store {
             return Err(
                 BaseError::invalid("device.bad_name", "a device name has at most 100 characters").with("max", DEVICE_NAME_MAX as i64)
             );
+        }
+        // the audit trail names a device by its name: no name that reads like a personal tool
+        if crate::tenant::label_reserved(name) {
+            return Err(BaseError::invalid("device.bad_name", "a device name does not start with `personal tool`").with("name", name));
         }
         let hash = hash_token(secret.trim());
         let mut c = self.client().await?;
@@ -495,6 +507,10 @@ impl Store {
     /// the tenant with the right to grant rights. Refused with `tenant.last_admin` when it would
     /// leave no valid way in for an active administrator.
     pub async fn revoke_credential(&self, ctx: &Ctx, id: Uuid, kind: Option<&str>) -> Result<()> {
+        // a personal tool's token revokes itself only
+        if ctx.token != Some(id) {
+            crate::credentials::refuse_personal_tool(ctx)?;
+        }
         let (missing, what) = match kind {
             Some("device") => ("device.not_found", "device"),
             _ => ("token.not_found", "token"),

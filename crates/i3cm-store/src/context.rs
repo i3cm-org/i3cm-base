@@ -47,6 +47,9 @@ pub struct Ctx {
     /// Page code of a module could send it, so it never counts as the person asking where a
     /// module makes or hands out an agent account for them.
     pub session: bool,
+    /// The request came with a personal tool's token: module code hands out no redemption code
+    /// for it (`token.tool_cannot_issue`), as the token itself issues no token or invitation.
+    pub personal_tool: bool,
     /// The order is made by an agent a person invited (a delegated account), also where module
     /// code acts for it as a carrier (`impersonate` carries it over): such an order never creates
     /// assignments, memberships or tokens, and its audit names the person (`onBehalfOf`).
@@ -55,6 +58,11 @@ pub struct Ctx {
     /// operation they resolved. The operations a module names in its `pane` declaration run only
     /// with it (`operation.pane_only` otherwise).
     pub pane_op: Option<(String, String)>,
+    /// The module whose code reads with this context (its handle; set by the module runtime):
+    /// a bare reference end name that several types of an object declare means the end of the
+    /// module's own types ([`i3cm_core::Model::read_end`]), as do bare names in its queries.
+    /// `None` for requests over HTTP, where such a name is ambiguous.
+    pub module_code: Option<String>,
     /// The token the request came with (its id), if any: every transaction the order writes
     /// names it and its label (`txn.token_id`, `txn.token_label`). `None` for the kernel's own
     /// work (schedules, the command line, module syncs).
@@ -75,6 +83,10 @@ pub struct Delegated {
 /// about (besides every guardian profile and every profile that carries `grant`): administration.
 pub const AGENT_EXCLUDED_PROFILES: [&str; 5] =
     ["base:admin", "base:operator", "base:installer", crate::agents::AGENT_INVITER, "base:backupReader"];
+
+/// The profile named by the right a module's carrier holds on its own: `protect` on the module's
+/// own rooms (no profile of a package; the kernel adds it when it loads the carrier's rights).
+pub const MODULE_ROOMS_PROFILE: &str = "base:moduleRooms";
 
 /// A right of a profile at the room an assignment lies in (`Some`), or at the right's fixed room
 /// (`None`, `profileRooms`; a right without one gives nothing then).
@@ -131,6 +143,13 @@ pub struct OrderCtx {
     pub wopi_adopt: Option<(Uuid, String, String)>,
     /// The explicit transaction this request belongs to: its writes are pending.
     pub transaction: Option<Uuid>,
+    /// The objects the order's `delete` operations named: a blocker names them as its target
+    /// although the caller may not read them (the caller gave their ids).
+    pub named_deletes: std::collections::BTreeSet<Uuid>,
+    /// Module code reads the ends of an object this order deleted: (object, the version before
+    /// the delete). Its types are taken from that version, its links as they are now (see
+    /// [`crate::Store::deleted_in_order`]).
+    pub read_deleted: Option<(Uuid, i64)>,
     /// The request is the end of [`Self::transaction`] (`endTransaction`).
     pub tx_end: bool,
     /// The end is a dry run: everything runs and is checked, then rolled back; the transaction
@@ -139,6 +158,8 @@ pub struct OrderCtx {
     /// Set once the request entered [`Self::transaction`] as its owner (the transaction row was
     /// found, locked and its owner checked): only then may an error abort the transaction.
     pub tx_entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the order confirms in advance (`confirm`, or `I3cm-Confirm` on a shortcut).
+    pub confirm: std::collections::BTreeSet<String>,
 }
 
 impl OrderCtx {
@@ -181,17 +202,21 @@ impl Ctx {
 pub const SIDE_LOCK_TIMEOUT_SECS: u64 = 5;
 
 tokio::task_local! {
-    /// Set while a side request runs (see [`side_request`]).
-    static SIDE: ();
+    /// Set while a side request runs (see [`side_request`]), with the deadline of the module code
+    /// that started it.
+    static SIDE: Option<std::time::Instant>;
 }
 
 /// Run `f` as a side request: a database transaction that module code starts beside the order it
 /// runs in (explicit transactions, `fail`). The order waits while the side request runs, so a
 /// row the order holds would never come free: every transaction the side request begins waits at
-/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`.
-pub async fn side_request<F: std::future::Future>(f: F) -> F::Output {
+/// most [`SIDE_LOCK_TIMEOUT_SECS`] for a row lock and then fails with `order.retry`. With `until`
+/// (the deadline of the module code that started it) every statement of those transactions also
+/// ends then (cancelled, `module.timeout` inside module code), as the statements of the order
+/// itself do (`Session::limit_statements`).
+pub async fn side_request<F: std::future::Future>(until: Option<std::time::Instant>, f: F) -> F::Output {
     let _ = SIDE_SEEN.try_with(|s| s.store(true, std::sync::atomic::Ordering::SeqCst));
-    SIDE.scope((), f).await
+    SIDE.scope(until, f).await
 }
 
 tokio::task_local! {
@@ -211,9 +236,32 @@ pub(crate) fn in_side_request() -> bool {
     SIDE.try_with(|_| ()).is_ok()
 }
 
-/// How a transaction begins: in a side request with its lock timeout.
-pub(crate) fn begin_sql() -> &'static str {
-    if in_side_request() { "BEGIN; SET LOCAL lock_timeout = '5s'" } else { "BEGIN" }
+/// The milliseconds left until the deadline of the module code that started the side request
+/// running in this task (at least 1; `None`: no side request, or one without a deadline).
+pub(crate) fn side_statement_ms() -> Option<u64> {
+    SIDE.try_with(|u| *u).ok().flatten().map(|u| (u.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).max(1))
+}
+
+/// The statement setting `statement_timeout` for the rest of the transaction to `ms`, never
+/// looser than what the database or role sets (in ms, 0: none).
+pub(crate) fn statement_bound_sql(ms: u64) -> String {
+    let ms = ms.max(1);
+    format!(
+        "SELECT set_config('statement_timeout', (CASE WHEN s.setting::bigint = 0 OR s.setting::bigint > {ms} THEN {ms} ELSE s.setting::bigint END)::text, true) \
+         FROM pg_settings s WHERE s.name = 'statement_timeout'"
+    )
+}
+
+/// How a transaction begins: in a side request with its lock timeout and the deadline of the
+/// module code that started it as the bound of each statement.
+pub(crate) fn begin_sql() -> String {
+    if !in_side_request() {
+        return "BEGIN".into();
+    }
+    match side_statement_ms() {
+        Some(ms) => format!("BEGIN; SET LOCAL lock_timeout = '5s'; {}", statement_bound_sql(ms)),
+        None => "BEGIN; SET LOCAL lock_timeout = '5s'".into(),
+    }
 }
 
 /// The lock timeout after a wait with a timeout of its own (the tenant clock): none, or that of a
@@ -247,6 +295,17 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
             return BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
                 .with("detail", dbe.message().trim_start_matches("tx.unsupported: ").to_string());
         }
+        // a statement module code caused ran past the deadline of that code
+        // (`Session::limit_statements`); elsewhere a cancel stays what it is
+        if dbe.code().code() == "57014" && in_module_frame() {
+            return BaseError::invalid("module.timeout", "a statement of module code ran past its deadline").with("sqlstate", "57014");
+        }
+        // an earlier statement of the transaction failed and the database aborted it (module code
+        // caught that error and went on): nothing more runs in it, and nothing of it is kept
+        if dbe.code().code() == "25P02" {
+            return BaseError::invalid("order.aborted", "an earlier statement of the order failed; the database aborted its transaction")
+                .with("sqlstate", "25P02");
+        }
         if dbe.code().code() == "23505" {
             return BaseError::conflict("value.not_unique", "value must be unique")
                 .with("constraint", dbe.constraint().unwrap_or("").to_string());
@@ -256,6 +315,17 @@ pub(crate) fn db(e: tokio_postgres::Error) -> BaseError {
     }
     // no answer of the database: the connection failed or was closed
     BaseError::internal(format!("database: {e}")).with("fault", "connection")
+}
+
+tokio::task_local! {
+    /// Set while module code runs in this task (its host calls included): a cancelled statement
+    /// there is the module's `module.timeout`.
+    pub static MODULE_FRAME: bool;
+}
+
+/// Whether module code runs in this task ([`MODULE_FRAME`]).
+pub fn in_module_frame() -> bool {
+    MODULE_FRAME.try_with(|b| *b).unwrap_or(false)
 }
 
 impl Store {
@@ -443,6 +513,28 @@ impl Store {
             }
         }
         subject.assigned_rooms.sort();
+        // a module's carrier may protect the module's own rooms (and lift the protection), so that
+        // its upgrade can lift and set again a protection in one order
+        if acting_as_module {
+            let modules: Vec<String> = c
+                .query("SELECT DISTINCT module FROM module_carrier WHERE tenant_id=$1 AND account=$2", &[&tenant, &account])
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+            for module in modules {
+                for room in self.module_rooms_on(c, tenant, &module).await?.into_values() {
+                    subject.rights.entry(account).or_default().push(EffRight {
+                        sign: Sign::Plus,
+                        arts: vec![Art::Protect],
+                        types: vec![i3cm_core::catalog::ROOM.to_string()],
+                        room,
+                        profile: MODULE_ROOMS_PROFILE.to_string(),
+                    });
+                }
+            }
+        }
 
         // a delegated account: never a guardian, never `grant`, and every block that hits the
         // person (through the person's own assignments or a group the person is in) hits it too
@@ -498,16 +590,19 @@ impl Store {
                 }
             }
         }
-        // whether the tenant hides anything: one index lookup in the same round trip
-        let (development, time_zone, configs, operator, hides): (bool, Option<String>, Option<Vec<String>>, bool, bool) = c
+        // whether the tenant hides anything (one index lookup) and the rooms it protects against
+        // writing, in the same round trip
+        let row = c
             .query_opt(
-                "SELECT development, time_zone, search_configs, operator, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1) FROM tenant WHERE id=$1",
+                "SELECT development, time_zone, search_configs, operator, EXISTS (SELECT 1 FROM object_hidden h WHERE h.tenant_id=$1), \
+                 ARRAY(SELECT p.room_id FROM room_protect p WHERE p.tenant_id=$1 ORDER BY p.room_id) FROM tenant WHERE id=$1",
                 &[&tenant],
             )
             .await
-            .map_err(db)?
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
-            .unwrap_or((false, None, None, false, false));
+            .map_err(db)?;
+        let (development, time_zone, configs, operator, hides): (bool, Option<String>, Option<Vec<String>>, bool, bool) =
+            row.as_ref().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4))).unwrap_or((false, None, None, false, false));
+        subject.protected = row.map(|r| r.get(5)).unwrap_or_default();
         let inactive = self.inactive_modules_in(c, tenant, development).await?;
         let search_configs = Some(configs.unwrap_or_else(crate::search::default_configs));
         Ok(Ctx {
@@ -525,7 +620,9 @@ impl Store {
             order: Default::default(),
             requested: false,
             session: false,
+            personal_tool: false,
             pane_op: None,
+            module_code: None,
             delegated,
             token: None,
         })

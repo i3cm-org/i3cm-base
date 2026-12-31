@@ -737,6 +737,7 @@ pub fn load_model_checked(base: &Path, dir: Option<&Path>, check: &PartCheck) ->
         Some(m) => m,
         None => Model::new(merged.catalog).map_err(|e| anyhow::anyhow!("{}", catalog_failure(&e)))?,
     };
+    crate::warn_reserved_ends(&m);
     m.not_loaded = merged.not_loaded;
     m.untrusted = merged.untrusted.into_iter().map(|(n, _)| n).collect();
     m.code = merged.code;
@@ -1392,6 +1393,82 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         Err(_) if trust.allow_unsigned => None,
         Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}; {UNSIGNED_HINT}", sig_path.display())),
     };
+    let file_name = pkg_path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+    Ok(Box::pin(install_bytes(db_url, base, dir, &pkg, sig, file_name, trust, false)).await?.0)
+}
+
+/// What a dry run of an installation found: what the installation would do (`files` it would
+/// place, `tables` its statements) and the catalog the next start would load with it.
+pub struct DryInstall {
+    pub installed: Installed,
+    pub model: Model,
+}
+
+/// A dry run of [`install_with`] for a package given as bytes (`file_name` as the package file
+/// would be named, `<module>-<version>.tar.gz`): every check of the installation, the tables
+/// created in a transaction that is rolled back; no file is written but the lock of the modules
+/// directory. Retried as the installation is when a table lock is not had in time.
+pub async fn dry_install_with(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg: &[u8],
+    sig: Option<String>,
+    file_name: &str,
+    trust: &Trust,
+) -> Result<DryInstall> {
+    use i3cm_store::schema_ensure::{ATTEMPTS, is_retryable};
+    let mut attempt = 1;
+    loop {
+        match Box::pin(install_bytes(db_url, base, dir, pkg, sig.clone(), file_name, trust, true)).await {
+            Err(e) if attempt < ATTEMPTS && e.downcast_ref::<i3cm_core::BaseError>().is_some_and(is_retryable) => {
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Ok((installed, model)) => return Ok(DryInstall { installed, model: model.context("dry run without its catalog")? }),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The files an installation of `module` places, as paths relative to the modules directory.
+fn placed_names(module: &str, files: &Files, signed: bool) -> Vec<String> {
+    let mut out = vec![format!("{module}.json"), format!(".packages/{module}.tar.gz")];
+    if signed {
+        out.push(format!(".packages/{module}.tar.gz.sig"));
+    }
+    if files.contains_key("module.wasm") {
+        out.push(format!("{module}.wasm"));
+    }
+    out.extend(files.keys().filter(|n| n.starts_with("ui/")).cloned());
+    out.extend(files.keys().filter_map(|n| n.strip_prefix("src/")).map(|r| format!("src/{module}/i3cm/{r}")));
+    out
+}
+
+/// Whether the chain of supertypes `new` is `old` with `base:Folder` and its supertype
+/// `base:Structure` added on top: the one change of supertypes allowed for a type with objects.
+fn folder_added(old: &[String], new: &[String]) -> bool {
+    use i3cm_core::catalog::{FOLDER, STRUCTURE};
+    new.len() == old.len() + 2
+        && new[..old.len()] == *old
+        && new[old.len()..] == [FOLDER.to_string(), STRUCTURE.to_string()]
+        && !old.iter().any(|t| t == FOLDER || t == STRUCTURE)
+}
+
+/// Install a package given as bytes; with `dry` check everything and keep nothing, and give
+/// back the catalog with the package as well.
+#[allow(clippy::too_many_arguments)]
+async fn install_bytes(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg: &[u8],
+    sig: Option<String>,
+    file_name: &str,
+    trust: &Trust,
+    dry: bool,
+) -> Result<(Installed, Option<Model>)> {
+    let pkg = pkg.to_vec();
     let (files, warnings) = verify_with(&pkg, sig.as_deref(), trust)?;
     let (module, part) = package_part(&files)?;
     // code that the kernel could not load at its next start is refused before anything is written
@@ -1435,15 +1512,13 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     Box::pin(ensure::ensure(&tx, &system, Mode::Transaction)).await.map_err(be)?;
     let sha = hex_sha(&pkg);
     // the same package installed already, with every file in place: nothing to do
-    let version = pkg_path
-        .file_name()
-        .and_then(|f| f.to_str())
+    let version = Some(file_name)
         .and_then(|f| f.strip_prefix(&format!("{module}-")))
         .and_then(|f| f.strip_suffix(".tar.gz"))
         .unwrap_or("0.0.0")
         .to_string();
     if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
-        return Ok(Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true });
+        return Ok((Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true }, dry.then_some(model)));
     }
     // an existing column of another type (an attribute dropped by an earlier version and now
     // declared again differently) is refused: the new type would silently get the old column
@@ -1477,6 +1552,33 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
             .filter(|(_, old, new)| old != new)
             .collect();
         for (t, old, new) in changed {
+            // the one change allowed: `base:Folder` (with `base:Structure`) added on top of the
+            // chain; the module sync attaches both parts to the existing objects and moves their
+            // items and name (`itemsFrom`, `nameFrom`). Never to objects that are rooms
+            if folder_added(&old, &new) {
+                let rooms: Vec<String> = model
+                    .catalog
+                    .types
+                    .iter()
+                    .filter(|d| d.name == i3cm_core::catalog::ROOM || model.is_a(&d.name, i3cm_core::catalog::ROOM))
+                    .map(|d| d.name.clone())
+                    .collect();
+                let n: i64 = tx
+                    .query_one(
+                        "SELECT count(DISTINCT (o.tenant_id, o.object_id)) FROM object_type o WHERE o.type_name=$1 AND o.valid_to IS NULL \
+                         AND EXISTS (SELECT 1 FROM object_type r WHERE r.tenant_id=o.tenant_id AND r.object_id=o.object_id AND r.type_name = ANY($2) AND r.valid_to IS NULL)",
+                        &[&t, &rooms],
+                    )
+                    .await?
+                    .get(0);
+                if n > 0 {
+                    bail!(
+                        "folder.attach_room: the type {t} becomes a folder type ({} gets base:Folder), but {n} of its objects are rooms; a room becomes a folder only when it is created as one",
+                        old.last().unwrap_or(&t)
+                    );
+                }
+                continue;
+            }
             let n: i64 = tx
                 .query_one("SELECT count(DISTINCT (tenant_id, object_id)) FROM object_type WHERE type_name=$1 AND valid_to IS NULL", &[&t])
                 .await?
@@ -1492,6 +1594,12 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         }
     }
     Box::pin(ensure::ensure(&tx, &ddl, Mode::Transaction)).await.map_err(be)?;
+    if dry {
+        // everything is checked: the transaction is rolled back, no file is placed
+        tx.rollback().await?;
+        let files = placed_names(&module, &files, sig.is_some());
+        return Ok((Installed { module, sha256: sha, tables: ddl.len(), files, warnings, unchanged: false }, Some(model)));
+    }
     tx.execute(
         "INSERT INTO module_install (name, version, sha256, catalog) VALUES ($1,$2,$3,$4) ON CONFLICT (name) DO UPDATE SET version=EXCLUDED.version, sha256=EXCLUDED.sha256, catalog=EXCLUDED.catalog, installed_at=now()",
         &[&module, &version, &sha, &serde_json::to_value(&part)?],
@@ -1592,7 +1700,7 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
     // files of the previous version that the new package no longer carries: browser code would
     // stay publicly served (/v1/ui/modules/), sources would stay in checks
     remove_stale(dir, &module, &placed);
-    Ok(Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings, unchanged: false })
+    Ok((Installed { module, sha256: sha, tables: ddl.len(), files: placed, warnings, unchanged: false }, None))
 }
 
 /// Whether package `sha` of `module` is installed already with every file it would place, byte
@@ -1713,29 +1821,139 @@ fn token_allowed(url: &str, registry_src: &str) -> bool {
         || extra.split(',').map(|x| x.trim().to_ascii_lowercase()).any(|x| !x.is_empty() && x == h)
 }
 
+/// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`, and `127.0.0.0/8`
+/// written as an IPv4-mapped IPv6 address).
+fn loopback(url: &str) -> bool {
+    host_of(url).is_some_and(|h| {
+        h == "localhost"
+            || h.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+    })
+}
+
+/// Redirects a registry fetch follows at most.
+const MAX_REDIRECTS: usize = 10;
+
+/// Whether a request to `url` may carry the registry token: over `https://`, or over plain
+/// `http://` to a loopback host only.
+fn token_transport_ok(url: &str) -> bool {
+    url.starts_with("https://") || (url.starts_with("http://") && loopback(url))
+}
+
+/// Whether the request to `url` carries `token`: only where [`token_allowed`] says. A token that
+/// would go out over plain `http://` to another host than loopback is refused, never sent
+/// unencrypted.
+fn bearer_for<'t>(url: &str, registry_src: &str, token: Option<&'t str>) -> Result<Option<&'t str>> {
+    let Some(t) = token.filter(|t| !t.is_empty()) else { return Ok(None) };
+    if !token_allowed(url, registry_src) {
+        return Ok(None);
+    }
+    if !token_transport_ok(url) {
+        bail!(
+            "registry.insecure: {url} is plain http, and I3CM_REGISTRY_TOKEN would go to it unencrypted; use an https:// URL, or unset I3CM_REGISTRY_TOKEN for this registry"
+        );
+    }
+    Ok(Some(t))
+}
+
 async fn fetch(src: &str) -> Result<Vec<u8>> {
     fetch_from(src, src).await
 }
 
-/// Fetch `src` (URL or file) for the registry `registry_src`: its token only where
-/// [`token_allowed`] says.
+/// Fetch `src` (URL or file) for the registry `registry_src`, with `I3CM_REGISTRY_TOKEN` where
+/// [`bearer_for`] says.
 async fn fetch_from(src: &str, registry_src: &str) -> Result<Vec<u8>> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        let mut req = reqwest::Client::new().get(src);
-        // private registries: a token for GitHub release assets, given by the operator
-        if let Ok(t) = std::env::var("I3CM_REGISTRY_TOKEN")
-            && token_allowed(src, registry_src)
-        {
-            req = req.bearer_auth(t).header("Accept", "application/octet-stream");
-        }
-        let r = req.send().await?;
-        if !r.status().is_success() {
-            bail!("fetching {src}: HTTP {}", r.status());
-        }
-        Ok(r.bytes().await?.to_vec())
+        let token = std::env::var("I3CM_REGISTRY_TOKEN").ok();
+        fetch_url(src, registry_src, token.as_deref()).await
     } else {
         Ok(std::fs::read(src.strip_prefix("file://").unwrap_or(src)).with_context(|| format!("cannot read {src}"))?)
     }
+}
+
+/// Fetch the URL `src` with `token`, following at most [`MAX_REDIRECTS`] redirects one by one:
+/// each hop is checked with [`bearer_for`] on its own, so the token goes only to hops on the
+/// hosts it is meant for, and never over plain `http://` to another host than loopback.
+/// Loopback hosts are reached directly, never through a proxy.
+async fn fetch_url(src: &str, registry_src: &str, token: Option<&str>) -> Result<Vec<u8>> {
+    // private registries: a token for GitHub release assets, given by the operator
+    let mut accept_octets = false;
+    let mut url = src.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        let bearer = bearer_for(&url, registry_src, token)?;
+        accept_octets |= hop == 0 && bearer.is_some();
+        let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if loopback(&url) {
+            client = client.no_proxy();
+        }
+        let mut req = client.build()?.get(&url);
+        if let Some(t) = bearer {
+            req = req.bearer_auth(t);
+        }
+        if accept_octets {
+            req = req.header("Accept", "application/octet-stream");
+        }
+        let r = req.send().await.map_err(|e| anyhow::anyhow!("fetching {url}: {}", error_chain(&e)))?;
+        if r.status().is_redirection()
+            && let Some(location) = r.headers().get(reqwest::header::LOCATION)
+        {
+            let location = location.to_str().with_context(|| format!("fetching {url}: unreadable redirect"))?;
+            let next = reqwest::Url::parse(&url)?.join(location).with_context(|| format!("fetching {url}: redirect to {location}"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                bail!("fetching {url}: redirect to {next}, neither http nor https");
+            }
+            url = next.to_string();
+            continue;
+        }
+        if !r.status().is_success() {
+            bail!("fetching {url}: HTTP {}", r.status());
+        }
+        return Ok(r.bytes().await?.to_vec());
+    }
+    bail!("fetching {src}: more than {MAX_REDIRECTS} redirects")
+}
+
+/// An error with its sources, so the reason of a refused redirect is shown.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut next = e.source();
+    while let Some(s) = next {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        next = s.source();
+    }
+    text
+}
+
+/// The registry entry for `name`: the named `version`, or else the newest release by SemVer
+/// (`0.10.0` after `0.9.0`). A pre-release (`0.10.0-rc.1`) and an entry whose version is no
+/// SemVer version are never taken as the newest; they are installed only when named.
+fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<&str>) -> Result<&'a RegistryEntry> {
+    let named = entries.iter().filter(|e| e.name == name);
+    if let Some(v) = version {
+        return named.clone().find(|e| e.version == v).with_context(|| format!("{name}@{v} not in the registry"));
+    }
+    let all: Vec<&RegistryEntry> = named.collect();
+    if all.is_empty() {
+        bail!("{name} not in the registry");
+    }
+    let readable: Vec<(semver::Version, &RegistryEntry)> =
+        all.iter().filter_map(|e| semver::Version::parse(&e.version).ok().map(|v| (v, *e))).collect();
+    // a pre-release as the catalog's installs tell it (identical for SemVer versions)
+    if let Some((_, e)) = readable.iter().filter(|(_, e)| !i3cm_store::installs::is_prerelease(&e.version)).max_by(|a, b| a.0.cmp(&b.0)) {
+        return Ok(e);
+    }
+    if !readable.is_empty() {
+        let pre: Vec<&str> = readable.iter().map(|(_, e)| e.version.as_str()).collect();
+        bail!(
+            "registry.only_prereleases: only pre-releases of {name} are in the registry ({}); name the version to install one",
+            pre.join(", ")
+        );
+    }
+    let found: Vec<&str> = all.iter().map(|e| e.version.as_str()).collect();
+    bail!(
+        "registry.bad_version: no entry of {name} has a SemVer version ({}), so none is the newest; name the version to install",
+        found.join(", ")
+    )
 }
 
 /// Read the registry (URL or file) and return its module entries.
@@ -1770,12 +1988,7 @@ pub async fn install_from_registry_with(
     trust: &Trust,
 ) -> Result<Installed> {
     let entries = registry(registry_src).await?;
-    let e = entries
-        .iter()
-        .filter(|e| e.name == name && version.is_none_or(|v| e.version == v))
-        .max_by(|a, b| a.version.cmp(&b.version))
-        .with_context(|| format!("{name}{} not in the registry", version.map(|v| format!("@{v}")).unwrap_or_default()))?
-        .clone();
+    let e = registry_entry(&entries, name, version)?.clone();
     let pkg = fetch_from(&e.package, registry_src).await?;
     if hex_sha(&pkg) != e.sha256 {
         bail!("package checksum differs from the registry entry");
@@ -1787,6 +2000,31 @@ pub async fn install_from_registry_with(
     std::fs::write(&file, &pkg)?;
     std::fs::write(PathBuf::from(format!("{}.sig", file.display())), &sig)?;
     install_with(db_url, base, dir, &file, trust).await
+}
+
+/// A dry run of [`install_from_registry_with`]: the same entry, fetched and checked the same way,
+/// kept in memory only (see [`dry_install_with`]). Gives the version of the entry as well.
+pub async fn dry_install_from_registry_with(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    registry_src: &str,
+    name: &str,
+    version: Option<&str>,
+    trust: &Trust,
+) -> Result<(String, DryInstall)> {
+    let entries = registry(registry_src).await?;
+    let e = registry_entry(&entries, name, version)?.clone();
+    let pkg = fetch_from(&e.package, registry_src).await?;
+    if hex_sha(&pkg) != e.sha256 {
+        bail!("package checksum differs from the registry entry");
+    }
+    let sig = fetch_from(&e.signature, registry_src).await?;
+    // the signature as the installation reads it from its file
+    let sig = String::from_utf8(sig).context("the signature is not text")?;
+    let file_name = format!("{}-{}.tar.gz", e.name, e.version);
+    let dry = dry_install_with(db_url, base, dir, &pkg, Some(sig), &file_name, trust).await?;
+    Ok((e.version, dry))
 }
 
 /// Fail unless `dir` exists (or can be created) and is writable; the message says what to do.
@@ -2572,6 +2810,135 @@ mod bundle_tests {
         assert_eq!(loaded, vec!["dev"]);
         assert_eq!(m.catalog.modules[0].mandatory, i3cm_core::catalog::Mandatory::Development);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn entry(name: &str, version: &str) -> RegistryEntry {
+        RegistryEntry {
+            name: name.into(),
+            version: version.into(),
+            requires: vec![],
+            sha256: String::new(),
+            package: String::new(),
+            signature: String::new(),
+            key: None,
+        }
+    }
+
+    #[test]
+    fn the_newest_registry_entry_is_chosen_by_semver_not_by_text() {
+        let newest = |list: &[&str]| {
+            let entries: Vec<RegistryEntry> = list.iter().map(|v| entry("crm", v)).chain([entry("other", "9.0.0")]).collect();
+            registry_entry(&entries, "crm", None).map(|e| e.version.clone())
+        };
+        assert_eq!(newest(&["0.9.0", "0.10.0"]).unwrap(), "0.10.0");
+        assert_eq!(newest(&["0.10.0", "0.9.0"]).unwrap(), "0.10.0");
+        // a pre-release is never the newest, also when it is above every release
+        assert_eq!(newest(&["0.10.0-rc.2", "0.10.0", "0.10.0-rc.10"]).unwrap(), "0.10.0");
+        assert_eq!(newest(&["0.10.0-rc.1", "0.9.0"]).unwrap(), "0.9.0");
+        assert_eq!(newest(&["0.9.0", "1.0.0-beta+build.5", "0.10.0-rc.10"]).unwrap(), "0.9.0");
+        let e = newest(&["0.10.0-alpha", "0.10.0-beta", "latest"]).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.starts_with("registry.only_prereleases:") && e.contains("0.10.0-alpha, 0.10.0-beta") && e.contains("name the version"),
+            "{e}"
+        );
+        // an unreadable version is skipped for the newest, but can still be named
+        assert_eq!(newest(&["latest", "0.2.0", "1.0"]).unwrap(), "0.2.0");
+        let e = newest(&["latest", "1.0"]).unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.bad_version:") && format!("{e:#}").contains("latest, 1.0"), "{e:#}");
+        let entries = vec![entry("crm", "latest"), entry("crm", "0.9.0"), entry("crm", "0.10.0-rc.1")];
+        assert_eq!(registry_entry(&entries, "crm", Some("latest")).unwrap().version, "latest");
+        assert_eq!(registry_entry(&entries, "crm", Some("0.10.0-rc.1")).unwrap().version, "0.10.0-rc.1");
+        assert!(format!("{:#}", registry_entry(&entries, "crm", Some("0.10.0")).unwrap_err()).contains("crm@0.10.0 not in the registry"));
+        assert!(format!("{:#}", registry_entry(&entries, "none", None).unwrap_err()).contains("none not in the registry"));
+    }
+
+    #[test]
+    fn the_registry_token_never_goes_out_over_plain_http() {
+        let reg = "https://registry.example/registry.json";
+        let tok = Some("secret");
+        // https: sent to the registry's host, not to another one
+        assert_eq!(bearer_for("https://registry.example/a.tar.gz", reg, tok).unwrap(), Some("secret"));
+        assert_eq!(bearer_for("https://elsewhere.example/a.tar.gz", reg, tok).unwrap(), None);
+        // plain http to the registry's host: refused, not sent
+        let http = "http://registry.example/registry.json";
+        let e = bearer_for(http, http, tok).unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.insecure:"), "{e:#}");
+        assert!(bearer_for("http://registry.example/a.tar.gz", reg, tok).is_err());
+        // without a token plain http is fetched as before; a host the token never goes to is no matter
+        assert_eq!(bearer_for(http, http, None).unwrap(), None);
+        assert_eq!(bearer_for(http, http, Some("")).unwrap(), None);
+        assert_eq!(bearer_for("http://elsewhere.example/a.tar.gz", reg, tok).unwrap(), None);
+        // loopback (tests and local mirrors) may use plain http
+        for local in ["http://127.0.0.1:8080/registry.json", "http://localhost/registry.json", "http://[::1]:9/registry.json"] {
+            assert_eq!(bearer_for(local, local, tok).unwrap(), Some("secret"), "{local}");
+        }
+        // what a redirect of a request with the token may lead to
+        assert!(token_transport_ok("https://objects.example/x"));
+        assert!(token_transport_ok("http://127.0.0.2/x"));
+        assert!(!token_transport_ok("http://objects.example/x"));
+        assert!(!token_transport_ok("http://127.0.0.1.example/x"));
+        assert!(!token_transport_ok("http://localhost.evil.com/x"));
+        assert!(token_transport_ok("http://[::ffff:127.0.0.1]:8080/x"));
+        assert!(!token_transport_ok("http://[::ffff:10.0.0.1]/x"));
+    }
+
+    /// A local server: `/r/<n>` redirects `n` times (to itself), `/hop/<host>/<path>` redirects to
+    /// `http://<host>:<port>/<path>`, every other path answers `ok`. It records each request's
+    /// host, path and `Authorization`.
+    async fn redirect_server() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>) {
+        use axum::http::{HeaderMap, StatusCode, Uri, header};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                let text = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let path = uri.path().to_string();
+                log.lock().unwrap().push((text(header::HOST).unwrap_or_default(), path.clone(), text(header::AUTHORIZATION)));
+                let to = |l: String| (StatusCode::FOUND, [(header::LOCATION, l)], String::new());
+                if let Some(n) = path.strip_prefix("/r/").and_then(|n| n.parse::<usize>().ok()) {
+                    return if n == 0 {
+                        (StatusCode::OK, [(header::LOCATION, String::new())], "ok".into())
+                    } else {
+                        to(format!("/r/{}", n - 1))
+                    };
+                }
+                if let Some((host, rest)) = path.strip_prefix("/hop/").and_then(|p| p.split_once('/')) {
+                    return to(format!("http://{host}:{port}/{rest}"));
+                }
+                (StatusCode::OK, [(header::LOCATION, String::new())], "ok".into())
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn the_registry_token_follows_redirects_only_to_its_own_hosts() {
+        let (port, seen) = redirect_server().await;
+        let reg = format!("http://127.0.0.1:{port}/registry.json");
+        // registry host -> other host -> other host -> back to the registry host
+        let src = format!("http://127.0.0.1:{port}/hop/localhost/hop/localhost/hop/127.0.0.1/pkg");
+        assert_eq!(fetch_url(&src, &reg, Some("secret")).await.unwrap(), b"ok");
+        let log = seen.lock().unwrap().clone();
+        assert_eq!(log.len(), 4, "{log:?}");
+        for (host, path, auth) in &log {
+            let to_registry = host.starts_with("127.0.0.1:");
+            assert_eq!(auth.as_deref(), to_registry.then_some("Bearer secret"), "{host}{path}: {log:?}");
+        }
+        assert!(log[1].0.starts_with("localhost:") && log[2].0.starts_with("localhost:"), "{log:?}");
+        // at most 10 redirects
+        assert_eq!(fetch_url(&format!("http://127.0.0.1:{port}/r/10"), &reg, None).await.unwrap(), b"ok");
+        let e = fetch_url(&format!("http://127.0.0.1:{port}/r/11"), &reg, None).await.unwrap_err();
+        assert!(format!("{e:#}").contains("more than 10 redirects"), "{e:#}");
+        // a redirect to plain http on a host the token goes to, not loopback: refused before the request
+        let e = fetch_url(&format!("http://127.0.0.1:{port}/hop/registry.example/x"), "http://registry.example/registry.json", Some("t"))
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").starts_with("registry.insecure:"), "{e:#}");
     }
 
     #[test]

@@ -4,6 +4,1075 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **An object is a part of at most one whole.** A `@partOf` reference that is a list of
+  references is refused when a catalog or a module is loaded (`reference.part_of_list`; `typecat`
+  refuses it too). Several single part references on one type, or inherited ones, stay allowed,
+  but an order that leaves an object it linked to a whole with two or more live wholes, over any
+  part references of any modules, is refused at its end with 409 `object.second_whole`
+  (`params.id`, `references`, `count`; a dry run answers the same). The same whole over two part
+  references is one whole; an explicit transaction is checked at its end with the links of all its
+  requests. Only the end state of the order counts, so moving a part from one whole to another in
+  one order passes, and a link to a deleted whole does not count. Existing data is not changed:
+  objects that already have several wholes keep them, but any order that links one of them to a
+  whole is refused while it keeps more than one, and so are a clone of such a part or of one of
+  its wholes and a `create` with `sameWholeAs` such a part. A module update that adds `@partOf`
+  to an existing reference can create such objects too. The server logs one warning per tenant at
+  every start (counted in the background) with their number and up to five ids
+  (`objects that are parts of more than one whole`); end the links to all but one whole of each to
+  clear it. An installed module that declares a list of `@partOf` references is left out at the
+  start with `reference.part_of_list`, like any module part the catalog check refuses, until a
+  version without it is installed.
+- **The online office is for persons only.** `POST /v1/objects/{id}/wopi-session` for an agent
+  (one a person invited included), a drone or a module's carrier answers 403 `wopi.person_only`
+  in either mode, before the object is looked at; such accounts read and write content through
+  the API; a person's personal tool token or browser session opens it as before. A pass such an
+  account holds from an earlier version is refused as unknown (401 `wopi.bad_token`) and ended
+  whenever the server, or a command that opens the database, starts (info: `office sessions of
+  accounts that are not persons ended at start`, `ended` = the count). A lock such a pass held
+  stays until it runs out (at most 30 minutes), so content writes may answer 409 `lock.held`
+  until then. Clients that opened office sessions with an agent's token switch to the content
+  routes (`GET …/content`, upload tokens and tickets).
+- **Requests of transactions module code makes end with its deadline too.** An `order` naming an
+  explicit transaction, `begin-transaction`, `transaction-lock`, `transactions` and `fail` run in
+  a database transaction of their own beside the order. Each statement in it may now take at most
+  the time the code had left when that transaction began, as the order's own statements do since
+  0.13.0-beta.5.1: a write that waits for a row lock is cancelled at the deadline (400
+  `module.timeout`) instead of after the lock wait of 5 s, and a slow statement no longer runs on
+  for minutes. An `order` cancelled this way aborts its transaction, as any other failed `order`
+  does. The short reads before such a transaction are not bounded, nor is the kernel's own work:
+  `end-transaction` (a lock it does not get still answers `order.retry`; the hooks it sets off in
+  module code still end with the deadline of the code that ends it) and `rollback-transaction`,
+  and the abort after a failed `order`, are not cut off by that deadline.
+- **Fixed: an order whose database transaction was aborted could report success.** When a
+  statement of an order failed in the database and module code caught the error and went on, the
+  database had aborted the transaction, and the order's end answered success although nothing was
+  saved (with a write, the end failed with an internal error instead). Such an order, and its dry
+  run, now ends with 400 `order.aborted`, and further reads or writes in it answer
+  `order.aborted` instead of an internal error. Let the failed call end the operation instead of
+  catching it.
+- **How long module code runs, in the log.** Each call of module code (operation, lifecycle hook,
+  hook, view provider, call from other module code) writes one line `module call` with `module`,
+  `version`, `kind`, `op`, `phase` and `on` (a hook's phase and event), `tenant`, `duration_ms` and
+  `outcome` (`ok`, the returned error id, `trap`, `timeout` or `error`); never arguments or answers. At `info` from `I3CM_MODULE_CALL_LOG_MS` milliseconds
+  on (default 1000, `0`: every call), otherwise at `debug`; a value that is no whole number stops
+  the start.
+- **The newest registry entry by SemVer.** `module install <name>` without a version took the
+  newest entry by comparing version texts, so `0.9.0` won over `0.10.0`. Versions now compare as
+  SemVer, and, as when a tenant installs from the catalog, a pre-release is never chosen without
+  its version being named; nor is an entry whose version is no SemVer version. A module with only
+  pre-releases stops with `registry.only_prereleases`, one without any SemVer version with
+  `registry.bad_version`.
+- **`I3CM_REGISTRY_TOKEN` never over plain http.** A registry, package or signature URL on
+  `http://`, or a redirect to one, that would receive the token is refused with
+  `registry.insecure` instead of sending the token unencrypted; loopback hosts (`localhost`,
+  `127.0.0.1`, `::1`) stay allowed and are never reached through a proxy. Redirects are followed
+  one by one, each getting the token only when its own host is meant to, so a chain of redirects
+  no longer carries it to another host. Without the token, plain `http://` is fetched as before.
+  The operator surface answers the new ids instead of `operator.install_failed`.
+- **Docs:** module code has no network access; it reaches the outside only through host functions.
+- **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and
+  "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`
+  answers each case's `reasonText` as well: the reason as a sentence in the caller's language, from
+  the catalog's texts `base-SaveConflict-reason-<reason>`. Routes, types and error ids keep their names.
+- **A page to issue a personal tool token.** A tool sends the person to
+  `/_/tokens/new?purpose=personal-tool&label=…`; the UI image redirects it to the frame's page
+  (`/#tokens/new?…`, relative, so it works behind a proxy). Nothing is issued on opening; after
+  the person confirms, the token is shown once with its actual end.
+- **Rooms protected against writing.** `POST /v1/rooms/{id}/protect` and `/unprotect` (the order
+  operations `protect` and `unprotect` `{"room"}`, also for module code) protect a room and lift
+  the protection; both are idempotent, write a line in the audit trail (`protect`, `unprotect`)
+  and no version. Where a protected room lies on the path of a placement (the room itself or a room
+  above it), that placement grants only `read`, `history` and `derive`; every other art is refused
+  with `room.protected` (403, `params.room` the protecting room, `params.art`). It binds everyone
+  but the kernel, the guardian role and modules' carriers included; an object that also lies in an
+  unprotected room is written through the rights there. The protected room is not renamed, moved
+  or deleted, nothing is placed into or taken out of the protected area, assignments and seats
+  there stay as they are, freezing is refused, and a refused save of an online office there is kept
+  as a save conflict with the reason `denied`. `GET /v1/rooms/{id}` answers `protected`, `protectedAt`,
+  `protectedBy` and `_may.protect`. The root room is never protected (`room.root_fixed`, 400).
+  Placement rules pass over objects whose move would cross a protection and place them after the
+  lift (details in the API docs). Deleting an account still ends its assignments and seats in a
+  protected area; deactivating one ends nothing. New tables `room_protect` and `rules_deferred`
+  (neither in backups; the restore rebuilds the first). New feature `room-protect` in
+  `GET /v1/version`.
+  **Upgrade note for clients and modules:** there is a new art `protect` (on `base:Room`, checked
+  at the room). `*` includes it, the guardian role holds it, and a module's carrier holds it on
+  the module's own rooms, so an `upgrade` hook can lift a protection, write and set it again in one
+  order. Profiles and pages may name `protect`; code that lists every art (`GET /v1/catalog`
+  consumers, TypeScript `Art`) should expect it. Handle `room.protected` like `rights.denied` for
+  the user, but show that the room is protected rather than that a right is missing.
+- **Module code reads a room's protection.** WIT `i3cm:module@0.13.0` adds
+  `room-protection(room)`: the same JSON as `GET /v1/rooms/{id}` (`protected`, `protectedAt`,
+  `protectedBy`, `_may.protect`) for the handle's identity, read in the open order, so a
+  `protect` or `unprotect` the run made earlier counts. It writes nothing, so read-only handles may
+  call it. Both answer a caller who reads the room or holds `protect` at it (a module's carrier on
+  the module's own rooms, whose room objects it does not read); a room the caller neither reads nor
+  may protect is `room.unknown`. Components built against older worlds are unchanged. Feature
+  `host-room-protection` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `room-protection` needs this kernel (name the
+  feature in `kernelFeatures`).
+- **Personal tool tokens.** A person issues a token for a tool of their own with
+  `POST /v1/tokens` `{"purpose": "personal-tool", "label": "…"}`: for themselves only, as a person
+  only (`token.bad_purpose`, 400, otherwise), at most 90 days (`token.bad_ttl` above), labelled
+  `personal tool` when no label is given. `GET /v1/tokens` shows it with
+  `"purpose": "personal-tool"`, and every transaction written with it names it `personal tool` (or
+  `personal tool: <label>`) in `txn.token_label`. It acts as the person (every route not refused
+  works as with the person's other tokens) and revokes itself, but issues no token, device or
+  invitation, opens no operator session and revokes no other token, device, invitation or invited
+  agent: `token.tool_cannot_issue` (403). Inside a module operation such a request started,
+  `issue-redeem-code` and `revoke-tokens` answer the same; `create-agent-account`,
+  `activate-account` and `deactivate-account` stay allowed, and a schedule run on demand runs as
+  the module, unlimited by the token. Revoking the token ends neither the upload tokens (they run
+  out within the hour) nor the WOPI sessions (bound to the account) made with it. No other token
+  takes a label, and no device a name, starting with `personal tool` (`token.bad_label`,
+  `device.bad_name`). `base:Token` has the new attribute `purpose`. New feature
+  `personal-tool-tokens` in `GET /v1/version`.
+- **`GET /v1/tokens` marks the token of the request** with `"current": true` (every entry carries
+  `current`).
+- **A module's carrier never gets a token, device or invitation.** `POST /v1/tokens` for a carrier
+  now answers `token.carrier_refused` with 403 (was `token.carrier_account`, 400); device
+  invitations for it, the command line (`create-token`, `invite`) and every other way a token or
+  invitation is made refuse it the same way. The sign-in refuses a carrier's token as an unknown
+  token (`auth.invalid_token`), and tokens a carrier holds from before are revoked at every start
+  (logged with their number) and by a restore.
+
+  Upgrade: integrations that used a token of a module's carrier stop working at the first start
+  of this version (the tokens are revoked, the sign-in answers 401); move them to the module's
+  operations. Clients that matched `token.carrier_account` (400) match `token.carrier_refused`
+  (403) instead. `create-token --label` and `init-tenant --label` refuse labels starting with
+  `personal tool`.
+
+## 0.13.0-beta.5.2 (2026-12-30)
+
+- **The kernel of 0.13.0-beta.5.1, published.** The tag v0.13.0-beta.5.1 was never released: its
+  release run failed on two tests that depended on timing on slow build machines. Both tests are
+  fixed (a test server now reads a whole request before it closes the connection; a test of a
+  module update asks a server with the new catalog). Nothing in the kernel changed; the notes of
+  0.13.0-beta.5.1 below apply to this release.
+- **Rights beyond its own tree in a module preview are notes, not errors.** The module console
+  and the operator UI show a right a module asks for outside its own tree as a yellow note
+  instead of a red error; it never blocks an activation.
+- **The online office's refused saves are called conflicts in the UI.** The page (still "Save
+  conflicts" in the person menu) is headed "Conflicts" ("Konflikte"), one conflict "Conflict:"
+  with the document's name. Its note says the changes did not reach the document, that Accept
+  replaces the current content, and how to merge: download, work the changes in, discard. After
+  a refused Accept the page keeps what was typed, and reads the conflict anew when the document
+  or the conflict changed. A module's reason is shown in every language, the kernel's English
+  text only in the English UI. Routes are unchanged.
+- **Fixed: the fields for keeping a conflict as a new document, and the label of "Invite an
+  agent", could not be filled in.** They are plain inputs with visible labels now.
+- **The help mark at a seat is a letter in a circle drawn by CSS**: the symbol "ⓘ" is missing
+  from many fonts. It has a larger area to click and stays on one line with the title's last word.
+
+## 0.13.0-beta.5.1 (2026-12-29)
+
+- **A database statement module code causes ends with the deadline of that code.** Before, the
+  deadline (`module.timeout`, 10 s) stopped only the module's own code: a query or write it had
+  started, a slow named filter or a wait for a row lock, ran on to its end, holding the database
+  connection and the order's locks, sometimes for minutes. Now each statement of the order made
+  while module code runs may take at most the time that code had left when it was called (never
+  more than a `statement_timeout` the database or role sets), and one past it ends the order with
+  400 `module.timeout`. The bound is per statement: a host call that runs many statements can
+  still end somewhat after the deadline. The kernel's own work outside module code (applying a
+  transaction, migrations, the module sync) and orders module code starts in an explicit
+  transaction of its own are not bounded yet. Module code that ran expensive queries close to the
+  deadline may now see `module.timeout` where it used to finish late.
+
+- **`_may.mkdir` of a folder says what `POST /v1/folders/{id}/children` without a type does.** It
+  checks the create of the sub-folder's type (the folder type's `children`, else the folder's own
+  type) in the rooms the route would place it in, no longer only of `base:Folder`. A caller with
+  the right on a folder type alone now sees `mkdir: true` on its folders; a writer of plain
+  folders sees `false` on a folder of a folder type, where the route refuses. An abstract child
+  type or one of an inactive module gives `false`.
+- **`may(room, "create@<type>")` honours a block on a part the new object needs**, as the order
+  does: a block on `base:Folder` refuses `create@<folder type>` even with a create right on the
+  folder type.
+
+## 0.13.0-beta.5 (2026-12-29)
+
+Pre-release of milestone 0.13, the fifth beta. The latest stable release stays 0.12.10. It adds
+folders, room kinds and seats, groups that become seats (`adopt`), late folder types for existing
+types, a dry run of an installation, `link` with `replace: true`, and the module query filter
+`room`. Three checks are stricter: an end with a maximum is checked at each link, not only at the
+end of the order; rooms, groups, memberships, assignments and other kernel objects with delete
+rules of their own are no parts over a module's reference (`partOf.kernel_object`); and a part
+deleted with its whole runs the `delete` hooks of its modules. Placement rules may step over
+attached types and pass over objects in a person's own room; module timeouts and traps are
+logged. An `unlink` by `end` naming a `target` the caller cannot read now answers 404
+`reference.not_found` whether a link exists or not. For an upgrade from 0.13.0-beta.4.1 read
+the upgrade notes below: rooms keep their name in `base:Structure`, link
+hooks also fire for the links the kernel makes for `sameWholeAs` and clones, and several
+refusals over objects the caller cannot read are now generic errors that name no ids.
+
+- **Folders.** The new abstract kernel type `base:Structure` holds the `name` of rooms and of the
+  new `base:Folder`. A folder files objects that lie elsewhere (`items`, `@weak`: a folder
+  protects nothing; an object is filed once), forms trees over `parent` and belongs to an object
+  over `of`; neither forms a cycle (`folder.cycle`). A structure with `base:Room` and
+  `base:Folder` is coincident: created as one, its parent folder follows its room. Modules declare
+  folder types in `module.ts` (`folderTypes`: compartments, accepted types, the type of
+  sub-folders `children`); attaching a folder type creates its compartments, which lie and move
+  only with their folder. New routes under `/v1/folders` list, read, file, take out, create,
+  rename and delete folders; they need read on the folder part. A right on a module's folder type
+  covers the `base:Folder` part of its folders and their name, also in `may(room,
+  "create@<folder type>")`, and a right or block on folders does not reach rooms. Feature `folders`; see [Folders](docs/developer/api.md#folders). New error ids:
+  `folder.cycle`, `folder.two_wholes`, `folder.coincident_parent`, `folder.coincident_items`,
+  `folder.coincident`, `folder.coincident_fixed`, `folder.compartment_fixed`,
+  `folder.type_not_accepted`, `folder.attach_room`, `folder.item_unknown`, `folder.bad_cursor`,
+  `folder.not_a_folder_type`, `folderTypes.bad_definition`, `rights.structure_type`; warning
+  `rights.folder_broad`.
+- **Room kinds and seats.** Modules declare room kinds in `module.ts` (`roomKinds`): a room
+  given a kind at its creation (`base:Room.kind`, fixed afterwards) serves an object of the module
+  and has the kind's seats. A seat is a group of the kernel at the room with an assignment of each
+  of the seat's profiles; the order operations `seat` and `unseat` (also `POST`/`DELETE
+  /v1/rooms/{id}/seats/{seat}/holders`) make and end memberships in it. `fill: "grant"` seats are
+  filled by whoever may grant memberships and the seat's profiles there, `fill: "operation"`
+  seats only by the module's code as its carrier; `single` seats take one account. A holder
+  leaves any seat on its own. Seat groups, their memberships and assignments are the kernel's,
+  and group names starting with `seat:` are reserved. References marked `@seat` are derived from
+  the holders by the kernel; the `seat` hook runs after each change of seating. New routes `GET
+  /v1/rooms/{id}/seats`, `GET /v1/me/seats`, `GET /v1/carriers/{id}/seats`; WIT 0.13.0 gains
+  `seat-holders`, `seats-of` and `may-caller`; operations may be marked `kernelOnly`. Features
+  `room-kinds` and `seats`; see [Room kinds and
+  seats](docs/developer/types.md#room-kinds-and-seats). New error ids `roomKinds.bad_definition`,
+  `room.kind_unknown`, `room.kind_foreign`, `room.kind_retired`, `room.kind_needs_folder`,
+  `room.kind_fixed`, `seat.unknown`, `seat.operation_only`, `seat.single_taken`,
+  `seat.holder_invalid`, `seat.not_holder`, `seat.kernel_only`, `seat.retired`,
+  `seat.foreign_profile`, `seat.profile_fixed_room`, `seat.bad_derived`, `group.name_reserved`,
+  `attribute.derived`, `operation.kernel_only`; warning `seat.profile_broad`.
+- **A whole spreads its rooms to every level of parts.** Placing a whole no longer stopped
+  silently after 10,000 visited objects.
+- **Module timeouts and traps are logged.** An operation, hook or view provider that runs out of
+  time (`module.timeout`) or traps (`module.trap`) now writes a warning with the module, the
+  operation or hook and the trap to the kernel log; before, only the caller saw the error.
+- **A dry run of an installation.** `POST /v1/installs?dry_run=true` and `POST
+  /v1/operator/modules/install?dry_run=true` (also a bare `?dry_run`) make every check the
+  installation makes and keep nothing: no install, no package file, no catalog change, no tenant
+  data. The answer is the installation's answer with `"dry_run": true` and `tenants`, per tenant
+  `{"tenant", "name", "report"}` with a report `{"changes", "withdraws", "warnings"}`. The tenant
+  route reports its own tenant (the activation of a package on the instance, computed and rolled
+  back); the operator route adds `module` and `version` and reports every tenant in which the
+  module is active under the new catalog, with the module's sync as the next start would run it,
+  in a transaction per tenant that is rolled back. A dry run runs no module code (no lifecycle
+  hooks). Refusals are the same as without dry run; another value than `true` or `false` is 400
+  `install.bad_dry_run`. The sync reports withdrawals as entries: `profiles.retired` (a profile
+  the module no longer defines) and `block_removed` (a block the profile's new version lacks); a
+  module sync and the tenants of a sync job (`GET /v1/operator/modules/sync/{job}`) carry them
+  in `withdraws` and the whole as `report`. The operator's dry run takes the tables' locks while
+  each tenant's check runs, as an installation does; a server started without a store for it
+  answers 400 `install.dry_run_unsupported`. Feature `install-dry-run`.
+- **An end with a maximum is checked at the link.** A link that would give an end more links than
+  its maximum is refused at once with `integrity.violated` (`cardinality.violated`), not only at
+  the end of the order. Before, an order could link a second target to an end of at most one,
+  let a hook check the first and act on the second, and end the first link again before the
+  order ended. This applies alike to orders of clients and SDKs and to orders of module code
+  (also from hooks).
+- **Parts deleted with their whole run their module's delete hooks.** Deleting an object deleted
+  its parts with it, and only the hooks of the object named ran. An account that may create a
+  type of module A could attach it to an object of module B, link that object as a part of a
+  throwaway whole and delete the whole: B's delete guard never ran. Now a part deleted with its
+  whole runs the `delete` hooks (`before`, `after`, `commit`) of every module whose type it
+  carries (`id` the part, `deletedWith` the object deleted), unless it hangs at its whole over
+  part references of that module only: a module guards links over its own part references with
+  its link hooks, so a cascade within its own whole-part structure runs no hooks for the parts
+  and reads no types of them. The kernel's references (`base:Folder.of`, `base:Folder.parent`)
+  and other modules' references count as foreign, also when the object deleted carries a type of
+  the module, so attaching a type of B to the throwaway whole does not get past B's guard either.
+  Transaction hooks see such parts as deleted. A `before` hook refusing refuses the delete; for a
+  part the caller cannot read a refusal of its hooks (also of a transaction hook over it) is the
+  generic 409 `delete.part_refused` (a refusal asking to repeat the request stays one, without
+  parameters). The parts are read only when an active module has a `delete` hook or a
+  transaction hook on deletes; a part linked by another order while the hooks ran, or whose
+  hooks would be others now (a type attached, a link over another reference), refuses the delete
+  with 409 `delete.parts_changed`. Kernel objects with delete rules of their own (rooms, groups,
+  memberships, assignments, save conflicts, compartments, objects the module sync manages) are
+  no longer linked as parts over a module's reference (409 `partOf.kernel_object`); a delete
+  refuses a group, membership or assignment among its parts, and an account among its parts is
+  held to the rules of deleting it by name.
+- **The kernel's links of a new object fire link hooks.** The links a `create` with `sameWholeAs`
+  makes to the wholes of the model object, and those a clone makes (to its wholes, the links it
+  takes over, the links between its objects), fire the `before`, `after` and `commit` link hooks
+  and count for transaction hooks, like an explicit `link`. Before, they fired none, so a module
+  that guards the parts of its wholes with a link hook (say, no attachment added to a received
+  mail) could be bypassed. Modules guarding wholes with link hooks are now also asked for
+  `sameWholeAs` and clones; a `before` hook refusing such a link refuses the order. In phase
+  `before` one end does not exist yet: the new hook parameter `new` says which (`"id"` or
+  `"other"`; for a clone's links held by an object of the clone made earlier it is `other`). A
+  refusal never names a whole taken from the model object or the clone's source, nor does a
+  failure of module code or a transaction hook in that order (also at the end of an explicit
+  transaction). When the caller cannot read that whole, a link hook's refusal (also one through a
+  failing `call` or `order` of the hook) is answered with the generic 409 `create.link_refused`
+  or `clone.link_refused`, without anything of the hook's error.
+- **`link` with `replace: true`.** Since an end with a maximum is checked at the link, a part
+  whose only room comes from its single whole (a sub-folder under `base:Folder.parent`, a module
+  part with no room of its own) could not move to another whole at all: the plain link was
+  refused with `cardinality.violated`, and ending the old link first with `object.last_room`.
+  The order operation `link` (and `POST /v1/references`) now takes `"replace": true`: at each
+  full end the links counted there end as an explicit `unlink` would end them (rights, frozen
+  objects, versions, `unlinked`, unlink hooks of both ends in every phase), and the new link is
+  made in the same step; the rooms of parts follow the new whole before the last-room check runs.
+  Where no end is full it is a plain link; `base:Room.parent` ignores it, kernel-managed
+  references refuse it as before. Links watched by module code are laid out before the hooks run;
+  if they changed when the link runs, it is refused with 409 `link.replace_changed`. The rights
+  of ending them are checked before the hooks. A link to end at an other end the caller cannot
+  read is refused with the generic 409 `link.replace_refused`, and a hook refusing over such an
+  end the same way; an `unlink` by `end` refuses a link at an unreadable other end with the
+  generic 409 `unlink.refused` (an `unlink` by `end` named that end before, as
+  `object.not_found`). The Rust
+  client has `Order::link_replace`. Feature `link-replace`.
+- **Placement rules over attached types.** The second step of a placement target (`end.end2`)
+  may name a data end on `base:Room` of a type of the rule's module that is attached to the object
+  the first end reaches (joined to its type by `@requires`, `@requiresAll`, `@imprintsOn` or
+  `@brings`, or a subtype of it; any type of the module when the first end reaches `AnyObject`),
+  e.g. `assignees.taskRoom` with `taskRoom` on a tray type attached to accounts and groups. Such a
+  rule was refused with `placement.bad_target` ("unknown end") by the server and by typecat.
+  Several such types with an end of that name are refused with reason `path.ambiguous`. At run
+  time only reached objects carrying that type count; when objects are reached but none carries
+  the type of `end2`, the rule counts as not holding (its placements go back, the last one to the
+  fallback room) instead of failing the order with `placement.no_target`.
+- **Placement rules at the personal boundary.** A `place` or `reparent` rule passes over an
+  object lying in a person's own room (settings): it does not place or move it, the object stays
+  private, and the order goes on, also in the rules run of a module update. Before, such an order
+  failed with `placement.denied` (`art` `read`) when the carrier could not read the object.
+  Explicit `place` and `move` by the caller still answer `room.park_boundary`.
+- **Groups become seats (`adopt`).** The new order operation `{"op": "adopt", "room", "seat",
+  "group"}` turns an existing group lying in a room with a kind into the seat group of `seat`, for
+  the step from groups to seats in existing tenants. Only module code of the kind's module as its
+  carrier adopts (`seat.operation_only` otherwise), with the rights of seating. The group's live
+  assignments must be exactly the seat's profiles at the room (`seat.adopt_mismatch`, `reason`
+  `assignments` with `missing` and `extra`; also `room`, `member`, `single`, `group`), and the seat
+  must have no seat group there yet (`seat.adopt_exists`); every member passes the checks of `seat`.
+  The kernel renames the group `seat:<room>:<seat>`, marks it, and writes the seat's origin on its
+  assignments; members keep exactly their rights, the `seat` hook runs per member with `add`, and
+  derived references are written. The Rust client has `Order::adopt`. Feature `seat-adopt`. Every
+  member must be visible to the caller (as a holder of `seat`; its own account and groups need no
+  read right), otherwise one `seat.adopt_mismatch` with `reason` `members` that names no member and
+  no count; an extra assignment at a room the caller cannot read is not listed in `extra`, `hidden:
+  true` says there is one. The group is locked before its assignments and members are read: a link
+  to it (an assignment, a membership in it or of it) that an adoption waited for is seen, and one
+  that waited for an adoption is refused as one to a seat group. A group a module's sync keeps is
+  not adopted (`base.managed`).
+- **`unlink` by end with a target the caller cannot read.** An `unlink` by `end` naming a `target`
+  the caller cannot read answers 404 `reference.not_found` whether a link to it exists or not, takes
+  no lock on the target, runs no link hook and changes nothing. Before, with no link it answered
+  `reference.not_found`, but with a link it answered 404 `object.not_found` naming the target where
+  ending the link needed write on it, and ended the link where the target's end is a lookup end
+  (which needs nothing of it): the answer told whether such a link exists. The generic 409
+  `unlink.refused` is for links the kernel finds at an end where no `target` was named, when ending
+  one is refused at an other end the caller cannot read. An `unlink` by link id refused at an end
+  the caller cannot read answered `object.not_found` naming that end; it now answers as for an
+  unknown link id (`reference.not_found` with the link `id`). The caller's own account and groups
+  need no read right as the `target`, as for `link`: a caller that cannot read its own account
+  object still takes it off by end.
+- **A type becomes a folder type in an update.** A new version of a module may declare `extends
+  base:Folder` for a type that has objects (the one change of supertypes an install accepts for such
+  a type; a type whose objects are rooms is refused with `folder.attach_room`, any other change
+  stays `install.supertype_changed`). Its `folderTypes` entry names where the type kept its items
+  and its name before: `itemsFrom` (existing) and the new `nameFrom`. Before the module's own sync
+  in a tenant, the kernel gives every object of the type, frozen and deleted ones included, the
+  parts `base:Folder` and `base:Structure` with the same id, moves the old links into
+  `base:Folder.items` (`@weak`, unlike the old reference) and the old value into
+  `base:Structure.name`, and ends or empties the old values in the same step; in pages of 500
+  objects, each a transaction of its own, taken up again by the next sync if one fails. Each object
+  moved gets a version of the kernel's own, with the new kind `migration` in its version list; a
+  frozen object keeps its content as it was. The sync report and the dry run of an install name the
+  move as a change `types.supertype_added` (`changeEntries` of the sync). Feature
+  `folder-supertype`. Whether the move is due goes by the data (objects of the type without the
+  folder part, or with an old name or old links left), not by the version the tenant recorded, so a
+  package built again under the same version moves too. An object that is a folder already through
+  another type gets the old items added to the ones it files (each object once) and the old name
+  only where it has none. An open explicit transaction with rows the move would miss or take half
+  (an object of the type it created, a pending link or unlink in the old items table, a write to an
+  object the move takes) fails the module's sync with the new `folder.move_blocked` (`module`,
+  `type`); the next sync, after the transaction ended, moves; a folder it creates with its folder
+  part pending holds nothing back. The install refuses the change while any object of the type is a
+  room (`folder.attach_room`), coincident ones included. In the sync, which also covers objects made
+  after that check, a coincident room is merged like any other folder and a room without the folder
+  part fails the module's sync with `folder.attach_room`. An activation moves under the tenant's
+  sync lock, after checking that the instance is not superseded (`module.stale`) and the module
+  still inactive.
+- **`query` by room.** `query` of module code takes the filter key `room`: only objects placed in
+  that room, paged and filtered like any query, read from the room's placements without the rest
+  of its content (`query("base:Assignment", {"room": r, "references": true})`: the assignments at
+  room `r` with holder, profile and origin). A room the caller cannot read, or an unknown one,
+  finds nothing; a `room` that is no id is `query.bad_filter`. An attribute named `room` is
+  compared only under `equals`. Feature `query-room`.
+- **A room end of a deleted object no longer holds its room.** Deleting a room that a placement
+  rule's room end pointed at was the module carrier's alone (`placement.end_reserved`), also after
+  the object holding that end was deleted. Now only links of live objects count.
+
+Upgrade notes:
+
+- The `name` of rooms moves from the table of `base:Room` to that of `base:Structure`; the kernel
+  copies it once at the first start. Writing and reading `base:Room.name` through the API stays as
+  it was; an object view shows the name in the part `base:Structure`. Profiles must not name
+  `base:Structure` (the module is refused at load). The search index finds room names under
+  `base:Structure` after the first start; a restore of a backup of an earlier version moves the
+  names of rooms there as well.
+- An end with a maximum is checked at the link. To replace a link, end the old one first, or link
+  with `"replace": true`; an order that links the new one first is now refused, in module code as
+  well.
+- A room, save conflict, group, membership, assignment, object the module sync manages or folder
+  compartment is refused as a part over a module's reference (409 `partOf.kernel_object`). A
+  delete of a whole whose parts include a group, membership or assignment is refused the same
+  way; end those links first. An account among the parts is held to the rules of deleting it by
+  name (409 `deployment.active` for an approved or running deployment, `partOf.kernel_object` for
+  a host's account).
+- A module whose objects may be parts of other modules' wholes, or of kernel folders, now gets
+  `delete` hooks for them when the whole is deleted; check `deletedWith` if the hook should act
+  differently.
+- Link hooks now also fire for the links the kernel makes for `sameWholeAs` and clones. In phase
+  `before` one end of such a link does not exist yet: check the parameter `new` and read only the
+  end that exists. `op` of such a hook is the `create` (for a clone, as create hooks of a clone
+  see it), not a `link`; in `after` and `commit` there is no `new`.
+- Clients show these as a refusal without detail and do not retry: `create.link_refused`,
+  `clone.link_refused`, `delete.part_refused`, `link.replace_refused`, `unlink.refused`. 409
+  `delete.parts_changed` and `link.replace_changed` are safe to send again unchanged.
+- `unlink` by `end` with a `target` the caller cannot read answers 404 `reference.not_found`
+  whether a link exists or not (before, with a link, it ended it at a lookup end or answered
+  `object.not_found`), and an `unlink` by link id refused at an end the caller cannot read answers
+  as for an unknown link id.
+- Module code: the `query` filter key `room` now means "placed in that room". A filter that
+  compared an attribute named `room` in the short form `{"room": …}` must use `{"equals":
+  {"room": …}}`.
+- An `update` that names no value (`"types": {}`, empty types) writes no version, of the object
+  or of its wholes, and changes nothing; before, it gave the object a new version.
+- Group names starting with `seat:` are reserved: a `create`, `update` or `attach` that gives a
+  group such a name is refused with `group.name_reserved`, and writing `base:Group.seat` with
+  `seat.kernel_only`. An existing group with such a name keeps it and stays an ordinary group
+  (only the kernel's mark makes a seat group); an update that names its `name` must give one
+  without the prefix.
+- A `place` or `reparent` rule now passes over an object in a person's own room; before, the
+  order failed with `placement.denied` (`art` `read`) when the carrier could not read the object.
+  A module that relied on that refusal no longer gets it.
+- Version lists (`GET /v1/objects/{id}/versions`) may name the new kind `migration`; clients with
+  a closed list of kinds must accept it.
+
+## 0.13.0-beta.4.1 (2026-12-29)
+
+Pre-release of milestone 0.13: 0.13.0-beta.4 with cheaper reads of module code, a cheaper
+`detach`, the new `get-with` and a time limit for the end of a transaction that counts module
+code only. The latest stable release stays 0.12.10. Read the entries below for what changes for
+module code, and the upgrade note on the end of a transaction.
+
+- **Module code reads cheaply within an order.** `get`, `ends` and `query` of module code read
+  every object they touched on their own, several statements each (types, placements, object row,
+  attributes, texts), and every target of a reference was read as a whole object to check that
+  the handle may read it; hooks that read a plan of a few dozen objects sent tens of thousands of
+  statements per order and ran into the 10 s timeout. Now the targets of a page of `query`, of
+  `ends` and of the references of `get` are read in a few statements for all of them, and the
+  first page of all reference ends of an object in one statement. One frame of module code keeps
+  the raw rows it read until it calls a host function other than `get`, `get-with`, `ends`,
+  `query`, `blockers` or `me` (each other may write) or ends; the rights of the handle are checked
+  on every read as before, against the kept placements and hidden state. A second `blockers` on
+  the same handle with the same ids, with only `get`, `get-with`, `ends`, `query` or `me` in
+  between, answers from the first. Bound filters of module hooks are asked only for objects that
+  have their type or a subtype of it, and the wholes the transaction hooks of an order need are
+  read in one statement per level. Measured
+  (debug build, `tests/hook_cost.rs`): removing a step 60 dependencies need (two `blockers`, one
+  order, 60 after-delete hooks that read) 16,878 statements and `module.timeout` after 10 s →
+  6,921 statements in 8.9 s; cloning a step with 20 dependencies (21 after-create hooks that read)
+  7,659 → 2,242 statements (4.2 s → 1.8 s); the 40th dependency of a plan whose link hook reads
+  the whole plan 2,628 → 286 statements, growing by 2.9 instead of 56.8 statements per existing
+  dependency.
+  Upgrade: nothing to do. Reads are no snapshot: within one frame, until the next other host
+  call, a repeated `get`, `get-with` or `query` may answer an object's attributes, types,
+  placements and texts as first read, while its `references`, `ends` and the objects a `query`
+  finds are read anew. Another order's commit in between can therefore show in one and not the
+  other. Rely on neither; call any other host function to read everything anew.
+- **Detaching a type no longer walks the object's neighbours.** A `detach` checked every object
+  linked to the object (all 10,000 parts of a whole, for a working type of the whole) as if it had
+  been written: end-state checks, unique values, bound filters, and the parts were listed in the
+  order's `_written`. A detach makes and ends no link; now only the neighbours over a reference
+  whose end at the object needs a type it loses are checked with it (the order is refused with
+  `reference.type_lost` for those anyway). Detaching a type without references from a whole with
+  2,000 parts, with an after-detach and a transaction hook (debug build): 8,230 → 167 statements
+  (4.3 s → 0.15 s); it no longer grows with the number of parts.
+  Upgrade: nothing to do. `_written.updated` of a detach no longer names the neighbours of the
+  object (they never got a version); clients that reloaded them after a detach no longer do.
+- **`get-with`: `get` with a choice of reference ends.** WIT `i3cm:module@0.13.0` adds
+  `get-with(id, options)`: `{"ends": ["<end>", …]}` reports only those ends in `references`, an
+  empty list none; without `ends` it answers as `get`; malformed options are
+  `module.bad_get_options`. Feature `get-with` in `GET /v1/version`.
+  Upgrade: nothing to do; a component that imports `get-with` needs this kernel (name the feature
+  in `kernelFeatures`).
+- **The end of an explicit transaction counts the time of module code only.** The 5 min for all
+  hooks of an end (`END_TIMEOUT`) used to run from the start of the end, so the kernel's own work
+  (applying 10,000 objects, filter memberships, settling, placement rules) used them up and the
+  last hook was cut off with `module.timeout`. Now only the time hooks run counts against it (each
+  hook still has 10 s from its start). The kernel's own work is held against the transaction's
+  deadline, checked after each step (a running step is not interrupted): past it the end stops,
+  the transaction is aborted as `expired` (`tx.expired` with `phase`, `kernelMs`, `elapsedMs`) and
+  an error is logged with the transaction, the tenant, the phase and the times. The transaction
+  no longer stays `ending` past its deadline while the kernel works.
+  Upgrade: an end whose kernel work passes the transaction's deadline used to commit and is now
+  aborted as `expired`, its work lost. End large transactions well before their deadline or open
+  them with a longer `ttl`.
+- **Docs: transaction hooks read deleted objects.** modules.md said that an object deleted in the
+  order cannot be read by a transaction hook any more. For a module that names `minKernel`
+  0.13.0-beta.2 or later it can, as in `delete` hooks: `get` answers its state before the order,
+  marked `"deleted": true`, also at the end of an explicit transaction whose earlier request
+  deleted it; tests now cover both cases.
+  Upgrade: nothing to do.
+
+## 0.13.0-beta.4 (2026-12-28)
+
+Pre-release of milestone 0.13, the fourth beta. The latest stable release stays 0.12.10.
+0.13.0-beta.4 is 0.13.0-beta.3 with the changes below; for an upgrade from 0.13.0-beta.3 only the
+upgrade notes below apply, from earlier versions also those of the releases since. The kernel adds
+its new columns and types at start. Clients that read a hook refusal from the online office's save
+see 500 now, and deleting an account with open save conflicts needs a confirmation; read that entry
+before the upgrade.
+
+- **An end runs on when its client goes.** `POST /v1/transactions/{id}/end` used to stop with
+  the client's connection: a client that stopped waiting for a long end (thousands of objects)
+  left the transaction `ending` until its deadline, holding its locks, and then `aborted` with
+  cause `expired`, without a word in the log. The end now runs to its outcome whether or not the
+  client waits: `committed`, `aborted`, or `open` again when it ran into a lock (`order.retry`;
+  repeat the end). The client reads it with `GET /v1/transactions/{id}`.
+  Upgrade: nothing to do.
+- **Orders no longer slow down with the number of part references.** Since 0.13.0-beta.1 every
+  object an order wrote or deleted read each `@partOf` table of the catalog on its own, several
+  times; with many module types a module order of a few dozen objects sent about 20,000
+  statements and took several seconds, and deleting a whole with 70 parts ran into the 10 s
+  timeout of module code. The parts and wholes of an object are now read in one statement over
+  all part tables, a delete reads its whole tree once (one statement per level), objects the order
+  created and gave no parts skip the lookup, the neighbours of what a delete locks are read
+  together, and the end-state checks read the states and types of all objects at once. Measured
+  with a catalog of 19 part references (debug build): a project order of 42 objects 3,725 → 1,397
+  statements (1.5 s → 0.54 s), a clone with 7 parts 1,158 → 459, the delete of a whole with 70
+  parts 18,169 → 1,540 statements (7.7 s → 1.2 s). The count no longer grows with the number of
+  part tables or the size of the tenant; a new test holds that. Behaviour is unchanged, except that
+  a delete refused because it would leave a frozen whole behind may name another of several frozen
+  wholes.
+  Upgrade: nothing to do.
+- **`blockers` in explicit transactions.** `blockers` in module code asks against the state of
+  the transaction when the open order is a request of one (its earlier requests and the open
+  order's own links count), and against the end state in a transaction hook; before, a transaction
+  hook got `blockers.unavailable` (the transaction's own locks counted as someone else's). The
+  answer names what the end of the transaction will refuse with `object.referenced`; a delete
+  request inside the transaction still passes, and the reference check stays at the end.
+  Upgrade: nothing to do; module code that handled `blockers.unavailable` in a transaction hook
+  may drop that.
+- **A save the kernel refuses becomes a save conflict.** When an online office's regular save
+  (not an autosave; an exit save counts as regular) of an edit session is refused (the document
+  is gone or unreadable, the right to write is gone, it was frozen, the lock was lost, the office
+  saw an outdated state, or a content hook or another check of the save's order refused), the kernel keeps the bytes as a read-only document of the new kernel
+  types `base:SavedDocument` and `base:SaveConflict` in the person's own room (made for it if
+  needed). The office gets the answer it knows plus `X-I3cm-Save-Conflict: <id>`; a hook refusal
+  now answers 500 with `X-WOPI-ServerError` instead of the hook's status. A pass that expired at
+  most a day ago still has its save kept (answer unchanged: 401 `wopi.session_expired`). One
+  session makes one case, a later refused save of it a new version; when the user overwrites in
+  the office with exactly the case's bytes, the case ends. Up to 100 open cases and 2 GiB per
+  person. New routes: `GET /v1/save-conflicts` (the caller's open cases, newest first, paged)
+  and `POST /v1/save-conflicts/{id}/accept` (`expectVersion` required), `…/keep` (`room`,
+  `types`, `name`) and `…/discard`; a frame page "Save conflicts" lists them. Only the kernel
+  creates or changes the two types (`saveconflict.kernel_only`); the person reads a case and its
+  versions but cannot write or delete it (`saveconflict.use_discard`). Deleting an account with
+  open cases answers 409 `account.open_save_conflicts` unless confirmed: an order takes
+  `"confirm": ["save-conflicts"]`, `DELETE /v1/objects/{id}` the header
+  `I3cm-Confirm: save-conflicts`; only a caller who may delete the account is told about the
+  cases. `accept` and `keep` take `I3cm-Lock`. No module code runs on the two types: the module
+  check refuses a hook or filter hook on them (`hook.save_conflict`) and a type imprinted on
+  them (`type.imprints_on_save_conflict`). This is the first of two steps; the feature is not
+  listed in `features` yet.
+  Upgrade: the database gains columns on `wopi_session` (`id`, `version_at_open`, `name`,
+  `filename`, `media_type`) and `wopi_buffer` (`session`), added at start; passes issued before
+  have no recorded version or name. The catalog gains the two kernel types (their tables and a
+  unique index on `saveKey`) and `base:self` reads them in the person's own room. Clients that
+  read a hook refusal from the office's PutFile status see 500 now. Clients and module code that
+  delete accounts handle 409 `account.open_save_conflicts` (repeat with the confirmation). For every
+  save a lost lock is now answered before an outdated state: a save with both gets 409 with
+  `X-WOPI-Lock`, not 1010.
+
+## 0.13.0-beta.3 (2026-12-26)
+
+Pre-release of milestone 0.13, the third beta: the interfaces of 0.13 should now change only where
+a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.3 is 0.13.0-beta.2 with the
+changes below; for an upgrade from 0.13.0-beta.2 only the upgrade notes below apply, from earlier
+versions also those of the releases since. Moving, placing and removing now need the room right on
+one original type of the object; read that entry before the upgrade. Module code that reads an
+object its order deleted needs `minKernel` 0.13.0-beta.2 or later. Locks by filter and the events
+of a filter changed some status codes, and module code acting for an invited agent gets
+`grant.reserved` where it got `rights.denied`.
+
+- **Moving an object needs the right on one original type, as deleting it does.** `place`,
+  `remove` and `move`, attaching an existing object as a part, and placement rules now ask the
+  right in the room by the transition rule that already decides deleting and freezing a whole:
+  `place` (`remove`) on `*` or on one type the object has carried since its creation and that the
+  caller (for a rule: the module's carrier) may read. Types attached later, facets and failure
+  types never count and go along without a right of their own, as do the parts. Before, the right
+  was needed on every explicit type, so a type another module attached later (a task on an
+  accounting draft) made a placement rule fail with `placement.denied`. Attaching a type gives
+  nobody the right to move the object. A refusal (`rights.denied`) names in `params.type` only a
+  type the caller reads, else `*`. Blocks on any type, park rooms, managed objects and locks
+  count as before. Three things follow. An object created with several types moves by the right
+  on one of them; before, it needed the right on each. A placement rule that takes an object out
+  of a room (`leave`) is stopped by a block on `remove` on any type of the object, implied ones
+  and supertypes included, as the operation `remove` is; before, only blocks on the explicit
+  types counted there, unless the object carried a facet marked `@movesWithHost`. And
+  `may(id, "remove")` in module code answers by the same rule: `remove` in one of the object's
+  rooms on `*` or on one original type the identity reads. It no longer asks `remove` on each
+  explicit type of the object and of its parts; a block on the object or one of its parts still
+  gives `false`. The section "Deleting a whole" of the API reference is now "Deleting, freezing
+  and moving a whole".
+  Upgrade: no migration; check profiles and module code. A profile that gives `place` or
+  `remove` only on a type attached later or on a facet moves no objects by it any more: give the
+  right on an original type or on `*`. Whoever holds the right on one of several original types
+  now moves the object; where the missing right on another type was meant to prevent that, add a
+  block on that type. A module that relied on its own type stopping a move holds a lock on the
+  object instead. Module code that asks `may(id, "remove")` gets `true` without rights on the
+  other types and on the parts, and `false` where the only right is on a later type or a facet.
+  Links to the old anchor `#deleting-a-whole` lead to the top of the page.
+
+- **`@movesWithHost` has no effect any more.** Moving needs the right on `*` or on one original
+  type, and every other type, facets included, goes along, so the mark has nothing left to do.
+  typecat and the kernel still accept it (only on a facet, as before), so catalogs that carry it
+  keep loading; `typecat check` warns `movesWithHost.no_effect`. Decision record 0046 is
+  superseded.
+  Upgrade: nothing to do; the mark can stay, or be removed at the next change of the module.
+
+- **Blocks on `remove` and `place` stop moving an object created in the same order.** `remove`
+  (and the leaving half of `move`) of an object the order created skipped every check in the room
+  it leaves, blocks included; so did moving a room of the same order out of its parent. Hanging
+  such a room under a new parent took `create` there for `place` even where a block on `place`
+  covered rooms, and a new object attached as a part followed its whole into the whole's rooms
+  past a block on `place` on its type. These still need no `remove` or `place` right, as
+  documented, but a block on `remove` in the room left or on `place` in the room entered, on any
+  type of the object, implied ones and supertypes included, now refuses them with 404
+  `rights.denied`, as for any other object. A placement rule's `leave` already stopped at such a
+  block and behaves as before. As for any object, the block is checked on the object that is
+  placed, taken out or attached, not on the parts that follow it: a new part linked to a new
+  whole follows the whole into a room it is placed in later, whatever blocks `place` on the
+  part's type there.
+  Upgrade: no migration; an order that creates an object or a room and takes it out of a room
+  where a block on `remove` covers one of its types, or into one where a block on `place` does,
+  now fails; create it in the rooms it should stay in.
+
+- **Only modules that name `minKernel` 0.13.0-beta.2 or later read an object their order
+  deleted.** Since 0.13.0-beta.2, module code's `get` answered an object the open order deleted
+  with `"deleted": true`, and `ends` listed its links, where `object.not_found` came before. That
+  broke modules written for that answer, such as a `commit` hook that took `object.not_found` as
+  "gone". The new answer now goes only to modules that name `minKernel` 0.13.0-beta.2 or later
+  (compared as SemVer, pre-releases included); others get `object.not_found` as before, in `get`
+  and in `ends`. The example module names `minKernel: "0.13.0-beta.2"`.
+  Upgrade: a module whose code reads an object its order deleted (written for 0.13.0-beta.2,
+  for example an `after` hook on `delete` that releases references with `get` or `ends`) sets
+  `minKernel: "0.13.0-beta.2"` or later in its `module.ts` and is built again; without it that
+  code gets `object.not_found` again. Such a module no longer installs on older kernels
+  (`module.kernel_too_old`). A module that names such a `minKernel` already, for another reason,
+  keeps the answer of 0.13.0-beta.2: where it takes `object.not_found` as "gone", it checks for
+  `"deleted": true` as well. Other modules need nothing.
+
+- **A lock by filter and the events of a filter name an unknown filter alike.** `POST /v1/locks`
+  with `filter` and `GET /v1/filters/{name}/events` answer a filter that does not exist, whose
+  module is not active or whose type the caller may read nowhere with 404 `filter.unknown`,
+  `params.filter` as `GET /v1/filters` lists the name (`ns:name`, without `@`) and the same
+  hint, so neither tells whether the filter exists. A name without its module (`@open`) is 400
+  `filter.unknown` with a hint on spelling on both routes. Module code is not affected: a
+  `filter.unknown` it passes on answers 404 as before, with or without the module in the name.
+  The events of a filter that carries none answer 400 `filter.not_bindable` only to a caller who
+  may know the filter; to anyone else they answer 404 `filter.unknown` as well.
+  Before, a lock named the filter as given (`@ns:name`) and gave the hint on spelling also for a
+  filter the caller may not read, a lock by a name without its module answered 404, and the
+  events of a filter that carries none answered 400 with its name and reason to anyone.
+  Upgrade: clients that read `params.filter` of a lock by filter get the name without `@`; a lock
+  by a name without its module (`POST /v1/locks`) answers 400 instead of 404; the events of a
+  filter that carries none answer 404 instead of 400 to a caller who may not read its type or
+  whose tenant has its module inactive.
+
+- **Module code acting for an invited agent gets `grant.reserved`, also on the caller's
+  handle and from `blockers`.** In an order of an invited agent, ending rights (an assignment,
+  group, membership or token) or moving a room is refused. Module code that did so on the
+  caller's handle, and `blockers()` asked on the caller's handle before such a delete, got 404
+  `rights.denied` (`reason: delegated`), the answer meant for the agent's own request; only a
+  carrier's handle got the documented 404 `grant.reserved`. Now all module code gets
+  `grant.reserved` (`reason: delegated`, `type`; `op_index` from an order, none from
+  `blockers()`). The agent's own request still gets `rights.denied`.
+  Upgrade: module code that tells this refusal by `rights.denied` checks for `grant.reserved`
+  with `reason: delegated` instead.
+
+- **A clone leaves out types whose prerequisite it leaves out.** When a clone left out a type
+  (`@noClone`, a facet marked `@noFreeze`, a type the caller cannot read, ...) that another type
+  of the object requires (`@requires`, `@requiresAll`), the clone failed on its end state with
+  409 `integrity.violated` (`type.precondition`), for example a deadline facet of a task that
+  stays with the original. The clone now leaves such a type out as well, and so on, at the source
+  and at its parts, and lists it in the new `omitted.prerequisite` (type names, as `noClone`). A
+  type whose prerequisite the source itself already misses (an object older than a `@requires`
+  of a new module version) still fails as before.
+  Parts and links now follow the types of the clone, not those of the source: a part that hangs
+  at a type the clone leaves out (a `@noClone` facet, or a type left out for its prerequisite) is
+  left out with it, and a link between objects of the clone whose target lost the type the
+  reference targets is left out; before, the clone failed with `reference.wrong_type`. Both are
+  reported by the type that went (`noClone`, `prerequisite`, or counted in `unreadable` for a
+  type the caller cannot read). A part all of whose types are left out no longer counts in
+  `omitted.unreadable` when the caller reads one of them: its types are listed instead. When the
+  source is itself a part and its clone loses the type that holds the link to its whole, the
+  clone is made without a whole, in the rooms of the whole, and the type is reported the same
+  way.
+  Upgrade: nothing to do; clients that read `omitted` find the new list `prerequisite`, and may
+  see a lower `unreadable` count.
+
+- **Bundled colors 0.16.0.** The image also bundles colors 0.16.0 from its signed release
+  (published from the repository `i3cm-farben`, so its entry in `deploy/modules.lock.json` names
+  the `url`). colors declares itself mandatory (`mandatory: true` in its package), so it is
+  active in every tenant, also right after `init-tenant`, and the module sync activates it in
+  existing tenants at the first start. (This entry first said a tenant administrator activates
+  it; that was wrong.) Some of its pages are still empty in this version.
+  Upgrade: nothing to do. A colors the operator installed in the same or a higher version is kept;
+  an older one is replaced by 0.16.0 at the next start (the log names both versions).
+
+- **Bundled tasks 0.8.0-alpha.8.** The image bundles tasks 0.8.0-alpha.8 from its signed release
+  instead of 0.8.0-alpha.5: `@weak` on the references for assignees, `escalateTo`, `concerns` and
+  editor, so a task no longer keeps what it points at from being deleted (the link ends);
+  `@noClone` on `tasks:Deadline` (a clone does not take the deadline over); an icon for the work
+  page, which is now listed only for accounts that see the module. It needs kernel 0.13.0-beta.2
+  with the features `clone`, `blockers` and `weak-references`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version.
+
+- **The history of a holder shows its links to objects deleted since.** In
+  `GET /v1/objects/{id}/versions`, a version that made or ended a link to an object deleted
+  since showed as `kinds: ["hidden"]` without account, even to a tenant administrator: the
+  other end counted only while it could be read now. That included the version a delete gives
+  the holder of a `@weak` link. Such versions now show as `reference` with the account of their
+  order to a caller who could read the deleted object: one who may read a type it carried when
+  it was deleted, in a room it lay in (of its own or through its whole), checked as a read of
+  the live object there (a hidden object counts only for a caller who may hide it). A type
+  detached before the order that deleted the object does not count; a type that the deleting
+  order itself detached does. Any other caller still sees `hidden`, as for every link to an
+  object it cannot read. Versions still name no other end.
+  Upgrade: nothing to do; clients see `reference` and the account where they saw `hidden`.
+
+- **`may(id, "write")` and attached parts, documented.** The module docs now say that
+  `may(id, "write")` without a type asks for every explicit type of the object, so it answers
+  `false` once another module attaches a part the identity may not write.
+  Upgrade: module code that checks before it changes its own part asks
+  `may(id, "write@<module>:<Type>")` instead; clients read `_may.writeTypes`.
+
+- **Weak links in transactions, documented.** The developer docs now say that no transaction hook
+  sees the holder of a weak link the kernel ends at a delete (no `unlink` or other kind in
+  `changed`), and that a pending weak link of an open transaction holds its target with the
+  transaction's delete lock: a delete by someone else is refused with `lock.held` and `holders`.
+  Upgrade: nothing to do; a module that must react to the end of a weak link uses a `delete` hook
+  on the target's type or a `leave` hook of a filter.
+
+## 0.13.0-beta.2 (2026-12-26)
+
+Pre-release of milestone 0.13, the second beta: the interfaces of 0.13 should now change only where
+a fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.2 is 0.13.0-beta.1 with the
+changes below; for an upgrade from 0.13.0-beta.1 only the upgrade notes below apply, from earlier
+versions also those of the releases since.
+
+- **Bundled tasks 0.8.0-alpha.5.** The image bundles tasks 0.8.0-alpha.5 from its signed release
+  instead of 0.8.0-alpha.3: clone marks on its task types (a task stays with the original), a
+  default view with icons, and subject, description and waiting reason searchable. It needs kernel
+  0.13.0-beta.1 with the features `clone` and `blockers`.
+  Upgrade: tenants with the bundled tasks get the new version at the next start, unless the
+  operator installed a tasks of the same or a higher version; the search index is rebuilt by
+  itself after the upgrade.
+
+- **Drone accounts of drone forms act for their module.** The drone account the kernel makes for a
+  module's drone form (`drone:<module>:<form>`) now carries `base:Registered` with key
+  `<module>:drone:<form>`, linked to the module's `base:Module`, as carriers and declared rooms do:
+  from its creation on, and every module sync registers such an account that lacks it (also one made
+  by an earlier version; a second sync writes nothing). Only an account the kernel created for the
+  form counts: the kernel is its creator and its first version carries the form's login. A drone
+  account a tenant made itself (`POST /v1/drones`, login `drone:<name>`) carries none, also when it
+  is deployed, nor does one a tenant gave a form's login; the kernel no longer takes such an
+  account for the form's deployment: the activation answers the warning `deployment.bad_drone` and
+  requests no deployment for the form. `POST /v1/drones` now refuses a name with a colon (400
+  `drone.bad_name`), so that no new name looks like a form's login. Unlike a carrier, a registered
+  drone account is placed, removed and moved by the tenant like any other account, and stays the
+  tenant's to delete while no approved or running deployment holds it; its deployment then gets a
+  new account, registered again.
+  Upgrade: module code that tells a module's accounts by `base:Registered` now finds its drone
+  accounts too; the first module sync after the upgrade registers the existing ones the kernel
+  made. Scripts that create drones choose names without a colon; existing accounts keep theirs.
+  An account a tenant made under a form's login is no longer taken for the form. Where a
+  deployment already holds such an account, it keeps it, unregistered: stop the deployment, have
+  the tenant's administrator delete the account, and the deployment gets an account of the
+  kernel's when it is approved again. Where an activation warns `deployment.bad_drone`, the
+  administrator deletes the account that holds the login; the module sync at the next start, or
+  the next activation, requests the deployment.
+
+- **Weak references.** A reference marked `@weak` (`"weak": true` in the catalog; feature
+  `weak-references` in `GET /v1/version`) protects no target: a delete of the target is not
+  refused with `object.referenced` for it, `GET /v1/objects/{id}/blockers` and `blockers` in
+  module code do not list it, and the delete ends its links in the same order (with `@mutual`, a
+  delete of either object). The live object at the other end gets a version, without the caller's
+  right to write it; a frozen object keeps its link. The delete ends weak links to everything it
+  removes (parts, and groups and memberships that end with a room or account), once all of it is
+  marked: links between objects it removes stay. A write lock someone else holds on the holder
+  (or an open transaction that wrote it) refuses the delete with `lock.held` until it ends. A
+  caller who may not read the holder learns nothing of it (`_written` counts the link in `hidden`;
+  `lock.held` and `order.retry` name no `id`, `mode`, `holder` or `expires`). No `link` or
+  `unlink` hook runs for a link ended so. `typecat` refuses `@weak` on `@partOf` (`weak.part_of`)
+  and where an end needs a link (`weak.required`); the kernel refuses such a catalog with
+  `reference.weak_not_allowed`. See
+  [References, rights and deletion](docs/developer/api.md#references-rights-and-deletion).
+  Upgrade: nothing changes for existing references. A module may mark references `@weak` with the
+  `@i3cm/lib` of this release; it then names `weak-references` in its `kernelFeatures`, since an
+  older kernel ignores the mark (the reference protects its target there).
+- **Module code reads an object its order deleted.** In the order that deleted an object (that
+  existed before the order), module code's `get` answers the object as it was before the order
+  (not as the order changed it before the delete), marked `"deleted": true` at the top level,
+  with its `references` as its links are now, and `ends` lists those links, with the rights the
+  caller had before the order; before, both answered `object.not_found`. So an `after` hook on
+  `delete` finds the references of its own module that point at the object and unlinks them.
+  Over HTTP, in other orders and for an object the same order (or its transaction) created, the
+  object stays not found. Upgrade: hooks that took `object.not_found` as "deleted" (a `commit`
+  hook of an order that updated and then deleted the object, say) now check `deleted` in the
+  answer of `get`.
+- **Fix: the blocker of a clone's link names the clone's type.** An entry for `base:clonedFrom`
+  in `object.referenced`, `GET /v1/objects/{id}/blockers` and `blockers` in module code named
+  `type: "*"`, since any object may hold that link; it now names the clone's own type (the first
+  type of it the caller reads that is not implied). Upgrade: a client that matched `"*"` there
+  matches the field `clonedFrom` instead.
+- **Fix: leave hooks at the end of an explicit transaction.** A `leave` filter hook for an object
+  deleted in a request of an explicit transaction got neither `deleted` nor `old` at the end, and
+  an object created by an earlier request of the transaction and deleted by a later one did not
+  leave its filters at all. So a module that releases what points at a deleted object in its
+  `leave` hook (records of a document, say) could not, and the end (also with `dry_run`) answered
+  409 `object.referenced`, or 409 `integrity.violated` with `reference.target_deleted` for a link
+  the transaction made whose holder the hook deleted. Now an object a request deletes leaves the
+  filters it was in just before that request, with `deleted` and `old` as at the end of an order,
+  before the reference check; within one request, as within an order, out and back is still
+  nothing. A link the transaction made is no longer checked when its holder is deleted as well.
+  `old` is kept for at most 1,000 deleted objects per order or request and 10,000 per
+  transaction; further `leave` hooks get `deleted` without `old` (before, an order kept the state
+  of every deleted object). Upgrade: nothing to do; a module's `leave` hook may now run at the
+  end of a transaction for an object an earlier request of it created (so it removes what it
+  recorded for that object), and gets no `old` beyond those limits.
+- **Fix: `blockers` for a whole the order deleted names what points at its parts.** In module
+  code, `blockers([id])` for an object the order deleted already listed only references to that
+  object, not to the parts deleted with it; it now lists those too, as for a live id. Upgrade:
+  nothing to do; the answer may now name more blockers.
+
+## 0.13.0-beta.1 (2026-12-26)
+
+Pre-release of milestone 0.13, the first beta: the interfaces of 0.13 should now change only where a
+fix needs it. The latest stable release stays 0.12.10. 0.13.0-beta.1 is 0.13.0-alpha.4 with the
+changes below; read the notes of 0.13.0-alpha.4, 0.13.0-alpha.3 and 0.13.0-alpha.2 for everything
+else. For an upgrade from 0.12.x, the upgrade notes of all these releases and the ones below apply;
+from 0.13.0-alpha.4, only the ones below.
+
+- **Fix: names shared across modules.** A bare attribute or reference end name that several
+  types at an object declare now means the one of the module that writes it: its own types (and
+  the types they extend), then the base's, else `path.ambiguous`. A module's named filter on an
+  attribute no longer fails to load (`path.ambiguous`) because another module, installed later,
+  attaches a type with an attribute of that name; nor does a link hook on an end another module
+  also declares, and such a hook no longer fires for the other module's reference. Module code
+  (`get`, `ends`, queries) reads the end of its module's own types: before, a foreign type attached
+  to an object could hide it silently, and the first end was used; an `unlink` by `end` from
+  module code means that end too. Rights paths and conditions resolve their ends for their module
+  the same way; they were refused as ambiguous before. So do placement rules and assurances, which
+  used to take the first end silently: where the end stays ambiguous (neither the rule's module
+  nor the base declares it, and two references of other modules do on the rule's type), the
+  catalog check now fails with `placement.trigger_not_datum`, `placement.bad_target` or
+  `assurance.bad_reference`, its `reason` starting with `path.ambiguous`. The paths of an aspect
+  (levels, columns) are read as the caller reads the object, not for the aspect's module: a view
+  over an object where several references have an end of the name answers 400 `path.ambiguous`
+  where it used to take the first; only whether a sort column is numeric is decided for the
+  aspect's module. A filter of a query over HTTP resolves a bare name for the module of its entry
+  type, then the base. Reads of an object's ends over HTTP name no
+  module, so there the name is no longer picked silently: `GET /v1/objects/{id}/ends/{end}` answers
+  400 `path.ambiguous` (params `end`, `references`), and the references of
+  `POST /v1/objects/batch` leave such an end out and list it in `referencesAmbiguous` (only where
+  the caller reads one of the types declaring it). A bare end in a write over HTTP where the object
+  carries several ends of the name answers `path.ambiguous` instead of `reference.unknown_end`.
+  Upgrade: a client that read such an end over HTTP gets the error now; the module that owns the
+  end reads it in its code. A module with a placement rule or assurance that names an end still
+  ambiguous is refused when installed and is not loaded at the next start (`loadError` in
+  `GET /v1/modules`) where it loaded before: run `typecat check` against the modules it is
+  installed with and rename the end in one of them. An aspect whose path names an end that two
+  types of one object declare fails for that object: rename the end, or keep the two types off
+  one object. See [modules.md](docs/developer/modules.md#names-shared-with-other-modules).
+- **The server stops on SIGTERM.** `i3cm-server serve` (PID 1 of the kernel image) ignored SIGTERM,
+  so `docker stop` or `podman stop` waited for its timeout and killed it (exit code 137). It now
+  stops on SIGTERM and SIGINT: no new connections, open event streams and long polls of named
+  filters and of the host controller end at once (a long poll answers with no events), other
+  open requests get at most 5 seconds, then the process exits with code 0. From the signal on, the
+  scheduler, the sweeps, the search index rebuild and the module sync start no new pass; one under
+  way gets the rest of the same grace. `i3cm-server dev` stops on SIGTERM too. See
+  [Stopping](docs/operator/README.md) for what a cut-off request leaves. Upgrade: nothing to
+  change in the deployment; clients of event streams and long polls reconnect as after any lost
+  connection, and a client whose order was cut off repeats it with its idempotency key.
+- **Bundled tasks 0.8.0-alpha.3.** The image bundles tasks 0.8.0-alpha.3 from its signed release
+  package (`deploy/modules.lock.json`) instead of 0.6.0; it needs kernel 0.13.0-alpha.2 or later
+  (`minKernel`). The module sync at the first start moves every tenant to the new version; a tasks
+  the operator installed with a lower version is replaced by the image's copy, one with a higher
+  version is kept. Upgrade: read the release notes of tasks 0.7 and 0.8 before deploying.
+- **Cloning as an order operation.** `{"op": "clone", "id": "<source>", "ref": "c", "room": "<room
+  id>"}` (or `sameRoomsAs` instead of `room`) makes a new object like the source, in orders,
+  explicit transactions and `order()` of module code. It takes over the types, values, content (by
+  its hash), texts, the links the source holds and its parts; a link between two objects of the
+  source that are both cloned links their clones, other links keep their target. Only the clone
+  itself (not its parts) links to its source over the new kernel reference `base:clonedFrom` (end
+  `clonedFrom` at the clone, lookup end `clones` at the source); only `clone` makes that link
+  (`link` on it is 400 `reference.kernel_managed`), `unlink` ends it. `"types": {"<type>": {...}}`
+  gives values over those taken over, to the object the operation names only, not to its parts,
+  before the hooks and the checks of the end state (400 `clone.unknown_type` for a type the clone
+  does not carry). A frozen source gives the state it was frozen in, texts included; the clone is
+  open, also with an `@autoFreeze` type. Left out: what the caller cannot read (counted), links to
+  deleted objects (listed by end; in practice only a frozen source still holds one, since references
+  of frozen objects do not protect their target), facets marked `@noClone` (by default every facet
+  marked `@noFreeze` and every facet a named filter names; `@keepOnClone` keeps the latter), a type
+  marked `@noClone` that is no facet when the object carries a type of another module not so marked,
+  parts whose type is marked `@notClonable`, attributes and references marked `@noClone`, and values
+  unique per attribute. A required value or reference left empty is checked on the end state
+  (`value.required`), so a later operation of the order may set it. The answer names the clone in
+  `created` and reports per `ref` in `cloned`: `{"from", "parts", "omitted": {"unreadable",
+  "deletedLinks", "noClone"}}`. Errors: 404 `object.not_found` for a source the caller cannot read,
+  409 `object.no_clone` (`params.id`, `params.type` when readable) for a source carrying a type
+  marked `@notClonable` or a structural type of the base (rooms, groups, memberships, assignments,
+  accounts, settings) or a module's subtype of one, and with `params.reason` when nothing of the
+  source is left to clone, 400 `clone.room_at_part` for `room` at the clone of a part (it hangs at
+  the same whole), 409 `object.frozen` for a part of a frozen whole, 409 `clone.too_many_parts`
+  beyond 10 000 parts, 409 `clone.too_many_links` beyond 10 000 links of the object and its parts
+  together, 409 `order.retry` when the source kept changing while it was read (the source and its
+  parts are held shared until the order ends, and read again under the hold; a later operation of
+  the order that meets an object a later order changed first answers `order.retry`). A part hanging
+  at two objects of the source is cloned once. Module hooks: the `create` hooks of every type taken
+  over run per object of the clone, with `op` in the shape of a create and the new parameter
+  `clonedFrom`, and the right `create` is checked after the `before` hooks, as for a create; links
+  taken over run no `link` hooks; transaction hooks see `kinds: ["create"]`. `_may` of `GET
+  /v1/objects/{id}` gains `clone`, `GET /v1/types/{type}` gains `clonable` and `leftOutOnClone`,
+  `GET /v1/version` lists the feature `clone`. The Rust client gains `Order::clone_object`,
+  `OrderResult::cloned` and `May::clone`.
+- **typecat: `@noClone`, `@keepOnClone`, `@notClonable`.** `@noClone` on a type, an attribute or
+  a reference the type holds (not on `@partOf`: `noClone.part_of`; a warning `noClone.required` on
+  a required attribute; a warning `unique.required_part` on a required `@unique` or `@uniqueIn`
+  attribute of a part, which a clone of its whole leaves empty); `@keepOnClone` on a facet;
+  `@notClonable` on any type. All three are inherited; `@keepOnClone` with `@noClone`,
+  `@notClonable` or `@noFreeze` in one line of inheritance is `clone.conflict`. The end names
+  `clonedFrom` and `clones` are reserved: a module reference with such an end is
+  `reference.reserved_end`; a package built before that brings one keeps it at its type and its
+  subtypes, elsewhere the name means the kernel's end.
+
+- **Deleting keeps links; live references protect their target.** A delete puts the mark on the
+  object and leaves its links standing; the objects at their other ends get no new version (the
+  wholes of a deleted part still do). Only the kernel's records of rights end with what they belong
+  to (assignments, memberships, settings of an account or group). In exchange the kernel refuses at
+  the end of the order, after the `delete` hooks, with 409 `object.referenced` when a live reference
+  from an object outside the deleted set points at an object in it. The refusal names up to 100
+  references the caller may read in `params.blockers` (`object`, `type`, `field`, `target` or
+  `null`, `transaction` for a pending reference of an open transaction), their number in `total`
+  (counted up to 1000, `total_capped: true` beyond), `more_hidden` for others, and `hidden_settings`
+  when one of those is held by a person's own settings (which not even a tenant administrator
+  reads); a dry run answers the same. The check covers every delete of the order, also those of
+  hooks and called operations. Module code asks beforehand with the new host function `blockers`
+  (WIT `i3cm:module@0.13.0`), read-only, without aborting its order; a live id the handle cannot
+  read answers `object.not_found`, an id the order deleted already needs no read right, and a trial
+  refusal that would name what the handle cannot read answers `blockers.unavailable`. A live object
+  may unlink one that is deleted already, whichever side holds the reference. References inside the
+  deleted set, from deleted or frozen objects, placements and the kernel's own references (room
+  tree, records of rights, sponsor and delegation, module references) do not count; references of
+  hidden objects do. A clone's link `clonedFrom` protects its source like any reference: unlink it
+  (or delete the clone) before deleting the source. `GET /v1/objects/{id}/blockers` lists them all,
+  paged with `after`, for a caller who may delete the object; it takes the row locks of the delete
+  and answers its other refusals. A new link to a deleted object is refused with 409
+  `object.deleted`. Rights and filter paths no longer lead through deleted objects. See
+  [Deleting](docs/developer/api.md#references-rights-and-deletion).
+
+- **Deleting or freezing a whole through its original type (transition rule).** Deleting or
+  freezing a whole object needs `delete` (`freeze`) in one of its rooms (as before: its own
+  placements and those through its whole or a placement rule) on `*` or on one type the object
+  has carried without a break since its creation and that the caller may read. Types attached
+  later, facets (`@requires`, `@requiresAll`, `@imprintsOn`) and failure types never count; a
+  right on them only detaches them. The rights on the other types are no longer needed. Blocks,
+  `@noFreeze`, locks and the `delete` hooks of all types of the object stop it as before. The
+  same rule answers `_may.delete`, `_may.freeze`, `may(id, "delete")`, `may(id, "freeze")` and
+  `GET /v1/objects/{id}/blockers`. The rule holds until profiles name no types for deleting.
+  An object created in an explicit transaction has its original types also in the later
+  requests of the transaction. A refusal names in `params.type` only a type the caller reads at
+  the object, else `*`.
+- **`_may.writeTypes`.** `_may` of `GET /v1/objects/{id}` names, per explicit type the caller
+  can see, whether the caller may write that type part, so a client offers writing where a type
+  of another module hangs that the caller may not write (`_may.write` stays `false` there). The
+  Rust client gains `May::write_types`; `May` is no longer `Copy`. Upgrade: Rust code that
+  copied a `May` clones it (`.clone()`); other clients ignore the new field or use it.
+- **Fix: deleted targets below a frozen object in views.** A target deleted after its frozen
+  object was frozen showed in `ends` and through `via`, but views left it out below the frozen
+  object and its pinned node `p:<frozen>:<target>` answered 404. It shows there pinned, as the
+  other targets, until it is removed for good; pinned entries carry no `changedAt`. Upgrade: a
+  client that reads `changedAt` of every entry of a view takes it as absent on pinned entries.
+- **Fix: a locked part the caller cannot read.** Deleting (or otherwise changing) an object
+  whose part someone else holds (an open transaction that wrote it, a lock) answered 404
+  `rights.denied` without parameters when the caller could not read the part, as if the object
+  were unknown. It answers 409 `lock.held` (params `mode`, or `scope` for an office session),
+  naming neither the part nor the holder. Upgrade: a client that took this 404 for a missing
+  object now gets 409 and can repeat the order once the lock is gone.
+- **Fix: failed attempts in a transaction.** Detaching a processing type (or deleting its object)
+  in a request of an explicit transaction dropped the failed attempts of that work at once, and a
+  rollback did not bring them back: work that failed inside transactions never reached its limit
+  of attempts. The attempts now go at the end of the transaction; a rollback keeps them.
+- **Fix: group memberships in a transaction.** Creating, linking or deleting a
+  `base:GroupMembership` inside an explicit transaction is now refused with 400 `tx.unsupported`
+  (and aborts the transaction), as documented and as for rooms and assignments: a membership
+  changes rights, which cannot wait for the end of a transaction. Upgrade: this also hits module
+  hooks that write memberships while they run in such a transaction (for example a hook that adds
+  a member when an account is attached): such orders now fail where 0.13.0-alpha.4 let them
+  through; run them outside a transaction.
+- **Fix: lock by filter without read.** `POST /v1/locks {"filter": …}` on a filter whose type
+  the caller may read nowhere answered 200 with nothing locked; it now answers 404
+  `filter.unknown`, as `GET /v1/filters/{name}/events` does. An unknown filter is 404 as well
+  (it was 400). Upgrade: a client that fetches work with a lock by filter takes 404
+  `filter.unknown` as "no such filter for this caller", not as "nothing to do"; code that matched
+  status 400 for an unknown filter matches 404.
+- **Feature `list-search`.** `GET /v1/version` names `list-search` among its `features`: the
+  lists take the search slot (`q`, `prefix`). `blockers` names that references protect their
+  target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code).
+
+### Upgrade notes
+
+- After the upgrade every object a caller reads can be cloned where the caller may create its
+  types, also objects of modules built before cloning existed. Where that is wrong for a type,
+  rebuild its module with `@notClonable` (no clone at all) or `@noClone` (left out of clones).
+  typecat now warns `noClone.required` and `unique.required_part` and refuses module references
+  with an end named `clonedFrom` or `clones` (`reference.reserved_end`).
+- A clone runs only the `create` hooks of the types it takes over; the links, content and texts
+  it takes over run no `link`, `content` or `text` hooks. A module that keeps sums or counters in
+  such hooks (a balance per account over the lines that link to it) handles clones in its `create`
+  hook, where the parameter `clonedFrom` is set.
+- In `order()` of module code, an order that contains a `clone` answers `cloned` beside
+  `conflicts`, and refuses a local name (`ref`) `cloned` with `order.bad_local`; orders without a
+  clone are unchanged.
+- The kernel adds the reference `base:clonedFrom` to the catalog: the schema gets its table at
+  the first start, nothing to do.
+- A module package built before the end names `clonedFrom` and `clones` were reserved still
+  loads, with a warning in the log; at the module's type its end keeps the name and hides the
+  kernel's, also at an object that carries types of other modules besides and in a path that names
+  no type. Rebuild such a module with another end name.
+- Modules must release their references before an object they point at is deleted: unlink them
+  (or delete the referencing objects) in the same order or earlier, or in the module's `delete`
+  hook, which may add `unlink` of its own module's references with the caller's rights. Deletes
+  that used to end such links now fail with `object.referenced`. A required reference cannot be
+  unlinked: the referencing object has to be deleted or ended first.
+- Clients that expected the other end of a deleted object's link to get a new version no longer
+  see one.
+- Deleting an object that an open explicit transaction holds only through a pending reference
+  (it links to it) is now refused with 409 `object.referenced`, the entry naming the
+  `transaction`, instead of 409 `lock.held` with `holders`. Clients and modules that waited for
+  or retried on `lock.held` there should treat this `object.referenced` the same way: it goes
+  away when the transaction ends without the reference or is rolled back. A delete lock of a
+  transaction without such a reference still answers `lock.held`.
+- `base:ModuleConfig.colorScheme` and the references of a person's settings protect their target
+  like any other reference: a chosen color scheme (or anything else a setting points at) cannot be
+  deleted while a setting or a module configuration names it.
+- Who may delete or freeze an object changes. A caller with `delete` (`freeze`) on the type an
+  object was created with may now delete (freeze) it also when another module attached a type
+  later on which the caller holds no right (a task, a mark, an annotation): such a type no longer
+  blocks deleting the whole. A caller whose right is only on a type attached later, a facet or a
+  failure type can no longer delete or freeze the whole, also where it held the right on every
+  type the object carried; it can still detach that type. A type that was detached and attached
+  again counts as attached later, except inside the explicit transaction that created the object:
+  every type the object carries when that transaction ends counts as carried since its creation.
+  Modules that must keep a part they attach (open work, bookkeeping) refuse in their `delete`
+  hook; modules whose profiles give `delete` on a type objects are created with check where
+  they give it. A refusal names in `params.type` only a type the caller may read, else `*`.
+
 ## 0.13.0-alpha.4 (2026-12-25)
 
 Pre-release of milestone 0.13: interfaces added here may still change before 0.13.0. The latest

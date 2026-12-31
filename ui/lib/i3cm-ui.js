@@ -46,8 +46,13 @@ export function registerFileAction(action) {
 }
 
 export { apiPath } from "./api-path.js";
-// the search slot of the server's lists: its query parameters and whether the server takes them
-export { slotParams, withSlot, listSearch, aborted } from "./search-slot.js";
+// the search slot of the server's lists: its query parameters and whether the server takes them;
+// without them, the filter of the entries already loaded
+export { slotParams, withSlot, listSearch, aborted, matchesLoaded, loadedFilter } from "./search-slot.js";
+// the features a server names (GET /v1/version), and the address parameter `fo` of <base-folder>
+// (the folder selected; reserved by the frame, a page does not use the name itself)
+export { serverFeatures, hasFeature } from "./features.js";
+export { FOLDER_PARAM, addressFolder, withFolder } from "./folders.js";
 
 // helpers for tool pages built from the frame's <base-code-editor>, <base-diagram> and
 // <base-issue-list> (registered by the frame for every page)

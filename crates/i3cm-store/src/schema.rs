@@ -98,6 +98,16 @@ ALTER TABLE lease ADD COLUMN IF NOT EXISTS wopi_lock_id text;
 ALTER TABLE lease ADD COLUMN IF NOT EXISTS part boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS wopi_session (tenant_id uuid NOT NULL, hash text PRIMARY KEY, account uuid NOT NULL, object_id uuid NOT NULL, mode text NOT NULL, expires_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS wopi_buffer (tenant_id uuid NOT NULL, object_id uuid NOT NULL, sha256 text NOT NULL, size bigint NOT NULL, media_type text NOT NULL, lease_id text NOT NULL, account uuid NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, object_id));
+-- a pass has a public id beside its token (a save conflict names it as its session), the version
+-- the editor stands on (set when the pass is issued, moved by each save of the pass) and the
+-- name, file name and media type the person saw; passes issued before get an id, the rest empty
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS id uuid NOT NULL DEFAULT gen_random_uuid();
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS version_at_open bigint;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS name text;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS filename text;
+ALTER TABLE wopi_session ADD COLUMN IF NOT EXISTS media_type text;
+-- the pass that last wrote an autosave buffer (empty for buffers written before)
+ALTER TABLE wopi_buffer ADD COLUMN IF NOT EXISTS session uuid;
 -- breaking a lock is a transaction of its own (`function = 'break'`) with a line in `txn_audit`;
 -- `lease_break` keeps the breaks recorded before and is no longer written
 CREATE TABLE IF NOT EXISTS lease_break (tenant_id uuid NOT NULL, lease text NOT NULL, broken_by uuid NOT NULL, holder uuid NOT NULL, at timestamptz NOT NULL DEFAULT now());
@@ -279,6 +289,14 @@ CREATE TABLE IF NOT EXISTS module_room (tenant_id uuid NOT NULL, name text NOT N
 -- only, no version of the object; hiding and showing again are lines in txn_audit
 CREATE TABLE IF NOT EXISTS object_hidden (tenant_id uuid NOT NULL, object_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, reason text, PRIMARY KEY (tenant_id, object_id));
 DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_hidden' AND column_name = 'txn') THEN ALTER TABLE object_hidden DROP COLUMN txn; END IF; END $$;
+-- rooms protected against writing: a path through one of them grants only reading, earlier
+-- versions, derived texts and the protection itself (to everyone but the kernel); the current
+-- state only, no version of the room; protecting and lifting are lines in txn_audit
+CREATE TABLE IF NOT EXISTS room_protect (tenant_id uuid NOT NULL, room_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT now(), by_account uuid NOT NULL, on_behalf_of uuid, PRIMARY KEY (tenant_id, room_id));
+-- objects a placement rule passed over because its move would have gone into or out of the
+-- protected room `room_id` (or one below it): the order that lifts that protection applies the
+-- rules to them again. A row too many only makes the rules look once more.
+CREATE TABLE IF NOT EXISTS rules_deferred (tenant_id uuid NOT NULL, room_id uuid NOT NULL, object_id uuid NOT NULL, PRIMARY KEY (tenant_id, room_id, object_id));
 -- the own room of a person account (outside the tree under the root), created at its first use
 CREATE TABLE IF NOT EXISTS person_room (tenant_id uuid NOT NULL, account uuid NOT NULL, room_id uuid NOT NULL, PRIMARY KEY (tenant_id, account));
 CREATE UNIQUE INDEX IF NOT EXISTS person_room_room ON person_room (tenant_id, room_id);
@@ -360,6 +378,8 @@ CREATE INDEX IF NOT EXISTS module_room_unstamped ON module_room (tenant_id) WHER
 CREATE INDEX IF NOT EXISTS module_carrier_unstamped ON module_carrier (tenant_id) WHERE txn IS NULL;
 CREATE INDEX IF NOT EXISTS module_version_unstamped ON module_version (tenant_id) WHERE txn IS NULL;
 CREATE INDEX IF NOT EXISTS module_active_unstamped ON module_active (tenant_id) WHERE txn IS NULL;
+-- the sign-in looks up whether a token's account is a module's carrier (it never signs in)
+CREATE INDEX IF NOT EXISTS module_carrier_account ON module_carrier (tenant_id, account);
 -- once: count the rows written before blobs were counted per tenant; the writers wait meanwhile,
 -- so every row is counted exactly once (the triggers count from here on; a new database has no
 -- templates of an earlier version)
@@ -471,6 +491,7 @@ CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_gran
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON person_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON token_hash FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON object_hidden FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
+CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON room_protect FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_room FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_carrier FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
 CREATE OR REPLACE TRIGGER i3cm_tx BEFORE INSERT OR UPDATE OR DELETE ON module_version FOR EACH ROW WHEN (current_setting('i3cm.tx', true) <> '') EXECUTE FUNCTION i3cm_tx_refuse();
@@ -816,6 +837,14 @@ pub fn catalog_ddl(m: &Model) -> Vec<String> {
         out.push(format!("CREATE INDEX IF NOT EXISTS {tb}_to ON {tb} (tenant_id, valid_to) WHERE valid_to IS NOT NULL"));
         out.extend(tx_ddl(&tb));
     }
+    if let (Some(room), Some(structure)) = (m.type_def(i3cm_core::catalog::ROOM), m.type_def(i3cm_core::catalog::STRUCTURE)) {
+        out.push(structure_name_migration(&type_table(room), &type_table(structure)));
+        // the folder lists page by name
+        let st = type_table(structure);
+        out.push(format!(
+            "CREATE INDEX IF NOT EXISTS {st}_name_order ON {st} (tenant_id, lower(coalesce(\"name\", '')), object_id) WHERE valid_to IS NULL"
+        ));
+    }
     if let Some(parent) = m.ref_def("base:Room.parent") {
         out.push(rooms_migration(&ref_table(parent), m.catalog.references.iter().filter(|r| r.part_of).map(ref_table).collect()));
     }
@@ -859,6 +888,29 @@ IF to_regclass('object_room') IS NOT NULL AND EXISTS (SELECT 1 FROM object_room 
 {per_ref}  END LOOP;
   DELETE FROM object_room p WHERE p.origin='whole' AND p.valid_to IS NULL
     AND EXISTS (SELECT 1 FROM object_room q WHERE q.tenant_id=p.tenant_id AND q.object_id=p.object_id AND q.room_id=p.room_id AND q.valid_to IS NULL AND starts_with(q.origin, 'whole:'));
+END IF;
+END $$;"
+    )
+}
+
+/// Once per database: the names of rooms move from the rows of `base:Room` to those of
+/// `base:Structure`, which declares `name` since rooms and folders share it (every version, so
+/// reads at an earlier version find the name as well). A database without a column `name` at the
+/// rooms (set up by this version) has nothing to move. The old column stays, unused.
+fn structure_name_migration(room: &str, structure: &str) -> String {
+    format!(
+        "DO $$ BEGIN
+IF to_regclass('kern_migration') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kern_migration WHERE name='structure-name-0.13')
+  AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{room}' AND column_name = 'name') THEN
+  INSERT INTO {structure} (tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\")
+    SELECT tenant_id, object_id, valid_from, valid_to, deleted_at, pending_tx, closing_tx, \"name\" FROM {room} ON CONFLICT DO NOTHING;
+  -- the search index finds the name under the part that holds it now (the rights on it are
+  -- those on the room); the next rebuild of an object writes its rows anew
+  IF to_regclass('search_doc') IS NOT NULL THEN
+    INSERT INTO search_doc (tenant_id, object_id, type, cfg, tsv, updated_txn, truncated)
+      SELECT tenant_id, object_id, 'base:Structure', cfg, tsv, updated_txn, truncated FROM search_doc WHERE type = 'base:Room' ON CONFLICT DO NOTHING;
+  END IF;
+  INSERT INTO kern_migration (name) VALUES ('structure-name-0.13');
 END IF;
 END $$;"
     )

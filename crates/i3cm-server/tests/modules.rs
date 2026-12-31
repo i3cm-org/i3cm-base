@@ -128,7 +128,7 @@ impl Env {
     }
 
     async fn with_dir_trust(model: &Path, url: &str, dir: &Path, trust: &i3cm_server::install::Trust) -> Env {
-        let data = std::env::temp_dir().join(format!("i3cm-mod-data-{}", uuid::Uuid::new_v4()));
+        let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mod-data-{}", uuid::Uuid::new_v4()));
         let store = Store::connect(url, i3cm_server::load_catalog(model).unwrap(), 16).await.unwrap().with_files(&data).unwrap();
         let rt = i3cm_server::runtime_with(&store, dir, trust).unwrap();
         // tests run side by side on one database: a collision with another test's writes answers
@@ -205,8 +205,18 @@ fn activation_makes_the_module_visible_per_tenant() {
         assert_eq!(ex["active"], false);
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
-        assert_eq!(a["carriers"], json!(["example:system", "example:routine"]));
-        assert_eq!(a["profiles"], json!(["example:writer", "example:failures", "example:roomReader", "example:configurator"]));
+        assert_eq!(a["carriers"], json!(["example:system", "example:routine", "example:desk"]));
+        assert_eq!(
+            a["profiles"],
+            json!([
+                "example:writer",
+                "example:failures",
+                "example:roomReader",
+                "example:configurator",
+                "example:deskReader",
+                "example:deskAdmin"
+            ])
+        );
         // the writer profile reaches the root room: shown red
         assert_eq!(a["rights"][0]["color"], "red");
         let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
@@ -292,6 +302,65 @@ fn operations_write_call_and_impersonate_in_one_order() {
         let (code, v) = e.op("stampDenied", json!({})).await;
         // the kernel's error passes through module code unchanged and keeps its status (0.6.5)
         assert_eq!((code, v["error_id"].as_str()), (404, Some("module.impersonate_denied")), "{v}");
+    });
+}
+
+/// Each call of module code leaves one line in the log with module, version, kind, operation,
+/// a hook's phase and event, tenant, duration and outcome; with the threshold at 0 at `info`,
+/// never with arguments or answers.
+#[test]
+fn every_module_call_is_logged_with_its_duration() {
+    use tracing::instrument::WithSubscriber;
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        e.rt.set_call_log_ms(0);
+        let admin = e.store.account_by_login(e.tenant, "admin").await.unwrap();
+        let ctx = e.store.ctx(e.tenant, admin).await.unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sub = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+            let sink = log.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || LogSink(sink.clone()))
+                .with_max_level(tracing::Level::INFO)
+                .finish()
+        };
+        let text = |log: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let line_of = |text: &str, op: &str| {
+            text.lines()
+                .find(|l| l.contains("module call") && l.contains(&format!("op=\"{op}\"")))
+                .unwrap_or_else(|| panic!("no line for {op}: {text}"))
+                .to_string()
+        };
+        let v = e.rt.run_op(&ctx, "example", "greet", &json!({"name": "Secret-Ada"}), None).with_subscriber(sub(&log)).await.unwrap();
+        let all = text(&log);
+        let line = line_of(&all, "greet");
+        assert!(line.contains(" INFO "), "{line}");
+        assert!(line.contains("module=\"example\"") && line.contains("version=\"1.1.0\"") && line.contains("kind=\"operation\""), "{line}");
+        assert!(
+            line.contains(&format!("tenant={}", e.tenant)) && line.contains("duration_ms=") && line.contains("outcome=\"ok\""),
+            "{line}"
+        );
+        assert!(!all.contains("Secret-Ada"), "no arguments or answers in the log: {all} ({v})");
+        // a hook: its phase and event; a refusal: the error id the code returned
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let order: i3cm_store::order::Order =
+            serde_json::from_value(json!({"ops": [{"op": "create", "types": {"example:Note": {"title": "forbidden-Secret-Bob"}}}]}))
+                .unwrap();
+        let mut c = ctx.clone();
+        let refused = e.rt.execute(&mut c, &order).with_subscriber(sub(&log)).await.unwrap_err();
+        assert_eq!(refused.error_id, "example.forbidden_title");
+        let all = text(&log);
+        let line = line_of(&all, "checkNote");
+        assert!(line.contains("kind=\"hook\"") && line.contains("phase=\"before\"") && line.contains("on=\"create\""), "{line}");
+        assert!(line.contains("outcome=\"example.forbidden_title\""), "{line}");
+        assert!(!all.contains("Secret-Bob"), "{all}");
+        // the default threshold: a quick call stays below `info`
+        e.rt.set_call_log_ms(i3cm_wasm::CALL_LOG_MS);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        e.rt.run_op(&ctx, "example", "greet", &json!({}), None).with_subscriber(sub(&log)).await.unwrap();
+        assert!(!text(&log).contains("module call"), "{}", text(&log));
     });
 }
 
@@ -847,6 +916,43 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         assert_eq!(r.status().as_u16(), 401);
         let r = http.get(format!("http://{addr}/v1/operator/registry")).bearer_auth("x".repeat(40)).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 200);
+        // a dry run: every check, nothing kept (no file in the modules directory, no package
+        // recorded), the module and version, and per tenant where it is active a report (none:
+        // the module is not active anywhere)
+        let install = |q: &'static str, b: Value| {
+            let http = http.clone();
+            async move {
+                let r = http.post(format!("http://{addr}/v1/operator/modules/install{q}")).bearer_auth("x".repeat(40)).json(&b).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap())
+            }
+        };
+        let packages = || {
+            let http = http.clone();
+            async move {
+                http.get(format!("http://{addr}/v1/operator/packages")).bearer_auth("x".repeat(40)).send().await.unwrap().json::<Value>().await.unwrap()
+            }
+        };
+        let pkgs_before = packages().await;
+        for q in ["?dry_run=true", "?dry_run"] {
+            let (code, v) = install(q, json!({"name": "example", "version": "0.6.0"})).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!((v["dry_run"].as_bool(), v["module"].as_str(), v["version"].as_str()), (Some(true), Some("example"), Some("0.6.0")), "{v}");
+            assert_eq!(v["tenants"], json!([]), "{v}");
+            assert_eq!(v["installed"]["module"], "example", "{v}");
+            assert!(v["installed"]["files"].as_array().unwrap().iter().any(|f| f == "example.wasm"), "{v}");
+            assert!(v.get("note").is_none(), "{v}");
+        }
+        assert!(std::fs::read_dir(&mods2).unwrap().filter_map(|e| e.ok()).all(|e| e.file_name() == ".lock"), "nothing but the lock in the modules directory");
+        assert_eq!(packages().await, pkgs_before, "no package recorded");
+        // the refusals are the same as without dry run
+        for b in [json!({"name": "nothing"}), json!({"version": "0.6.0"}), json!({"name": "example", "version": "9.9.9"})] {
+            let (code_dry, dry) = install("?dry_run=true", b.clone()).await;
+            let (code, real) = install("", b.clone()).await;
+            assert_eq!((code_dry, &dry["error_id"]), (code, &real["error_id"]), "{b}: {dry} / {real}");
+            assert_ne!(code, 200, "{real}");
+        }
+        let (code, v) = install("?dry_run=maybe", json!({"name": "example"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("install.bad_dry_run")), "{v}");
         let r = http.post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
         let code = r.status().as_u16();
         assert_eq!(code, 200, "{}", r.text().await.unwrap());
@@ -860,6 +966,18 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         let ex = v["packages"].as_array().unwrap().iter().find(|p| p["name"] == "example").cloned().unwrap_or_default();
         assert_eq!((ex["version"].as_str(), ex["sha256"].as_str()), (Some("0.6.0"), entry["sha256"].as_str()), "{v}");
         assert!(ex["installedAt"].as_str().is_some_and(|t| t.ends_with('Z')) && ex["history"].as_array().is_some_and(|h| !h.is_empty()), "{v}");
+        // without a version: only pre-releases, or no SemVer version, keep their own error ids
+        for (versions, id) in [(["0.7.0-rc.1", "0.7.0-rc.2"], "registry.only_prereleases"), (["latest", "1.0"], "registry.bad_version")] {
+            let modules: Vec<Value> = versions
+                .iter()
+                .map(|v| json!({"name": "example", "version": v, "sha256": entry["sha256"], "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())}))
+                .collect();
+            std::fs::write(&reg, json!({"format": 1, "modules": modules}).to_string()).unwrap();
+            for q in ["?dry_run=true", ""] {
+                let (code, v) = install(q, json!({"name": "example"})).await;
+                assert_eq!((code, v["error_id"].as_str()), (400, Some(id)), "{q}: {v}");
+            }
+        }
         // a registry entry with a wrong checksum is refused before anything is installed
         std::fs::write(&reg, json!({"format": 1, "modules": [{
             "name": "example", "version": "0.6.0", "sha256": "00", "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
@@ -1298,6 +1416,73 @@ fn example_catalog_variant(tag: &str, edit: impl Fn(&mut Value)) -> PathBuf {
     p
 }
 
+/// The dry run of an installation reports per tenant the sync the next start would run with the
+/// new catalog (here a new version of a mandatory module: a profile gone, one changed, one and a
+/// carrier new), the profile no longer defined under `withdraws`; nothing of it is kept, and the
+/// real sync afterwards does what the dry run said.
+#[test]
+fn a_dry_run_of_an_installation_reports_the_sync_and_keeps_nothing() {
+    rt().block_on(async {
+        let url = db_named("install_dry_run");
+        let v1 = example_catalog_variant("dry-v1", |_| {});
+        let store = Store::connect(&url, i3cm_server::load_catalog(&v1).unwrap(), 8).await.unwrap();
+        let init = store.init_tenant(&format!("dry-{}", uuid::Uuid::new_v4()), "admin").await.unwrap();
+        let v2 = example_catalog_variant("dry-v2", |ex| {
+            let profiles = ex["profiles"].as_array_mut().unwrap();
+            profiles.retain(|p| p["name"] != "example:roomReader");
+            let writer = profiles.iter_mut().find(|p| p["name"] == "example:writer").unwrap();
+            writer["rights"][0]["art"] = json!(["read", "write", "delete"]);
+            profiles.push(json!({"name": "example:auditor", "rights": [{"sign": "+", "art": ["read"], "types": ["example:Note"], "room": "example"}]}));
+            ex["carriers"].as_array_mut().unwrap().push(json!({"name": "example:helper", "profiles": ["example:auditor"]}));
+        });
+        let c = store.client().await.unwrap();
+        let (cref, tenant) = (&c, init.tenant);
+        let state = move || async move {
+            let mut out = vec![];
+            for q in [
+                "SELECT string_agg(name, ',' ORDER BY name) FROM profile WHERE tenant_id=$1",
+                "SELECT string_agg(profile || idx || array_to_string(arts, '+'), ',' ORDER BY profile, idx) FROM profile_right WHERE tenant_id=$1",
+                "SELECT string_agg(name, ',' ORDER BY name) FROM module_carrier WHERE tenant_id=$1",
+                "SELECT count(*)::text FROM object WHERE tenant_id=$1",
+                "SELECT coalesce(max(seq), 0)::text FROM tenant_clock WHERE tenant_id=$1",
+                "SELECT count(*)::text FROM txn WHERE tenant_id=$1",
+                "SELECT coalesce(string_agg(state || complete::text, ','), '') FROM tenant_sync WHERE tenant_id=$1",
+            ] {
+                out.push(cref.query_one(q, &[&tenant]).await.unwrap().get::<_, Option<String>>(0).unwrap_or_default());
+            }
+            out
+        };
+        let before = state().await;
+        let tenants = store.install_dry_run(i3cm_server::load_catalog(&v2).unwrap(), "example").await.unwrap();
+        let t = tenants.iter().find(|t| t["tenant"] == json!(init.tenant)).unwrap_or_else(|| panic!("{tenants:?}"));
+        let r = &t["report"];
+        let changes: Vec<&str> = r["changes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for want in ["example: profile example:auditor created", "example: profile example:writer updated", "example: carrier example:helper created"] {
+            assert!(changes.contains(&want), "{r}");
+        }
+        assert_eq!(
+            r["withdraws"],
+            json!([{"id": "profiles.retired", "params": {"module": "example", "profile": "example:roomReader"},
+                "description": "example: profile example:roomReader is no longer defined by the module (kept)"}]),
+            "{r}"
+        );
+        // named once: under withdraws, not again among the warnings
+        assert!(!r["warnings"].to_string().contains("roomReader"), "{r}");
+        assert_eq!(state().await, before, "the dry run kept nothing");
+        // the module unknown to the catalog: refused
+        let e = store.install_dry_run(i3cm_server::load_catalog(&v2).unwrap(), "nothing").await.unwrap_err();
+        assert_eq!(e.error_id, "module.not_installed");
+        // the real sync with the new catalog does what the dry run said
+        let store2 = Store::connect(&url, i3cm_server::load_catalog(&v2).unwrap(), 4).await.unwrap();
+        let s = store2.sync_modules(init.tenant).await.unwrap();
+        for want in ["example: profile example:auditor created", "example: profile example:writer updated", "example: carrier example:helper created"] {
+            assert!(s.changes.iter().any(|c| c == want), "{s:?}");
+        }
+        assert_eq!(s.report()["withdraws"], r["withdraws"], "{s:?}");
+        assert_ne!(state().await, before);
+    });
+}
+
 #[test]
 fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_synced() {
     rt().block_on(async {
@@ -1317,7 +1502,16 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
             .collect();
         assert_eq!(
             profiles,
-            vec!["example:configurator".to_string(), "example:failures".to_string(), "example:roomReader".to_string(), "example:writer".to_string()]
+            [
+                "example:configurator",
+                "example:deskAdmin",
+                "example:deskReader",
+                "example:failures",
+                "example:roomReader",
+                "example:writer"
+            ]
+            .map(String::from)
+            .to_vec()
         );
         let sys = store.module_carrier(init.tenant, "example", "example:system").await.expect("carrier of the mandatory module");
         assert!(store.module_active(init.tenant, "example").await.unwrap());
@@ -1630,6 +1824,103 @@ fn filter_hooks_fire_on_enter_and_leave_and_content_hooks_on_every_write_path() 
     });
 }
 
+/// A type of another module attached to an object brings an end named like one of the
+/// module's own (`children`): module code still reads its own end, over HTTP the name is
+/// ambiguous (`referencesAmbiguous`, `GET …/ends/{end}` 400 `path.ambiguous`), never silently one.
+#[test]
+fn a_foreign_end_of_the_same_name_does_not_hide_the_modules_own() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "clash", "requires": ["base", "example"], "rooms": [],
+            "profiles": [{"name": "clash:labelReader", "rights": [{"sign": "+", "art": ["read"], "types": ["clash:Label"], "room": "root"}]}],
+            "i18n": {}, "mandatory": true}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Tag", "ns": "clash", "local": "Tag", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": ["example:Note"]}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["types"].as_array_mut().unwrap().push(json!({"name": "clash:Label", "ns": "clash", "local": "Label", "abstract": false,
+            "extends": null, "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [],
+            "brings": [], "content": null, "textTypes": []}));
+        cat["references"].as_array_mut().unwrap().push(json!({"name": "clash:Tag.children",
+            "holder": {"type": "clash:Tag", "end": "children", "min": 0, "max": null},
+            "target": {"type": "example:Note", "end": "clashTags", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let p = model.with_file_name("catalog-end-clash.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        // `clash` is mandatory and requires `example`: both are active
+        let e = Env::with_catalog(&p, &db_named("end_clash")).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "parent"}, "clash:Tag": {}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "child"}}},
+                    {"op": "create", "ref": "f", "types": {"example:Note": {"title": "foreign"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"},
+                    {"op": "link", "reference": "clash:Tag.children", "from": "p", "to": "f"}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        // module code: its own end, from get and from ends
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"]["children"], json!([c]), "{v}");
+        assert_eq!(v["children"], json!([c]), "{v}");
+        // HTTP: the name is ambiguous at this object, and the answer says so
+        let (code, v) = e.post("/v1/objects/batch", json!({"ids": [p], "references": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let o = &v["objects"][0];
+        assert_eq!(o["referencesAmbiguous"], json!(["children"]), "{o}");
+        assert!(o["references"].get("children").is_none(), "{o}");
+        let (code, v) = e.get(&format!("/v1/objects/{p}/ends/children")).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // writing names the reference, as before
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("path.ambiguous")), "{v}");
+        // where the name is not ambiguous, nothing changes
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!(code, 200, "{v}");
+        // module code writes the end it reads by that name: its own; the foreign link stays
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "unlink", "id": p, "end": "children"}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{c}/ends/parent")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(0)), "{v}");
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["references"].get("children").is_none(), "{v}");
+        let (code, v) = e.get(&format!("/v1/objects/{f}/ends/clashTags")).await;
+        assert_eq!((code, v.as_array().map(Vec::len)), (200, Some(1)), "{v}");
+        // a reader of neither type that declares the end learns nothing of them: no name listed
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "q"}, "clash:Tag": {}, "clash:Label": {}}},
+                    {"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "U"}, "base:PersonAccount": {"login": "u"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (q, u) = (v["created"]["q"].as_str().unwrap().to_string(), v["created"]["u"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "clash:labelReader", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, t) = e.post("/v1/tokens", json!({"account": u, "label": "test", "ttl": 1})).await;
+        assert_eq!(code, 200, "{t}");
+        let batch = |token: String| {
+            let r = e.http.post(format!("{}/v1/objects/batch", e.base)).bearer_auth(token).json(&json!({"ids": [q], "references": true}));
+            async move { r.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let v = batch(t["token"].as_str().unwrap().to_string()).await;
+        let o = &v["objects"][0];
+        assert_eq!(o["id"], json!(q), "{v}");
+        assert!(o.get("referencesAmbiguous").is_none(), "{o}");
+        let v = batch(e.token.clone()).await;
+        assert_eq!(v["objects"][0]["referencesAmbiguous"], json!(["children"]), "{v}");
+    });
+}
+
 /// Hooks of a module not active in the tenant do not run there; parts deleted with their whole
 /// leave the filters they were in.
 #[test]
@@ -1821,6 +2112,74 @@ fn filter_events_reach_subscribers_who_may_read() {
         })
         .await;
         assert_eq!(got.ok(), Some(true), "{seen}");
+    });
+}
+
+/// A stopping server (SIGTERM in a container) ends open event streams and long polls and stops
+/// within the grace time, instead of waiting for them.
+#[test]
+fn a_stopping_server_ends_event_streams_and_long_polls() {
+    rt().block_on(async {
+        use futures_util::StreamExt;
+        let e = Env::new().await;
+        e.activate().await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (addr, task) =
+            i3cm_server::serve_full_until(e.store.clone(), Some(e.rt.clone()), None, "127.0.0.1:0".parse().unwrap(), async move {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        let base = format!("http://{addr}");
+        let resp = e
+            .http
+            .get(format!("{base}/v1/filters/example:open/events"))
+            .bearer_auth(&e.token)
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let mut sse = resp.bytes_stream();
+        let (code, v) = e.get("/v1/filters/example:open/events").await;
+        assert_eq!(code, 200, "{v}");
+        let head = v["next"].as_i64().unwrap();
+        let poll = {
+            let (http, token) = (e.http.clone(), e.token.clone());
+            let url = format!("{base}/v1/filters/example:open/events?after={head}&wait=60");
+            tokio::spawn(async move {
+                let r = http.get(url).bearer_auth(token).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            })
+        };
+        // the scheduler starts no pass once the store stops with the server
+        let sched = i3cm_server::spawn_scheduler(e.rt.clone(), "stopping-test".into(), std::time::Duration::from_millis(100));
+        // both requests are open when the stop comes
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!poll.is_finished(), "the long poll waits");
+        assert!(!sched.is_finished() && !e.store.is_stopping());
+        let t0 = std::time::Instant::now();
+        stop.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), task).await.expect("the server stops").unwrap();
+        // the streams ended by the server, not cut off after the grace time
+        assert!(t0.elapsed() < i3cm_server::SHUTDOWN_GRACE, "{:?}", t0.elapsed());
+        let (code, v) = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await.expect("the long poll answers").unwrap();
+        assert_eq!((code, v["events"].clone(), v["next"].is_i64()), (200, json!([]), true), "{v}");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(chunk) = sse.next().await {
+                if chunk.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "the event stream ends");
+        assert!(e.store.is_stopping());
+        tokio::time::timeout(std::time::Duration::from_secs(10), sched).await.expect("the scheduler ends").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), e.store.background_idle()).await.expect("no pass runs");
+        assert!(e.store.background_pass().is_none());
+        // the server takes no new connection
+        assert!(e.http.get(format!("{base}/health")).send().await.is_err());
     });
 }
 
@@ -3058,6 +3417,407 @@ fn rooms_delete_only_when_empty_titles_unique_per_room_unlink_by_end_batch_read_
     });
 }
 
+/// The links the kernel makes for a new object fire the link hooks like an explicit `link`: a
+/// `create` with `sameWholeAs` and a clone of a part are refused by a `before` hook guarding the
+/// whole (the answer naming no whole taken from the model object), the `after` hooks see the
+/// links of those that go through.
+#[test]
+fn link_hooks_guard_the_wholes_of_same_whole_and_clones() {
+    rt().block_on(async {
+        let (model, _) = example();
+        let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+        for r in cat["references"].as_array_mut().unwrap() {
+            if r["name"] == "example:Note.parent" {
+                r["partOf"] = json!(true);
+            }
+        }
+        // a note's parent must be a label (`checkScheme` refuses any other end)
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        ex["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "example:Note", "on": "link", "end": "parent", "phase": "before", "op": "checkScheme"}));
+        let p = model.with_file_name("catalog-whole-guard.json");
+        std::fs::write(&p, cat.to_string()).unwrap();
+        let e = Env::with_catalog(&p, &db_named("whole_guard")).await;
+        e.activate().await;
+        // a whole that is a label while its part is linked, then no longer: guarded
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "guarded whole"}, "example:Label": {"code": "W"}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "linkhook part"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "w"},
+            {"op": "create", "ref": "o", "types": {"example:Note": {"title": "open whole"}, "example:Label": {"code": "O"}}},
+            {"op": "create", "ref": "k", "types": {"example:Note": {"title": "linkhook open part"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "o"},
+            {"op": "detach", "id": "w", "type": "example:Label"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (w, c, o, k) = (id("w"), id("c"), id("o"), id("k"));
+        // an explicit link to the guarded whole is refused
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "n", "types": {"example:Note": {"title": "n"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "n", "to": w}]}),
+            )
+            .await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        // so is a create taking the guarded whole over from a part (the whole not named)
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "sameRoomsAs": c, "sameWholeAs": c, "types": {"example:Note": {"title": "linkhook new"}}}]}),
+            )
+            .await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole of the model object: {x}");
+        // and a clone of the part, which hangs at the same whole
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": c, "ref": "n"}]})).await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.bad_scheme")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole of the source: {x}");
+        let notes = e.notes().await;
+        let at_w: Vec<&String> = notes.iter().filter(|n| n.starts_with("link parent") && n.ends_with(&w)).collect();
+        assert_eq!(at_w, vec![&format!("link parent {c} {w}")], "nothing of the refused orders stays: {notes:?}");
+
+        // an open whole: both go through, and the after hooks see the links (holder and whole)
+        let (code, x) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "sameRoomsAs": k, "sameWholeAs": k, "types": {"example:Note": {"title": "linkhook new"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{x}");
+        let n = x["created"]["n"].as_str().unwrap().to_string();
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": k, "ref": "m"}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let m = x["created"]["m"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("link parent {n} {o}")), "the link hook saw sameWholeAs: {notes:?}");
+        assert!(notes.contains(&format!("link parent {m} {o}")), "the link hook saw the clone's whole: {notes:?}");
+        for x in [&n, &m] {
+            let (_, v) = e.get(&format!("/v1/objects/{x}/ends/parent")).await;
+            assert_eq!(v.as_array().map(|a| a.len()), Some(1), "{x} hangs at the open whole: {v}");
+        }
+        // a clone of the whole takes its part along: the part's clone hangs at the whole's clone
+        // (a link inside the clone), seen by the hook as well
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": o, "ref": "q", "types": {"example:Label": {"code": "Q"}}}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let q = x["created"]["q"].as_str().unwrap().to_string();
+        let notes = e.notes().await;
+        assert!(notes.iter().any(|t| t.starts_with("link parent ") && t.ends_with(&format!(" {q}"))), "{notes:?}");
+    });
+}
+
+/// Catalog with a whole the hooks guard: notes hang at documents (`folder`, part of), a document
+/// pins a note (`pinned`, an ordinary link), `guardWhole` guards both, and a profile that reads
+/// and writes notes only (no documents).
+fn guarded_whole_catalog() -> PathBuf {
+    catalog_variant("guarded-whole", |cat| {
+        let refs = cat["references"].as_array_mut().unwrap();
+        refs.push(json!({"name": "example:Note.folder",
+            "holder": {"type": "example:Note", "end": "folder", "min": 0, "max": 1},
+            "target": {"type": "example:Doc", "end": "notes", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Doc.pinned",
+            "holder": {"type": "example:Doc", "end": "pinned", "min": 0, "max": 1},
+            "target": {"type": "example:Note", "end": "pinnedIn", "min": 0, "max": null}, "partOf": false, "ordered": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let hooks = ex["hooks"].as_array_mut().unwrap();
+        hooks.push(json!({"type": "example:Note", "on": "link", "end": "folder", "phase": "before", "op": "guardWhole"}));
+        hooks.push(json!({"type": "example:Doc", "on": "link", "end": "pinned", "phase": "before", "op": "guardWhole"}));
+        ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:noteWriter", "includes": [], "guardian": false,
+            "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["example:Note"], "room": "root"}]}));
+    })
+}
+
+/// A link hook refusing a link of a new object to a whole the caller cannot read answers with one
+/// generic error (`create.link_refused`, `clone.link_refused`) naming nothing of the whole, also
+/// when the hook failed through a nested `call`; a readable whole keeps the hook's own error. In
+/// phase `before` the hook learns which end does not exist yet (`new`), also for the incoming
+/// links of an object of a clone.
+#[test]
+fn link_hooks_refuse_hidden_wholes_generically_and_name_the_new_end() {
+    rt().block_on(async {
+        let e = Env::with_catalog(&guarded_whole_catalog(), &db_named("guarded_whole")).await;
+        e.activate().await;
+        // a document with a note as its part, and the document pinning another part
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"example:Doc": {"name": "the whole"}}},
+            {"op": "create", "ref": "p", "types": {"example:Note": {"title": "a part"}}},
+            {"op": "link", "reference": "example:Note.folder", "from": "p", "to": "w"},
+            {"op": "create", "ref": "q", "types": {"example:Note": {"title": "linkreport pinned part"}}},
+            {"op": "link", "reference": "example:Note.folder", "from": "q", "to": "w"},
+            {"op": "link", "reference": "example:Doc.pinned", "from": "w", "to": "q"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (w, p) = (id("w"), id("p"));
+
+        // the administrator reads the whole: the hook reports which end is new
+        let (code, x) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "sameWholeAs": p, "types": {"example:Note": {"title": "linkreport folder"}}}]}))
+            .await;
+        assert_eq!((code, x["error_id"].as_str()), (400, Some("example.link_report")), "{x}");
+        assert_eq!((x["params"]["end"].as_str(), x["params"]["new"].as_str()), (Some("folder"), Some("id")), "{x}");
+        assert!(!x.to_string().contains(&w), "{x}");
+        // a clone of the whole: the pinned part's clone is linked from the whole's clone made
+        // before it (an incoming link), so the end that does not exist yet is `other`
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "clone", "id": w, "ref": "c"}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (400, Some("example.link_report")), "{x}");
+        assert_eq!((x["params"]["end"].as_str(), x["params"]["new"].as_str()), (Some("pinned"), Some("other")), "{x}");
+
+        // a person who reads and writes notes, not documents
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "u", "types": {"base:Person": {"firstName": "N", "lastName": "W"}, "base:PersonAccount": {"login": "notewriter"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let u = v["created"]["u"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:noteWriter", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, t) = e.post("/v1/tokens", json!({"account": u})).await;
+        let token = t["token"].as_str().unwrap().to_string();
+        let post = |body: Value| {
+            let (http, url, token) = (e.http.clone(), format!("{}/v1/orders", e.base), token.clone());
+            async move {
+                let r = http.post(url).bearer_auth(&token).json(&body).send().await.unwrap();
+                (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+        let r = e.http.get(format!("{}/v1/objects/{p}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "the person reads the part");
+        let r = e.http.get(format!("{}/v1/objects/{w}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "but not its whole");
+        // the hook refuses the whole it cannot read: one generic error, nothing of the whole
+        for title in ["plain", "bycall"] {
+            let (code, x) = post(json!({"ops": [{"op": "create", "ref": "n", "sameWholeAs": p, "types": {"example:Note": {"title": title}}}]})).await;
+            assert_eq!((code, x["error_id"].as_str()), (409, Some("create.link_refused")), "{title}: {x}");
+            assert!(!x.to_string().contains(&w), "{title}: the answer names no whole: {x}");
+            assert!(x["params"].as_object().is_none_or(|m| m.keys().all(|k| k == "op_index")), "{title}: nothing of the hook's: {x}");
+        }
+        let (code, x) = post(json!({"ops": [{"op": "clone", "id": p, "ref": "c", "types": {"example:Note": {"title": "bycall clone"}}}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("clone.link_refused")), "{x}");
+        assert!(!x.to_string().contains(&w), "the answer names no whole: {x}");
+    });
+}
+
+/// Catalog for deletes that take parts of another module along: a module `boxes` (no code) whose
+/// boxes hold example documents as parts (over the box module's `boxes:Item.box`, or the example
+/// module's own `example:Doc.box`), documents holding notes as parts, delete hooks of the
+/// example module on documents (`deleteGuard` before, `deleteLog` after) and notes (`deleteLog`
+/// after), and a profile that may delete boxes but reads no documents (a block: a part takes the
+/// rights on its whole otherwise).
+fn cascade_catalog() -> PathBuf {
+    catalog_variant("cascade", |cat| {
+        cat["modules"].as_array_mut().unwrap().push(json!({"name": "boxes", "requires": ["base", "example"], "rooms": [],
+            "profiles": [{"name": "boxes:boxer", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["boxes:Box"], "room": "root"},
+                {"sign": "block", "art": ["read"], "types": ["example:Doc", "boxes:Item"], "room": "root"}]}],
+            "i18n": {}, "mandatory": true}));
+        for local in ["Box", "Item"] {
+            cat["types"].as_array_mut().unwrap().push(
+                json!({"name": format!("boxes:{local}"), "ns": "boxes", "local": local, "abstract": false,
+                "extends": null, "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [],
+                "brings": [], "content": null, "textTypes": []}),
+            );
+        }
+        let refs = cat["references"].as_array_mut().unwrap();
+        // the box module's own part reference: whatever carries `boxes:Item` goes into a box
+        refs.push(json!({"name": "boxes:Item.box",
+            "holder": {"type": "boxes:Item", "end": "box", "min": 0, "max": 1},
+            "target": {"type": "boxes:Box", "end": "items", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Doc.box",
+            "holder": {"type": "example:Doc", "end": "box", "min": 0, "max": 1},
+            "target": {"type": "boxes:Box", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        refs.push(json!({"name": "example:Note.doc",
+            "holder": {"type": "example:Note", "end": "doc", "min": 0, "max": 1},
+            "target": {"type": "example:Doc", "end": "noteParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+        let hooks = ex["hooks"].as_array_mut().unwrap();
+        hooks.push(json!({"type": "example:Doc", "on": "delete", "phase": "before", "op": "deleteGuard"}));
+        hooks.push(json!({"type": "example:Doc", "on": "delete", "phase": "after", "op": "deleteLog"}));
+        hooks.push(json!({"type": "example:Note", "on": "delete", "phase": "after", "op": "deleteLog"}));
+    })
+}
+
+/// A part deleted with its whole fires the delete hooks of its module unless it hangs at its
+/// whole over a part reference of that module: a refusing `before` hook refuses the delete
+/// (generically for a part the caller cannot read), `after` hooks run for each such part, also
+/// when the object deleted carries a type of the module itself. A cascade over the module's own
+/// references fires no hooks for the parts. Kernel objects never become parts over a module's
+/// reference.
+#[test]
+fn delete_hooks_run_for_parts_of_other_modules() {
+    rt().block_on(async {
+        // `boxes` is mandatory and requires `example`: both are active
+        let e = Env::with_catalog(&cascade_catalog(), &db_named("cascade_hooks")).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "b1", "types": {"boxes:Box": {}}},
+            {"op": "create", "ref": "d1", "types": {"example:Doc": {"name": "keep me"}, "boxes:Item": {}}},
+            {"op": "link", "reference": "boxes:Item.box", "from": "d1", "to": "b1"},
+            {"op": "create", "ref": "b2", "types": {"boxes:Box": {}}},
+            {"op": "create", "ref": "d2", "types": {"example:Doc": {"name": "free"}, "boxes:Item": {}}},
+            {"op": "link", "reference": "boxes:Item.box", "from": "d2", "to": "b2"},
+            {"op": "create", "ref": "n2", "types": {"example:Note": {"title": "in a free doc"}}},
+            {"op": "link", "reference": "example:Note.doc", "from": "n2", "to": "d2"},
+            {"op": "create", "ref": "d3", "types": {"example:Doc": {"name": "own cascade"}}},
+            {"op": "create", "ref": "n3", "types": {"example:Note": {"title": "part one"}}},
+            {"op": "create", "ref": "n4", "types": {"example:Note": {"title": "part two"}}},
+            {"op": "link", "reference": "example:Note.doc", "from": "n3", "to": "d3"},
+            {"op": "link", "reference": "example:Note.doc", "from": "n4", "to": "d3"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (b1, d1, b2, d2, n2, d3, n3, n4) = (id("b1"), id("d1"), id("b2"), id("d2"), id("n2"), id("d3"), id("n3"), id("n4"));
+        let logged = |notes: &[String], x: &str| notes.iter().filter(|t| t.starts_with(&format!("deleted {x} "))).cloned().collect::<Vec<_>>();
+
+        // the box takes a document that must be kept: its module refuses the delete of the box
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": b1}]})).await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.keep")), "{x}");
+        let (code, _) = e.get(&format!("/v1/objects/{d1}")).await;
+        assert_eq!(code, 200, "the document stays");
+        // a free document goes with its box: the after hook runs for it; its note hangs at it
+        // over the example module's own reference and runs none
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": b2}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert_eq!(logged(&notes, &d2), vec![format!("deleted {d2} with {b2}")], "{notes:?}");
+        assert!(logged(&notes, &n2).is_empty(), "{notes:?}");
+        // a document of the module with its notes: only the document's own hook runs
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": d3}]})).await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert_eq!(logged(&notes, &d3), vec![format!("deleted {d3} with -")], "{notes:?}");
+        assert!(logged(&notes, &n3).is_empty() && logged(&notes, &n4).is_empty(), "no hook for the module's own parts: {notes:?}");
+
+        // the box carries a type of the document's module too, and the document hangs in it over
+        // the box module's reference: the guard runs all the same
+        let id2 = |v: &Value, k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "w", "types": {"boxes:Box": {}, "example:Note": {"title": "a label"}}},
+            {"op": "create", "ref": "p", "types": {"example:Doc": {"name": "keep this too"}, "boxes:Item": {}}},
+            {"op": "link", "reference": "boxes:Item.box", "from": "p", "to": "w"},
+            {"op": "create", "ref": "w2", "types": {"boxes:Box": {}}},
+            {"op": "create", "ref": "q", "types": {"example:Doc": {"name": "keep in own"}}},
+            {"op": "link", "reference": "example:Doc.box", "from": "q", "to": "w2"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (w, p, w2, q) = (id2(&v, "w"), id2(&v, "p"), id2(&v, "w2"), id2(&v, "q"));
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!((code >= 400, x["error_id"].as_str()), (true, Some("example.keep")), "{x}");
+        let (code, _) = e.get(&format!("/v1/objects/{p}")).await;
+        assert_eq!(code, 200, "the document stays");
+        // over the module's own reference the module guards the link itself: no part hook
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": w2}]})).await;
+        assert_eq!(code, 200, "{x}");
+        assert!(logged(&e.notes().await, &q).is_empty(), "no hook over the module's own reference");
+
+        // a person who may delete boxes but reads no documents: the refusal names nothing
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [
+                {"op": "create", "ref": "u", "types": {"base:Person": {"firstName": "B", "lastName": "X"}, "base:PersonAccount": {"login": "boxer"}}},
+                {"op": "create", "ref": "b", "types": {"boxes:Box": {}}},
+                {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "keep hidden"}, "boxes:Item": {}}},
+                {"op": "link", "reference": "boxes:Item.box", "from": "d", "to": "b"}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (u, b, d) = (v["created"]["u"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "boxes:boxer", "carrier": u})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, t) = e.post("/v1/tokens", json!({"account": u})).await;
+        let token = t["token"].as_str().unwrap().to_string();
+        let r = e.http.get(format!("{}/v1/objects/{d}", e.base)).bearer_auth(&token).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404, "the person reads no documents");
+        let r = e.http.post(format!("{}/v1/orders", e.base)).bearer_auth(&token).json(&json!({"ops": [{"op": "delete", "id": b}]})).send().await.unwrap();
+        let code = r.status().as_u16();
+        let x: Value = r.json().await.unwrap_or(Value::Null);
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("delete.part_refused")), "{x}");
+        assert!(!x.to_string().contains(&d), "the part is not named: {x}");
+        let (code, _) = e.get(&format!("/v1/objects/{d}")).await;
+        assert_eq!(code, 200, "the document stays");
+
+        // a room never becomes a part over a module's reference (its delete has rules of its own)
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let root = rooms["root"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [
+                {"op": "create", "ref": "r", "room": root, "types": {"base:Room": {"name": "a room as a part"}}},
+                {"op": "attach", "id": "r", "type": "example:Doc", "values": {"name": "room doc"}},
+                {"op": "create", "ref": "w", "types": {"boxes:Box": {}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (r, w) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["w"].as_str().unwrap().to_string());
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Doc.box", "from": r, "to": w}]})).await;
+        assert_eq!((code, x["error_id"].as_str(), x["params"]["type"].as_str()), (409, Some("partOf.kernel_object"), Some("base:Room")), "{x}");
+        // nor does a room that is a folder over the kernel's `base:Folder.of` (a coincident
+        // structure is a part of nothing)
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "f", "room": root, "types": {"base:Room": {"name": "a folder room"}, "base:Folder": {"name": "a folder room"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let f = v["created"]["f"].as_str().unwrap().to_string();
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "base:Folder.of", "from": f, "to": w}]})).await;
+        assert_eq!((code, x["error_id"].as_str()), (409, Some("folder.two_wholes")), "{x}");
+        let (code, x) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{x}");
+        for x in [&r, &f] {
+            let (code, _) = e.get(&format!("/v1/objects/{x}")).await;
+            assert_eq!(code, 200, "the room stays");
+        }
+    });
+}
+
+/// A `link` with `replace: true` at a full end: the link it ends fires the unlink hooks (as an
+/// explicit unlink), the new one the link hooks.
+#[test]
+fn a_replacing_link_fires_unlink_and_link_hooks() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "a", "types": {"example:Note": {"title": "linkhook replace a"}}},
+            {"op": "create", "ref": "b", "types": {"example:Note": {"title": "linkhook replace b"}}},
+            {"op": "create", "ref": "c", "types": {"example:Note": {"title": "linkhook replace c"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "b"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (a, b, c) = (id("a"), id("b"), id("c"));
+        // a note has one parent: the plain link is refused
+        let (code, x) =
+            e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": a, "to": c}]})).await;
+        assert_eq!(code, 409, "{x}");
+        let (code, x) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": a, "to": c, "replace": true}]}))
+            .await;
+        assert_eq!(code, 200, "{x}");
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("unlink children {b} {a}")), "the unlink hook at `children` of the old parent ran: {notes:?}");
+        assert!(notes.contains(&format!("link parent {a} {c}")), "the link hook at `parent` ran: {notes:?}");
+        let (_, ends) = e.get(&format!("/v1/objects/{a}/ends/parent")).await;
+        assert_eq!(ends.as_array().map(|l| l.iter().map(|o| o["id"].clone()).collect::<Vec<_>>()), Some(vec![json!(c)]), "{ends}");
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {
@@ -3243,6 +4003,83 @@ fn a_changed_supertype_of_a_type_with_objects_is_refused_at_install() {
         types("import { ns, indexed } from \"@i3cm/lib\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Utterance {\n  tone?: string;\n}\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation extends Utterance {\n  words?: string;\n}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting extends Salutation {\n  @indexed label!: string;\n  note?: string;\n}\n");
         let e = install_with(&db, &cat, &mods, &pack("0.5.0"), &dev).await.unwrap_err();
         assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Greeting"), "{e}");
+    })
+}
+
+/// The one change of supertypes allowed for a type with objects: `base:Folder` added on top of
+/// its chain (the module sync then moves its objects). Not for a type whose objects are rooms
+/// (`folder.attach_room`); any other change stays refused (`install.supertype_changed`).
+#[test]
+fn base_folder_may_be_added_on_top_of_a_type_with_objects() {
+    use i3cm_server::install::{Trust, install_with};
+    rt().block_on(async {
+        let db = db_named("supertype_folder_test");
+        let root = root();
+        let work = std::env::temp_dir().join(format!("i3cm-supertype-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let repo = work.join("test-module");
+        std::fs::create_dir_all(&work).unwrap();
+        let st = Command::new("cp").arg("-R").arg(root.join("tools/typecat/test/fixtures/test-module")).arg(&repo).status().unwrap();
+        assert!(st.success());
+        let pack = |version: &str| {
+            let st = Command::new("node")
+                .arg(root.join("tools/typecat/pack.mjs"))
+                .arg(root.join("types"))
+                .arg(&repo)
+                .args(["--version", version, "--out"])
+                .arg(work.join("dist"))
+                .status()
+                .unwrap();
+            assert!(st.success());
+            work.join(format!("dist/test-{version}.tar.gz"))
+        };
+        // `greeting` and `plaque`: the `extends` of each, if any
+        let types = |greeting: &str, plaque: &str| {
+            std::fs::write(
+                repo.join("i3cm/types/greeting.ts"),
+                format!(
+                    "import {{ ns, indexed }} from \"@i3cm/lib\";\nimport {{ Folder }} from \"@i3cm/base\";\n\n/** Something said. */\n@ns(\"test\")\nexport class Salutation {{\n  words?: string;\n}}\n\n/** Something to greet. */\n@ns(\"test\")\nexport class Greeting {greeting}{{\n  @indexed label!: string;\n}}\n\n/** A sign. */\n@ns(\"test\")\nexport class Plaque {plaque}{{\n  text?: string;\n}}\n"
+                ),
+            )
+            .unwrap()
+        };
+        let mods = work.join("modules");
+        std::fs::create_dir_all(&mods).unwrap();
+        let dev = Trust::build("", &[], "", None, true);
+        let cat = i3cm_server::default_catalog();
+        types("", "");
+        install_with(&db, &cat, &mods, &pack("0.1.0"), &dev).await.unwrap();
+        // a greeting, and a plaque that is a room as well (in some tenant)
+        let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let tenant = uuid::Uuid::new_v4();
+        let plaque = uuid::Uuid::new_v4();
+        for (id, t) in [(uuid::Uuid::new_v4(), "test:Greeting"), (plaque, "test:Plaque"), (plaque, "base:Room")] {
+            c.execute(
+                "INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) VALUES ($1,$2,$3,false,1)",
+                &[&tenant, &id, &t],
+            )
+            .await
+            .unwrap();
+        }
+        let version = || async { c.query_one("SELECT version FROM module_install WHERE name='test'", &[]).await.unwrap().get::<_, String>(0) };
+        // the plaque is a room: its type does not become a folder type
+        types("", "extends Folder ");
+        let e = install_with(&db, &cat, &mods, &pack("0.2.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("folder.attach_room:") && e.to_string().contains("test:Plaque"), "{e}");
+        assert_eq!(version().await, "0.1.0");
+        // the greeting becomes a folder type
+        types("extends Folder ", "");
+        install_with(&db, &cat, &mods, &pack("0.3.0"), &dev).await.unwrap();
+        assert_eq!(version().await, "0.3.0");
+        // taken back, or another supertype: refused as before
+        types("", "");
+        let e = install_with(&db, &cat, &mods, &pack("0.4.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Greeting"), "{e}");
+        types("extends Folder ", "extends Salutation ");
+        let e = install_with(&db, &cat, &mods, &pack("0.5.0"), &dev).await.unwrap_err();
+        assert!(e.to_string().starts_with("install.supertype_changed:") && e.to_string().contains("test:Plaque"), "{e}");
+        assert_eq!(version().await, "0.3.0");
     })
 }
 
@@ -3658,6 +4495,39 @@ fn wopi_save_runs_content_hooks_autosave_does_not() {
         assert_eq!(count(&e.notes().await), base, "an autosave runs no hook");
         assert_eq!(call("PUT", b"saved", false).await.unwrap().status().as_u16(), 200);
         assert_eq!(count(&e.notes().await), base + 1, "a save runs the content hook once");
+        // decision 0049, test 3: a hook refuses a regular save: the case keeps it with reason
+        // `hook` and the hook's message; the office gets 500 with `X-WOPI-ServerError`
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusesave now"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        assert!(r.headers().get("x-wopi-servererror").is_some(), "{:?}", r.headers());
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (code, v) = e.get("/v1/save-conflicts").await;
+        assert_eq!(code, 200, "{v}");
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
+        assert!(c["text"].as_str().is_some_and(|t| t.contains("no new content")), "{c}");
+        // the reason in the caller's language as well, English without a header
+        assert_eq!(c["reasonText"], "A module refused the save", "{c}");
+        let r =
+            e.http.get(format!("{}/v1/save-conflicts", e.base)).bearer_auth(&e.token).header("accept-language", "de").send().await.unwrap();
+        let v: Value = r.json().await.unwrap();
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reasonText"], "Ein Modul hat das Speichern abgelehnt", "{c}");
+        // a hook refusing with object.not_found about another object: still `hook`, not
+        // `unreadable` (the kernel reads and writes the document), and the office is told 500
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "update", "id": doc, "types": {"example:Doc": {"name": "refusefound now"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let r = call("PUT", b"refused again", false).await.unwrap();
+        assert_eq!(r.status().as_u16(), 500);
+        let case = r.headers().get("x-i3cm-save-conflict").expect("kept apart").to_str().unwrap().to_string();
+        let (_, v) = e.get("/v1/save-conflicts").await;
+        let c = v["cases"].as_array().unwrap().iter().find(|c| c["id"] == case.as_str()).cloned().expect("listed");
+        assert_eq!(c["reason"], "hook", "{c}");
     });
 }
 
@@ -3676,7 +4546,7 @@ fn worker_packages() -> &'static (PathBuf, String, PathBuf, PathBuf) {
             .expect("cargo");
         assert!(st.success(), "building the example worker failed");
         let wasm = wdir.join("target/wasm32-wasip2/release/i3cm_worker_mdplain.wasm");
-        let work = std::env::temp_dir().join(format!("i3cm-worker-test-{}", std::process::id()));
+        let work = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("worker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         let pack = root.join("tools/typecat/pack.mjs");
@@ -4635,6 +5505,34 @@ fn module_query_without_where_pages_and_equals_compares() {
         // the older form, attributes only, still compares (as equals)
         let (code, v) = q(json!({"title": "eq9"})).await;
         assert_eq!((code, v["result"].as_array().map(|a| a.len())), (200, Some(1)), "{v}");
+        // `room`: only the objects placed in that room, paged as any query
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "types": {"base:Room": {"name": "notes here"}}},
+                    {"op": "create", "ref": "a", "room": "r", "types": {"example:Note": {"title": "here a", "status": "open"}}},
+                    {"op": "create", "ref": "b", "room": "r", "types": {"example:Note": {"title": "here b", "status": "done"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["created"]["r"].clone();
+        let mut want = vec![v["created"]["a"].clone(), v["created"]["b"].clone()];
+        want.sort_by_key(|x| x.as_str().unwrap_or_default().to_string());
+        let (code, v) = q(json!({"room": room})).await;
+        assert_eq!(code, 200, "{v}");
+        let got: Vec<Value> = v["result"]["items"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(got, want, "{v}");
+        let (_, v) = q(json!({"room": room, "where": "status = 'done'"})).await;
+        assert_eq!(v["result"]["items"].as_array().map(|a| a.len()), Some(1), "{v}");
+        let (_, v) = q(json!({"room": room, "limit": 1})).await;
+        assert_eq!(v["result"]["next"], want[0], "{v}");
+        // an unknown room finds nothing; a room that is no id, or `room` beside `equals`, is refused
+        let (code, v) = q(json!({"room": uuid::Uuid::new_v4().to_string()})).await;
+        assert_eq!((code, v["result"]["items"].as_array().map(|a| a.len())), (200, Some(0)), "{v}");
+        let (code, v) = q(json!({"room": "nowhere"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
+        let (code, v) = q(json!({"room": room, "equals": {"status": "open"}})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("query.bad_filter")), "{v}");
     });
 }
 
@@ -4847,7 +5745,7 @@ fn guardian_profiles_cannot_be_reached_by_detours() {
         };
         assert!(guardian(init.token.clone()).await, "the tenant administrator is a guardian");
         for id in &ids {
-            let tok = store.create_token_unchecked(t, *id, Some(1)).await.unwrap().token;
+            let tok = store.test_token_unguarded(t, *id, Some(1)).await.unwrap().token;
             assert!(!guardian(tok).await, "no guardian through rows of an earlier version");
         }
         // a module profile marked guardian in the database is switched off at the next start
@@ -5251,7 +6149,7 @@ fn a_schedule_runs_on_demand_in_development_tenants_only() {
         assert!(code != 200 && matches!(v["error_id"].as_str(), Some("auth.account_inactive" | "generator.identity_inactive")), "{code} {v}");
         c.execute("UPDATE t_base_account SET deactivated=false WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&dev.tenant, &account]).await.unwrap();
         // an account that does not administer the tenant may not (the carrier itself here)
-        let tok = e.store.create_token_unchecked(dev.tenant, account, Some(1)).await.unwrap().token;
+        let tok = e.store.test_token_unguarded(dev.tenant, account, Some(1)).await.unwrap().token;
         let (code, v) = post("/v1/modules/example/schedules/tick/run".into(), tok).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
     });
@@ -5531,6 +6429,7 @@ fn twin_catalog() -> (PathBuf, PathBuf) {
         twin["schedules"] = json!([]);
         twin["i18n"] = json!({});
         twin["aspects"] = json!([]);
+        twin["roomKinds"] = json!([]);
         twin["mandatory"] = json!(false);
         if let Some(o) = twin.as_object_mut() {
             o.remove("filters");
@@ -6593,7 +7492,7 @@ fn workers_are_precompiled_once_and_dropped_when_untrusted() {
 fn modules_built_against_wit_0_6_keep_running() {
     rt().block_on(async {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v06-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v06");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v06", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -6627,7 +7526,7 @@ fn v09_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v09-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v09");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v09", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -7188,7 +8087,7 @@ fn settings_on_an_ordinary_object_are_refused_and_never_silence_its_hooks() {
 
 /// The configuration of a module: one live object per tenant, also when two orders create it at
 /// once; read by whoever may read it; its color scheme is a link the module's hook checks, and it
-/// ends with the scheme object. The module list and the catalog name the start color (null in the
+/// protects the scheme object. The module list and the catalog name the start color (null in the
 /// module list for a module that names none).
 #[test]
 fn the_module_configuration_is_one_object_per_tenant() {
@@ -7239,8 +8138,17 @@ fn the_module_configuration_is_one_object_per_tenant() {
         let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
         assert_eq!(code, 200, "{v}");
         assert!(v.to_string().contains(&label), "{v}");
-        // the scheme object goes, the link ends; the configuration stays
+        // the configuration's link protects the scheme object; unlinked in the same order it goes,
+        // and the configuration stays
         let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": label}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(
+            v["params"]["blockers"],
+            json!([{"object": cid, "type": "base:ModuleConfig", "field": "colorScheme", "target": label}]),
+            "{v}"
+        );
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "unlink", "id": cid, "end": "colorScheme"}, {"op": "delete", "id": label}]})).await;
         assert_eq!(code, 200, "{v}");
         let (code, v) = e.get(&format!("/v1/objects/{cid}/ends/colorScheme")).await;
         assert_eq!(code, 200, "{v}");
@@ -7298,12 +8206,44 @@ fn settings_brought_or_imprinted_are_refused_at_load() {
     }
 }
 
+/// A module may hook neither the types of a save conflict nor a filter over them, in no phase,
+/// and imprint no type on them: the kernel writes and ends every person's cases.
+#[test]
+fn hooks_on_save_conflicts_are_refused_at_load() {
+    for (tag, t, on, phase) in [
+        ("content", "base:SavedDocument", "content", "after"),
+        ("update", "base:SaveConflict", "update", "before"),
+        ("delete", "base:SaveConflict", "delete", "commit"),
+        ("transaction", "base:SaveConflict", "delete", "transaction"),
+    ] {
+        let p = example_catalog_variant(&format!("case-hook-{tag}"), |ex| {
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": t, "on": on, "phase": phase, "op": "onEnter"}));
+        });
+        let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("hook.save_conflict"), "{tag}: {e}");
+    }
+    let p = example_catalog_variant("case-filter-hook", |ex| {
+        let mut f = ex["filters"].as_array().cloned().unwrap_or_default();
+        f.push(json!({"name": "example:cases", "type": "base:SaveConflict", "where": "reason = 'hook'"}));
+        ex["filters"] = json!(f);
+        ex["hooks"].as_array_mut().unwrap().push(json!({"filter": "@example:cases", "on": "enter", "phase": "after", "op": "onEnter"}));
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("hook.save_conflict"), "filter: {e}");
+    let p = catalog_variant("case-imprint", |cat| {
+        let def = cat["types"].as_array_mut().unwrap().iter_mut().find(|x| x["name"] == "example:Note").unwrap();
+        def["imprintsOn"] = json!(["base:SaveConflict"]);
+    });
+    let e = i3cm_server::load_catalog(&p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("type.imprints_on_save_conflict"), "imprint: {e}");
+}
+
 /// The example component built against WIT `i3cm:module@0.10.0` (once per test run).
 fn v10_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v10-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v10");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v10", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -7374,7 +8314,7 @@ fn v12_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v12-target-{}", std::process::id()));
+        let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("example-v12");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v12", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -8547,6 +9487,57 @@ fn transaction_hooks_get_the_changed_objects_per_type() {
     });
 }
 
+/// h) Deleting a whole with the right on its original type alone: the delete hooks of every type
+/// it carries still run, those of a type attached later included (here one that refuses), and
+/// the whole goes once no hook refuses.
+#[test]
+fn deleting_a_whole_by_its_original_type_runs_the_hooks_of_all_its_types() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("whole-hooks", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Label", "on": "delete", "phase": "before", "op": "refuse"}));
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:docEnder", "includes": [], "guardian": false, "rights": [
+                {"sign": "+", "art": ["read", "delete"], "types": ["example:Doc"], "room": "root"},
+                {"sign": "+", "art": ["read"], "types": ["example:Label", "example:Note"], "room": "root"}]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("whole_hooks_test")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "l", "types": {"example:Doc": {"name": "labelled later"}}},
+            {"op": "create", "ref": "n", "types": {"example:Doc": {"name": "noted later"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (l, n) = (v["created"]["l"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "attach", "id": l, "type": "example:Label", "values": {"code": "late"}},
+            {"op": "attach", "id": n, "type": "example:Note", "values": {"title": "late note"}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (_, ender) = person(&e, &format!("de{}", rand_u128() % 100000), &["example:docEnder"]).await;
+        let del = |id: &str| {
+            let (e, ender, id) = (&e, ender.clone(), id.to_string());
+            async move { call(e, Method::POST, &ender, "/v1/orders", Some(json!({"ops": [{"op": "delete", "id": id}]}))).await }
+        };
+        // the right on the document passes; the label's hook refuses
+        let (code, v) = del(&l).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.refused")), "{v}");
+        // the note's and the document's hooks let it go
+        let (code, v) = del(&n).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(code, 404);
+    });
+}
+
 /// An object the caller cannot read does not exist for it, whatever rights the caller has on its
 /// types: attach, detach and delete answer `object.not_found` as for an unknown id, before the
 /// rights and before the state errors (`type.already_attached`, `type.not_attached`), also for a
@@ -8700,12 +9691,229 @@ fn transaction_hooks_run_once_at_the_end_of_a_long_transaction() {
     });
 }
 
-/// The example component built against WIT `i3cm:module@0.13.0` (once per test run).
+/// A leave filter hook that deletes what points at a deleted object works at the end of a long
+/// transaction as at the end of an order: the hook gets `deleted` and `old` (with the references),
+/// its deletes run before the reference check, for an object that existed before the transaction
+/// and for one an earlier request of it created; a dry run of the end answers the same.
+#[test]
+fn leave_hooks_release_references_at_the_end_of_a_long_transaction() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title, "status": "done"}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} child"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]})
+        };
+
+        // an order: the leave hook deletes the child that points at the note
+        let (code, v) = e.post("/v1/orders", family("cascade order")).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+
+        // a note from before the transaction, deleted in its second request
+        let (_, v) = e.post("/v1/orders", family("cascade tx")).await;
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "a dry run ends as the end does: {v}");
+        assert_eq!(e.get(&format!("/v1/objects/{c}")).await.0, 200, "a dry run keeps nothing");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        let notes = e.notes().await;
+        assert!(notes.iter().any(|n| n.starts_with(&format!("old {p} cascade tx"))), "the hook got the state before: {notes:?}");
+
+        // created by the first request, deleted by the second
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let mut created = family("cascade new");
+        created["transaction"] = json!(t);
+        let (code, v) = e.post("/v1/orders", created).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.get(&format!("/v1/objects/{c}")).await.0 != 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade new"))));
+    });
+}
+
+/// An `after` hook of a delete reads the deleted object in the same order (`get` with its
+/// `references`, `ends`), as the caller could read it just before, and unlinks the references
+/// that point at it: the delete goes through. Over HTTP, and in a later order, the object is gone.
+#[test]
+fn after_delete_hooks_read_the_deleted_object_and_release_its_references() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release me"}}},
+                    {"op": "create", "ref": "c1", "types": {"example:Note": {"title": "kid one"}}},
+                    {"op": "create", "ref": "c2", "types": {"example:Note": {"title": "kid two"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c1", "to": "p"},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c2", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c1) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c1"].as_str().unwrap().to_string());
+        // a note without the hook's title keeps its children: they protect it
+        let (_, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "q", "types": {"example:Note": {"title": "keep me"}}},
+                    {"op": "create", "ref": "k", "types": {"example:Note": {"title": "kid"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "q"}]}),
+            )
+            .await;
+        let q = v["created"]["q"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": q}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "the hook read the note and unlinked its children: {v}");
+        let (code, kid) = e.op("refs", json!({"id": c1})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+        // not over HTTP, and not in another order
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
+        let (code, v) = e.op("refs", json!({"id": p})).await;
+        assert_ne!(code, 200, "{v}");
+        // updated and deleted in one order: the hook reads the state before the order, marked
+        // `deleted` (it refuses otherwise)
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release two"}}},
+                    {"op": "create", "ref": "c", "types": {"example:Note": {"title": "kid three"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": p, "types": {"example:Note": {"title": "release two, changed"}}},
+                    {"op": "delete", "id": p}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404);
+    });
+}
+
+/// In a long transaction, module code's `get` answers an object an earlier request of the
+/// transaction created and a later one deleted with `object.not_found`, as for an object the same
+/// order created: the after hook of the delete does not read it, so its children keep pointing at
+/// it and the end is refused. A note from before the transaction is read and released.
+#[test]
+fn after_delete_hooks_do_not_read_what_the_transaction_created() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let family = |title: &str| {
+            json!([
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": title}}},
+                {"op": "create", "ref": "c", "types": {"example:Note": {"title": format!("{title} kid")}}},
+                {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}])
+        };
+        // created by the first request, deleted by the second: not read, so not released
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": family("release new")})).await;
+        assert_eq!(code, 200, "{v}");
+        let p = v["created"]["p"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 409, "the child still points at the note: {v}");
+
+        // from before the transaction: read in the request that deletes it, and released
+        let (code, v) = e.post("/v1/orders", json!({"ops": family("release old")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (p, c) = (v["created"]["p"].as_str().unwrap().to_string(), v["created"]["c"].as_str().unwrap().to_string());
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, kid) = e.op("refs", json!({"id": c})).await;
+        assert_eq!(code, 200, "{kid}");
+        assert!(kid["references"].get("parent").is_none(), "{kid}");
+    });
+}
+
+/// Module code of a module that names no `minKernel` (or one before 0.13.0-beta.2) reads an
+/// object its order deleted as before that release: `object.not_found`. The example's `after`
+/// hook then finds no children to release, and the delete is refused for them.
+#[test]
+fn modules_without_a_recent_min_kernel_do_not_read_what_their_order_deleted() {
+    rt().block_on(async {
+        for (tag, min) in [("min-kernel-none", None), ("min-kernel-old", Some("0.13.0-beta.1"))] {
+            let cat = catalog_variant(tag, |cat| {
+                let m = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+                match min {
+                    Some(v) => m["minKernel"] = json!(v),
+                    None => {
+                        m.as_object_mut().unwrap().remove("minKernel");
+                    }
+                }
+            });
+            let e = Env::with_catalog(&cat, &db_url()).await;
+            e.activate().await;
+            let (code, v) = e
+                .post(
+                    "/v1/orders",
+                    json!({"ops": [
+                        {"op": "create", "ref": "p", "types": {"example:Note": {"title": "release me"}}},
+                        {"op": "create", "ref": "c", "types": {"example:Note": {"title": "kid"}}},
+                        {"op": "link", "reference": "example:Note.parent", "from": "c", "to": "p"}]}),
+                )
+                .await;
+            assert_eq!(code, 200, "{v}");
+            let p = v["created"]["p"].as_str().unwrap().to_string();
+            let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+            assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{tag}: the hook read nothing: {v}");
+        }
+    });
+}
+
+/// The example component built against WIT `i3cm:module@0.13.0` (once per test run), copied out
+/// of the target directory.
 fn v13_component() -> &'static PathBuf {
     static WASM: OnceLock<PathBuf> = OnceLock::new();
     WASM.get_or_init(|| {
         let ex = root().join("examples/example-module");
-        let target = std::env::temp_dir().join(format!("i3cm-v13-target-{}", std::process::id()));
+        // the same target directory as the 0.13.0 build of tests/agents.rs: one build serves
+        // both test binaries (cargo locks the directory while one of them builds)
+        let target = ex.join("ops/target/v13");
         let st = Command::new("cargo")
             .args(["build", "--release", "--target", "wasm32-wasip2", "--features", "v13", "--manifest-path"])
             .arg(ex.join("ops/Cargo.toml"))
@@ -8717,7 +9925,9 @@ fn v13_component() -> &'static PathBuf {
         let wasm = target.join("wasm32-wasip2/release/i3cm_example_module.wasm");
         let bytes = std::fs::read(&wasm).unwrap();
         assert!(bytes.windows(b"i3cm:module/host@0.13.0".len()).any(|w| w == b"i3cm:module/host@0.13.0"), "built against 0.13.0");
-        wasm
+        let copy = std::env::temp_dir().join(format!("i3cm-v13-{}.wasm", std::process::id()));
+        std::fs::write(&copy, &bytes).unwrap();
+        copy
     })
 }
 
@@ -9089,6 +10299,72 @@ fn ended_transactions_outlive_a_run_that_times_out() {
     });
 }
 
+/// A statement of a request of an explicit transaction from module code (its own database
+/// transaction beside the order) ends with the deadline of that code too: a write waiting for a
+/// row lock someone else holds is cancelled as `module.timeout` at the deadline, not after the
+/// lock wait of 5 s such requests have, and the transaction is aborted.
+#[test]
+fn a_statement_of_a_transaction_from_module_code_ends_with_its_deadline() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("locked-tx", json!({})).await;
+        let (code, t) = e.tx(json!({"action": "begin", "request": {"ttl": 600}})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (h, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        h.batch_execute("BEGIN").await.unwrap();
+        let oid: uuid::Uuid = id.parse().unwrap();
+        h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&e.tenant, &oid]).await.unwrap();
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let (code, v) = e.tx(json!({"action": "write", "transaction": t, "id": id, "title": "waits"})).await;
+        let took = started.elapsed();
+        h.batch_execute("ROLLBACK").await.unwrap();
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "after {took:?}: {v}");
+        assert!(took < std::time::Duration::from_secs(3), "cancelled at the deadline, not after the lock wait: {took:?}");
+        // the clean-up after the cancelled request is not bound by the deadline that passed
+        let (code, v) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((code, v["state"].as_str()), (200, Some("aborted")), "{v}");
+    });
+}
+
+/// `end-transaction` called by module code is the kernel's own work: not bound by that code's
+/// deadline. An end that waits for a row lock past the deadline of the code that called it still
+/// gets the lock when it comes free (within the lock wait) and commits the transaction; only the
+/// code itself runs into its deadline afterwards.
+#[test]
+fn an_end_from_module_code_is_not_bound_by_its_deadline() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let id = e.note_in_room("end-locked", json!({})).await;
+        let (code, t) = e.tx(json!({"action": "begin", "request": {"ttl": 600}})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.tx(json!({"action": "write", "transaction": t, "id": id, "title": "ended late"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (h, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        h.batch_execute("BEGIN").await.unwrap();
+        let oid: uuid::Uuid = id.parse().unwrap();
+        h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&e.tenant, &oid]).await.unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            h.batch_execute("ROLLBACK").await.unwrap();
+        });
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let (code, v) = e.tx(json!({"action": "end", "transaction": t})).await;
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        release.await.unwrap();
+        // the answer is the code's own (it may have run into its deadline after the end returned)
+        assert!(code == 200 || v["error_id"] == "module.timeout", "{code} {v}");
+        let (code, v) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((code, v["state"].as_str()), (200, Some("committed")), "{v}");
+        assert!(e.notes().await.contains(&"ended late".to_string()));
+    });
+}
+
 /// After a failed `order` module code may still read and answer with an error of its own: that
 /// error goes out (the order is discarded all the same). Only an error with the id of the failed
 /// order goes out as the kernel's, with the kernel's status.
@@ -9154,6 +10430,40 @@ fn a_hook_past_the_deadline_is_a_timeout() {
             e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "spin hook"}}}]})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "{v}");
         assert_eq!(v["params"]["hook"].as_str(), Some("example:onUpdate"), "{v}");
+    });
+}
+
+/// A statement module code makes the database run ends with the deadline of that code: a write
+/// waiting for a row lock someone else holds is cancelled as `module.timeout` (400) when the
+/// deadline passes, not after the lock wait of 5 s, and the kernel's own work afterwards is not
+/// bounded by it.
+#[test]
+fn a_statement_of_module_code_ends_with_its_deadline() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let id = e.note_in_room("locked", json!({})).await;
+        let (h, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        h.batch_execute("BEGIN").await.unwrap();
+        let oid: uuid::Uuid = id.parse().unwrap();
+        h.execute("SELECT 1 FROM object WHERE tenant_id=$1 AND id=$2 FOR UPDATE", &[&e.tenant, &oid]).await.unwrap();
+        e.rt.set_order_timeout(std::time::Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let (code, v) =
+            e.op("orderRaw", json!({"order": {"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "waits"}}}]}})).await;
+        let took = started.elapsed();
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.timeout")), "after {took:?}: {v}");
+        assert!(took < std::time::Duration::from_secs(3), "cancelled at the deadline, not after the lock wait: {took:?}");
+        h.batch_execute("ROLLBACK").await.unwrap();
+        // the order left nothing behind, and the kernel's next order is not bounded
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "after"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) =
+            e.op("orderRaw", json!({"order": {"ops": [{"op": "update", "id": id, "types": {"example:Note": {"title": "again"}}}]}})).await;
+        assert_eq!(code, 200, "{v}");
     });
 }
 
@@ -9344,5 +10654,1000 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
         let ctx = store.ctx(init.tenant, init.admin_account).await.unwrap();
         rt.run_op(&ctx, "example", "greet", &json!({}), None).await.expect("the module runs again");
         let _ = std::fs::remove_dir_all(&work);
+    });
+}
+
+/// A clone in module code and its hooks: `order()` answers the clone under its `ref` and
+/// `cloned` beside `conflicts` (and refuses the local name `cloned` only then); the create hooks
+/// of every type taken over run for the clone and its parts in every phase, with `op` in the
+/// shape of a create and `clonedFrom` naming each object's own source; values the clone gives in
+/// `types` are in `op.types` already; the rights to create are checked after the `before` hooks,
+/// as for a create; transaction hooks see a `create`.
+#[test]
+fn clones_run_create_hooks_and_answer_in_module_code() {
+    rt().block_on(async {
+        let cat = catalog_variant("clonehooks", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Doc.note",
+                "holder": {"type": "example:Doc", "end": "note", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "docs", "min": 0, "max": null}, "partOf": true, "ordered": false, "rightsWidened": true}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            for t in ["example:Note", "example:Doc"] {
+                for phase in ["before", "after", "commit"] {
+                    hooks.push(json!({"type": t, "on": "create", "phase": phase, "op": "hookReport"}));
+                }
+            }
+            hooks.push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+            let read = json!({"sign": "+", "art": ["read"], "types": ["example:Note", "example:Doc"], "room": "root"});
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:clone-reader", "rights": [read]}));
+            // read where the profile is assigned only
+            let here = json!({"sign": "+", "art": ["read"], "types": ["example:Note", "example:Doc"]});
+            ex["profiles"].as_array_mut().unwrap().push(json!({"name": "example:clone-room-reader", "rights": [here]}));
+        });
+        let e = Env::with_catalog(&cat, &db_named("clone_hooks")).await;
+        e.activate().await;
+        let order = |ops: Value| {
+            let e = &e;
+            async move { e.post("/v1/orders", json!({ "ops": ops })).await }
+        };
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "w", "types": {"example:Note": {"title": "whole"}}},
+            {"op": "create", "ref": "d", "types": {"example:Doc": {"name": "part"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (w, d) = (v["created"]["w"].as_str().unwrap().to_string(), v["created"]["d"].as_str().unwrap().to_string());
+
+        // order() of module code: the clone under its ref, `cloned` beside `conflicts`
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "clone", "id": w, "ref": "c"}, {"op": "update", "id": "c", "types": {"example:Note": {"title": "copy"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v["c"].is_string(), "{v}");
+        assert_eq!(v["cloned"]["c"]["from"], json!(w), "{v}");
+        assert_eq!(v["cloned"]["c"]["parts"], json!(1), "{v}");
+        assert!(v["conflicts"].is_array(), "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{}", v["c"].as_str().unwrap())).await;
+        let title = o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").map(|p| p["attributes"]["title"].clone());
+        assert_eq!(title, Some(json!("copy")), "{o}");
+        // the local name `cloned` only with a clone in the order
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "create", "ref": "cloned", "types": {"example:Note": {"title": "a name"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("cloned").is_some_and(Value::is_string), "a plain local name without a clone: {v}");
+        let (code, v) = e.op("orderRaw", json!({"order": [{"op": "clone", "id": w, "ref": "cloned"}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("order.bad_local")), "{v}");
+
+        // the hooks of the part: create form, `clonedFrom` the source part, in each phase
+        for phase in ["before", "after", "commit"] {
+            let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": format!("hookreport {phase}")}}}])).await;
+            assert_eq!(code, 200, "{v}");
+            let (code, v) = order(json!([{"op": "clone", "id": w, "ref": "c"}])).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{phase}: {v}");
+            let p = &v["params"];
+            assert_eq!((p["phase"].as_str(), p["on"].as_str(), p["type"].as_str()), (Some(phase), Some("create"), Some("example:Doc")), "{v}");
+            assert_eq!(p["clonedFrom"], json!(d), "{v}");
+            if phase == "commit" {
+                assert!(p["id"].is_string() && p["id"] != json!(d), "commit hooks get the new id and no `op`: {v}");
+                continue;
+            }
+            assert_eq!(p["op"]["op"], json!("create"), "{v}");
+            assert_eq!(p["op"]["types"]["example:Doc"]["name"], json!(format!("hookreport {phase}")), "{v}");
+        }
+        let (code, v) = order(json!([{"op": "update", "id": d, "types": {"example:Doc": {"name": "part"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // values given with the clone: in `op.types` of the `before` hook already
+        let given = json!([{"op": "clone", "id": w, "ref": "c", "types": {"example:Note": {"title": "hookreport before"}}}]);
+        let (code, v) = order(given.clone()).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["types"]["example:Note"]["title"], json!("hookreport before"), "{v}");
+        // rights after the `before` hooks: a reader meets the hook first, then `rights.denied`
+        let (_, reader) = person(&e, &format!("clone-reader-{}", rand_u128()), &["example:clone-reader"]).await;
+        let (code, v) = call(&e, reqwest::Method::POST, &reader, "/v1/orders", Some(json!({"ops": given}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        let (code, v) = call(&e, reqwest::Method::POST, &reader, "/v1/orders", Some(json!({"ops": [{"op": "clone", "id": w, "ref": "c"}]}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["type"].as_str()), (404, Some("rights.denied"), Some("example:Note")), "{v}");
+        // the hook of the whole: `clonedFrom` the source, `ref` as named
+        let (code, v) = order(json!([{"op": "update", "id": w, "types": {"example:Note": {"title": "hookreport before"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = order(json!([{"op": "clone", "id": w, "ref": "c"}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!((v["params"]["clonedFrom"].clone(), v["params"]["type"].clone()), (json!(w), json!("example:Note")), "{v}");
+        assert_eq!(v["params"]["op"]["ref"], json!("c"), "{v}");
+
+        // the clone of a part lies in the rooms of its whole: its hooks see that room as
+        // `op.room` only when the caller can read it
+        let root: uuid::Uuid = e.store.client().await.unwrap().query_one("SELECT root_room FROM tenant WHERE id=$1", &[&e.tenant]).await.unwrap().get(0);
+        let (code, v) = order(json!([
+            {"op": "create", "ref": "open", "types": {"base:Room": {"name": "clone open"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "open", "to": root.to_string()},
+            {"op": "create", "ref": "closed", "types": {"base:Room": {"name": "clone closed"}}},
+            {"op": "link", "reference": "base:Room.parent", "from": "closed", "to": root.to_string()},
+            {"op": "create", "ref": "w", "room": "closed", "types": {"example:Note": {"title": "hidden whole"}}},
+            {"op": "create", "ref": "d", "room": "open", "types": {"example:Doc": {"name": "hookreport before"}}},
+            {"op": "link", "reference": "example:Doc.note", "from": "d", "to": "w"}]))
+        .await;
+        assert_eq!(code, 200, "{v}");
+        let (open, closed, part) = (v["created"]["open"].clone(), v["created"]["closed"].clone(), v["created"]["d"].clone());
+        // a reader of the part's own room only, not of the whole's
+        let (near_id, near) = person(&e, &format!("clone-near-{}", rand_u128()), &[]).await;
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:clone-room-reader", "carrier": near_id, "room": open})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = call(&e, reqwest::Method::GET, &near, &format!("/v1/objects/{}", part.as_str().unwrap()), None).await;
+        assert_eq!(code, 200, "the part is readable in its own room");
+        let (code, _) = call(&e, reqwest::Method::GET, &near, &format!("/v1/objects/{}", closed.as_str().unwrap()), None).await;
+        assert_eq!(code, 404, "the whole's room is not");
+        let (code, v) = order(json!([{"op": "clone", "id": part, "ref": "c"}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["room"], closed, "a caller who reads the room sees it: {v}");
+        let (code, v) = call(&e, reqwest::Method::POST, &near, "/v1/orders", Some(json!({"ops": [{"op": "clone", "id": part, "ref": "c"}]}))).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.hook_report")), "{v}");
+        assert_eq!(v["params"]["op"]["room"], Value::Null, "a room the caller cannot read is not named: {v}");
+        assert!(!v.to_string().contains(closed.as_str().unwrap()), "{v}");
+
+        // a transaction hook sees the clone as a `create` (here with the update after it)
+        let (code, v) = order(json!([{"op": "create", "ref": "t", "types": {"example:Note": {"title": "plain"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let t = v["created"]["t"].as_str().unwrap().to_string();
+        let (code, v) = order(json!([{"op": "clone", "id": t, "ref": "c"}, {"op": "update", "id": "c", "types": {"example:Note": {"title": "txreport clone"}}}])).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_report")), "{v}");
+        let changed = v["params"]["changed"].as_array().unwrap();
+        let mine: Vec<&Value> = changed.iter().filter(|c| c["id"] != json!(t)).collect();
+        assert_eq!(mine.len(), 1, "{v}");
+        assert_eq!(mine[0]["kinds"], json!(["create", "update"]), "{v}");
+    });
+}
+
+/// References protect their target in module code too: a delete made by a called operation
+/// counts at the end of the whole order (`object.referenced` naming the reference), and
+/// `blockers` (0.13.0) tells module code beforehand what stands in the way, without changing or
+/// aborting the order.
+#[test]
+fn module_code_asks_for_blockers_and_called_deletes_are_checked() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let parent = e.note_in_room("parent", json!({})).await;
+        let child = e.note_in_room("child", json!({})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": child, "to": parent}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let want = json!([{"object": child, "type": "example:Note", "field": "parent", "target": parent}]);
+        // asked first: the answer, and the order goes on (the note is written)
+        let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent], "title": "after asking"})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["blockers"], want, "{v}");
+        assert_eq!((v["answer"]["total"].as_i64(), v["answer"]["more_hidden"].as_bool()), (Some(1), Some(false)), "{v}");
+        assert!(v["wrote"]["n"].is_string(), "{v}");
+        assert!(e.notes().await.contains(&"after asking".to_string()));
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 200, "nothing was deleted");
+        // asking needs no right to delete: a reader learns what stands in the way
+        let (_, tok) = person(&e, &format!("reader-{}", uuid::Uuid::new_v4().simple()), &["example:roomReader"]).await;
+        let body = json!({"action": "blockers", "ids": [parent]});
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(body)).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["blockers"], want, "{v}");
+        // the referencing object deleted along: nothing in the way
+        let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent, child]})).await;
+        assert_eq!((code, v["answer"]["total"].as_i64()), (200, Some(0)), "{v}");
+        // a live id the identity cannot read is unknown to it, as an unknown id
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "room": rooms["root"], "types": {"example:Note": {"title": "outside"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let outside = v["created"]["n"].as_str().unwrap().to_string();
+        for id in [outside.clone(), uuid::Uuid::new_v4().to_string()] {
+            let body = json!({"action": "blockers", "ids": [id]});
+            let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(body)).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(v["answer"]["error"]["error_id"], "object.not_found", "{v}");
+            assert_eq!(v["answer"]["error"]["params"]["id"], json!(id), "{v}");
+        }
+        // a refusal of the trial that names what the identity cannot read is told without it:
+        // a delete lock of someone the reader cannot read
+        let (wid, wtok) = person(&e, &format!("locker-{}", uuid::Uuid::new_v4().simple()), &["example:writer"]).await;
+        let (code, lock) =
+            call(&e, reqwest::Method::POST, &wtok, "/v1/locks", Some(json!({"objects": [parent], "mode": "delete", "ttl": 60}))).await;
+        assert_eq!(code, 200, "{lock}");
+        let body = json!({"action": "blockers", "ids": [parent]});
+        let (code, v) = call(&e, reqwest::Method::POST, &tok, "/v1/modules/example/ops/tx", Some(body)).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["error"]["error_id"], "blockers.unavailable", "{v}");
+        assert!(!v["answer"]["error"].to_string().contains(&wid), "{v}");
+        // the administrator reads the holder: the refusal itself
+        let (code, v) = e.tx(json!({"action": "blockers", "ids": [parent]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["answer"]["error"]["error_id"], "lock.held", "{v}");
+        assert_eq!(v["answer"]["error"]["params"]["holders"], json!([wid]), "{v}");
+        let (code, v) = call(&e, reqwest::Method::DELETE, &wtok, &format!("/v1/locks/{}", lock["lock"].as_str().unwrap()), None).await;
+        assert!(code < 300, "{v}");
+        // a delete in a called operation is checked at the end of the whole order
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": parent}]}}});
+        let (code, v) = e.op("steps", json!({"steps": [del.clone()]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(v["params"]["blockers"], want, "{v}");
+        // asking first leaves nothing behind: the delete after it answers the same
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [parent]}});
+        let (code, again) = e.op("steps", json!({"steps": [ask, del.clone()]})).await;
+        assert_eq!((code, &again["params"]), (409, &v["params"]), "{again}");
+        // deleted earlier in the order (as in a `delete` hook): not deleted again, the answer
+        // names what still points at it, and the order goes on to release it
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [parent]}});
+        let (code, v) = e
+            .op(
+                "steps",
+                json!({"steps": [del.clone(), ask, {"order": {"ops": [{"op": "unlink", "id": child, "end": "parent", "target": parent}]}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["results"][1]["answer"]["blockers"], want, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 404);
+        let parent = e.note_in_room("parent again", json!({})).await;
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": child, "to": parent}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": parent}]}}});
+        // the target deleted first, then the live holder lets go in the same order
+        let (code, v) = e.op("steps", json!({"steps": [del, {"order": {"ops": [{"op": "unlink", "id": child, "end": "parent"}]}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{parent}")).await;
+        assert_eq!(code, 404);
+    });
+}
+
+/// Parts deleted with their whole: `blockers` for the whole this order deleted already names
+/// what points at its parts too (as for a live id), and at the end of an explicit transaction a
+/// part deleted with its whole in an earlier request leaves its filters with `deleted` and `old`.
+#[test]
+fn parts_deleted_with_their_whole_count_for_blockers_and_leave_hooks() {
+    rt().block_on(async {
+        let cat = catalog_variant("wholeparts", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-parts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let family = |title: &str, status: &str| {
+            json!({"ops": [
+                {"op": "create", "ref": "w", "types": {"example:Note": {"title": format!("{title} whole"), "status": "open"}}},
+                {"op": "create", "ref": "p", "types": {"example:Note": {"title": format!("{title} part"), "status": status}}},
+                {"op": "create", "ref": "k", "types": {"example:Note": {"title": format!("{title} kid"), "status": "open"}}},
+                {"op": "link", "reference": "example:Note.whole", "from": "p", "to": "w"},
+                {"op": "link", "reference": "example:Note.parent", "from": "k", "to": "p"}]})
+        };
+        let ids = |v: &Value| ["w", "p", "k"].map(|k| v["created"][k].as_str().unwrap().to_string());
+
+        // blockers of a whole deleted earlier in the order: what points at its part
+        let (code, v) = e.post("/v1/orders", family("ask", "open")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let del = json!({"op": "example:orderRaw", "params": {"order": {"ops": [{"op": "delete", "id": w}]}}});
+        let ask = json!({"op": "example:tx", "params": {"action": "blockers", "ids": [w]}});
+        let unlink = json!({"order": {"ops": [{"op": "unlink", "id": k, "end": "parent", "target": p}]}});
+        let (code, v) = e.op("steps", json!({"steps": [del, ask, unlink]})).await;
+        assert_eq!(code, 200, "{v}");
+        let want = json!([{"object": k, "type": "example:Note", "field": "parent", "target": p}]);
+        assert_eq!(v["results"][1]["answer"]["blockers"], want, "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 404, "the part went with its whole");
+
+        // a part (in `@done`, titled "cascade …") deleted with its whole in the second request of
+        // a transaction: its leave hook at the end gets `deleted` and `old` and deletes the kid
+        let (code, v) = e.post("/v1/orders", family("cascade", "done")).await;
+        assert_eq!(code, 200, "{v}");
+        let [w, p, k] = ids(&v);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"transaction": t, "ops": [{"op": "create", "types": {"example:Note": {"title": "unrelated"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({"dry_run": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_ne!(e.get(&format!("/v1/objects/{k}")).await.0, 200);
+        assert!(e.notes().await.iter().any(|n| n.starts_with(&format!("old {p} cascade part"))));
+    });
+}
+
+/// `blockers` and an explicit transaction of module code: a request links a holder to an old
+/// part, the open order asks what stands in the way of deleting the part, a later request
+/// deletes it. The answer names the link pending in the transaction (as the end would see it),
+/// the delete request passes, and the end refuses with the same blocker and commits nothing. A transaction hook asks `blockers` on the end state (of an order and of an
+/// explicit transaction). An operation that runs as a request of the transaction sees the links
+/// of earlier requests and of its own order.
+#[test]
+fn blockers_see_the_links_of_an_open_transaction() {
+    rt().block_on(async {
+        let cat = catalog_variant("txblockers", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.whole",
+                "holder": {"type": "example:Note", "end": "whole", "min": 0, "max": 1},
+                "target": {"type": "example:Note", "end": "wholeParts", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-txblockers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let w = e.note_in_room("whole", json!({})).await;
+        let p = e.note_in_room("old part", json!({})).await;
+        let h = e.note_in_room("folder", json!({})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.whole", "from": p, "to": w}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.tx(json!({"action": "linkAskDelete", "reference": "example:Note.parent", "holder": h, "target": p})).await;
+        println!("linkAskDelete: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let t = v["transaction"].as_str().unwrap().to_string();
+        assert!(v["linked"].get("error").is_none(), "{v}");
+        let want = json!([{"object": h, "type": "example:Note", "field": "parent", "target": p, "transaction": t}]);
+        assert_eq!(v["asked"]["blockers"], want, "the link pending in the transaction stands in the way: {v}");
+        assert_eq!(v["asked"]["more_hidden"], json!(false), "{v}");
+        // the delete request passes; the end decides, as `blockers` said
+        assert!(v["deleted"].get("error").is_none(), "the delete request passes: {v}");
+        assert_eq!(v["ended"]["error"]["error_id"], "object.referenced", "{v}");
+        assert_eq!(
+            v["ended"]["error"]["params"]["blockers"],
+            json!([{"object": h, "type": "example:Note", "field": "parent", "target": p}]),
+            "{v}"
+        );
+        assert_eq!(e.get(&format!("/v1/objects/{p}")).await.0, 200, "the part is still there");
+
+        // a transaction hook asks `blockers` on the end state: the link the order made is named
+        let x = e.note_in_room("asked", json!({})).await;
+        let g = e.note_in_room("holder", json!({})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        println!("transaction hook: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // the same at the end of an explicit transaction: the hook sees the link of a request
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [
+                    {"op": "update", "id": x, "types": {"example:Note": {"title": "txblockers"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": g, "to": x}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("transaction hook at the end: {code} {v}");
+        assert_eq!(v["error_id"], "example.tx_blockers", "{code} {v}");
+        assert_eq!(
+            v["params"]["answer"]["blockers"],
+            json!([{"object": g, "type": "example:Note", "field": "parent", "target": x}]),
+            "{v}"
+        );
+
+        // an operation that runs as a request of the transaction asks: the link of an earlier
+        // request and the one its own order just made both count; a later request that deletes
+        // the target passes and the end refuses with that link
+        let (p2, h2) = (e.note_in_room("part 2", json!({})).await, e.note_in_room("holder 2", json!({})).await);
+        let (p3, h3) = (e.note_in_room("part 3", json!({})).await, e.note_in_room("holder 3", json!({})).await);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "link", "reference": "example:Note.parent", "from": h2, "to": p2}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .post(
+                &format!("/v1/modules/example/ops/tx?transaction={t}"),
+                json!({"action": "blockers", "ids": [p2, p3], "link": {"reference": "example:Note.parent", "from": h3, "to": p3}}),
+            )
+            .await;
+        println!("asked in the transaction: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        let mut got: Vec<(String, String)> = v["answer"]["blockers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .map(|b| (b["object"].as_str().unwrap_or_default().to_string(), b["target"].as_str().unwrap_or_default().to_string()))
+            .collect();
+        got.sort();
+        let mut want = vec![(h2.clone(), p2.clone()), (h3.clone(), p3.clone())];
+        want.sort();
+        assert_eq!(got, want, "{v}");
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": p2}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("object.referenced")), "{v}");
+        assert_eq!(v["params"]["blockers"], json!([{"object": h2, "type": "example:Note", "field": "parent", "target": p2}]), "{v}");
+    });
+}
+
+/// An after-delete hook asks for the blockers of the object its order just deleted, as a module
+/// account that may not read that object (the carrier `blind` reads notes only in the room
+/// `example`): the id needs no read right (the order deleted it), the answer names the holders
+/// the carrier reads and counts the others as hidden, and the order goes on.
+#[test]
+fn a_hook_asks_for_blockers_of_what_its_order_deleted() {
+    rt().block_on(async {
+        let cat = catalog_variant("askdelete", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["carriers"].as_array_mut().unwrap().push(json!({"name": "example:blind", "profiles": ["example:roomReader"]}));
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "askOnDelete", "impersonates": ["blind"]}));
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "on": "delete", "phase": "after", "op": "askOnDelete"}));
+        });
+        let dir = std::env::temp_dir().join(format!("i3cm-v13-ask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+        let e = Env::with_dir(&cat, &db_url(), &dir).await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let note = |r: &str, room: &Value, title: &str| json!({"op": "create", "ref": r, "room": room, "types": {"example:Note": {"title": title}}});
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    note("x", &rooms["root"], "target"),
+                    note("h", &rooms["example"], "report holder"),
+                    note("g", &rooms["root"], "hidden holder"),
+                    {"op": "link", "reference": "example:Note.parent", "from": "h", "to": "x"},
+                    {"op": "link", "reference": "example:Note.parent", "from": "g", "to": "x"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (x, h, g) = (id("x"), id("h"), id("g"));
+        // the hook reports what it got: the holder it reads named, the other one hidden
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": x}]})).await;
+        assert_eq!(v["error_id"], "example.blockers_answer", "{code} {v}");
+        let answer = &v["params"]["answer"];
+        assert_eq!(answer["blockers"], json!([{"object": h, "type": "example:Note", "field": "parent", "target": x}]), "{v}");
+        assert_eq!((answer["total"].as_i64(), answer["more_hidden"].as_bool()), (Some(1), Some(true)), "{v}");
+        // asked when nothing reports: the order goes on, letting go of both holders after it
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "update", "id": h, "types": {"example:Note": {"title": "plain holder"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "delete", "id": x},
+                    {"op": "unlink", "id": h, "end": "parent"},
+                    {"op": "unlink", "id": g, "end": "parent"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = e.get(&format!("/v1/objects/{x}")).await;
+        assert_eq!(code, 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// Seats in module code (0.13.0, kernel feature `seats`): the module makes a room of its kind
+/// `example:desk` as its carrier and seats the keeper (a seat filled by operation) after asking
+/// with `may-caller` whether the person who asked reads the room; `seat-holders` and `seats-of`
+/// answer for the carrier; the `seat` hook notes every change.
+#[test]
+fn module_code_seats_and_hears_of_seating() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, v) = e.op("seats", json!({"action": "make", "name": "desk-1"})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["r"].as_str().unwrap().to_string();
+        let (_, me) = e.get("/v1/me").await;
+        let admin = me["id"].as_str().unwrap().to_string();
+        // the guardian may not seat the keeper itself: only the module's operation does
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/seats/keeper/holders"), json!({"holder": admin})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("seat.operation_only")), "{v}");
+        assert_eq!(v["params"]["operation"], "example:seats", "{v}");
+        let (code, v) = e.op("seats", json!({"action": "seat", "room": room, "holder": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.op("seats", json!({"action": "holders", "room": room})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["seats"][0]["name"], "keeper", "{v}");
+        assert_eq!(v["seats"][0]["holders"][0]["id"].as_str(), Some(admin.as_str()), "{v}");
+        assert_eq!(v["seats"][0]["holders"][0]["type"], "account", "{v}");
+        let (code, v) = e.op("seats", json!({"action": "of", "carrier": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["seats"][0]["room"].as_str(), Some(room.as_str()), "{v}");
+        assert_eq!(v["seats"][0]["kind"], "example:desk", "{v}");
+        // the hook heard of it; `may-caller` in a hook answers false (no person asked for it)
+        let notes = e.notes().await;
+        assert!(notes.contains(&format!("seat add keeper {admin}")), "{notes:?}");
+        assert!(notes.contains(&"seat hook caller false".to_string()), "{notes:?}");
+        assert!(!notes.contains(&"seat hook caller true".to_string()), "{notes:?}");
+        // a seat hook that fails undoes the seating
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/seats/helper/holders"), json!({"holder": admin})).await;
+        assert_eq!(v["error_id"].as_str(), Some("example.no_helpers"), "{code} {v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][1]["name"], "helper", "{v}");
+        assert_eq!(v["seats"][1]["holders"], json!([]), "{v}");
+        // an operation only the kernel starts: no request runs it
+        let (code, v) = e.op("deskFile", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (409, Some("operation.kernel_only")), "{v}");
+        // may-caller: the person's own rights, only on what the handle reads
+        let (code, v) = e.op("seats", json!({"action": "mayCaller", "id": room, "art": "read"})).await;
+        assert_eq!((code, v["may"].as_bool(), v["asDesk"].as_bool()), (200, Some(true), Some(true)), "{v}");
+        // a person who cannot read the room is refused by the module
+        let (pid, tok) = person(&e, &format!("desk-{}", uuid::Uuid::new_v4().simple()), &["example:writer"]).await;
+        let (code, v) = call(
+            &e,
+            reqwest::Method::POST,
+            &tok,
+            "/v1/modules/example/ops/seats",
+            Some(json!({"action": "seat", "room": room, "holder": pid})),
+        )
+        .await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.not_yours")), "{v}");
+        // unseat: the hook hears it as well
+        let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": admin})).await;
+        assert_eq!(code, 200, "{v}");
+        let notes = e.notes().await;
+        assert_eq!(notes.iter().filter(|n| **n == format!("seat remove keeper {admin}")).count(), 1, "once: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| **n == format!("seat add keeper {admin}")).count(), 1, "once: {notes:?}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
+        assert_eq!(v["seats"][0]["operation"]["name"], "example:seats", "{v}");
+        // kernelOnly and hookOnly: no request runs the seat hook's handler
+        let (code, v) = e.op("onSeat", json!({})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.hook_only")), "{v}");
+    });
+}
+
+/// The example component built against 0.13.0 with a catalog variant, activated.
+async fn v13_env_with(cat: &Path) -> Env {
+    let dir = std::env::temp_dir().join(format!("i3cm-v13-mods-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(v13_component(), dir.join("example.wasm")).unwrap();
+    let e = Env::with_dir(cat, &db_url(), &dir).await;
+    e.activate().await;
+    e
+}
+
+/// The title of the note part of an object as `get` answers it.
+fn note_title(v: &Value) -> Value {
+    v["parts"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["type"] == "example:Note"))
+        .map(|p| p["attributes"]["title"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// A transaction hook reads an object its order deleted (the example module names `minKernel`
+/// 0.13.0-beta.2): as it was before the order, marked `deleted`, both in a single order and at
+/// the end of an explicit transaction whose earlier request deleted it.
+#[test]
+fn transaction_hooks_read_what_the_order_deleted() {
+    rt().block_on(async {
+        let cat = catalog_variant("txgone", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Note", "phase": "transaction", "op": "txCheck"}));
+        });
+        let e = v13_env_with(&cat).await;
+        // one order deletes the note: its transaction hook reads it
+        let n = e.note_in_room("txgone single", json!({})).await;
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": n}]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_gone")), "the hook read the deleted note: {v}");
+        assert_eq!(v["params"]["id"], json!(n), "{v}");
+        assert_eq!(v["params"]["deleted"], json!(true), "{v}");
+        assert_eq!(note_title(&v["params"]), json!("txgone single"), "as it was before the order: {v}");
+        assert!(v["params"]["kinds"].as_array().unwrap().contains(&json!("delete")), "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{n}")).await.0, 200, "the hook refused: the note is still there");
+
+        // an explicit transaction: a request deletes the note, a later one changes another; the
+        // hook at the end reads the deleted note
+        let n2 = e.note_in_room("txgone in a transaction", json!({})).await;
+        let other = e.note_in_room("other", json!({})).await;
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": [{"op": "delete", "id": n2}]})).await;
+        assert_eq!(code, 200, "the request deletes: {v}");
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"transaction": t, "ops": [{"op": "update", "id": other, "types": {"example:Note": {"title": "touched"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "a later request: {v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("end: {code} {v}");
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("example.tx_gone")), "the hook at the end read the deleted note: {v}");
+        assert_eq!(v["params"]["id"], json!(n2), "{v}");
+        assert_eq!(v["params"]["deleted"], json!(true), "{v}");
+        assert_eq!(note_title(&v["params"]), json!("txgone in a transaction"), "{v}");
+        assert_eq!(e.get(&format!("/v1/objects/{n2}")).await.0, 200, "the end was refused: the note is still there");
+    });
+}
+
+/// `get-with` (0.13.0): `{"ends": [...]}` reports only the ends named, an empty list no
+/// `references`; without options it answers as `get`; malformed options are refused.
+#[test]
+fn get_with_reports_the_ends_asked_for() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let a = e.note_in_room("get-with", json!({})).await;
+        let parent = e.note_in_room("get-with parent", json!({})).await;
+        let child = e.note_in_room("get-with child", json!({})).await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "link", "reference": "example:Note.parent", "from": a, "to": parent},
+                    {"op": "link", "reference": "example:Note.parent", "from": child, "to": a}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let get_with = |options: Value| {
+            let e = &e;
+            let a = a.clone();
+            async move {
+                let (code, v) = e.op("getWith", json!({"id": a, "options": options})).await;
+                (code, v)
+            }
+        };
+        let (code, all) = get_with(json!("")).await;
+        assert_eq!(code, 200, "{all}");
+        assert_eq!(all["references"]["parent"], json!([parent]), "{all}");
+        assert_eq!(all["references"]["children"], json!([child]), "{all}");
+        let (code, v) = e.op("refs", json!({"id": a})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"], all["references"], "without options as get");
+        let (code, v) = get_with(json!({"ends": ["children", "nosuchend"]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["references"], json!({"children": [child]}), "only the end asked for: {v}");
+        assert_eq!(note_title(&v), json!("get-with"), "{v}");
+        let (code, v) = get_with(json!({"ends": []})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("references").is_none(), "no references: {v}");
+        assert_eq!(v["_version"], all["_version"], "{v}");
+        let (code, v) = get_with(json!({"ends": "children"})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_get_options")), "{v}");
+        let (code, v) = get_with(json!({"end": ["children"]})).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("module.bad_get_options")), "{v}");
+    });
+}
+
+/// `room-protection` (0.13.0): module code reads a room's protection as `GET /v1/rooms/{id}`
+/// answers it: unprotected, protected by itself, protected by a room above (also one the identity
+/// cannot read); a `protect` or `unprotect` earlier in the same run counts; a data source (a
+/// read-only handle) reads it too; a room the identity neither reads nor may protect, an object
+/// that is no room and an unknown id are `room.unknown`.
+#[test]
+fn module_code_reads_a_rooms_protection() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "o", "room": rooms["root"], "types": {"base:Room": {"name": "outer"}}},
+                               {"op": "create", "ref": "i", "room": "o", "types": {"base:Room": {"name": "inner"}}},
+                               {"op": "create", "ref": "l", "room": "i", "types": {"base:Room": {"name": "leaf"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (outer, inner, leaf) = (id("o"), id("i"), id("l"));
+        let read = |room: &str, first: Value| {
+            let e = &e;
+            let room = room.to_string();
+            async move { e.op("roomProtection", json!({"room": room, "first": first})).await }
+        };
+        // not protected
+        let (code, v) = read(&inner, Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["id"], json!(inner), "{v}");
+        assert_eq!((&v["protected"], &v["protectedAt"], &v["protectedBy"]), (&json!(false), &Value::Null, &Value::Null), "{v}");
+        assert_eq!(v["_may"]["protect"], json!(true), "{v}");
+        // a person who reads rooms in `inner` only (assigned before the protection, which refuses it)
+        let (pid, pt) = person(&e, &format!("leafreader{}", rand_u128()), &[]).await;
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "example:deskAdmin", "carrier": pid, "room": inner})).await;
+        assert_eq!(code, 200, "{v}");
+        // protected: the room itself, and the room below it through it
+        let (code, v) = e.post(&format!("/v1/rooms/{outer}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, o) = read(&outer, Value::Null).await;
+        assert_eq!(code, 200, "{o}");
+        assert_eq!((&o["protected"], &o["protectedBy"]), (&json!(true), &json!(outer)), "{o}");
+        assert!(o["protectedAt"].is_string(), "{o}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
+        // (the answer of an operation also carries the order's `_written`)
+        let mut answer = o.clone();
+        answer.as_object_mut().unwrap().remove("_written");
+        assert_eq!(answer, rest, "as GET /v1/rooms/{{id}} answers");
+        let (code, v) = read(&inner, Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"], &v["protectedAt"]), (&json!(true), &json!(outer), &o["protectedAt"]), "{v}");
+        // a data source (a read-only handle) reads it as well
+        let (code, d) = e.op("roomProtectionData", json!({"room": inner})).await;
+        assert_eq!(code, 200, "{d}");
+        assert_eq!((&d["protected"], &d["protectedBy"]), (&json!(true), &json!(outer)), "{d}");
+        // a person who reads rooms in `inner` only: `protectedBy` names `outer`, which the person
+        // cannot read, and the person may not protect
+        let (code, v) = call(&e, Method::GET, &pt, &format!("/v1/rooms/{outer}"), None).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "the person does not read outer: {v}");
+        let (code, v) = call(&e, Method::POST, &pt, "/v1/modules/example/ops/roomProtection", Some(json!({"room": leaf}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"], &v["_may"]["protect"]), (&json!(true), &json!(outer), &json!(false)), "{v}");
+        // a lift earlier in the same run counts
+        let (code, v) = read(&inner, json!([{"op": "unprotect", "room": outer}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
+        assert_eq!(rest["protected"], json!(false), "{rest}");
+        // and so does a protection
+        let (code, v) = read(&leaf, json!([{"op": "protect", "room": inner}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(true), &json!(inner)), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{leaf}")).await;
+        assert_eq!(rest["protectedBy"], json!(inner), "{rest}");
+        // a room the identity cannot read, no room, no such object, no id
+        let (_, ut) = person(&e, &format!("nobody{}", rand_u128()), &[]).await;
+        let (code, v) = call(&e, Method::POST, &ut, "/v1/modules/example/ops/roomProtection", Some(json!({"room": outer}))).await;
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (400, Some("room.unknown"), Some(outer.as_str())), "{v}");
+        let note = e.note_in_room("no room", json!({})).await;
+        for id in [note, uuid::Uuid::new_v4().to_string()] {
+            let (code, v) = read(&id, Value::Null).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("room.unknown")), "{v}");
+        }
+        let (code, v) = read("no-id", Value::Null).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("object.bad_id")), "{v}");
+    });
+}
+
+/// A module's carrier holds `protect` on the module's own rooms without reading the room objects:
+/// `room-protection` answers it there all the same (as `GET /v1/rooms/{id}` does), and the
+/// carrier protects the room and lifts the protection again.
+#[test]
+fn a_carrier_reads_the_protection_of_its_rooms_it_cannot_read() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let room = rooms["example"].as_str().unwrap().to_string();
+        let as_system = |first: Value| {
+            let e = &e;
+            let room = room.clone();
+            async move { e.op("roomProtection", json!({"room": room, "as": "system", "first": first})).await }
+        };
+        let (code, v) = as_system(Value::Null).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["reads"], json!(false), "the carrier does not read its room: {v}");
+        let p = &v["protection"];
+        assert_eq!((&p["id"], &p["protected"], &p["_may"]["protect"]), (&json!(room), &json!(false), &json!(true)), "{v}");
+        let (code, v) = as_system(json!([{"op": "protect", "room": room}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protection"]["protected"], &v["protection"]["protectedBy"]), (&json!(true), &json!(room)), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{room}")).await;
+        assert_eq!(rest["protected"], json!(true), "{rest}");
+        let (code, v) = as_system(json!([{"op": "unprotect", "room": room}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["protection"]["protected"], json!(false), "{v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{room}")).await;
+        assert_eq!(rest["protected"], json!(false), "{rest}");
+    });
+}
+
+/// What one frame of module code reads is kept only until it writes, and the rights of each
+/// handle still hold on what was read: the person does not read a note the carrier read in the
+/// same frame, nor find it with `query`; after the carrier changed a note and linked a child to
+/// it, the next `get` and `ends` see the change.
+#[test]
+fn reads_of_a_frame_are_fresh_after_writes_and_keep_the_rights() {
+    use reqwest::Method;
+    rt().block_on(async {
+        let cat = catalog_variant("cacheprobe", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheProbe", "impersonates": ["example:system"]}));
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "cacheWrite", "impersonates": []}));
+            ex["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "example:Label", "on": "create", "phase": "after", "op": "cacheWrite"}));
+        });
+        let e = v13_env_with(&cat).await;
+        let visible = e.note_in_room("probe visible", json!({})).await;
+        // a note at the root, a child of the visible one: the room reader does not read it, the
+        // carrier does
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "probe hidden"}}},
+                    {"op": "link", "reference": "example:Note.parent", "from": "n", "to": visible}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let hidden = v["created"]["n"].as_str().unwrap().to_string();
+        let (_, token) = person(&e, &format!("probe-{}", rand_u128()), &["example:roomReader"]).await;
+        let (code, v) =
+            call(&e, Method::POST, &token, "/v1/modules/example/ops/cacheProbe", Some(json!({"visible": visible, "hidden": hidden}))).await;
+        println!("cacheProbe: {code} {v}");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["before"], json!("probe visible"), "{v}");
+        assert_eq!(v["again"], json!("probe visible"), "{v}");
+        assert_eq!(v["systemReads"], json!("probe hidden"), "the carrier reads it: {v}");
+        assert_eq!(v["personReads"], Value::Null, "the person still does not: {v}");
+        assert_eq!(v["personQueries"], json!(false), "nor finds it: {v}");
+        assert_eq!(v["after"], json!("changed in the frame"), "the read after the write sees it: {v}");
+        assert_eq!(v["childrenBefore"], json!([]), "{v}");
+        assert_eq!(v["childrenAfter"].as_array().map(|a| a.len()), Some(1), "the child linked in the frame: {v}");
+        // the carrier's reads of the hidden child give the person nothing (ends, references)
+        let has = |x: &Value| x.as_array().is_some_and(|a| a.contains(&json!(hidden)));
+        assert!(has(&v["systemChildren"]) && has(&v["systemRefs"]), "the carrier reads the hidden child: {v}");
+        assert!(!has(&v["personChildren"]), "the person's ends leave it out: {v}");
+        assert!(!has(&v["personRefs"]), "the person's references leave it out: {v}");
+        // writes by a called operation and by a hook of an order are seen by the next read
+        assert_eq!(v["afterCall"], json!("changed by a call"), "{v}");
+        assert_eq!(v["afterHook"], json!("changed by a hook"), "the hook's write is seen: {v}");
+        // `blockers` after a write that changes the answer asks anew
+        assert_ne!(v["blockersBefore"], v["blockersAfter"], "{v}");
+    });
+}
+
+/// The end of an explicit transaction: the budget of module code counts only the time of module
+/// code. The kernel's own work before a hook (applying many objects, slowed down here past the
+/// budget of module code in all) does not eat the hook's budget; kernel work past the
+/// transaction's deadline aborts the transaction as expired, with an error in the log naming the
+/// transaction, the tenant and the phase.
+#[test]
+fn end_budget_counts_module_code_and_the_deadline_bounds_the_kernel() {
+    use tracing::instrument::WithSubscriber;
+    rt().block_on(async {
+        let cat = catalog_variant("endbudget", |cat| {
+            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+            ex["operations"].as_array_mut().unwrap().push(json!({"name": "txBusy", "impersonates": []}));
+            ex["hooks"].as_array_mut().unwrap().push(json!({"type": "example:Template", "phase": "transaction", "op": "txBusy"}));
+        });
+        let e = v13_env_with(&cat).await;
+        /// A transaction with 300 labels and three templates, written with the usual budget.
+        async fn open(e: &Env) -> String {
+            let (code, t) = e.post("/v1/transactions", json!({})).await;
+            assert_eq!(code, 200, "{t}");
+            let t = t["id"].as_str().unwrap().to_string();
+            for k in 0..3 {
+                let mut ops: Vec<Value> = (0..100)
+                    .map(
+                        |i| json!({"op": "create", "types": {"example:Label": {"code": format!("many {} {k}/{i}", uuid::Uuid::new_v4())}}}),
+                    )
+                    .collect();
+                ops.push(json!({"op": "create", "types": {"example:Template": {"purpose": format!("busy {k} {}", uuid::Uuid::new_v4()), "title": format!("busy {k}")}}}));
+                let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+                assert_eq!(code, 200, "{v}");
+            }
+            t
+        }
+        let t = open(&e).await;
+        // at the end, module code may run 60 ms per hook and 1.8 s in all; the kernel takes 2 s
+        // longer than it would after applying the transaction
+        e.rt.set_order_timeout(std::time::Duration::from_millis(60));
+        e.rt.set_end_kernel(None, std::time::Duration::from_millis(2000));
+        let began = std::time::Instant::now();
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        println!("end after slow kernel work: {code} in {} ms: {v}", began.elapsed().as_millis());
+        e.rt.set_order_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(code, 200, "the hook got its budget after the kernel's work: {v}");
+        let (_, info) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!(info["state"], "committed", "{info}");
+
+        // the kernel's own work may take no time at all: the end stops at its first check, the
+        // transaction is aborted as expired and the log names it
+        let t = open(&e).await;
+        e.rt.set_end_kernel(Some(std::time::Duration::ZERO), std::time::Duration::from_millis(20));
+        let (_, me) = e.get("/v1/me").await;
+        let admin = uuid::Uuid::parse_str(me["account"].as_str().or(me["id"].as_str()).unwrap()).unwrap();
+        let ctx = e.store.ctx(e.tenant, admin).await.unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogSink(sink.clone()))
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+        let tid = uuid::Uuid::parse_str(&t).unwrap();
+        let r = e.store.end_transaction(&ctx, tid, &Default::default()).with_subscriber(sub).await;
+        e.rt.set_end_kernel(None, std::time::Duration::ZERO);
+        let err = r.expect_err("the end passed the deadline");
+        println!("end past the deadline: {err:?}");
+        assert_eq!(err.error_id, "tx.expired", "{err:?}");
+        let phase = err.params["phase"].as_str().expect("the phase").to_string();
+        let (_, info) = e.get(&format!("/v1/transactions/{t}")).await;
+        assert_eq!((info["state"].as_str(), info["cause"].as_str()), (Some("aborted"), Some("expired")), "{info}");
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        println!("log: {text}");
+        assert!(text.contains("ERROR") && text.contains("passed the transaction's deadline"), "{text}");
+        assert!(text.contains(&t) && text.contains(&e.tenant.to_string()) && text.contains(&phase), "{text}");
+    });
+}
+
+/// A filter bound on a type holds for objects of its subtypes too, also with several bound
+/// filters (the kernel asks a filter only for objects of its type, the subtypes included): a note
+/// of a type that extends `example:Note` enters and leaves `@done`.
+#[test]
+fn bound_filters_hold_for_subtypes() {
+    rt().block_on(async {
+        let cat = catalog_variant("subnote", |cat| {
+            cat["types"].as_array_mut().unwrap().push(
+                json!({"name": "example:SubNote", "ns": "example", "local": "SubNote", "abstract": false,
+                "extends": "example:Note", "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [],
+                "content": null, "textTypes": []}),
+            );
+        });
+        let e = Env::with_catalog(&cat, &db_named("bound_subtypes")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "n", "types": {"example:SubNote": {"title": "sub", "status": "open"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let n = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "done"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("enter {n}")), "the enter hook of @done ran for the subtype");
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "update", "id": n, "types": {"example:SubNote": {"status": "open"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.notes().await.contains(&format!("leave {n}")), "the leave hook of @done ran for the subtype");
+    });
+}
+
+/// Module code that protects a room or lifts its protection in one `order()` acts with the new
+/// state in its next `order()` of the same run: lifted, it writes there; protected again, it is
+/// refused (and the whole order is rolled back).
+#[test]
+fn a_protection_set_by_module_code_acts_in_its_next_order() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "room": rooms["root"], "types": {"base:Room": {"name": "vault"}}},
+                               {"op": "create", "ref": "n", "room": "r", "types": {"example:Note": {"title": "kept"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (r, n) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e.post(&format!("/v1/rooms/{r}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let update = |title: &str| json!([{"op": "update", "id": n, "types": {"example:Note": {"title": title}}}]);
+        // lifted in the first order(), written in the second
+        let (code, v) = e.op("orderRaw", json!({"first": [{"op": "unprotect", "room": r}], "order": update("changed")})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, o) = e.get(&format!("/v1/objects/{n}")).await;
+        assert_eq!(
+            o["parts"].as_array().unwrap().iter().find(|p| p["type"] == "example:Note").unwrap()["attributes"]["title"],
+            "changed",
+            "{o}"
+        );
+        // protected in the first order(), refused in the second
+        let (code, v) = e.op("orderRaw", json!({"first": [{"op": "protect", "room": r}], "order": update("again")})).await;
+        // (module code hands the refusal back as its own error: 400)
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (400, Some("room.protected"), Some(r.as_str())), "{v}");
+        let (_, s) = e.get(&format!("/v1/rooms/{r}")).await;
+        assert_eq!(s["protected"], false, "the refused order took its protect back: {s}");
     });
 }

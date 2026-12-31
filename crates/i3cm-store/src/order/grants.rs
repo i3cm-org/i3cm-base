@@ -205,7 +205,7 @@ impl Exec<'_> {
     /// ancestors `path`: reserved profiles (`grant.reserved`) and rights beyond the actor's own
     /// (`grant.beyond_own`). They apply to creating and ending an assignment and to every
     /// assignment a membership change gives or takes.
-    async fn check_limits(&self, g: &Grant, info: &ProfileInfo, path: &[Uuid]) -> Result<()> {
+    pub(super) async fn check_limits(&self, g: &Grant, info: &ProfileInfo, path: &[Uuid]) -> Result<()> {
         let tenant = self.tenant();
         let guardian = self.ctx.subject.guardian;
         let reserved = |why: &str| {
@@ -625,6 +625,16 @@ impl Exec<'_> {
             }
         }
         if let Some(g) = self.grant_of(id).await? {
+            // a carrier of the profile's module ends the module's own assignments with `grant` on
+            // assignments there, without the limit of its own rights: taking rights back hands
+            // nothing on
+            if !self.kernel() && g.profile != SELF_PROFILE && self.carrier_of(Model::module_of(&g.profile)).await? {
+                let path = anc_path(self.tx, self.tenant(), g.room).await?;
+                if !self.ctx.subject.may(Art::Grant, ASSIGNMENT, &[path]) {
+                    return Err(denied(Art::Grant, ASSIGNMENT).with("room", g.room.to_string()));
+                }
+                return self.check_park_grant(g.room).await;
+            }
             // an assignment of a profile that no longer exists ends without a profile check
             if profile_info(self.tx, self.tenant(), &g.profile).await?.is_some() {
                 return self.check_grant(&g).await;
@@ -674,12 +684,16 @@ impl Exec<'_> {
 
     /// Adding a member to `group` or taking one out: the two limits of granting for every
     /// assignment of the group and of the groups above it, as if the actor made or ended each.
-    pub(super) async fn check_membership_limits(&self, group: Uuid) -> Result<()> {
+    pub(super) async fn check_membership_limits(&self, group: Uuid, ending: bool) -> Result<()> {
         if self.kernel() {
             return Ok(());
         }
         for a in self.group_assignments(group).await? {
             let Some(g) = self.grant_of(a).await? else { continue };
+            // a carrier of the profile's module takes the module's own rights back without them
+            if ending && self.carrier_of(Model::module_of(&g.profile)).await? {
+                continue;
+            }
             // an assignment of a profile that no longer exists gives nothing
             let Some(info) = profile_info(self.tx, self.tenant(), &g.profile).await? else { continue };
             let path = anc_path(self.tx, self.tenant(), g.room).await?;
@@ -746,9 +760,20 @@ impl Exec<'_> {
     /// Before a cascade ends `ids`: an assignment ends with the checks of ending it by hand; a
     /// membership needs `grant` on memberships in its room and the limits of granting for the
     /// assignments of its group (and the groups above it); a group `grant` on groups there.
-    pub(super) async fn check_cascade(&self, ids: &[Uuid]) -> Result<()> {
+    /// Seat groups, their memberships and assignments whose room is among `gone` (deleted with
+    /// it) end as the kernel's: the right to delete the room is enough. So does the membership in
+    /// a seat group of a holder among `gone`: deleting a holder takes it off its seats.
+    pub(super) async fn check_cascade(&self, ids: &[Uuid], gone: &[Uuid]) -> Result<()> {
         for id in ids {
             let types = types_of(self.tx, self.tenant(), *id, None).await?;
+            if let Some(r) = self.seat_room_of(*id, &types).await? {
+                if gone.contains(&r) {
+                    continue;
+                }
+                if self.m.set_is_a(types.keys(), GROUP_MEMBERSHIP) && self.member_of(*id).await?.is_some_and(|x| gone.contains(&x)) {
+                    continue;
+                }
+            }
             if self.m.set_is_a(types.keys(), ASSIGNMENT) {
                 self.check_ending(*id).await?;
             } else if !self.kernel() {
@@ -761,7 +786,7 @@ impl Exec<'_> {
                     if t == GROUP_MEMBERSHIP
                         && let Some(g) = self.group_of_membership(*id).await?
                     {
-                        self.check_membership_limits(g).await?;
+                        self.check_membership_limits(g, true).await?;
                     }
                 }
             }
@@ -782,6 +807,25 @@ impl Exec<'_> {
             .collect();
         if ids.is_empty() {
             return Ok(());
+        }
+        // a membership changes rights like an assignment; it cannot be held back in an explicit
+        // transaction (`i3cm.tx`) either
+        let mt = type_table(self.m.require_type(GROUP_MEMBERSHIP)?);
+        let refused = self
+            .tx
+            .query_opt(
+                &format!(
+                    "SELECT object_id FROM {mt} WHERE tenant_id=$1 AND object_id = ANY($2) \
+                     AND coalesce(current_setting('i3cm.tx', true), '') <> '' LIMIT 1"
+                ),
+                &[&self.tenant(), &ids],
+            )
+            .await
+            .map_err(db)?;
+        if let Some(r) = refused {
+            return Err(BaseError::invalid("tx.unsupported", "this change cannot be made inside a transaction")
+                .with("detail", format!("{GROUP_MEMBERSHIP} cannot be written in a transaction"))
+                .with("id", r.get::<_, Uuid>(0).to_string()));
         }
         let at = type_table(self.m.require_type(ASSIGNMENT)?);
         let asg: Vec<Uuid> = self
@@ -810,7 +854,13 @@ pub fn assignment_ops(local: &str, profile: &str, holder: Uuid, room: Option<Uui
             same_rooms_as: None,
             same_whole_as: None,
         },
-        super::Op::Link { reference: ASSIGNMENT_HOLDER.into(), from: local.to_string(), to: holder.to_string(), rank: None },
+        super::Op::Link {
+            reference: ASSIGNMENT_HOLDER.into(),
+            from: local.to_string(),
+            to: holder.to_string(),
+            rank: None,
+            replace: false,
+        },
     ]
 }
 

@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use i3cm_core::{BaseError, ErrorKind};
+use i3cm_store::save_conflicts::{Kept, Reason, Refusal, SaveSource};
 use i3cm_store::wopi::{FileInfo, LockResult, MAX_FILE_BYTES, Pass, PutResult};
 use i3cm_store::{Ctx, Store};
 use serde::Deserialize;
@@ -457,9 +458,23 @@ fn wopi_error(e: BaseError) -> Response {
 /// Resolve the pass and check the proof. The access token never goes to a log.
 #[allow(clippy::result_large_err)] // the error is the finished response
 async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &TokenQ) -> Result<(Pass, Ctx), Response> {
+    open_or_expired(s, h, uri, id, q, false).await.map(|(p, _)| p)
+}
+
+/// [`open`]; with `allow_expired` also a pass that ended less than a day ago (the answer says it
+/// expired), for a regular save that is kept apart as a save conflict.
+#[allow(clippy::result_large_err)] // the error is the finished response
+async fn open_or_expired(
+    s: &Store,
+    h: &HeaderMap,
+    uri: &axum::http::Uri,
+    id: Uuid,
+    q: &TokenQ,
+    allow_expired: bool,
+) -> Result<((Pass, Ctx), bool), Response> {
     let token = q.access_token.clone().unwrap_or_default();
     let cfg = config().map_err(wopi_error)?;
-    let (pass, ctx) = s.wopi_pass(&token, id).await.map_err(wopi_error)?;
+    let ((pass, ctx), expired) = s.wopi_pass_or_expired(&token, id, allow_expired).await.map_err(wopi_error)?;
     // a tenant still syncing answers 503 with Retry-After, as the API does
     s.tenant_gate(ctx.tenant).await.map_err(wopi_error)?;
     let pq = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
@@ -496,7 +511,26 @@ async fn open(s: &Store, h: &HeaderMap, uri: &axum::http::Uri, id: Uuid, q: &Tok
             )));
         }
     }
-    Ok((pass, ctx))
+    Ok(((pass, ctx), expired))
+}
+
+/// The display name of an object as the caller sees it (its main type's name), empty when it
+/// cannot be read.
+async fn display_name(s: &Store, ctx: &Ctx, id: Uuid) -> String {
+    s.get_object(ctx, id, None, "en")
+        .await
+        .ok()
+        .and_then(|o| serde_json::to_value(o).ok())
+        .and_then(|v| {
+            let types = v.get("types")?.as_array()?.clone();
+            let pick = |t: &serde_json::Value| t.get("displayName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_string);
+            types
+                .iter()
+                .filter(|t| !t.get("implied").and_then(|i| i.as_bool()).unwrap_or(false))
+                .find_map(pick)
+                .or_else(|| types.iter().find_map(pick))
+        })
+        .unwrap_or_default()
 }
 
 fn info_json(i: &FileInfo, pass: &Pass, name: &str) -> serde_json::Value {
@@ -549,22 +583,7 @@ pub(crate) async fn check_file_info(
     };
     match s.wopi_info(&ctx, &pass).await {
         Ok(i) => {
-            let name = s
-                .get_object(&ctx, pass.account, None, "en")
-                .await
-                .ok()
-                .and_then(|o| serde_json::to_value(o).ok())
-                .and_then(|v| {
-                    let types = v.get("types")?.as_array()?.clone();
-                    let pick =
-                        |t: &serde_json::Value| t.get("displayName").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).map(str::to_string);
-                    types
-                        .iter()
-                        .filter(|t| !t.get("implied").and_then(|i| i.as_bool()).unwrap_or(false))
-                        .find_map(pick)
-                        .or_else(|| types.iter().find_map(pick))
-                })
-                .unwrap_or_default();
+            let name = display_name(&s, &ctx, pass.account).await;
             let mut r = Json(info_json(&i, &pass, &name)).into_response();
             r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(i.version));
             r
@@ -590,7 +609,7 @@ pub(crate) async fn get_file(
         Err(e) => return wopi_error(e),
     };
     let version = s
-        .wopi_info(&ctx, &Pass { tenant: ctx.tenant, account: ctx.me(), object: id, mode: "view".into() })
+        .wopi_info(&ctx, &Pass { tenant: ctx.tenant, account: ctx.me(), object: id, mode: "view".into(), ..Default::default() })
         .await
         .map(|i| i.version)
         .unwrap_or(0);
@@ -667,8 +686,172 @@ pub(crate) async fn refuse_too_large(req: axum::extract::Request, next: axum::mi
 /// saves wait instead of filling the memory.
 static IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1024);
 
-/// PutFile. The body is read only after pass, proof and the right to write are checked, and
-/// within the shared byte budget.
+/// A refusal of a save as the office is told about it: why, the kernel's message, and for a
+/// lock conflict the current lock id.
+struct Refused {
+    reason: Reason,
+    text: String,
+    lock: String,
+}
+
+/// Whether error `e` of a save is a refusal for one of the reasons of a save conflict (and which);
+/// `None` for errors that are no refusal (a busy tenant, a broken transfer, a bad request, a
+/// failure of the server): those are answered as they are and keep nothing.
+fn refusal_of(e: &BaseError) -> Option<Reason> {
+    match e.error_id.as_str() {
+        "wopi.view_only" => Some(Reason::Frozen),
+        // a protected room takes the right to write as a withdrawn right does
+        "rights.denied" | "room.protected" => Some(Reason::Denied),
+        "object.not_found" | "type.no_such_part" => Some(Reason::Unreadable),
+        "version.changed" => Some(Reason::Outdated),
+        "lock.held" | "lock.expired" | "wopi.not_locked" | "wopi.session_expired" => Some(Reason::LockLost),
+        "tenant.busy" | "order.retry" | "wopi.file_too_large" | "wopi.bad_lock" | "wopi.bad_override" | "wopi.incomplete" => None,
+        _ if e.error_id.starts_with("auth.") || e.error_id.starts_with("tenant.") => None,
+        // anything else an order of a save refuses comes from module code (its content hooks)
+        _ if matches!(e.kind, ErrorKind::Invalid | ErrorKind::Conflict | ErrorKind::NotFound | ErrorKind::Unprocessable) => {
+            Some(Reason::Hook)
+        }
+        _ => None,
+    }
+}
+
+/// The kernel's short message for a reason recorded instead of the one the save met.
+fn reason_text(r: Reason) -> &'static str {
+    match r {
+        Reason::Unreadable => "the document is gone or may no longer be read",
+        Reason::Denied => "the right to write the document is gone",
+        Reason::Frozen => "the document is frozen; it may only be viewed",
+        Reason::LockLost => "the office's lock on the document is gone",
+        Reason::Outdated => "the document changed since the office opened it",
+        Reason::Hook => "a module refused the save",
+    }
+}
+
+/// A header value from a text: visible ASCII only, at most 200 characters.
+fn header_text(t: &str) -> HeaderValue {
+    let v: String = t.chars().map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' }).take(200).collect();
+    HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static("the save was refused"))
+}
+
+/// The answer the office understands for a refused save (`expired`: the pass had ended, which
+/// stays 401 whatever else holds).
+fn refused_answer(r: &Refused, expired: bool) -> Response {
+    if expired {
+        return wopi_error(i3cm_store::wopi::session_expired());
+    }
+    match r.reason {
+        Reason::Frozen => wopi_error(
+            BaseError::new(ErrorKind::Unauthenticated, "wopi.view_only", "the object is frozen; the office may only view it")
+                .hint("open the document again; a frozen document opens for viewing"),
+        ),
+        Reason::Denied => wopi_error(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write")),
+        Reason::Unreadable => wopi_error(BaseError::not_found("object.not_found", "object not found")),
+        Reason::LockLost => conflict(
+            &r.lock,
+            if r.lock.is_empty() {
+                "the file is not locked by the office or is locked through the API"
+            } else {
+                "the file is locked with another lock id"
+            },
+        ),
+        Reason::Outdated => (StatusCode::CONFLICT, Json(json!({"COOLStatusCode": 1010, "LOOLStatusCode": 1010}))).into_response(),
+        Reason::Hook => {
+            let mut resp =
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error_id": "wopi.save_refused", "description": r.text, "params": {}})))
+                    .into_response();
+            resp.headers_mut().insert("x-wopi-servererror", header_text(&r.text));
+            resp
+        }
+    }
+}
+
+/// Keep a refused regular save as a save conflict of the pass's person and answer the office:
+/// the reason recorded is the first that holds (`unreadable`, `denied`, `frozen` before the one
+/// the save met), the answer follows it, and `X-I3cm-Save-Conflict` names the case when one was
+/// kept (not beyond the person's limits, not for agents).
+async fn keep_apart(s: &Store, ctx: &Ctx, pass: &Pass, met: Refused, data: &[u8], expired: bool) -> Response {
+    let (reason, version) = match s.refusal_reason(ctx, pass.object, met.reason).await {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::warn!(object = %pass.object, error = %e.error_id, "a refused save could not be classified; it was not kept");
+            return refused_answer(&met, expired);
+        }
+    };
+    let mut answer =
+        Refused { text: if reason == met.reason { met.text.clone() } else { reason_text(reason).into() }, reason, lock: met.lock };
+    if reason == Reason::LockLost && answer.lock.is_empty() && !expired {
+        answer.lock = s.wopi_get_lock(ctx, pass).await.unwrap_or_default();
+    }
+    let src = SaveSource {
+        source: "wopi",
+        session: pass.id,
+        original: pass.object,
+        version_at_open: pass.version_at_open,
+        name: pass.name.clone(),
+        filename: pass.filename.clone(),
+        media_type: pass.media_type.clone(),
+    };
+    let refusal = Refusal { reason, text: answer.text.clone(), version_at_save: version.filter(|_| reason != Reason::Unreadable) };
+    let mut resp = refused_answer(&answer, expired);
+    match s.keep_refused_save(ctx, &src, &refusal, data).await {
+        Ok(Kept::Case(id)) => {
+            if let Ok(v) = HeaderValue::from_str(&id.to_string()) {
+                resp.headers_mut().insert("x-i3cm-save-conflict", v);
+            }
+        }
+        Ok(Kept::TooMany) => {
+            tracing::warn!(object = %pass.object, account = %ctx.me(), "a refused save was not kept: the person's save conflicts are at their limit")
+        }
+        Ok(Kept::NotPerson) => {}
+        Err(e) => {
+            tracing::warn!(object = %pass.object, account = %ctx.me(), error = %e.error_id, "a refused save could not be kept as a save conflict")
+        }
+    }
+    resp
+}
+
+/// One save of the office as far as it may be refused.
+struct Save<'a> {
+    s: &'a Store,
+    ctx: &'a Ctx,
+    pass: &'a Pass,
+    body: &'a [u8],
+    /// A regular or exit save of an edit pass: a refusal is kept apart.
+    divert: bool,
+    /// The pass had ended (less than a day ago).
+    expired: bool,
+}
+
+impl Save<'_> {
+    /// The save was refused for `reason`: kept apart, or (an autosave, a view pass) answered as
+    /// before save conflicts: a lock conflict with its own text, a stale state with 1010.
+    async fn refused(&self, reason: Reason, text: &str, lock: &str) -> Response {
+        let r = Refused { reason, text: text.to_string(), lock: lock.to_string() };
+        if self.divert {
+            return keep_apart(self.s, self.ctx, self.pass, r, self.body, self.expired).await;
+        }
+        match reason {
+            Reason::LockLost => conflict(lock, text),
+            _ => refused_answer(&r, self.expired),
+        }
+    }
+
+    /// The save failed with `e`: a refusal of a diverted save as [`Save::refused`]; anything
+    /// else, and every error of a save that is not diverted, as it is.
+    async fn error(&self, e: BaseError) -> Response {
+        match refusal_of(&e) {
+            Some(r) if self.divert => self.refused(r, &e.description, "").await,
+            _ => wopi_error(e),
+        }
+    }
+}
+
+/// PutFile. The body is read after pass and proof are checked, within the shared byte budget,
+/// also when the save is refused before (the right to write is gone, the object frozen, the pass
+/// expired less than a day ago): a regular or exit save of an edit pass that is refused for one
+/// of the reasons of a save conflict is kept apart for the person ([`keep_apart`]). A view pass,
+/// an autosave, a person at the limit of open cases (checked before the body) and errors that are
+/// no refusal are answered as they are and keep nothing.
 pub(crate) async fn put_file(
     State(s): State<Store>,
     h: HeaderMap,
@@ -677,7 +860,11 @@ pub(crate) async fn put_file(
     Query(q): Query<TokenQ>,
     body: axum::body::Body,
 ) -> Response {
-    let (pass, ctx) = match open(&s, &h, &uri, id, &q).await {
+    let truthy = |k: &str| header(&h, k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let autosave = truthy("x-cool-wopi-isautosave") || truthy("x-lool-wopi-isautosave");
+    let exit = truthy("x-cool-wopi-isexitsave") || truthy("x-lool-wopi-isexitsave");
+    let regular = !autosave || exit;
+    let ((pass, ctx), expired) = match open_or_expired(&s, &h, &uri, id, &q, regular).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -686,8 +873,18 @@ pub(crate) async fn put_file(
     {
         return wopi_error(BaseError::invalid("wopi.bad_override", "PutFile takes X-WOPI-Override: PUT").with("override", o.to_string()));
     }
-    if let Err(e) = s.wopi_check_write(&ctx, &pass).await {
-        return wopi_error(e);
+    let divert = pass.mode == "edit" && regular;
+    // refused before the body: kept apart only when it may be (else answered as today)
+    let before = if expired { Some(i3cm_store::wopi::session_expired()) } else { s.wopi_check_write(&ctx, &pass).await.err() };
+    if let Some(e) = &before {
+        let kept = divert
+            && refusal_of(e).is_some()
+            && s.save_conflict_possible(&ctx, &i3cm_store::save_conflicts::save_key(ctx.me(), id, &pass.id.to_string()))
+                .await
+                .unwrap_or(false);
+        if !kept {
+            return wopi_error(e.clone());
+        }
     }
     let announced =
         h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(MAX_FILE_BYTES);
@@ -713,34 +910,57 @@ pub(crate) async fn put_file(
             Ok(Err(_)) | Err(_) => return wopi_error(BaseError::invalid("wopi.incomplete", "the file did not arrive completely")),
         };
     drop(budget);
-    let truthy = |k: &str| header(&h, k).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let autosave = truthy("x-cool-wopi-isautosave") || truthy("x-lool-wopi-isautosave");
-    let exit = truthy("x-cool-wopi-isexitsave") || truthy("x-lool-wopi-isexitsave");
+    let save = Save { s: &s, ctx: &ctx, pass: &pass, body: &body, divert, expired };
+    if let Some(e) = before {
+        return save.error(e).await;
+    }
     // the office saw another state of the file than the one stored now
-    let stale = || (StatusCode::CONFLICT, Json(json!({"COOLStatusCode": 1010, "LOOLStatusCode": 1010}))).into_response();
     let mut expect = None;
     if let Some(ts) = header(&h, "x-cool-wopi-timestamp").or_else(|| header(&h, "x-lool-wopi-timestamp")).filter(|t| !t.is_empty()) {
         match s.wopi_info(&ctx, &pass).await {
-            Ok(i) if !i.modified.is_empty() && i.modified != ts => return stale(),
+            Ok(i) if !i.modified.is_empty() && i.modified != ts => {
+                // a lost lock comes before an outdated state (the order of the reasons): the
+                // same comparison as the write's own
+                let given = header(&h, "x-wopi-lock").filter(|l| !l.is_empty());
+                if let Ok(cur) = s.wopi_get_lock(&ctx, &pass).await
+                    && given.is_some_and(|g| g != cur)
+                {
+                    let text = if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" };
+                    return save.refused(Reason::LockLost, text, &cur).await;
+                }
+                return save.refused(Reason::Outdated, reason_text(Reason::Outdated), "").await;
+            }
             // the save is written only if the object is still at the version checked here
             Ok(i) => expect = Some(i.version),
-            Err(e) => return wopi_error(e),
+            Err(e) => return save.error(e).await,
         }
     }
     let lock = header(&h, "x-wopi-lock").filter(|l| !l.is_empty());
     match s.wopi_put(&ctx, &pass, lock, &body, autosave && !exit, expect).await {
         Ok(PutResult::Saved(v)) => {
+            if regular {
+                if let Err(e) = s.wopi_pass_saved(&pass, v).await {
+                    tracing::warn!(object = %id, error = %e.error_id, "the version of the office pass was not moved");
+                }
+                // the person overwrote with exactly the bytes kept apart before: that case ends
+                use sha2::Digest;
+                let sha = hex::encode(sha2::Sha256::digest(&body));
+                if let Err(e) = s.end_case_by_save(&ctx, id, pass.id, &sha).await {
+                    tracing::warn!(object = %id, error = %e.error_id, "the save conflict of the pass did not end with its save");
+                }
+            }
             let modified = s.wopi_info(&ctx, &pass).await.map(|i| i.modified).unwrap_or_default();
             let mut r = Json(json!({"LastModifiedTime": modified})).into_response();
             r.headers_mut().insert("x-wopi-itemversion", HeaderValue::from(v));
             r
         }
-        Ok(PutResult::Stale) => stale(),
+        Ok(PutResult::Stale) => save.refused(Reason::Outdated, reason_text(Reason::Outdated), "").await,
         Ok(PutResult::Conflict(cur)) => {
-            conflict(&cur, if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" })
+            let text = if cur.is_empty() { "the file is not locked" } else { "the file is locked with another lock id" };
+            save.refused(Reason::LockLost, text, &cur).await
         }
-        Err(e) if e.error_id == "lock.held" => conflict("", "the file is locked through the API"),
-        Err(e) => wopi_error(e),
+        Err(e) if e.error_id == "lock.held" => save.refused(Reason::LockLost, "the file is locked through the API", "").await,
+        Err(e) => save.error(e).await,
     }
 }
 
@@ -757,6 +977,8 @@ pub(crate) async fn open_session(
     Json(b): Json<SessionBody>,
 ) -> R<Json<serde_json::Value>> {
     let r = auth(&s, &h).await?;
+    // only a person's own account edits in the office (before the object is looked at)
+    s.wopi_check_person(&r.ctx).await?;
     if b.mode != "view" && b.mode != "edit" {
         return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").into());
     }
@@ -769,7 +991,10 @@ pub(crate) async fn open_session(
     // whatever was asked for (frozen or the right withdrawn between this check and the pass, the
     // edit page opens with a view pass: read-only, the answer says `view`)
     let mode = if b.mode == "edit" && !s.wopi_editable(&r.ctx, id).await? { "view" } else { b.mode.as_str() };
-    let name = s.wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into() }).await?.name;
+    let name = s
+        .wopi_info(&r.ctx, &Pass { tenant: r.ctx.tenant, account: r.ctx.me(), object: id, mode: "view".into(), ..Default::default() })
+        .await?
+        .name;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let pick = |n: &str| cfg.actions.iter().find(|a| a.ext == ext && a.name == n);
     let action = if mode == "edit" {
@@ -780,7 +1005,8 @@ pub(crate) async fn open_session(
     let Some(action) = action else {
         return Err(BaseError::not_found("wopi.no_action", "the online office does not open this file type").with("extension", ext).into());
     };
-    let (token, ttl, mode) = s.wopi_open(&r.ctx, id, mode).await?;
+    let shown = display_name(&s, &r.ctx, id).await;
+    let (token, ttl, mode) = s.wopi_open(&r.ctx, id, mode, Some(shown.as_str()).filter(|n| !n.is_empty())).await?;
     let url = action_url(&action.urlsrc, &wopi_src);
     Ok(Json(
         json!({"access_token": token, "access_token_ttl": ttl, "wopiSrc": wopi_src, "actionUrl": url, "action": action.name, "mode": mode}),

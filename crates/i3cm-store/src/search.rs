@@ -830,12 +830,19 @@ impl Store {
         let store = self.clone();
         tokio::spawn(async move {
             loop {
-                match store.reindex_step().await {
+                // a stopping process starts no step; a build goes on from its last batch at the
+                // next start
+                let Some(pass) = store.background_pass() else { return };
+                let step = store.reindex_step().await;
+                drop(pass);
+                match step {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(e) => tracing::warn!(error = %e.description, id = %e.error_id, "search index rebuild step failed; retried"),
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if store.pause(std::time::Duration::from_secs(5)).await {
+                    return;
+                }
             }
         })
     }
@@ -986,7 +993,7 @@ impl Store {
             if a.is_empty() {
                 continue;
             }
-            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+            match groups.iter_mut().find(|(g, _)| g.same_rights(&a)) {
                 Some((_, ts)) => ts.push(t.clone()),
                 None => groups.push((a, vec![t.clone()])),
             }
@@ -1194,7 +1201,7 @@ impl Store {
             if a.is_empty() {
                 continue;
             }
-            match groups.iter_mut().find(|(g, _)| g.sets == a.sets && g.own_rooms == a.own_rooms && g.wholes == a.wholes) {
+            match groups.iter_mut().find(|(g, _)| g.same_rights(&a)) {
                 Some((_, ts)) => ts.push(t.clone()),
                 None => groups.push((a, vec![t.clone()])),
             }

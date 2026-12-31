@@ -64,6 +64,20 @@ struct State {
     rules_dirty: bool,
     /// Placements the kernel wrote for the order (rules, parts following their wholes).
     movements: u64,
+    /// Objects made by a clone (required values checked on the end state).
+    cloned: BTreeSet<Uuid>,
+    /// What each clone reports, by the id of the clone.
+    clones: BTreeMap<Uuid, serde_json::Value>,
+    /// What the kernel's ends of weak links left (holders, for `_written` and the park check).
+    weak: crate::order::WeakEnded,
+    /// The original types of objects the order asked placing rights for.
+    originals: HashMap<Uuid, BTreeSet<String>>,
+    /// Objects the order created that no part was linked to yet.
+    leaves: BTreeSet<Uuid>,
+    /// Changes of seating not yet handed to the `seat` hooks (see [`Session::take_seat_changes`]).
+    seat_changes: Vec<crate::order::SeatChange>,
+    /// Rooms whose protection the order lifted, for the objects rules passed over there.
+    released: Vec<Uuid>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -76,6 +90,59 @@ enum ExecTask<'a> {
     Assure(&'a str, &'a [Uuid]),
     /// Freeze what the order marked (before its transaction hooks).
     Freeze,
+    /// Lay out a clone (`Op::Clone`) into the steps given.
+    ClonePlan(&'a Op, &'a mut Vec<crate::order::CloneStep>),
+    /// Lay out the links of a `create` with `sameWholeAs`.
+    PlanSameWhole(&'a Op, &'a mut Option<crate::order::Reserved>),
+    /// The parts a `delete` takes along, with their types.
+    CascadeParts(&'a Op, &'a BTreeSet<String>, &'a mut (BTreeSet<Uuid>, Vec<crate::order::CascadePart>)),
+    /// The links a `link` with `replace` ends.
+    ReplacePlan(&'a Op, &'a mut Vec<(String, Uuid, Uuid, Uuid)>),
+    /// One page of the references in the way of what the order deleted (anchor, size, only
+    /// those pointing at these targets, answer).
+    Blockers(Option<&'a str>, usize, Option<&'a BTreeSet<Uuid>>, &'a mut Option<serde_json::Value>),
+    /// What the order deleted so far.
+    Deleted(&'a mut Vec<Uuid>),
+    /// Whether the caller may read each object (as before its delete, if deleted).
+    Readable(&'a [Uuid], &'a mut Vec<bool>),
+    /// The rules again for an object they passed over at a room whose protection the order
+    /// lifted (room, object).
+    Released(Uuid, Uuid),
+}
+
+/// What a trial in the order changes of a [`Session`], to undo it.
+struct Saved {
+    state: State,
+    txn: i64,
+    checked: Option<usize>,
+    run_of: Option<Uuid>,
+    kernel_off: std::collections::BTreeSet<Uuid>,
+    frozen_skipped: BTreeMap<String, u64>,
+    guards: u32,
+    tx_changes: Option<serde_json::Value>,
+}
+
+/// The ids in an error's parameters (strings that are UUIDs, at any depth).
+fn ids_in(v: &serde_json::Value, out: &mut BTreeSet<Uuid>) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Ok(u) = Uuid::parse_str(s) {
+                out.insert(u);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| ids_in(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| ids_in(x, out)),
+        _ => {}
+    }
+}
+
+/// `blockers.unavailable`: a trial delete was refused for a reason that concerns objects the
+/// caller cannot read; nothing about them is named.
+fn blockers_unavailable() -> i3cm_core::BaseError {
+    i3cm_core::BaseError::conflict(
+        "blockers.unavailable",
+        "deleting these objects now would be refused for a reason that concerns objects you cannot read",
+    )
 }
 
 /// A filter event recorded while an order runs (written in `before_commit`).
@@ -134,6 +201,10 @@ pub struct Session {
     /// The operation (its address) whose read check [`Session::check_before_hooks`] made: its
     /// `apply` does not ask again.
     checked: Option<usize>,
+    /// The operations `create` with `sameWholeAs` (their addresses) that
+    /// [`Session::reserve_create`] laid out and that did not run yet (hooks of module code
+    /// between nest), with the id and links reserved for each: its `apply` makes exactly these.
+    reserved: Vec<(usize, crate::order::Prepared)>,
     /// The explicit transaction this request belongs to, see [`crate::transactions`].
     tx: Option<crate::transactions::TxCall>,
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
@@ -179,11 +250,17 @@ pub(crate) async fn audit_line<C: tokio_postgres::GenericClient>(
 }
 
 /// The SQL that sets the transaction-local settings naming the token `$1` (a uuid): its id and its
-/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters. The one place that knows where a
-/// token's label is kept.
+/// label, cut to [`crate::tenant::MAX_LABEL_CHARS`] characters; a personal tool's token is named
+/// `personal tool`, with its own label after a colon. The one place that knows where a token's
+/// label is kept.
 fn token_settings_sql() -> String {
+    let tool = crate::credentials::PURPOSE_PERSONAL_TOOL;
+    let shown = crate::credentials::purpose_shown(tool);
     format!(
-        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(x.\"label\", {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
+        "set_config('i3cm.token', $1::uuid::text, true), set_config('i3cm.token_label', coalesce((SELECT left(CASE \
+         WHEN x.\"purpose\" IS DISTINCT FROM '{tool}' THEN x.\"label\" \
+         WHEN coalesce(x.\"label\", '') IN ('', '{shown}') THEN '{shown}' \
+         ELSE '{shown}: ' || x.\"label\" END, {}) FROM t_base_token x WHERE x.object_id=$1::uuid AND x.valid_to IS NULL LIMIT 1), ''), true)",
         crate::tenant::MAX_LABEL_CHARS
     )
 }
@@ -261,7 +338,7 @@ impl Store {
     /// and the tenant's commit number is taken right before COMMIT.
     pub async fn begin(&self, ctx: &Ctx, audit: &Audit) -> Result<Session> {
         let client = self.client().await?;
-        client.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        client.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         client.batch_execute(&format!("SET LOCAL lock_timeout = '{LOCK_WAIT_SECS}s'")).await.map_err(db)?;
         let inline_limit = if audit.module.is_none() { Some(crate::files::MAX_INLINE_CONTENT) } else { None };
         let mut s = Session {
@@ -276,6 +353,7 @@ impl Store {
             frozen_skipped: BTreeMap::new(),
             guards: 0,
             checked: None,
+            reserved: vec![],
             tx: None,
             tx_changes: None,
         };
@@ -321,6 +399,23 @@ impl Session {
         self.client.as_ref().expect("session is open")
     }
 
+    /// Bound every further statement of the order's transaction to `ms` milliseconds (module
+    /// code: the time left until its deadline; a statement past it ends with `module.timeout`),
+    /// or lift the bound again (`None`: the database's own setting). In a side request the
+    /// deadline of the module code that started it bounds both (see
+    /// [`crate::context::side_request`]).
+    pub async fn limit_statements(&self, ms: Option<u64>) -> Result<()> {
+        let ms = match (ms, crate::context::side_statement_ms()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match ms {
+            Some(ms) => self.client().batch_execute(&crate::context::statement_bound_sql(ms)).await.map_err(db)?,
+            None => self.client().batch_execute("SET LOCAL statement_timeout TO DEFAULT").await.map_err(db)?,
+        }
+        Ok(())
+    }
+
     /// The explicit transaction of this request and whether the request is its end.
     pub fn tx_call(&self) -> Option<(Uuid, bool)> {
         self.tx.as_ref().map(|t| (t.id, t.end))
@@ -343,6 +438,7 @@ impl Session {
             st.to_freeze.marked.extend(sets.freeze);
             st.to_freeze.explicit.extend(sets.freeze_explicit);
             st.unnamed.extend(sets.unnamed);
+            st.cloned.extend(sets.cloned);
             st.marked = true;
             st.rules_dirty = true;
         }
@@ -380,6 +476,7 @@ impl Session {
             freeze: st.to_freeze.marked.clone(),
             freeze_explicit: st.to_freeze.explicit.clone(),
             unnamed: st.unnamed.clone(),
+            cloned: st.cloned.clone(),
         }
     }
 
@@ -398,6 +495,17 @@ impl Session {
     /// Whether the order runs lifecycle hooks.
     pub fn is_lifecycle(&self) -> bool {
         self.lifecycle
+    }
+
+    /// Whether the order created object `id`.
+    pub fn is_new(&self, id: Uuid) -> bool {
+        self.state.new_objects.contains(&id)
+    }
+
+    /// The changes of seating the operations so far made (directly with `seat`/`unseat`, or when
+    /// a holder was deleted), each handed out once: the `seat` hooks run on them.
+    pub fn take_seat_changes(&mut self) -> Vec<crate::order::SeatChange> {
+        std::mem::take(&mut self.state.seat_changes)
     }
 
     /// The order runs `activate` or `upgrade` hooks: operations on frozen objects are left out
@@ -540,6 +648,8 @@ impl Session {
             | Op::Remove { .. }
             | Op::Hide { .. }
             | Op::Unhide { .. }
+            | Op::Protect { .. }
+            | Op::Unprotect { .. }
             | Op::Hold { .. } => {
                 return Ok(FrozenGuard { saved: None });
             }
@@ -615,6 +725,8 @@ impl Session {
             self.state.admin_before = Some(had);
         }
         let pre_checked = self.checked.take() == Some(op as *const Op as usize);
+        let at = op as *const Op as usize;
+        let reserved = self.reserved.iter().position(|(a, _)| *a == at).map(|i| self.reserved.remove(i).1);
         let before: BTreeSet<Uuid> = self.state.new_objects.clone();
         let st = std::mem::take(&mut self.state);
         let client = self.client.as_ref().expect("session is open");
@@ -646,14 +758,27 @@ impl Session {
             moved: std::sync::atomic::AtomicU64::new(0),
             unnamed: st.unnamed,
             seen: st.seen,
+            kernel_ends: false,
+            kernel_folders: false,
+            lifecycle: self.lifecycle,
+            seat_holders: BTreeMap::new(),
             pre_checked,
+            cloned: st.cloned,
+            clones: st.clones,
+            weak: st.weak,
+            originals: std::sync::Mutex::new(st.originals),
+            leaves: st.leaves,
+            seat_changes: st.seat_changes,
+            reserved,
+            released: st.released,
         };
-        let mut res = ex.apply(op).await;
+        // boxed: the operation's future is large, and module code runs on a stack of its own
+        let mut res = Box::pin(ex.apply(op)).await;
         // rights an assignment gives or ends act at once within the order (module code that runs
         // later in it, a carrier set up by an activation)
         let assigning = match op {
             Op::Link { reference, .. } => reference == crate::order::ASSIGNMENT_HOLDER,
-            Op::Delete { .. } | Op::Unlink { .. } => true,
+            Op::Delete { .. } | Op::Unlink { .. } | Op::Seat { .. } | Op::Unseat { .. } | Op::Adopt { .. } => true,
             _ => false,
         };
         if res.is_ok() && assigning {
@@ -661,7 +786,11 @@ impl Session {
         }
         // the order may have taken a newer number before its first write
         self.txn = ex.txn;
-        let created = ex.new_objects.difference(&before).next().copied();
+        // a clone creates its parts as well: it answers the clone
+        let created = match op {
+            Op::Clone { local, .. } => ex.local.get(local).copied(),
+            _ => ex.new_objects.difference(&before).next().copied(),
+        };
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
         self.state = State {
             marked,
@@ -689,11 +818,19 @@ impl Session {
             seen: ex.seen,
             rules_dirty: true,
             movements,
+            cloned: ex.cloned,
+            clones: ex.clones,
+            weak: ex.weak,
+            originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
+            leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
+            released: ex.released,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
-        // order gets a commit number like any write (caches keyed on it start afresh)
-        if matches!(op, Op::Hide { .. } | Op::Unhide { .. }) {
+        // order gets a commit number like any write (caches keyed on it start afresh); so do
+        // protecting a room and lifting its protection, which change what callers may write
+        if matches!(op, Op::Hide { .. } | Op::Unhide { .. } | Op::Protect { .. } | Op::Unprotect { .. }) {
             self.state.marked = true;
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
@@ -757,7 +894,53 @@ impl Session {
         }
         let lifecycle = self.lifecycle;
         self.run_exec(store, ctx, ExecTask::Settle(lifecycle)).await?;
+        self.settle_released(store, ctx).await?;
         self.state.rules_dirty = false;
+        Ok(())
+    }
+
+    /// The objects placement rules passed over at rooms whose protection this order lifted (and
+    /// that are not protected again): the rules look at each again, in a savepoint of its own. A
+    /// rule or assurance that fails there undoes only that object (its note stays for the next
+    /// time the rules look at it, it is logged); lifting the protection succeeds anyway. Errors
+    /// a repeat of the order may not meet again (serialization, deadlock, lost connection) end
+    /// the order as anywhere.
+    async fn settle_released(&mut self, store: &Store, ctx: &mut Ctx) -> Result<()> {
+        let rooms = std::mem::take(&mut self.state.released);
+        if rooms.is_empty() {
+            return Ok(());
+        }
+        let notes: Vec<(Uuid, Uuid)> = self
+            .client()
+            .query(
+                "SELECT d.room_id, d.object_id FROM rules_deferred d WHERE d.tenant_id=$1 AND d.room_id = ANY($2) \
+                 AND NOT EXISTS (SELECT 1 FROM room_protect p WHERE p.tenant_id=d.tenant_id AND p.room_id=d.room_id) \
+                 ORDER BY d.room_id, d.object_id",
+                &[&ctx.tenant, &rooms],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        for (room, id) in notes {
+            self.client().batch_execute("SAVEPOINT rules_released").await.map_err(db)?;
+            let (saved, txn) = (self.state.clone(), self.txn);
+            match self.run_exec(store, ctx, ExecTask::Released(room, id)).await {
+                Ok(()) => self.client().batch_execute("RELEASE SAVEPOINT rules_released").await.map_err(db)?,
+                Err(e) if crate::transactions::retryable(&e) => return Err(e),
+                Err(e) => {
+                    self.client()
+                        .batch_execute("ROLLBACK TO SAVEPOINT rules_released; RELEASE SAVEPOINT rules_released")
+                        .await
+                        .map_err(db)?;
+                    self.state = saved;
+                    self.txn = txn;
+                    let rule = e.params.get("rule").and_then(serde_json::Value::as_str).unwrap_or("");
+                    tracing::warn!(room = %room, object = %id, rule = %rule, error = %e.error_id, "the placement rules failed again for an object passed over at a room whose protection was lifted; the object stays as it was");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -790,6 +973,255 @@ impl Session {
         let res = self.run_exec(store, ctx, ExecTask::Freeze).await;
         self.state.rules_dirty = dirty;
         res
+    }
+
+    /// Lay out the clone of `op` (`Op::Clone`, after [`Session::check_before_hooks`]): one
+    /// `Op::CloneOne` per object, parents first, each applied with its hooks. Nothing is written.
+    pub async fn clone_plan(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<Op>> {
+        let dirty = self.state.rules_dirty;
+        let mut steps = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::ClonePlan(op, &mut steps)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        Ok(steps.into_iter().map(|step| Op::CloneOne { step: Box::new(step) }).collect())
+    }
+
+    /// Before a `create` with `sameWholeAs` runs with its hooks (after
+    /// [`Session::check_before_hooks`]): reserve the id of the new object and lay out its links to
+    /// the model object's wholes, as `apply` of this very operation then makes them. Answers the
+    /// id and the links (reference, whole) for the link hooks; `None` for any other operation, or
+    /// when the links cannot be made (the operation refuses then, where it would have). Nothing
+    /// is written.
+    pub async fn reserve_create(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Option<(Uuid, Vec<(String, Uuid)>)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Create { same_whole_as: Some(_), .. }) {
+            return Ok(None);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = None;
+        let res = self.run_exec(store, ctx, ExecTask::PlanSameWhole(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let Some(r) = out else { return Ok(None) };
+        let planned = r.1.as_ref().ok().map(|l| (r.0, l.clone()));
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::SameWhole(r)));
+        Ok(planned)
+    }
+
+    /// Before a `delete` runs with its hooks: the parts it takes along (not the object named)
+    /// that run the delete hooks of modules of `watching` (see [`crate::order::cascade_fires`]),
+    /// with their types. The delete then refuses (`delete.parts_changed`) a part that is not
+    /// among those it takes now (linked meanwhile) or whose hooks would be others now. Nothing is
+    /// written.
+    pub async fn cascade_parts(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        op: &Op,
+        watching: &BTreeSet<String>,
+    ) -> Result<Vec<crate::order::CascadePart>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Delete { .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = Default::default();
+        let res = self.run_exec(store, ctx, ExecTask::CascadeParts(op, watching, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let (seen, parts) = out;
+        let fired = crate::order::fired_types(&parts);
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::DeleteParts { seen, watching: watching.clone(), fired }));
+        Ok(parts)
+    }
+
+    /// Before a `link` with `replace` runs with its hooks: the links it ends (reference, link,
+    /// holder, target), so their unlink hooks can run. The link then refuses if the links at
+    /// its full ends are no longer these (`link.replace_changed`). Nothing is written.
+    pub async fn reserve_replace(&mut self, store: &Store, ctx: &mut Ctx, op: &Op) -> Result<Vec<(String, Uuid, Uuid, Uuid)>> {
+        self.drop_reserved(op);
+        if !matches!(op, Op::Link { replace: true, .. }) {
+            return Ok(vec![]);
+        }
+        let dirty = self.state.rules_dirty;
+        let mut out = vec![];
+        let res = self.run_exec(store, ctx, ExecTask::ReplacePlan(op, &mut out)).await;
+        self.state.rules_dirty = dirty;
+        res?;
+        let ids: BTreeSet<Uuid> = out.iter().map(|(_, l, _, _)| *l).collect();
+        self.reserved.push((op as *const Op as usize, crate::order::Prepared::Replace(ids)));
+        Ok(out)
+    }
+
+    /// Forget what [`Session::reserve_create`] reserved for `op` once it ran or failed (its
+    /// address may be another operation's later).
+    pub fn drop_reserved(&mut self, op: &Op) {
+        let at = op as *const Op as usize;
+        self.reserved.retain(|(a, _)| *a != at);
+    }
+
+    /// What the clone with id `id` reports (`cloned` of the answer), once it is made.
+    pub fn clone_report(&self, id: Uuid) -> Option<serde_json::Value> {
+        self.state.clones.get(&id).cloned()
+    }
+
+    /// One page of the references in the way of what this session deleted so far (see
+    /// [`Store::blockers`]).
+    pub(crate) async fn blockers_page(
+        &mut self,
+        store: &Store,
+        ctx: &mut Ctx,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value> {
+        let mut out = None;
+        self.run_exec(store, ctx, ExecTask::Blockers(after, limit, None, &mut out)).await?;
+        Ok(out.unwrap_or_default())
+    }
+
+    /// Module code asks before it deletes (`blockers`): the first page of the references that
+    /// would stand in the way if `ids` were deleted now, in this order, as the caller may see
+    /// them (`{blockers, total, more_hidden}`). The deletes are tried behind a savepoint, without
+    /// hooks, and undone with the order's state; the order goes on as before, also when a delete
+    /// is refused (its error is the answer). An id this order deleted already needs no read right
+    /// (the order deleted it); any other id the caller cannot read is unknown
+    /// (`object.not_found`). A refusal of the trial that names an object the caller cannot read
+    /// answers `blockers.unavailable` instead; `room.not_empty` comes without its counts.
+    pub async fn blockers_if_deleted(&mut self, store: &Store, ctx: &Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let saved = self.save();
+        let mut c = ctx.clone();
+        let res = self.blockers_asked(store, &mut c, ids, limit).await;
+        self.restore(saved);
+        res
+    }
+
+    fn save(&self) -> Saved {
+        Saved {
+            state: self.state.clone(),
+            txn: self.txn,
+            checked: self.checked,
+            run_of: self.run_of,
+            kernel_off: self.kernel_off.clone(),
+            frozen_skipped: self.frozen_skipped.clone(),
+            guards: self.guards,
+            tx_changes: self.tx_changes.clone(),
+        }
+    }
+
+    fn restore(&mut self, s: Saved) {
+        self.state = s.state;
+        self.txn = s.txn;
+        self.checked = s.checked;
+        self.run_of = s.run_of;
+        self.kernel_off = s.kernel_off;
+        self.frozen_skipped = s.frozen_skipped;
+        self.guards = s.guards;
+        self.tx_changes = s.tx_changes;
+    }
+
+    /// Which of `ids` the caller may not read (as before its delete, if deleted).
+    pub async fn unreadable(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut seen = vec![];
+        self.run_exec(store, ctx, ExecTask::Readable(ids, &mut seen)).await?;
+        Ok(ids.iter().zip(seen).filter(|(_, s)| !s).map(|(i, _)| *i).collect())
+    }
+
+    async fn blockers_asked(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let mut before = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        let live: Vec<Uuid> = ids.iter().filter(|i| !before.contains(i)).copied().collect();
+        if let Some(id) = self.unreadable(store, ctx, &live).await?.first() {
+            return Err(i3cm_core::BaseError::not_found("object.not_found", "object not found").with("id", id.to_string()));
+        }
+        let inner = self.save();
+        self.client().batch_execute("SAVEPOINT i3cm_blockers").await.map_err(db)?;
+        let res = self.blockers_trial(store, ctx, ids, limit).await;
+        let undo = self.client().batch_execute("ROLLBACK TO SAVEPOINT i3cm_blockers; RELEASE SAVEPOINT i3cm_blockers").await.map_err(db);
+        self.restore(inner);
+        undo?;
+        let mut e = match res {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        // a refusal of rights names no objects; any other one only objects the caller may read
+        if e.error_id.starts_with("rights.") {
+            return Err(e);
+        }
+        if e.error_id == "room.not_empty" {
+            e.params.remove("objects");
+            e.params.remove("rooms");
+        }
+        let mut named = BTreeSet::new();
+        e.params.values().for_each(|v| ids_in(v, &mut named));
+        let named: Vec<Uuid> = named.into_iter().filter(|x| !ids.contains(x)).collect();
+        if named.is_empty() || self.unreadable(store, ctx, &named).await?.is_empty() {
+            return Err(e);
+        }
+        Err(blockers_unavailable())
+    }
+
+    async fn blockers_trial(&mut self, store: &Store, ctx: &mut Ctx, ids: &[Uuid], limit: usize) -> Result<serde_json::Value> {
+        let mut before = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut before)).await?;
+        // what is deleted already (earlier in the order or before it) is not deleted again: the
+        // answer lists what still points at it. The rest is deleted on trial as the guardian
+        // role: the answer is what stands in the way, the rights count when the real delete
+        // comes (blockers are still named by the caller's read rights below)
+        let mut trial = ctx.clone();
+        trial.subject.guardian = true;
+        let mut gone = BTreeSet::new();
+        for id in ids {
+            ctx.order.named_deletes.insert(*id);
+            let deleted = self
+                .client()
+                .query_opt(
+                    "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                    &[&ctx.tenant, id],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if deleted {
+                // with the parts this order deleted with it, as a live id would have them
+                gone.insert(*id);
+                gone.extend(self.parts_deleted_with(store, ctx.tenant, *id, &before).await?);
+            } else {
+                self.apply_op(store, &mut trial, &Op::Delete { id: id.to_string() }).await?;
+            }
+        }
+        let mut after = vec![];
+        self.run_exec(store, ctx, ExecTask::Deleted(&mut after)).await?;
+        let mut only: BTreeSet<Uuid> = after.into_iter().filter(|x| !before.contains(x)).collect();
+        only.extend(gone);
+        let mut out = None;
+        // no ids: what the order's own deletes so far leave in the way
+        let only = (!ids.is_empty()).then_some(&only);
+        self.run_exec(store, ctx, ExecTask::Blockers(None, limit, only, &mut out)).await?;
+        let mut v = out.unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("next");
+        }
+        Ok(v)
+    }
+
+    /// The parts (all levels) of the deleted whole `id` that this order deleted (`deleted`): the
+    /// part links stay as they were when the whole goes, and those ended by this order count too.
+    async fn parts_deleted_with(&self, store: &Store, tenant: Uuid, id: Uuid, deleted: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut out: Vec<Uuid> = vec![];
+        let mut todo = vec![id];
+        while let Some(w) = todo.pop() {
+            use crate::parts::{By, Other, Valid};
+            let links =
+                crate::parts::links(self.client(), &store.model, tenant, By::Whole, &[w], Other::Any, Valid::CurrentOrEndedAt(self.txn))
+                    .await?;
+            for p in links.into_iter().map(|l| l.part) {
+                if p != id && deleted.contains(&p) && !out.contains(&p) && out.len() < 10_000 {
+                    out.push(p);
+                    todo.push(p);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run `f` on an executor of this session's state (outside a single operation).
@@ -825,12 +1257,40 @@ impl Session {
             // placement rules move objects: what was visible is asked again
             seen: Default::default(),
             pre_checked: false,
+            kernel_ends: false,
+            kernel_folders: false,
+            lifecycle: self.lifecycle,
+            seat_holders: BTreeMap::new(),
+            cloned: st.cloned,
+            clones: st.clones,
+            weak: st.weak,
+            originals: std::sync::Mutex::new(st.originals),
+            leaves: st.leaves,
+            seat_changes: st.seat_changes,
+            reserved: None,
+            released: st.released,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
+            ExecTask::Released(room, id) => ex.settle_released(room, id).await,
             ExecTask::Batch(module, ids, mode) => ex.rules_batch(module, ids, mode).await,
             ExecTask::Assure(module, ids) => ex.assure_batch(module, ids).await,
             ExecTask::Freeze => ex.freeze_marked().await,
+            ExecTask::ClonePlan(op, out) => ex.clone_plan(op).await.map(|steps| *out = steps),
+            ExecTask::PlanSameWhole(op, out) => ex.plan_same_whole(op).await.map(|r| *out = r),
+            ExecTask::CascadeParts(op, watching, out) => ex.cascade_parts(op, watching).await.map(|r| *out = r),
+            ExecTask::ReplacePlan(op, out) => ex.replace_plan(op).await.map(|r| *out = r),
+            ExecTask::Blockers(after, limit, only, out) => ex.blockers_answer(after, limit, only).await.map(|v| *out = Some(v)),
+            ExecTask::Deleted(out) => ex.deleted_in_order().await.map(|v| *out = v),
+            ExecTask::Readable(ids, out) => {
+                async {
+                    for id in ids {
+                        out.push(ex.readable_as_if_live(*id).await?);
+                    }
+                    Ok(())
+                }
+                .await
+            }
         };
         self.txn = ex.txn;
         let movements = movements + ex.moved.load(std::sync::atomic::Ordering::Relaxed);
@@ -860,6 +1320,13 @@ impl Session {
             seen: ex.seen,
             rules_dirty: true,
             movements,
+            cloned: ex.cloned,
+            clones: ex.clones,
+            weak: ex.weak,
+            originals: ex.originals.into_inner().unwrap_or_else(|e| e.into_inner()),
+            leaves: ex.leaves,
+            seat_changes: ex.seat_changes,
+            released: ex.released,
         };
         res
     }
@@ -933,6 +1400,18 @@ impl Session {
                 unnamed: st.unnamed,
                 seen: Default::default(),
                 pre_checked: false,
+                kernel_ends: false,
+                kernel_folders: false,
+                lifecycle: self.lifecycle,
+                seat_holders: BTreeMap::new(),
+                cloned: st.cloned,
+                clones: st.clones,
+                weak: st.weak,
+                originals: std::sync::Mutex::new(st.originals),
+                leaves: st.leaves,
+                seat_changes: st.seat_changes,
+                reserved: None,
+                released: st.released,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause
@@ -965,21 +1444,42 @@ impl Session {
                 Err(e) => Err(e),
             };
             let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
-            (res, ex.local.clone().into_iter().collect(), ex.links.clone(), (written, ex.new_objects.clone(), ex.unlinked.clone()))
+            // what each clone of the order reports, under its `ref`
+            let cloned: BTreeMap<String, serde_json::Value> =
+                ex.local.iter().filter_map(|(name, id)| ex.clones.get(id).map(|r| (name.clone(), r.clone()))).collect();
+            let weak = ex.weak.holders.clone();
+            (
+                res,
+                ex.local.clone().into_iter().collect(),
+                ex.links.clone(),
+                (written, ex.new_objects.clone(), ex.unlinked.clone(), cloned, weak),
+            )
         };
-        let (written, new_objects, unlinked) = written;
+        let (written, new_objects, unlinked, cloned, weak) = written;
         // what the order wrote, as the caller may see it (also in a dry run)
         let (res, report) = match res {
-            Ok(()) => match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked).await {
-                Ok(w) => (Ok(()), Some(w)),
-                // a failed report ends the order like any other error: rolled back, uploads discarded
-                Err(e) => (Err(e), None),
-            },
+            Ok(()) => {
+                match crate::order::written_report(store, &client, ctx, self.txn, &written, &new_objects, &links, &unlinked, &weak).await {
+                    Ok(w) => (Ok(()), Some(w)),
+                    // a failed report ends the order like any other error: rolled back, uploads discarded
+                    Err(e) => (Err(e), None),
+                }
+            }
             Err(e) => (Err(e), None),
         };
         match res {
             Ok(()) if commit => {
-                let result = OrderResult { txn: self.txn, dry_run: false, created, links, warnings, written: report, movements };
+                let result = OrderResult {
+                    txn: self.txn,
+                    dry_run: false,
+                    created,
+                    links,
+                    warnings,
+                    written: report,
+                    movements,
+                    cloned,
+                    params: None,
+                };
                 // the full-text index of what the order changed, from its end state, in the same
                 // transaction (after the last hook and the end-state checks, before the commit
                 // number)
@@ -1033,8 +1533,12 @@ impl Session {
                     drop_staged(store);
                     return Err(e);
                 }
-                // the blobs were put in place under their rows' locks; the staging copies go
-                if let Err(e) = client.batch_execute("COMMIT").await {
+                // the blobs were put in place under their rows' locks; the staging copies go. A
+                // transaction the database aborted (a statement failed and module code caught the
+                // error) would answer COMMIT with a silent rollback: the probe before it fails
+                // instead (`order.aborted`)
+                if let Err(e) = client.batch_execute("SELECT 1; COMMIT").await {
+                    let _ = client.batch_execute("ROLLBACK").await;
                     discard(store, &promote);
                     drop_staged(store);
                     return Err(db(e));
@@ -1045,10 +1549,25 @@ impl Session {
                 Ok(result)
             }
             Ok(()) => {
-                client.batch_execute("ROLLBACK").await.map_err(db)?;
+                // a dry run of a transaction the database aborted does not answer as if it worked
+                // (see the commit above)
+                if let Err(e) = client.batch_execute("SELECT 1; ROLLBACK").await {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    discard(store, &promote);
+                    drop_staged(store);
+                    return Err(db(e));
+                }
                 discard(store, &promote);
                 drop_staged(store);
-                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements })
+                // a delete: the folders that file what it deletes, as they are before the order
+                let deleted: Vec<Uuid> = report.as_ref().map(|w| w.deleted.clone()).unwrap_or_default();
+                let params = if deleted.is_empty() {
+                    None
+                } else {
+                    let n = store.filed_in(&**client, ctx, &deleted, None).await?;
+                    Some([("folders".to_string(), serde_json::json!(n))].into_iter().collect())
+                };
+                Ok(OrderResult { txn: self.txn, dry_run: true, created, links, warnings, written: report, movements, cloned, params })
             }
             Err(e) => {
                 let _ = client.batch_execute("ROLLBACK").await;

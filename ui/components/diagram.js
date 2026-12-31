@@ -2,6 +2,7 @@ import { el, svg } from "../lib/dom.js";
 import { indexCatalog, referenced, referencing } from "../lib/catalog.js";
 import { diagramModel } from "../lib/diagram.js";
 import { layout, LINE_H, PAD } from "../lib/layout.js";
+import { frameTexts } from "../lib/frame-texts.js";
 
 /**
  * <base-diagram>: a simplified UML class diagram of catalog types.
@@ -9,7 +10,9 @@ import { layout, LINE_H, PAD } from "../lib/layout.js";
  * Property `catalog` (as from `GET /v1/catalog`); methods `show(...names)`, `hide(name)`,
  * `expand(name, "referenced" | "referencing")`, `pick()` (a promise for the next type the user
  * clicks, for "set reference"; Escape cancels with null).
+ * Property `t`: the texts (English is the key); without it the frame's texts in the person's language.
  * Attribute `storage-key`: remembers shown types and moved boxes in localStorage under that key.
+ * Attribute `label`: the accessible name (default "Type diagram"), through `t`.
  * Events: `open-type` with `{name}` (context menu "Open"), `change` when the shown set changes.
  * Boxes can be dragged; the context menu (right click or the menu key) offers referenced and
  * referencing types, hide and open.
@@ -19,10 +22,11 @@ export class BaseDiagram extends HTMLElement {
   #shown = new Set();
   #pinned = {};
   #picking = null;
+  #t = frameTexts;
 
   connectedCallback() {
     if (this.canvas) return;
-    this.canvas = svg("svg", { class: "dg-svg", role: "img", "aria-label": this.getAttribute("label") || "Type diagram" });
+    this.canvas = svg("svg", { class: "dg-svg", role: "img", "aria-label": this.label() });
     this.menu = el("div", { class: "dg-menu", role: "menu", hidden: true });
     this.hint = el("div", { class: "dg-hint", hidden: true });
     this.replaceChildren(el("div", { class: "dg" }, this.canvas, this.menu, this.hint));
@@ -36,6 +40,10 @@ export class BaseDiagram extends HTMLElement {
     this.render();
   }
 
+  set t(fn) { this.#t = fn ?? frameTexts; this.canvas?.setAttribute("aria-label", this.label()); this.render(); }
+  get t() { return this.#t; }
+  label() { return this.#t(this.getAttribute("label") || "Type diagram"); }
+
   set catalog(c) { this.#index = indexCatalog(c || { types: [], references: [] }); this.render(); }
   get shown() { return [...this.#shown]; }
 
@@ -47,7 +55,7 @@ export class BaseDiagram extends HTMLElement {
   }
 
   /** Resolve with the next clicked type name, or null on Escape. */
-  pick(prompt = "Click the target type in the diagram (Escape cancels).") {
+  pick(prompt = this.#t("Click the target type in the diagram (Escape cancels).")) {
     this.hint.textContent = prompt;
     this.hint.hidden = false;
     return new Promise((resolve) => (this.#picking = resolve));
@@ -89,7 +97,7 @@ export class BaseDiagram extends HTMLElement {
     const edges = model.edges.map((e) => this.edge(e, pos[e.from], pos[e.to]));
     const boxes = model.boxes.map((b) => this.box(b, pos[b.id]));
     this.canvas.replaceChildren(defs, ...edges, ...boxes);
-    if (!model.boxes.length) this.canvas.append(svg("text", { x: 0, y: 20, class: "dg-empty" }, "No types shown."));
+    if (!model.boxes.length) this.canvas.append(svg("text", { x: 0, y: 20, class: "dg-empty" }, this.#t("No types shown.")));
   }
 
   box(b, p) {
@@ -137,12 +145,13 @@ export class BaseDiagram extends HTMLElement {
   }
 
   openMenu(name, x, y) {
+    const T = this.#t;
     const item = (label, fn) => el("button", { role: "menuitem", class: "dg-item", onclick: () => { this.menu.hidden = true; fn(); } }, label);
     this.menu.replaceChildren(
-      item("Show referenced types", () => this.expand(name, "referenced")),
-      item("Show referencing types", () => this.expand(name, "referencing")),
-      item("Hide", () => this.hide(name)),
-      item("Open", () => this.dispatchEvent(new CustomEvent("open-type", { detail: { name } }))));
+      item(T("Show referenced types"), () => this.expand(name, "referenced")),
+      item(T("Show referencing types"), () => this.expand(name, "referencing")),
+      item(T("Hide"), () => this.hide(name)),
+      item(T("Open"), () => this.dispatchEvent(new CustomEvent("open-type", { detail: { name } }))));
     const r = this.getBoundingClientRect();
     Object.assign(this.menu.style, { left: `${x - r.left}px`, top: `${y - r.top}px` });
     this.menu.hidden = false;

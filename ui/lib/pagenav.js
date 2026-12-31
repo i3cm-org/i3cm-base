@@ -14,6 +14,8 @@ export const HIDDEN_RECHECK_MS = 60000;
 
 /** The overview of the administration: not in the list, there when an administration page is. */
 export const ADMIN_PAGE = Object.freeze({ key: "_/admin", frame: true, module: null, name: "admin", level: null, title: "Administration", moduleTitle: null });
+/** "My settings": not in the list, there when the frame has a tab for it (`settings()` of pageNav). */
+export const SETTINGS_PAGE = Object.freeze({ key: "_/settings", frame: true, module: null, name: "settings", level: "self", title: "My settings", moduleTitle: null });
 
 // `/` and `:` stay as they are: an address reads as it is documented (#p=tasks/main&a=tasks:mine)
 const enc = (v) => encodeURIComponent(String(v)).replace(/%2F/gi, "/").replace(/%3A/gi, ":");
@@ -57,6 +59,49 @@ export function nodeContext(aspect, detail) {
   return { id: detail.node.id ?? null, aspect, type: detail.node.type ?? null, node: detail.node, attrs };
 }
 
+/**
+ * The `context` of a node without details: the root of an aspect (node ""), a folder of an object
+ * (`f:<id>:<key>`), a file. `node` is the node as the tree lists it (at least `{node}`).
+ */
+export function placeContext(aspect, node) {
+  return { id: null, aspect, type: null, node: node ?? null, attrs: {} };
+}
+
+/** A folder of an object as the kernel writes it: `f:<object id>:<key>`. */
+const FOLDER = /^f:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+export const isFolderNode = (node) => typeof node === "string" && FOLDER.test(node);
+
+/**
+ * Whether the context of a node is made without a request: a well-formed folder, or the root ("")
+ * of an aspect in `readable` (names or `{name}` of GET /v1/aspects). Every other node is read.
+ */
+export function placeNode(aspect, node, readable = []) {
+  if (isFolderNode(node)) return true;
+  return node === "" && (Array.isArray(readable) ? readable : []).some((a) => (typeof a === "string" ? a : a?.name) === aspect);
+}
+
+/**
+ * The context of a node (`GET /v1/aspects/{aspect}/node`): `{context, detail, notice, failure}`.
+ * A well-formed folder and the root of a readable aspect are not asked for (placeNode):
+ * `placeContext(aspect, entry ?? {node})`. A node the caller cannot read (403, 404, an answer
+ * without a node) gives context null and the notice "unreadable"; a node without details the
+ * kernel refuses (400 `aspect.bad_node`) gives context null, no notice and no failure; another
+ * failure is `failure`. A 401 is thrown (the session has ended).
+ */
+export async function readNodeContext(api, aspect, node, entry = null, { readable = [] } = {}) {
+  if (placeNode(aspect, node, readable)) return { context: placeContext(aspect, entry ?? { node }), detail: null, notice: null, failure: null };
+  try {
+    const detail = await (await api(`/v1/aspects/${encodeURIComponent(aspect)}/node?node=${encodeURIComponent(node)}`)).json();
+    const context = nodeContext(aspect, detail);
+    return { context, detail, notice: context ? null : "unreadable", failure: null };
+  } catch (e) {
+    if (e?.status === 401) throw e;
+    if (e?.status === 400 && e?.error_id === "aspect.bad_node") return { context: null, detail: null, notice: null, failure: null };
+    if (e?.status === 403 || e?.status === 404) return { context: null, detail: null, notice: "unreadable", failure: null };
+    return { context: null, detail: null, notice: null, failure: e };
+  }
+}
+
 /** The text of a start error: the request that failed and the failure (lib/failure.js). */
 export function startError(e, t = (s) => s) {
   const text = describeFailure(e, t);
@@ -96,17 +141,24 @@ export function moduleLoads(loadNow) {
  *   failed(e)    a re-check failed (e), or succeeded again (null): the error bar
  *   warn(list)   entries of an answer left out (texts), once per answer
  *   unauthorized a 401 on the list: the session ends
+ *   readable     () => the aspects the caller may read (default: those of the start); the root
+ *                of one of them gets its context without a request
+ *   settings     () => whether "My settings" has a tab (its address is accepted only then)
+ *   readSettings () => promise: read the tabs of My settings; awaited by an address of My
+ *                settings while it has none (the open is stale when overtaken meanwhile)
  */
 export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () => Date.now(), history, location,
   loadModule = async () => true, templates = () => [], framePages = [], changed = () => {}, failed = () => {},
-  warn = () => {}, unauthorized = () => {} }) {
+  warn = () => {}, unauthorized = () => {}, readable = null, settings = () => false, readSettings = null }) {
   const list = pageListLoader({ fetch, url: `${base}/v1/ui/pages`, headers, now });
-  let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null;
+  let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null, startAspects = [];
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
   let ready = Promise.resolve();
 
+  // the server's list first; "My settings" (not listed today) when the frame has a tab for it
   const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
-    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name) ?? null);
+    : pages.find((p) => p.frame === k.frame && p.module === k.module && p.name === k.name)
+      ?? (k.frame && !k.module && k.name === "settings" && settings() ? SETTINGS_PAGE : null));
   const listedKey = (key) => { const k = parsePageKey(key); return k ? listed(k) : null; };
   const pageModules = (list) => [...new Set(list.filter((p) => !p.frame && p.module).map((p) => p.module))];
   const loadAll = (list) => Promise.all(pageModules(list).map((m) => Promise.resolve(loadModule(m)).catch(() => false)));
@@ -166,6 +218,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
     if (stale()) return null;
     const aspects = await json("GET /v1/aspects", "/v1/aspects");
     if (stale()) return null;
+    startAspects = Array.isArray(aspects) ? aspects : [];
     const mods = await json("GET /v1/modules", "/v1/modules");
     if (stale()) return null;
     await onModulesOf(mods, aspects);
@@ -199,7 +252,7 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
     /** Whether the page shown dropped out of the list. */
     gone: () => !!shown && !listedKey(shown),
     /** Wipe what belongs to the signed-in person: list, ETag, the page shown; every request still running is stale. */
-    clear() { list.reset(); pages = []; session++; opens++; starts++; shown = null; hiddenAt = null; ready = Promise.resolve(); },
+    clear() { list.reset(); pages = []; session++; opens++; starts++; shown = null; hiddenAt = null; startAspects = []; ready = Promise.resolve(); },
     /** A node is shown instead of a page: a page still opening gives way. */
     hide() { opens++; shown = null; },
     /**
@@ -223,11 +276,13 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      * the session), else `{show, page, bar, …}` with `show`:
      *   "not-available"  malformed or not listed
      *   "admin"          the overview of the administration
+     *   "settings"       "My settings" (the frame's tabs)
      *   "frame"          a frame page this frame has code for
      *   "frame-missing"  a listed frame page this frame does not have (`about`: the module's title)
      *   "missing"        a listed module page without template
-     *   "module"         the template, `context` (node of `a`/`n`), `notice: "unreadable"` for a
-     *                    node the caller cannot read, `failure` for any other failure of reading it
+     *   "module"         the template, `context` (node of `a`/`n`, readNodeContext), `notice:
+     *                    "unreadable"` for a node the caller cannot read, `failure` for any other
+     *                    failure of reading it
      */
     async resolve({ p, a = null, n = null } = {}, { push = false } = {}) {
       const seq = ++opens, s = session;
@@ -235,6 +290,17 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       shown = null;
       const k = parsePageKey(p);
       if (!k) return { show: "not-available" };
+      const isSettings = k.frame && !k.module && k.name === "settings";
+      // My settings waits for its tabs; a newer open, a node or the end of the session wins
+      if (isSettings && !settings() && readSettings) {
+        // a failed read is asked exactly once more: one still running when the address came was
+        // shared with only the time it had left (no tab after that: the address is refused below)
+        try { await readSettings(); } catch {
+          if (stale()) return { stale: true };
+          try { await readSettings(); } catch { /* refused below */ }
+        }
+        if (stale()) return { stale: true };
+      }
       let page = listed(k);
       if (!page && !list.fresh()) {
         await recheck();
@@ -242,10 +308,14 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
         page = listed(k);
       }
       if (!page) return { show: "not-available" };
-      const withNode = !page.frame && a && n ? { a, n } : null;
+      // `n=` (empty) is the root of the aspect
+      const withNode = !page.frame && a && n != null ? { a, n } : null;
       writeAddress(page, withNode, push);
       const bar = barOf(page);
       if (page === ADMIN_PAGE) { shown = page.key; return { show: "admin", page, bar: null }; }
+      // My settings, also when the server lists it itself; listed without a tab of the frame it
+      // is a frame page this frame does not have
+      if (isSettings && settings()) { shown = page.key; return { show: "settings", page, bar: null }; }
       if (page.frame) {
         shown = page.key;
         if (!page.module && framePages.includes(page.name)) return { show: "frame", page, bar };
@@ -257,16 +327,11 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
       const template = templateOf(templates(), page.module, page.name);
       // the node of the address, of any aspect the caller can read: a node the caller cannot read
       // (403, 404, an answer without a node) gives no context and a notice; another failure is named
+      // a folder and the root of a readable aspect have no details: their context is made without a request
       let context = null, notice = null, failure = null;
       if (template && withNode) {
-        try {
-          context = nodeContext(a, await (await api(`/v1/aspects/${encodeURIComponent(a)}/node?node=${encodeURIComponent(n)}`)).json());
-          if (!context) notice = "unreadable";
-        } catch (e) {
-          if (stale() || e?.status === 401) return { stale: true };
-          if (e?.status === 403 || e?.status === 404) notice = "unreadable";
-          else failure = e;
-        }
+        try { ({ context, notice, failure } = await readNodeContext(api, a, n, null, { readable: readable ? readable() : startAspects })); }
+        catch { return { stale: true }; }
         if (stale()) return { stale: true };
       }
       shown = page.key;

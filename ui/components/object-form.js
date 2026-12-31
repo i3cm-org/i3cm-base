@@ -2,9 +2,11 @@ import { el } from "../lib/dom.js";
 import { ApiError } from "../lib/api-error.js";
 import { fieldsOf, toInput, fromInput, valuesOf, buildOrder, errorsByField, merge, mergeRefs, same } from "../lib/forms.js";
 import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
+import { derivedNote } from "../lib/seats.js";
 import "./search-slot.js";
 
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 const fill = (s, args) => s.replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ""));
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 const json = { "Content-Type": "application/json" };
@@ -27,11 +29,16 @@ const fieldId = (key) => `of-${key}`.replace(/[^\w-]/g, "_");
  * (version.changed), the form merges attributes and links: their changes come in, mine stay, and
  * what both changed differently is listed to decide. A lock (POST /v1/locks) can be taken while
  * editing; it goes with the save and is released when the form is saved, cancelled or removed.
- * Attributes of implied types are shown read-only. Events: `saved` (detail: { id, answer }),
- * `i3cm-changed` (the frame shows the object again), `cancel`.
+ * Attributes of implied types are shown read-only. Fields derived from seats (`derived` in the
+ * type) are shown read-only one by one, never sent and left out of a new object; with the seat
+ * titles of the object's rooms (`seatTitles`, "kind/seat" → title, set by the frame) they say
+ * "through seat {title}", a button that fires `seats-show`. Events: `saved` (detail: { id, answer }),
+ * `i3cm-changed` (the frame shows the object again), `cancel`, `seats-show`.
  */
 export class BaseObjectForm extends HTMLElement {
   t = T0;
+  /** "kind/seat" → title of the seats of the object's rooms (a Map), for derived fields. */
+  seatTitles = null;
   #gen = 0;              // a newer edit/create makes older loads void
   #mode = null;          // "create" | "edit"
   #id = null; #version = null; #room = null; #types = [];
@@ -118,8 +125,9 @@ export class BaseObjectForm extends HTMLElement {
     try {
       const fields = await this.#fieldsFor(this.#types, gen);
       if (!fields) return this;
-      this.#fields = fields;
-      for (const f of fields) if (f.kind === "attr") this.#raw[f.key] = toInput(f, null); else this.#refs[f.key] = [];
+      // a derived field is the kernel's to write: a new object has none
+      this.#fields = fields.filter((f) => !f.derived);
+      for (const f of this.#fields) if (f.kind === "attr") this.#raw[f.key] = toInput(f, null); else this.#refs[f.key] = [];
     } catch (e) { if (gen === this.#gen) this.#errors = { fields: {}, general: [this.#msg(e)] }; }
     if (gen === this.#gen) { this.#loading = false; this.render(); }
     return this;
@@ -206,7 +214,7 @@ export class BaseObjectForm extends HTMLElement {
   /** The values of the form, or `{errors}` when an input cannot be read. A value shown unchanged keeps the object's own. */
   values() {
     const values = {}, fields = {};
-    for (const f of this.#fields.filter((x) => x.kind === "attr" && !this.#readonly.has(x.type))) {
+    for (const f of this.#fields.filter((x) => x.kind === "attr" && !x.derived && !this.#readonly.has(x.type))) {
       const orig = this.#original[f.key];
       const fmt = this.#format[f.key];
       const origFmt = orig && typeof orig === "object" ? orig.format : undefined;
@@ -223,7 +231,7 @@ export class BaseObjectForm extends HTMLElement {
   #order() {
     const v = this.values();
     if (v.errors) return v;
-    const refs = Object.fromEntries(Object.entries(this.#refs).filter(([k]) => !this.#readonly.has(this.#fields.find((f) => f.key === k)?.type)));
+    const refs = Object.fromEntries(Object.entries(this.#refs).filter(([k]) => { const f = this.#fields.find((x) => x.key === k); return !f?.derived && !this.#readonly.has(f?.type); }));
     const locks = this.#lock ? [this.#lock.lock] : [];
     if (this.#mode === "create") return buildOrder({ mode: "create", room: this.#room, types: this.#types, values: v.values, refs, locks });
     // values the object did not have and the form leaves empty are not sent
@@ -540,11 +548,28 @@ export class BaseObjectForm extends HTMLElement {
     const id = fieldId(f.key);
     const errs = this.#errors.fields[f.key] ?? [];
     const changed = f.kind === "attr" && this.#mode === "edit" && !same(this.#raw[f.key], toInput(f, this.#original[f.key]));
+    if (f.derived) return this.#renderDerived(f, id, errs);
     const input = f.kind === "ref" ? this.#renderRef(f, id) : this.#renderInput(f, id, errs.length > 0);
     return el("div", { class: `of-field${errs.length ? " of-invalid" : ""}${changed ? " of-changed" : ""}`, "data-field": f.key },
       el("label", { id: `${id}-label`, for: f.kind === "ref" ? null : id }, f.name, f.required ? el("span", { class: "of-req", "aria-hidden": "true" }, " *") : null,
         f.kind === "ref" ? el("span", { class: "gv-info" }, ` → ${f.target}${f.max === 1 ? "" : " …"}`) : null),
       input,
+      errs.length ? el("div", { class: "error", id: `${id}-err`, role: "alert" }, errs.join(" · ")) : null);
+  }
+
+  /** A field derived from seats: its value read-only (focusable, not disabled), where it comes from,
+   *  and a refusal of the server for it (`attribute.derived`). A list shows its values one after another. */
+  #renderDerived(f, id, errs = []) {
+    const t = this.t;
+    const value = f.kind === "ref" ? (this.#refs[f.key] ?? []).map((x) => this.#names.get(x) ?? x).join(", ")
+      : [].concat(this.#original[f.key] ?? []).map(show).join(", ");
+    const note = derivedNote(f, this.seatTitles, t);
+    return el("div", { class: `of-field of-derived${errs.length ? " of-invalid" : ""}`, "data-field": f.key },
+      el("label", { id: `${id}-label`, for: id }, f.name),
+      el("input", { id, class: "of-input", readonly: true, "aria-readonly": "true", "aria-describedby": errs.length ? `${id}-note ${id}-err` : `${id}-note`, "data-focus": f.key, value }),
+      el("div", { class: "gv-info", id: `${id}-note` }, t("read-only field"),
+        note ? [" · ", el("button", { type: "button", class: "link", "data-focus": `${f.key}#seats`,
+          onclick: () => this.dispatchEvent(new CustomEvent("seats-show", { detail: { kind: note.kind }, bubbles: true })) }, note.text)] : null),
       errs.length ? el("div", { class: "error", id: `${id}-err`, role: "alert" }, errs.join(" · ")) : null);
   }
 

@@ -136,6 +136,8 @@ export function referenceSnippet(targetLocal: string, ownEnd?: string, oppositeE
  *  CSS variable `--ce-bg` on the element; a page sets it to give its own modes their background.
  *  Events: `change` (after typing, debounced), `save` (Ctrl+S / Cmd+S). */
 export interface BaseCodeEditor extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   value: string;
   markers: Array<{ line: number; severity: "error" | "warning" | "info"; message: string }>;
   /** Changed since `value` was last set or `markSaved()` was called. */
@@ -150,6 +152,8 @@ export interface BaseCodeEditor extends HTMLElement {
  *  keeps shown types and moved boxes in localStorage. Events: `open-type` (`detail: { name }`),
  *  `change` when the shown set changes. */
 export interface BaseDiagram extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   /** The catalog to draw from (as from `GET /v1/catalog`). */
   catalog: unknown;
   readonly shown: string[];
@@ -159,17 +163,56 @@ export interface BaseDiagram extends HTMLElement {
   /** The next type the user clicks (for "set reference"); null when Escape cancels. */
   pick(prompt?: string): Promise<string | null>;
 }
+/** The query parameters of the search slot for a list's route: `{ q, prefix: "true" }` for a text of
+ *  at least `min` characters (trimmed; default 2), else `{}` (the plain list). `prefix: false` leaves
+ *  `prefix` out (whole words only). */
+export function slotParams(text: string | null | undefined, opts?: { prefix?: boolean; min?: number }): { q?: string; prefix?: "true" };
+/** `path` with the parameters of `slotParams(text, opts)` added after the query it already has. */
+export function withSlot(path: string, text: string | null | undefined, opts?: { prefix?: boolean; min?: number }): string;
+/** Whether the server's lists take the search slot; asked once per `api` and kept. */
+export function listSearch(api: Api): Promise<boolean>;
+/** Whether `e` is only the abort of a request a newer one replaced. */
+export function aborted(e: unknown): boolean;
+
+/** `<base-search-slot>`: the search field above a list, a tree or a picker. It searches while the
+ *  person types (from `min` characters, about `delay` ms after the last key); Enter and setting
+ *  `value` search at once. Attributes `label`, `placeholder`. Events: `query` (`detail`: the
+ *  text), `results` (`detail`: `{ text, items, more, total }`), `error` (`detail`:
+ *  `{ text, error }`), `clear`, `leave`. */
+export interface BaseSearchSlot extends HTMLElement {
+  /** The texts (key → text in the person's language). */
+  t: (key: string) => string;
+  /** The list's own route; without `total` the slot only reports the text. */
+  search: ((text: string, signal: AbortSignal) => Promise<{ items: unknown[]; more?: boolean; total?: number }>) | null;
+  min: number;
+  delay: number;
+  value: string;
+  /** For a holder that loads by itself: how many hits there are. */
+  report(counts?: { n?: number; more?: boolean }): void;
+  focus(): void;
+}
 /** `<base-issue-list>`: issues sorted by severity, file and line, with a summary. Event `reveal`
  *  (`detail`: the chosen {@link Issue}). */
 export interface BaseIssueList extends HTMLElement {
+  /** The texts (key → text in the person's language); without it the frame's texts. */
+  t: ((key: string) => string) | null;
   issues: Issue[];
   /** A line shown instead of the list (e.g. while a check runs); cleared by setting `issues`. */
   note: string;
+}
+/** `<base-source-workbench>`: edit source files stored as objects, check them with the server,
+ *  show the catalog as packages and as a diagram; built from `<base-diagram>`,
+ *  `<base-code-editor>` and `<base-issue-list>`. Configured by attributes (see the UI guide). */
+export interface BaseSourceWorkbench extends HTMLElement {
+  /** The texts, handed on to its parts; without it the frame's texts. */
+  t: ((key: string) => string) | null;
 }
 declare global {
   interface HTMLElementTagNameMap {
     "base-code-editor": BaseCodeEditor;
     "base-diagram": BaseDiagram;
     "base-issue-list": BaseIssueList;
+    "base-search-slot": BaseSearchSlot;
+    "base-source-workbench": BaseSourceWorkbench;
   }
 }

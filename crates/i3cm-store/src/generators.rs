@@ -1848,9 +1848,9 @@ impl Store {
             for l in data.get("links").and_then(Value::as_array).cloned().unwrap_or_default() {
                 let reference = l.get("reference").and_then(Value::as_str).unwrap_or_default().to_string();
                 if let Some(to) = l.get("to").and_then(Value::as_str) {
-                    ops.push(Op::Link { reference, from: local.clone(), to: to.to_string(), rank: None });
+                    ops.push(Op::Link { reference, from: local.clone(), to: to.to_string(), rank: None, replace: false });
                 } else if let Some(from) = l.get("from").and_then(Value::as_str) {
-                    ops.push(Op::Link { reference, from: from.to_string(), to: local.clone(), rank: None });
+                    ops.push(Op::Link { reference, from: from.to_string(), to: local.clone(), rank: None, replace: false });
                 }
             }
         }
@@ -1956,7 +1956,7 @@ impl Store {
             .map(|r| r.get(0))
             .collect();
         for tenant in tenants {
-            c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+            c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
             match self.migrate_generators_of(c, tenant).await {
                 Ok(n) => {
                     c.batch_execute("COMMIT").await.map_err(db)?;
@@ -1976,7 +1976,7 @@ impl Store {
                 }
             }
         }
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm-generators-migration', 0))", &[]).await.map_err(db)?;
             if !Self::old_generator_tables(c).await? {

@@ -22,7 +22,11 @@ export class JournalLine {
   removes or changes `extends` anywhere in its chain is refused with `install.supertype_changed`.
   The existing objects would have no row in a new supertype, so writing its attributes would
   fail with `type.not_attached`. To give existing objects more data, declare a new type with
-  `@requires` and attach it to them in the module's `upgrade` hook.
+  `@requires` and attach it to them in the module's `upgrade` hook. The one exception is
+  `base:Folder` added on top of the chain (a type becomes a folder type, kernel feature
+  `folder-supertype`): the module sync gives the existing objects the folder part, see
+  [late folder types](#late-folder-types). Not for a type any of whose objects is a room,
+  coincident ones included (`folder.attach_room`).
 * `Ref<T, "end", "card">` references an object carrying type `T`; the second argument names the
   opposite end, the optional third one its cardinality (`"0..n"` by default, also `"1..n"`,
   `"0..1"`, `"1"`). Cardinality at this end follows the form: `Ref` = 1, `Ref?` = 0..1,
@@ -30,7 +34,9 @@ export class JournalLine {
 * Names at a type are its attributes, its own reference ends and the opposite ends of references
   pointing to it, including those of its supertypes. A name may occur only once within a module
   and against the base; equal names from unrelated modules are allowed and told apart by
-  qualification in paths (``person.`verein:memberships` ``). Names starting with `_` are reserved.
+  qualification in paths (``person.`verein:memberships` ``). Names starting with `_` are reserved,
+  and so are the end names `clonedFrom` and `clones` of the kernel's reference `base:clonedFrom`
+  at every object (`reference.reserved_end`; see [Cloning](api.md#cloning)).
 * Class decorators: `@ns`, `@abstractType`, `@requires(A, B)` (one of), `@requiresAll(A, B)`
   (a type with `@requires`, `@requiresAll` or `@imprintsOn` is attached to objects of its host
   types: a *facet*; see [When `@requires` is checked](#when-requires-is-checked)),
@@ -61,16 +67,12 @@ export class JournalLine {
   frozen while that part hangs at it). `@autoFreeze` and `@noFreeze` in one line of inheritance
   are `freeze.conflict`.
   `@movesWithHost` (only on a facet, a type with `@requires`, `@requiresAll` or `@imprintsOn`;
-  elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`): on an
-  object that carries a host of the facet, `place` and `remove` (by people, module code and
-  placement rules alike) need the right on the object's other explicit types, not on the facet,
-  as for an implied type. The facet's own module gives this consent in its catalog; a module
-  cannot give it for another module's facet. A block on `place` or `remove` of the facet's type
-  still stops the move, and the rights to read and write the facet stay as they are. Not
-  inherited: a subtype that wants it declares `@movesWithHost` and its own `@requires`,
-  `@requiresAll` or `@imprintsOn` again. The host must be carried by a type that is not itself
-  marked; without it, or when the object has no other explicit type (its host is only implied),
-  the facet counts as before.
+  elsewhere `movesWithHost.not_facet`, in the catalog `type.moves_with_host_not_facet`) has no
+  effect any more; typecat warns `movesWithHost.no_effect`. It stays accepted so that catalogs
+  carrying it keep loading. Moving an object needs `place` or `remove` on `*` or on one original
+  type of the object; every other type, facets included, goes along without a right of its own
+  ([Deleting, freezing and moving a whole](api.md#deleting-freezing-and-moving-a-whole)). A
+  block on any type of the object still stops the move.
   `@retries(n)` marks a processing type (work a drone or a schedule does: an order subtype, or
   the result type of work on frozen objects): the kernel counts its failed attempts and after `n`
   (1 to 20, `@retries()` 3; else `failure.bad_retries`, not on an abstract class,
@@ -84,6 +86,19 @@ export class JournalLine {
   "root" }`), which lets its holders see and resolve those failures in the failure list.
   `@defaultView({...})` and `@iconWeight(n)` describe how objects of the type show in mixed lists
   (see [Default views](#default-views)).
+  Cloning (see [Cloning](api.md#cloning)): `@noClone` on a facet (a type with `@requires`,
+  `@requiresAll` or `@imprintsOn`, or a subtype of one) leaves it out of a clone: a job or a
+  protocol belongs to the original, not to its copy. On a type that is no facet (a task that can be
+  attached to any object) it leaves the type out when the object carries a type of another module
+  not so marked; an object of the module's own types alone is cloned whole. Without a mark a clone
+  leaves out every facet marked `@noFreeze` and every facet a named filter of a module names as its
+  `type`; `@keepOnClone` (only on a facet, else `keepOnClone.not_facet`) keeps a facet of the latter
+  kind, never one marked `@noFreeze` (`clone.conflict`). Types that are no facets are never left out
+  by default. `@notClonable` on any type refuses the clone of an object that carries it (`409
+  object.no_clone`), for every caller, the module's carrier too; a part of such a type is left out
+  of the clone of its whole. All three are inherited by subtypes; `@keepOnClone` together with
+  `@noClone` or `@notClonable` in one line of inheritance is `clone.conflict`. The catalog carries
+  them as `noClone`, `keepOnClone` and `notClonable`.
 * Attribute decorators: `@indexed`, `@unique` (per tenant), `@uniqueIn("room")` (per room, checked
   on the end state of an order; a deleted object holds neither kind of value: a new object may
   take it), `@identifying` (with `@unique` or `@uniqueIn("room")` on a single value, else
@@ -94,8 +109,19 @@ export class JournalLine {
   `deleted: true`; a restore of deleted objects, once there is one, checks it anew), `@searchable` (the value goes into the full-text search with weight
   B; `@searchable("A")` to `@searchable("D")` choose the weight, A ranks highest; only on string,
   text, enumeration, date and formatted attributes, else `typecat.bad_searchable`, in the catalog
-  `type.bad_searchable`; an enumeration is indexed by its display label); reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
-  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`.
+  `type.bad_searchable`; an enumeration is indexed by its display label), `@noClone` (a clone does
+  not take the value over; on a required attribute `typecat check` warns `noClone.required`: the
+  clone fails with `value.required` unless a hook or a later `update` of the order sets it; a
+  required `@unique` or `@uniqueIn` attribute of a part is left empty by every clone of its whole
+  as well, `typecat check` warns `unique.required_part`: a `create` hook of the type must fill it);
+  reference decorators: `@partOf`, `@inheritsRights` (with `@partOf`;
+  redundant, `typecat check` notes `inheritsRights.redundant`), `@mutual`, `@ordered`, `@min`,
+  `@noClone` (a clone of the holder does not take the link over; it sits at the end the type
+  declares, the one it holds; not on a `@partOf` reference, `noClone.part_of`), `@weak` (the
+  reference protects no target from being deleted: the delete ends its links, and the holder gets
+  a version, see [References, rights and deletion](api.md#references-rights-and-deletion); not on
+  `@partOf`, `weak.part_of`, nor where an end needs a link, `weak.required`: a required single
+  reference, `@min(1)` or more, or with `@mutual` a target cardinality of `1` or `1..n`).
   `@rightsRelevant` is no longer needed and ignored (`typecat check` warns).
 * References are directed: both ends are named, but each end is either a **datum** of its object
   or a **lookup**. The end that declares the reference (the holder) is a datum: the link is part of
@@ -127,6 +153,12 @@ export class JournalLine {
   to the same depth: a link that would put a part of the same type as its whole more than four
   levels below the topmost whole of that type is refused with `partOf.too_deep` (409); chains that
   are already deeper stay, only new links are checked.
+* An object is a part of at most one whole. `@partOf` goes on a single reference
+  (`Ref<T, End>`), never on a list (`Ref<T, End>[]`): `typecat` and the server refuse it with
+  `reference.part_of_list`. A type may declare several part references (a note that is a part of
+  a document or of a box), and a facet may add one, but each object has at most one live whole
+  over all of them at the end of an order (409 `object.second_whole`, see
+  [Parts](api.md#parts) in the API reference).
 
 ## Value types
 
@@ -286,6 +318,181 @@ mail-Mail--field-sender = Sender
 * The example module's `example:Note` names `describeNote`: the title of the note above it and
   the number of notes below it.
 
+## Structures and folders
+
+`base:Structure` is the abstract kernel type of rooms and folders; it holds their `name`. Rights
+never name it (`rights.structure_type`): a right on `base:Room` covers the name of a room, one on
+`base:Folder` (or on the folder's folder type) the name of a folder; lists over `base:Structure`
+ask each object for the part it carries. A module type does not derive from `base:Structure`
+(`type.structural_subtype`); a module's folder type derives from `base:Folder`:
+
+```ts
+/** @ns acme */
+export interface Binder extends Folder {}
+```
+
+`base:Folder` has `parent` (`@partOf`, the parent folder), `of` (`@partOf`, the object a top folder
+belongs to, reverse end `_ownFolders`), `items` (`@weak`, what it files, reverse end `_folders`)
+and `compartment` (set by the kernel). `of` points to any type and so passes no rights; a folder
+type that wants the rights of its object declares its own narrower `@partOf` reference. Folders
+nest without a depth limit; rights reach parts over four levels, as everywhere.
+
+A module names its folder types in `module.ts`:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [
+  { type: "Binder",
+    compartments: [{ key: "contracts", title: { en: "Contracts", de: "Verträge" } }],
+    accepts: ["Contract"] },
+];
+```
+
+`type` is a type of the module that derives from `base:Folder`; `compartments` are sub-folders
+the kernel creates with every new folder of the type (named by the English title, shown in the
+caller's language); `accepts` limits what the folder and every folder below it file; `upload`
+names an operation of the module for uploads (no route uses it in this release); `itemsFrom`
+and `nameFrom` serve a type that becomes a folder type in an update (below). A declaration that does
+not fit is `folderTypes.bad_definition`. A profile for people with write on every `base:Folder` is
+reported as a warning (`rights.folder_broad`).
+
+<a id="late-folder-types"></a>**A type that becomes a folder type later.** A module whose type
+kept its own name and items (`class Binder { name!: string; items?: Ref<Doc, "binders">[] }`)
+makes it a folder type in a new version: `class Binder extends Folder {}` drops `name` and
+`items` (a subtype may not declare them again, `type.redefined_attribute`), and the folder type
+names what the type stored before:
+
+```ts
+export const folderTypes: FolderTypeDef[] = [{ type: "Binder", itemsFrom: "items", nameFrom: "name" }];
+```
+
+`itemsFrom` is the end of the reference the type's own part held, `nameFrom` the attribute; both
+name what the type no longer declares (`folderTypes.bad_definition` otherwise). The install
+accepts `base:Folder` added on top of the chain of a type with objects, unless one of them is a
+room (`folder.attach_room`, coincident ones included); any other change of supertypes stays
+refused. The module sync of each tenant then, before the module's own sync and its `upgrade` hook, gives every object of the
+type the parts `base:Folder` and `base:Structure` with the same id and moves the values: the
+links become links of `base:Folder.items` (`@weak` from then on: a link to an object deleted
+before is not taken over, except at a frozen folder; an object is filed once), the value becomes
+`base:Structure.name`, and the old links end and the old column is emptied in the same step. Until
+then the old values show nowhere, as for any attribute the schema no longer names, and the old
+strong reference protects nothing. An object that is a folder already through another type gets
+the old links added to the ones it files and the old name only where it has none; an open
+explicit transaction with objects of the type, pending links of the old reference or writes to
+an object the move takes holds the move back (`folder.move_blocked`) until it ends. In the sync,
+which also covers objects made after the install's check, a coincident room is merged like any
+other folder, and a room without the folder part fails the module's sync with
+`folder.attach_room`. Frozen
+objects are moved too, with their content as it was; every object moved gets a version of the kernel's own, listed with the kind `migration`. See
+[Modules](modules.md#late-folder-types) for the sync.
+
+A structure with both `base:Room` and `base:Folder` is **coincident**: a room that is a folder at
+the same time. It is created with both types in one `create`; see [folders](api.md#folders).
+Both types have an end `parent` and an end `children`; on a coincident structure the bare names
+(in `get`, `ends`, `GET /v1/objects/{id}/ends/{end}` and paths) are the room's, as on any room;
+the folder's parent is the room's parent anyway, and the folder routes read its sub-folders.
+
+A folder type may name the type of its sub-folders with `children: "<type>"` (a subtype of
+`base:Folder`); `POST /v1/folders/{id}/children` without `type` creates one of it.
+
+## Room kinds and seats
+
+A module declares **room kinds** in `module.ts`: templates of rooms that serve an object of the
+module and come with **seats**, the roles people (or groups) hold at such a room.
+
+```ts
+export const roomKinds: RoomKindDef[] = [{
+  name: "mailbox", title: { en: "Mailbox", de: "Postfach" },
+  serves: { type: "Mailbox", via: "room" },   // the object the room serves, over a reference to it
+  seats: [
+    { name: "owner", title: { en: "Owner" }, profiles: ["owner"], single: true, fill: "grant" },
+    { name: "deputy", title: { en: "Deputy" }, profiles: ["reader"], fill: "operation", operation: "pickDeputy" },
+  ],
+}];
+```
+
+A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created, and only from
+a carrier of the module that declares the kind, not from anyone else, not even a guardian
+(`room.kind_foreign`); the kind is fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
+give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
+module made before it declared the kind. An update that names the kind a room has (or no kind for
+a room without one) and nothing else (empty types aside) changes nothing: it writes no version and
+needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
+`room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create
+(`room.kind_needs_folder`). `folder` makes the room a coincident structure, `folderOperations`
+(`file`, `unfile`, `mkdir`, `rmdir`, `rename`, `upload`, each `{op, title}`) name operations
+the kernel will start for the folder routes on it (operations marked `kernelOnly`; those routes
+are not part of this release). A declaration that does not fit is `roomKinds.bad_definition` (with
+`module` and `kind`): a kind or seat name that is empty, repeated or holds `:` or `/`, a
+`serves.via` that is not a reference of the served type to one `base:Room`, unknown types in
+`folder`, `folderOperations` on a kind without `folder` or with other keys, an operation (of a
+folder operation or a seat) the module does not have, a `fill` other than `grant` or
+`operation`, or a seat without profiles.
+
+A seat at a room is a group of the kernel (a **seat group**, `base:Group.seat` =
+`<module>:<kind>/<seat>`, named `seat:<room>:<seat>`) that lies in the room and holds an
+assignment of each of the seat's profiles there. Seating someone is a membership in that group;
+only the kernel writes seat groups, their assignments and memberships (`seat.kernel_only`), no one
+else names or marks a group like one, whether creating, updating or attaching `base:Group`
+(`group.name_reserved`, `seat.kernel_only`; groups are not cloned, `object.no_clone`), and a seat group is a member or holder
+nowhere else (`seat.holder_invalid`, reason `seat`). Only a group of the kernel's that lies in its
+room counts as a seat.
+
+- `profiles`: profiles of the module itself (`seat.foreign_profile`), without rights for a fixed
+  room and not `assign: "data"` (`seat.profile_fixed_room`). A profile with `*` or foreign types
+  is reported as a warning (`seat.profile_broad`).
+- `single: true`: one holder, an account (`seat.single_taken` when taken).
+- `fill: "grant"` (default): whoever may grant memberships at the room (`grant` on
+  `base:GroupMembership`) and holds the rights of the seat's profiles there seats.
+  `fill: "operation"`: only the module's code running as its carrier seats
+  (`seat.operation_only`, naming `operation`). The browser frame offers such a seat with a button
+  that calls the operation (`POST /v1/modules/{module}/ops/{operation}`) with `{"room", "seat",
+  "holder", "change": "seat" | "unseat"}` (`holder` the account or group the person picked, absent
+  when the operation picks it itself); the operation checks the caller (`may-caller`) and seats as
+  the carrier. Unseating such a seat also works without it, through the holders routes. `fill` governs seating only: on any seat, whoever
+  may grant memberships at the room (within the limits of granting) and the module's carrier
+  unseat, and every holder leaves on their own, also at a room it does not read.
+- A carrier of the kind's module takes its own module's assignments and seats back without the
+  limit of its own rights (`grant.beyond_own` does not apply to ending them).
+- An agent a person invited seats and unseats nobody (`rights.denied`, reason `delegated`;
+  through module code `grant.reserved`, reason `delegated`).
+- Deleting a room ends its seat groups, their memberships and assignments as the kernel: the
+  right to delete the room is enough (other groups and assignments in the room still need
+  `grant`); it runs no `seat` hook. Deleting a holder takes it off its seats as the kernel: the
+  right to delete the holder is enough, and a frozen object's derived reference to it does not
+  stand in the way.
+
+**Derived references.** A reference of the served type may derive from seats:
+
+```ts
+@seat("mailbox", "owner") owner?: Ref<Account, "ownedMailboxes", 1>;
+@seat("mailbox", ["owner", "deputy"]) staff?: Ref<Carrier, "staffedMailboxes">[];
+```
+
+The kernel writes it at every change of seating, in the same order, from the holders of the seats
+at the room the object serves (the union for several seats), and whenever the object is linked to
+such a room or let go of it, gets the served type, or is cloned (a clone gets it from its room,
+never from its source); a frozen object keeps its value. A change of seating at a room and a write
+of the derived references of an object linked to it wait for each other, so neither misses what
+the other writes. The kernel writes an object only where a derived reference changes: a lock
+(`/v1/locks`) of someone else on a served object refuses a change of seating only when it changes
+that object (`lock.held`, naming the object and the lock only to a caller who reads the object).
+Nobody else writes it (`attribute.derived`); `GET /v1/types/{t}` names the seats under
+`derived.seat`. `@seat` belongs to an optional, not part-of reference of the served type, to
+`base:Carrier` (to an account where every seat is `single`); a single reference only for one
+`single` seat (`seat.bad_derived`).
+
+**The `seat` hook.** `{ kind: "mailbox", on: "seat", phase: "after", op: "seated" }` runs after
+every change of seating at a room of the kind, with `{room, kind, seat, holder, change: "add" |
+"remove"}`.
+
+**Groups become seats (`adopt`, kernel feature `seat-adopt`).** For existing stock, the order
+operation `{"op": "adopt", "room", "seat", "group"}` turns a group that lies in a room of the kind
+into the seat group of `seat`, see [modules](modules.md#groups-become-seats).
+
+Not part of this release: synchronising kinds and rooms on a module update (rooms of a kind a
+module drops, rooms named in `rooms` with a kind), the folder operations of a room kind, uploads
+into folders.
+
 ## Profiles
 
 ```ts
@@ -365,7 +572,7 @@ and by anyone, is `409 base.managed`; modules cannot derive types from them
 |---|---|---|
 | `base:Module` | `name` (`@unique`), `version` (the version whose lifecycle hooks ran in the tenant), `packageSha256` (of the installed package; none for a module of the server's own catalog), `mandatory`, `rulesHash`; `park: Ref<Room, "parkOf", "0..1">` (the module's park room) | park room of `base` |
 | `base:Profile` | `name` (`@unique`), `guardian`, `includes: string[]`, `rights: Struct<{sign, arts, types, room?}>[]` (arts and types comma-separated, `room` as the module declares it); `module: Ref<Module, "profiles">` | park room of `base` |
-| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier; `module: Ref<Module, "registered">` | attached to the room or the carrier account (not to the park room: `base:Module.park` names it) |
+| `base:Registered` | `key` (`@unique`): `<module>:<path>` for a declared room, the carrier's name (`<module>:<name>`) for a carrier, `<module>:drone:<form>` for the drone account the kernel made for a drone form; `module: Ref<Module, "registered">` | attached to the room, the carrier account or the drone account (not to the park room: `base:Module.park` names it) |
 
 There is one `base:Module` per active module, `base` and the mandatory modules included. Profiles a
 module no longer defines keep their `base:Profile`, as they keep their rights, and stay linked to
@@ -390,7 +597,7 @@ again, are not versions.
 
 | Type | Attributes |
 |---|---|
-| `base:Token` | `hash` (`@unique`), `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged) |
+| `base:Token` | `hash` (`@unique`), `account` (`@indexed`), `kind` (`bearer`, `device`, `operator`), `label`, `expiresAt`, `revokedAt`, `fromSession` (made by a request signed in through a browser session), `parent` (the token an operator session was opened with), `provisional` (issued over the bridge or by a controller's renewal, not yet acknowledged), `purpose` (`personal-tool` for a person's token for a tool of their own, see [Tokens](api.md#tokens)) |
 | `base:Invitation` | `hash` (`@unique`), `account` (`@indexed`), `createdBy`, `expiresAt`, `usedAt`, `revokedAt`, `device` (the token its redemption made), `deviceExpiresAt`, `claim` (the claim of a new tenant's administrator), `kind` (`device`, or `agent` for an agent a person invites, with `label`, `mode`, `tokenDays` as asked; mode `module` for a redemption code a module issued for one of its agent accounts) |
 
 Issuing, revoking, redeeming and acknowledging each write a version. The profile `base:admin` reads
@@ -411,6 +618,15 @@ attributes; JSON is kept as text.
 | `base:GeneratorTemplate` | `generator` (`@indexed`, its generator's id), `ord`, `data` (JSON text of `types`, `texts`, `links`), `contentFrom` (the object a clone takes its content from at the time of the run) |
 | `base:TemplateContent` | `template` (`@indexed`); with content: what a template of an earlier version was given, kept when the object it was taken from changed or went before the upgrade; it goes with its template |
 | `base:TenantSettings` | `timeZone`, `development`, `developmentSince`, `searchConfigs: string[]`; one per tenant, made with it |
+
+Save conflicts ([api](api.md#save-conflicts)) are two more kernel types, in the person's own room
+rather than the park room of `base`. Only the kernel creates, changes or ends them
+(`saveconflict.kernel_only`), modules cannot derive from them, and no module hook runs on them.
+
+| Type | Attributes |
+|---|---|
+| `base:SavedDocument` | none; the kept bytes are its content, earlier refused saves of the same session its earlier versions |
+| `base:SaveConflict` | `original` (`@indexed`, the id of the object the save was meant for, no reference), `originalName`, `session` (the public id of the office pass), `versionAtOpen`, `versionAtSave`, `reason` (`frozen`, `lock_lost`, `denied`, `outdated`, `hook`, `unreadable`), `text`, `source` (`wopi`, `api`), `savedAt`, `saveKey` (`@unique`), `taskPending`; requires `base:SavedDocument` |
 
 The routes of [generators](api.md#generators) write generators and templates, `PUT
 /v1/tenant/time-zone`, `PUT /v1/tenant/search-configs` and the switch to development mode the
@@ -442,8 +658,10 @@ versions (`@noFreeze`).
 carrier for the person who asked (that person is its `sponsor`), empty otherwise. Only the kernel
 sets it, and it never changes (`409 base.managed`). Such an account also carries
 `deactivatedBy` while it is switched off: `module` (the module did it), `sponsor` (its sponsor was
-deactivated or deleted) or `admin` (anyone else, through an update). Only the kernel writes it
-(`409 base.managed`); see [agent accounts of a module](modules.md#agent-accounts-of-a-module).
+deactivated or deleted) or `admin` (anyone else, through an update). The `sponsor` link stays when
+the sponsor is deleted and carries no mark of it: check that the sponsor still exists. Only the
+kernel writes `deactivatedBy` (`409 base.managed`); see
+[agent accounts of a module](modules.md#agent-accounts-of-a-module).
 
 
 ## When `@requires` is checked
@@ -464,6 +682,11 @@ the host as well (or detach the type).
 or in the same one) starts as on its first attach: with the values given in `attach`, every other
 attribute empty (required attributes must be given, `value.required`). The values of the earlier
 attachment stay only in the object's versions (`GET /v1/objects/{id}/versions`).
+
+**Names on several types.** A type that attaches to a host may declare an attribute or reference
+end named like one of another type on the same object, also of another module. Filters, hooks and
+module code resolve such a bare name for the module that writes it (its own types first, then the
+base's), see [Names shared with other modules](modules.md#names-shared-with-other-modules).
 
 ## Aspects (views)
 

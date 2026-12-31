@@ -17,6 +17,8 @@ pub mod development;
 pub mod drones;
 pub mod failures;
 pub mod files;
+pub mod folder_move;
+pub mod folders;
 pub mod fs;
 pub mod generators;
 pub mod hosts;
@@ -29,6 +31,8 @@ pub mod order;
 pub mod pages;
 pub mod pane;
 pub mod park;
+pub(crate) mod parts;
+pub mod protect;
 pub mod purge;
 pub mod read;
 pub mod redact;
@@ -36,9 +40,11 @@ pub mod registry;
 pub mod restore;
 pub mod rights;
 pub mod rules_run;
+pub mod save_conflicts;
 pub mod schema;
 pub mod schema_ensure;
 pub mod search;
+pub mod seats;
 pub mod session;
 pub mod settings;
 pub mod sql;
@@ -135,6 +141,10 @@ pub trait OrderRunner: Send + Sync {
 /// Seconds a request waits for a database connection before it fails.
 pub const POOL_WAIT_SECS: u64 = 30;
 
+/// Milliseconds the count of objects with more than one whole may take at the start before it
+/// gives up (it runs in the background; see `Store::log_several_wholes`).
+pub const SEVERAL_WHOLES_TIMEOUT_MS: u64 = 60_000;
+
 /// Seconds module code waits for a slot of side requests before `server.busy`.
 pub const SIDE_SLOT_WAIT_SECS: u64 = 2;
 
@@ -180,6 +190,8 @@ pub struct Store {
     pub(crate) queue_cache: Arc<std::sync::Mutex<QueueCache>>,
     /// A clock set for tests (`today()` is computed from it); `None`: the real time.
     clock: Arc<std::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
+    /// Smaller bounds of a clone (parts, links) set for tests; `None`: the kernel's.
+    clone_caps: Arc<std::sync::RwLock<Option<(usize, usize)>>>,
     /// The server's time zone from `I3CM_TIMEZONE`, checked when connecting.
     zone: Arc<std::sync::RwLock<Zone>>,
     /// The tenant sync gate of this process (see [`sync_gate`]).
@@ -203,6 +215,32 @@ pub struct Store {
     side_slots: Arc<tokio::sync::Semaphore>,
     /// The instance allows development tenants (`I3CM_ALLOW_DEVELOPMENT`; see `development`).
     pub(crate) allow_development: Arc<std::sync::atomic::AtomicBool>,
+    /// The process is stopping (see [`Store::stop`]): background work starts no new pass.
+    stop: Arc<Stop>,
+}
+
+/// The stop of a process and the background passes still running (see [`Store::stop`]).
+struct Stop {
+    flag: tokio::sync::watch::Sender<bool>,
+    running: std::sync::atomic::AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Stop { flag: tokio::sync::watch::channel(false).0, running: Default::default(), idle: Default::default() }
+    }
+}
+
+/// A background pass running (see [`Store::background_pass`]); counted until dropped.
+pub struct BackgroundPass(Arc<Stop>);
+
+impl Drop for BackgroundPass {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
 }
 
 /// An authenticated request: tenant, account and the token used.
@@ -218,9 +256,17 @@ pub struct Auth {
     /// The token was issued by a request signed in through a browser session, or by a token
     /// that was (never valid at operator routes).
     pub from_session: bool,
+    /// The purpose the token was issued for (`personal-tool`), if any.
+    pub purpose: Option<String>,
 }
 
 impl Auth {
+    /// Whether the request came with a personal tool's token (it issues no tokens, devices or
+    /// invitations).
+    pub fn is_personal_tool(&self) -> bool {
+        self.purpose.as_deref() == Some(credentials::PURPOSE_PERSONAL_TOOL)
+    }
+
     /// Whether tokens issued by this request count as made in a browser session.
     pub fn taints(&self) -> bool {
         self.kind == "device" || self.from_session
@@ -270,6 +316,56 @@ impl Store {
         });
     }
 
+    /// Stop the process's background work (SIGTERM): the scheduler, the sweeps, the search index
+    /// rebuilds and the module syncs start no new pass, and long polls of the store answer at once.
+    /// A pass under way runs on; [`Store::background_idle`] waits for the passes. Each pass is one
+    /// database transaction or picks up again where it was cut off at the next start.
+    pub fn stop(&self) {
+        self.stop.flag.send_replace(true);
+    }
+
+    /// Whether [`Store::stop`] was called.
+    pub fn is_stopping(&self) -> bool {
+        *self.stop.flag.borrow()
+    }
+
+    /// Ends once [`Store::stop`] is called.
+    pub async fn stopping(&self) {
+        let mut rx = self.stop.flag.subscribe();
+        let _ = rx.wait_for(|s| *s).await;
+    }
+
+    /// A background pass about to start, counted while it runs; `None` once the process stops.
+    pub fn background_pass(&self) -> Option<BackgroundPass> {
+        self.stop.running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pass = BackgroundPass(self.stop.clone());
+        if self.is_stopping() {
+            return None;
+        }
+        Some(pass)
+    }
+
+    /// Ends when no background pass runs.
+    pub async fn background_idle(&self) {
+        loop {
+            let idle = self.stop.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.stop.running.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Sleep for `d`, or less when the process stops; whether it stops.
+    pub async fn pause(&self, d: std::time::Duration) -> bool {
+        tokio::select! {
+            _ = tokio::time::sleep(d) => self.is_stopping(),
+            _ = self.stopping() => true,
+        }
+    }
+
     /// The zone of `today()` for a tenant: its `timeZone`; else `I3CM_TIMEZONE` (a zone name, or a
     /// fixed offset such as `+01:00`); else UTC. The zone of the database session plays no part.
     pub fn zone_of(&self, ctx: &Ctx) -> Zone {
@@ -295,6 +391,20 @@ impl Store {
         }
     }
 
+    /// The most parts and links one clone takes along.
+    pub(crate) fn clone_caps(&self) -> (usize, usize) {
+        self.clone_caps.read().ok().and_then(|c| *c).unwrap_or((order::MAX_CLONE_PARTS, order::MAX_CLONE_LINKS))
+    }
+
+    /// Set smaller bounds for a clone, (parts, links) (tests only, feature `test-hooks`); `None`
+    /// goes back to the kernel's.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_test_clone_caps(&self, caps: Option<(usize, usize)>) {
+        if let Ok(mut c) = self.clone_caps.write() {
+            *c = caps;
+        }
+    }
+
     /// Set the server's zone as if `I3CM_TIMEZONE` said so (tests only, feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     pub fn set_test_default_zone(&self, z: Zone) {
@@ -311,6 +421,19 @@ impl Store {
 
     pub fn set_order_runner(&self, runner: Arc<dyn OrderRunner>) {
         *self.runner.write().unwrap_or_else(|e| e.into_inner()) = Some(runner);
+    }
+
+    /// A copy of this store over the same database that works with `model` (a catalog this
+    /// server has not loaded) and without module code: for dry runs whose transactions are
+    /// rolled back. It shares the pool and the write turns of the tenants.
+    pub(crate) fn for_dry_run(&self, model: Model) -> Result<Store> {
+        let i18n = I18n::new(&model)?;
+        let mut s = self.clone();
+        s.name_vars = Arc::new(i18n.name_vars());
+        s.i18n = Arc::new(i18n);
+        s.model = Arc::new(model);
+        s.runner = Default::default();
+        Ok(s)
     }
 
     pub(crate) fn order_runner(&self) -> Option<Arc<dyn OrderRunner>> {
@@ -351,6 +474,7 @@ impl Store {
             queue_cache: Default::default(),
             workers_info: Default::default(),
             clock: Default::default(),
+            clone_caps: Default::default(),
             zone: Arc::new(std::sync::RwLock::new(Zone::Offset(0))),
             gate,
             wasm_cache_key: [0; 32],
@@ -362,6 +486,7 @@ impl Store {
             provider_slots: Arc::new(tokio::sync::Semaphore::new(defaultview::provider_slots(pool_size))),
             side_slots: Arc::new(tokio::sync::Semaphore::new(side_slots(pool_size))),
             allow_development: Arc::new(std::sync::atomic::AtomicBool::new(development::env_on("I3CM_ALLOW_DEVELOPMENT"))),
+            stop: Default::default(),
         };
         let zone = Zone::from_env().map_err(|m| {
             BaseError::invalid("config.bad_value", "I3CM_TIMEZONE is not a valid time zone")
@@ -377,6 +502,7 @@ impl Store {
         }
         *store.zone.write().unwrap_or_else(|e| e.into_inner()) = zone;
         store.revoke_foreign_guardians().await?;
+        store.log_several_wholes();
         Ok(store)
     }
 
@@ -410,6 +536,44 @@ impl Store {
             tracing::warn!(tenant = %r.get::<_, uuid::Uuid>(0), profile = %r.get::<_, String>(1), "guardian flag removed from a module profile: only the module base brings guardian profiles");
         }
         Ok(())
+    }
+
+    /// Objects that are parts of more than one live whole, from before the kernel kept an object to
+    /// one whole or from a module update that made an existing reference a part reference: counted at every start in a background task (the start does not wait for it),
+    /// one warning per tenant with their number and a few ids. They stay as they are; a count that
+    /// fails or runs past [`SEVERAL_WHOLES_TIMEOUT_MS`] is logged and does not stop the server.
+    fn log_several_wholes(&self) {
+        let (pool, model) = (self.pool.clone(), self.model.clone());
+        tokio::spawn(async move {
+            let res = async {
+                let c = pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))?;
+                c.batch_execute(&format!("BEGIN READ ONLY; SET LOCAL statement_timeout = {SEVERAL_WHOLES_TIMEOUT_MS}"))
+                    .await
+                    .map_err(db)?;
+                let res = order::several_wholes(&**c, &model, 5).await;
+                let _ = c.batch_execute("ROLLBACK").await;
+                res
+            }
+            .await;
+            match res {
+                Ok(rows) => {
+                    for (tenant, objects, examples) in rows {
+                        let examples: Vec<String> = examples.iter().map(|x| x.to_string()).collect();
+                        tracing::warn!(%tenant, objects, examples = %examples.join(", "),
+                            "objects that are parts of more than one whole: they stay so; an order that links one of them to a whole is refused while it keeps more than one (object.second_whole)");
+                    }
+                }
+                Err(e) if e.params.get("sqlstate").and_then(serde_json::Value::as_str) == Some("57014") => {
+                    tracing::warn!(
+                        timeout_ms = SEVERAL_WHOLES_TIMEOUT_MS,
+                        "objects with more than one whole were not counted: the count gave up"
+                    )
+                }
+                Err(e) => {
+                    tracing::warn!(error_id = %e.error_id, error = %e.description, "objects with more than one whole could not be counted")
+                }
+            }
+        });
     }
 
     /// A zone name the database knows as well (every IANA name is checked against
@@ -509,6 +673,13 @@ impl Store {
             // the index of the hashes, derived from the tokens and invitations (after a restore it
             // is rebuilt here)
             self.rebuild_token_hash_on(&**c, None).await?;
+            // a module's carrier has no token: any made before this rule ends now
+            let revoked = self.revoke_carrier_tokens_on(&**c, None).await?;
+            tracing::info!(revoked, "tokens of modules' carriers revoked at start");
+            // an office session is a person's: one of another account (an agent, a drone, a
+            // module's carrier) made before this rule ends now
+            let ended = self.end_wopi_sessions_of_non_persons_on(&**c).await?;
+            tracing::info!(ended, "office sessions of accounts that are not persons ended at start");
             // generators with their templates and runs, and the settings of the tenants, of an
             // earlier version become objects; the settings columns are derived from the objects
             self.migrate_generators(&**c).await?;
@@ -628,8 +799,16 @@ fn inactive() -> BaseError {
     )
 }
 
+/// In builds with the test hooks, the tokens of `Store::test_token_unguarded` let a carrier in
+/// (tests that act as one the way only module code can).
+#[cfg(feature = "test-hooks")]
+const CARRIER_EXCEPT: &str = " AND token.purpose IS DISTINCT FROM 'test-unguarded'";
+#[cfg(not(feature = "test-hooks"))]
+const CARRIER_EXCEPT: &str = "";
+
 impl Store {
-    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected.
+    /// Resolve a bearer token; expired, revoked and long unused tokens are rejected, and every
+    /// token of a module's carrier.
     pub async fn authenticate(&self, token: &str) -> Result<Auth> {
         use credentials::TOKENS;
         let hash = tenant::hash_token(token);
@@ -642,7 +821,8 @@ impl Store {
                      token.last_used IS NULL OR token.last_used < now() - interval '1 minute', \
                      coalesce(token.last_used, token.created_at) < now() - interval '90 days', token.kind, token.from_session, \
                      token.parent IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {TOKENS} p WHERE p.tenant_id=token.tenant_id AND p.id=token.parent AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())), \
-                     token.provisional \
+                     token.provisional, token.purpose, \
+                     EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=token.tenant_id AND m.account=token.account){CARRIER_EXCEPT} \
                      FROM token_hash h JOIN {TOKENS} token ON token.tenant_id=h.tenant_id AND token.id=h.object_id AND token.hash=h.hash WHERE h.hash=$1 AND h.kind='token'"
                 ),
                 &[&hash],
@@ -650,6 +830,13 @@ impl Store {
             .await
             .map_err(db)?
             .ok_or_else(|| unauth("auth.invalid_token", "unknown token"))?;
+        if row.get::<_, bool>(13) {
+            // a module's carrier never signs in, whatever token it holds (one the revocation at
+            // start missed, or one an older server issued during an upgrade); answered as an
+            // unknown token, so the answer tells nothing about the account
+            tracing::warn!(token = %row.get::<_, uuid::Uuid>(2), "a token of a module's carrier was refused");
+            return Err(unauth("auth.invalid_token", "unknown token"));
+        }
         if row.get::<_, bool>(4) {
             return Err(unauth("auth.revoked_token", "the token was revoked"));
         }
@@ -689,9 +876,25 @@ impl Store {
                 .await
                 .map_err(db)?
                 .get(0);
-            return Ok(Auth { tenant: tenant_id, account, token: id, expires_at: expires, kind: row.get(8), from_session: row.get(9) });
+            return Ok(Auth {
+                tenant: tenant_id,
+                account,
+                token: id,
+                expires_at: expires,
+                kind: row.get(8),
+                from_session: row.get(9),
+                purpose: row.get(12),
+            });
         }
-        Ok(Auth { tenant: tenant_id, account, token: id, expires_at: row.get(3), kind: row.get(8), from_session: row.get(9) })
+        Ok(Auth {
+            tenant: tenant_id,
+            account,
+            token: id,
+            expires_at: row.get(3),
+            kind: row.get(8),
+            from_session: row.get(9),
+            purpose: row.get(12),
+        })
     }
 
     /// Load the request context for an account; a deactivated or deleted account cannot act

@@ -2,6 +2,7 @@
 //! orders (content, texts and uploads by handle, the rooms of its module).
 
 use crate::context::{Ctx, db};
+use crate::parts::{By, Other, Valid};
 use crate::read::{anc_path, state_of, types_of};
 use crate::schema::type_table;
 use crate::{Auth, Store};
@@ -242,6 +243,30 @@ pub enum CreateOn {
     Like(Option<Uuid>),
 }
 
+/// How an object stands to the order that asks [`Store::placing_right`] about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fresh {
+    /// An object from before the order: its original types are read (or given).
+    No,
+    /// Created in the running order, asked for a placement rule's carrier: every explicit type it
+    /// carries dates from its first version and counts as original; reading it is still asked.
+    Created,
+    /// Created in the running order by the caller itself: as [`Fresh::Created`], and its types
+    /// count as readable, and `create` on a type in the room serves as `place` on it.
+    Own,
+}
+
+/// What the caller of [`Store::placing_right`] already read of the object.
+pub(crate) struct Placing<'a> {
+    /// Its current types (`true`: implied).
+    pub(crate) types: &'a BTreeMap<String, bool>,
+    /// The places it lies at now; `None`: read there.
+    pub(crate) places: Option<&'a Places>,
+    /// Its original types ([`Store::original_types`]); `None`: read there when needed.
+    pub(crate) original: Option<&'a BTreeSet<String>>,
+    pub(crate) fresh: Fresh,
+}
+
 impl Store {
     pub(crate) fn may_grant_root(ctx: &Ctx) -> bool {
         ctx.subject.may(Art::Grant, ANY, &[vec![ctx.root]])
@@ -256,17 +281,71 @@ impl Store {
         })
     }
 
+    /// Whether the caller sees object `id`: reads it, or sees it through `grant` on its kind
+    /// (assignments, groups, memberships), as an operation asks of the objects it names; for an
+    /// object deleted since: could read it where it lay (see [`Self::readable_or_was`]).
+    pub async fn sees<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        Ok(crate::order::seen_by(self, c, ctx, id).await? || self.readable_or_was(c, ctx, id).await?)
+    }
+
     /// Whether the caller may read object `id` now (any of its active types).
     /// A hidden object is readable only for a caller who may hide it.
     pub async fn readable_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+        self.readable_at(c, ctx, id, &path).await
+    }
+
+    /// Whether the caller may read object `id` now or, for an object deleted since, could read
+    /// it where it lay when it was deleted: read on one of the types it carried then, in one of
+    /// the rooms it lay in (a deleted object keeps its placements), its module active; a hidden
+    /// one only for who may hide it. The rights are asked as for a read of the live object there,
+    /// rights through a whole included. The history of a holder asks it of the other end of a
+    /// link.
+    pub(crate) async fn readable_or_was<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<bool> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else { return Ok(false) };
+        if st.deleted.is_none() {
+            return self.readable_at(c, ctx, id, &st.places).await;
+        }
+        // the types it carried when it was deleted: the current rows not detached before. An
+        // order's delete leaves the type rows as they are (unmarked); the kernel's own deletes
+        // mark them with the time of the delete, which the state row carries too (`now()` of
+        // the same transaction). A type detached by an earlier order keeps a row marked at its
+        // detach, an earlier time, and is left out. A type detached in the transaction of the
+        // delete itself is marked with the same `now()` as the delete and therefore still
+        // counts: the mark cannot tell it from a type the delete took along.
+        let types: std::collections::BTreeSet<String> = c
+            .query(
+                "SELECT type_name FROM object_type WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND pending_tx IS NULL \
+                 AND (deleted_at IS NULL OR deleted_at = $3)",
+                &[&ctx.tenant, &id, &st.deleted],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .filter(|t| self.model.type_def(t).is_some())
+            .collect();
+        for t in self.model.table_types(&types) {
+            if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+                continue;
+            }
+            if self.may_obj_raw(c, ctx, Art::Read, &t, &st.places, id).await? {
+                return self.hidden_seen(c, ctx, id, &st.places).await;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the caller may read the live object `id` that lies at `path` (its places, read
+    /// before, e.g. by [`crate::read::states_of`] for several objects at once).
+    pub(crate) async fn readable_at<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, path: &Places) -> Result<bool> {
         let types = types_of(c, ctx.tenant, id, None).await?;
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
                 continue;
             }
-            if self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
-                return self.hidden_seen(c, ctx, id, &path).await;
+            if self.may_obj_raw(c, ctx, Art::Read, &t, path, id).await? {
+                return self.hidden_seen(c, ctx, id, path).await;
             }
         }
         Ok(false)
@@ -423,7 +502,14 @@ impl Store {
         }
         for x in fresh.iter().filter(|x| x.as_str() != t) {
             let required = self.model.type_def(x).is_some_and(|d| d.attributes.iter().any(|a| a.required));
-            if required && !self.may_place(c, ctx, art_of(x), x, at).await? {
+            if !required {
+                continue;
+            }
+            // as an order checks a part (`check_part`): the name of a structure follows its room
+            // or folder part, and a right on a folder type covers the folder part; a block on any
+            // of them refuses
+            let cands = self.model.rights_types(x, fresh.iter());
+            if !ctx.subject.may_part(art_of(x), &cands, at) {
                 return Ok(false);
             }
         }
@@ -495,14 +581,11 @@ impl Store {
         let candidates = |need: &str, set: &BTreeSet<String>| -> Vec<String> {
             if need == ANY { self.model.table_types(set).into_iter().collect() } else { vec![need.to_string()] }
         };
-        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                 WHERE x.tenant_id=$1 AND x.a_id=$2 AND x.valid_to IS NULL ORDER BY x.seq",
-                crate::schema::ref_table(r)
-            );
-            for row in c.query(&sql, &[&ctx.tenant, &m]).await.map_err(db)? {
-                let w: Uuid = row.get(0);
+        let refs = crate::parts::part_refs(&self.model);
+        let links = crate::parts::links(c, &self.model, ctx.tenant, By::Part, &[m], Other::Live, Valid::Current).await?;
+        {
+            for l in links {
+                let (r, w) = (refs[l.r], l.whole);
                 let theirs: BTreeSet<String> = types_of(c, ctx.tenant, w, None).await?.into_keys().collect();
                 // the reference an order takes: the model's own, else the one part reference
                 // that fits both
@@ -570,18 +653,34 @@ impl Store {
         if !self.readable_on(c, ctx, m).await? {
             return Ok(false);
         }
-        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
         let closure = self.model.implied_closure_in(&[t.to_string()].into(), &ctx.inactive);
-        let fresh = self.model.table_types(&closure);
-        let Some(rooms) = self.like_rooms(c, ctx, m, fallback, &closure).await? else { return Ok(false) };
+        let Some(places) = self.creates_in_rooms_of(c, ctx, m, t, fallback, &closure).await? else { return Ok(false) };
+        self.may_join_wholes(c, ctx, m, &closure, places).await
+    }
+
+    /// May an object of type `t` (carrying `closure`) be created with `sameRoomsAs` of `m`
+    /// (falling back to `fallback`), as an order checks the create in each room: the places it
+    /// would lie at, `None` when it may not.
+    pub(crate) async fn creates_in_rooms_of<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        m: Uuid,
+        t: &str,
+        fallback: Option<Uuid>,
+        closure: &BTreeSet<String>,
+    ) -> Result<Option<Vec<Vec<Uuid>>>> {
+        let art_of = |x: &str| if x == crate::order::GROUP_MEMBERSHIP { Art::Grant } else { Art::Create };
+        let fresh = self.model.table_types(closure);
+        let Some(rooms) = self.like_rooms(c, ctx, m, fallback, closure).await? else { return Ok(None) };
         let mut places: Vec<Vec<Uuid>> = vec![];
         for at in rooms {
             if !self.creates_at(c, ctx, t, &fresh, &at, art_of).await? {
-                return Ok(false);
+                return Ok(None);
             }
             places.extend(at);
         }
-        self.may_join_wholes(c, ctx, m, &closure, places).await
+        Ok(Some(places))
     }
 
     /// `create@A+B`: may one object carrying all these types be created at once (in the room
@@ -682,15 +781,18 @@ impl Store {
     }
 
     /// What the caller may do with object `id` now (`_may` of `GET /v1/objects/{id}`): `write`,
-    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `content`
+    /// `delete` and `freeze` as [`Self::may_on`] answers them for the whole object, `clone`
+    /// whether it can be cloned (also when frozen), `content`
     /// whether an office session on it may edit (the right to write its content part, as a
     /// content write checks it). Effective, not only the right: a deleted object, or one the
     /// caller cannot read, answers false for all four. A frozen object answers false for `write`,
     /// `freeze` and `content` (its data stay); it may still be deleted as a whole, with its parts.
     /// `delete` is false where the object or one of its parts belongs to a frozen whole the delete
     /// does not take along, as the delete refuses it. Locks of others do not count (they are shown
-    /// on their own). One pass on one connection: the object's places, types and parts are read
-    /// once.
+    /// on their own). `writeTypes` names, per explicit type the view shows, whether the caller may
+    /// write that type part (a UI offers writing where `write` is false because of a type the
+    /// caller may not write). One pass on one connection: the object's places, types and parts
+    /// are read once ([`Self::whole_right`] reads places and types again for delete and freeze).
     pub async fn may_now(&self, ctx: &Ctx, id: Uuid) -> Result<May> {
         let c = self.client().await?;
         let c = &**c;
@@ -700,17 +802,18 @@ impl Store {
         if types.is_empty() || !self.hidden_seen(c, ctx, id, &path).await? {
             return Ok(May::default());
         }
-        // readable (as `readable_on` asks it, on the places and types read above)
-        let mut readable = false;
+        // readable (as `readable_on` asks it, on the places and types read above); the readable
+        // type parts tell which types the view shows
+        let mut readable: BTreeSet<String> = BTreeSet::new();
         for t in self.model.table_types(&types.keys().cloned().collect()) {
             if !ctx.inactive.contains(i3cm_core::Model::module_of(&t)) && self.may_obj_raw(c, ctx, Art::Read, &t, &path, id).await? {
-                readable = true;
-                break;
+                readable.insert(t);
             }
         }
-        if !readable {
+        if readable.is_empty() {
             return Ok(May::default());
         }
+        let clone = !types.keys().any(|t| self.model.not_clonable(t));
         let explicit: Vec<&String> = types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
         let parts = self.parts_closure(c, ctx.tenant, id).await?;
         let content = match self.content_part(&types) {
@@ -719,16 +822,24 @@ impl Store {
         };
         let mut all = vec![id];
         all.extend(parts.iter().copied());
-        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts).await?
+        let delete = self.may_whole(c, ctx, id, Art::Delete, &path, &explicit, &parts, None).await?
             && crate::order::frozen_whole_left(&self.model, c, ctx.tenant, &all).await?.is_none();
+        // per explicit type the view shows: may the caller write it (false on a frozen object)
+        let mut write_types = BTreeMap::new();
+        for t in explicit.iter().filter(|t| self.shows_as(t.as_str(), |p| readable.contains(p))) {
+            let w = !frozen && self.may_obj(c, ctx, Art::Write, t, &path, id).await?;
+            write_types.insert(t.to_string(), w);
+        }
         if frozen {
-            return Ok(May { delete, ..May::default() });
+            return Ok(May { delete, clone, write_types, ..May::default() });
         }
         Ok(May {
-            write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[]).await?,
+            write: self.may_whole(c, ctx, id, Art::Write, &path, &explicit, &[], None).await?,
             delete,
-            freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts).await?,
+            freeze: self.may_whole(c, ctx, id, Art::Freeze, &path, &explicit, &parts, None).await?,
             content,
+            clone,
+            write_types,
         })
     }
 
@@ -743,9 +854,10 @@ impl Store {
 
     /// May `ctx` do `art` on object `id` now (module code asks before acting)? `read`: on at
     /// least one type of the object; `write`: on each explicit type; `remove`: as a move checks
-    /// it (each explicit type of the object and its parts, no block); `delete`: on all types
-    /// (`*`) or on each explicit type, as a delete needs; `freeze` likewise, and nothing on the
-    /// object or its parts may stop it; `derive` and `history`: on at least one type. With
+    /// it ([`Self::placing_right`], no block on the object or its parts); `delete`: as a delete of
+    /// the whole needs it ([`Self::whole_right`]: `*` or an original type in a room of it), and no
+    /// block on the object or its parts; `freeze` likewise, and nothing on the object or its
+    /// parts may stop it; `derive` and `history`: on at least one type. With
     /// `only`, the right on that one type of the object. Unknown or unreadable objects give false.
     pub async fn may_on<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, art: Art, only: Option<&str>) -> Result<bool> {
         self.may_on_with(c, ctx, id, art, only, CreateOn::Places).await
@@ -933,12 +1045,18 @@ impl Store {
             }
             Art::Delete | Art::Freeze => {
                 let parts = self.parts_closure(c, ctx.tenant, id).await?;
-                self.may_whole(c, ctx, id, art, &path, &explicit, &parts).await
+                self.may_whole(c, ctx, id, art, &path, &explicit, &parts, except_own).await
             }
-            Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[]).await,
-            // remove: as a move checks it, on the object and its parts: remove on each explicit
-            // type, and no block on any type (implied ones and supertypes included)
+            Art::Write => self.may_whole(c, ctx, id, art, &path, &explicit, &[], None).await,
+            // remove: as a move checks it: `remove` on `*` or on one original type of the object
+            // the caller reads ([`Self::placing_right`]; types attached later, facets and parts go
+            // along), and no block on any type of the object or a part (implied ones and
+            // supertypes included)
             _ => {
+                let obj = Placing { types: &types, places: Some(&path), original: None, fresh: Fresh::No };
+                if self.placing_right(c, ctx, Art::Remove, id, &path, obj).await?.is_some() {
+                    return Ok(false);
+                }
                 let mut todo = vec![id];
                 let mut seen = std::collections::BTreeSet::new();
                 while let Some(x) = todo.pop() {
@@ -946,26 +1064,12 @@ impl Store {
                         continue;
                     }
                     let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
-                    let tx = types_of(c, ctx.tenant, x, None).await?;
                     // a block on any type, implied ones and supertypes included, with or without condition
                     if self.blocked_on(c, ctx, Art::Remove, x, &p).await?.is_some() {
                         return Ok(false);
                     }
-                    // a facet marked `@movesWithHost` goes with its host; without an explicit type
-                    // a right on `*` is needed
-                    for t in self.model.placing_types(&tx) {
-                        let ok = ctx.subject.may(Art::Remove, t, &p)
-                            || (t != i3cm_core::catalog::ANY && self.may_obj(c, ctx, Art::Remove, t, &p, x).await?);
-                        if !ok {
-                            return Ok(false);
-                        }
-                    }
-                    for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                        let sql =
-                            format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
-                        for row in c.query(&sql, &[&ctx.tenant, &x]).await.map_err(db)? {
-                            todo.push(row.get(0));
-                        }
+                    for l in crate::parts::links(c, &self.model, ctx.tenant, By::Whole, &[x], Other::Any, Valid::Current).await? {
+                        todo.push(l.part);
                     }
                 }
                 Ok(true)
@@ -991,8 +1095,9 @@ impl Store {
     }
 
     /// `write`, `delete` or `freeze` on the whole object `id` (lying at `path`), as
-    /// [`Self::may_on`] answers it: `explicit` the explicit types to ask the right on, `parts` the
-    /// object's parts (transitively; delete and freeze look at their blocks).
+    /// [`Self::may_on`] answers it: `explicit` the explicit types write asks the right on,
+    /// `parts` the object's parts (transitively; delete and freeze look at their blocks),
+    /// `except_own` as [`Self::whole_right`] takes it.
     #[allow(clippy::too_many_arguments)]
     async fn may_whole<C: GenericClient>(
         &self,
@@ -1003,6 +1108,7 @@ impl Store {
         path: &Places,
         explicit: &[&String],
         parts: &[Uuid],
+        except_own: Option<&str>,
     ) -> Result<bool> {
         match art {
             Art::Delete => {
@@ -1018,18 +1124,10 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                if ctx.subject.may(Art::Delete, i3cm_core::catalog::ANY, path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Delete, t, path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                Ok(self.whole_right(c, ctx, Art::Delete, id, false, except_own).await?.is_none())
             }
             // freeze: as a freeze checks it (no block on the object or a part, no part that cannot
-            // be frozen, freeze on all types or on each explicit type)
+            // be frozen, the right on the whole as `whole_right` decides it)
             Art::Freeze => {
                 for &x in std::iter::once(&id).chain(parts) {
                     let Some(p) = Self::live_places(c, ctx.tenant, x).await? else { continue };
@@ -1041,15 +1139,7 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                if ctx.subject.may(Art::Freeze, i3cm_core::catalog::ANY, path) {
-                    return Ok(true);
-                }
-                for t in explicit {
-                    if !self.may_obj(c, ctx, Art::Freeze, t, path, id).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                Ok(self.whole_right(c, ctx, Art::Freeze, id, false, except_own).await?.is_none())
             }
             // write: every explicit type of the object (ask "write@ns:Type" for one of them)
             _ => {
@@ -1061,6 +1151,248 @@ impl Store {
                 Ok(true)
             }
         }
+    }
+
+    /// The right to delete or freeze (`art`) the whole object `id`, the one place every path asks
+    /// it (an order's `delete` and `freeze`, `_may.delete`, `_may.freeze`, `may(id, "delete")`,
+    /// `may(id, "freeze")` and the blockers of a delete). `None`: allowed; else the type a
+    /// refusal names (`rights.denied`): a counting or explicit type the caller may read, else `*`.
+    ///
+    /// Transition rule until profiles are free of types: the right counts in every live room of
+    /// the object (its own placements and those through its whole or a placement rule, as
+    /// before), on `*` or on one of the object's original types the caller may read. An original type is an
+    /// explicit type the object has carried without a break since its creation (its type row from
+    /// the object's first version on, never detached); a facet (`@requires`, `@requiresAll`,
+    /// `@imprintsOn`) and a failure type never count. The right on a type attached later only
+    /// detaches that type. Blocks, `@noFreeze`, frozen wholes and locks are checked by the
+    /// callers, as before. `fresh`: the object was created in the running order (its types count
+    /// as readable for the right; a refusal still names only a type the caller reads). `except_own`: the explicit types of that module do not count (see
+    /// [`Self::may_on_except`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn whole_right<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        fresh: bool,
+        except_own: Option<&str>,
+    ) -> Result<Option<String>> {
+        // one check: what a protection refused in it is noted for this refusal alone
+        let scope = ctx.subject.check_scope(art);
+        let r = self.whole_right_in(c, ctx, art, id, fresh, except_own).await?;
+        if let Some(s) = scope {
+            s.done(r.is_none());
+        }
+        Ok(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn whole_right_in<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        fresh: bool,
+        except_own: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
+            return Ok(Some(ANY.to_string()));
+        };
+        // a protected room itself is neither deleted nor frozen
+        if let Some(room) = self.protected_itself(ctx, art, id) {
+            let mut free = ctx.clone();
+            free.subject.protected.clear();
+            if Box::pin(self.whole_right(c, &free, art, id, fresh, except_own)).await?.is_none() {
+                ctx.subject.note_protect_hit(room, art);
+            }
+            return Ok(Some(i3cm_core::catalog::ROOM.to_string()));
+        }
+        // every live placement counts: modules place objects by rule and parts through their
+        // whole only
+        if ctx.subject.may(art, ANY, &st.places) {
+            return Ok(None);
+        }
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        let explicit: Vec<&String> = types
+            .iter()
+            .filter(|(t, imp)| !**imp && except_own.is_none_or(|m| i3cm_core::Model::module_of(t) != m))
+            .map(|(t, _)| t)
+            .collect();
+        let original = Self::original_types(c, ctx.tenant, id).await?;
+        let counting: Vec<&String> = explicit
+            .iter()
+            .copied()
+            .filter(|t| original.contains(*t))
+            .filter(|t| !self.model.is_facet(t) && !self.model.is_failure_type(t) && t.as_str() != i3cm_core::catalog::FAILURE)
+            .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .collect();
+        for t in &counting {
+            if !self.may_obj(c, ctx, art, t, &st.places, id).await? {
+                continue;
+            }
+            if fresh || self.type_shown(c, ctx, t, &st.places, id).await? {
+                return Ok(None);
+            }
+        }
+        // the refusal names only a type the caller reads at the object (as its view shows it:
+        // its own part or a supertype part readable), also for an object of the running order;
+        // one of an inactive module or one the caller cannot read stays unnamed: `*`
+        for t in counting.iter().chain(explicit.iter()) {
+            if self.type_shown(c, ctx, t, &st.places, id).await? {
+                return Ok(Some(t.to_string()));
+            }
+        }
+        Ok(Some(ANY.to_string()))
+    }
+
+    /// The original types of object `id`: the explicit types it has carried without a break
+    /// since its creation (see [`Self::whole_right`]), facets and failure types not filtered out.
+    pub(crate) async fn original_types<C: GenericClient>(c: &C, tenant: Uuid, id: Uuid) -> Result<BTreeSet<String>> {
+        // carried since the first version without a break: a row from the object's first version
+        // on, never detached (a detach writes a row with `deleted_at`), and no later row that does
+        // not continue an earlier one. The first version is the first type row, not
+        // `object.created_txn`: an object created in an explicit transaction gets its rows at the
+        // end of the transaction (`i3cm_tx_shift`). Rows of a request still open in a transaction
+        // (`valid_to = valid_from`) are not there yet. One row per change of the type, so this
+        // reads a handful of rows.
+        crate::read::trip();
+        Ok(c.query(
+            "SELECT t.type_name FROM object_type t WHERE t.tenant_id=$1 AND t.object_id=$2 AND t.deleted_at IS NULL \
+                 AND t.valid_to IS DISTINCT FROM t.valid_from \
+                 AND t.valid_from = (SELECT min(f.valid_from) FROM object_type f WHERE f.tenant_id=$1 AND f.object_id=$2 \
+                   AND f.valid_to IS DISTINCT FROM f.valid_from) \
+                 AND NOT EXISTS (SELECT 1 FROM object_type d WHERE d.tenant_id=$1 AND d.object_id=$2 AND d.type_name=t.type_name \
+                   AND d.valid_from > t.valid_from AND d.valid_to IS DISTINCT FROM d.valid_from \
+                   AND (d.deleted_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM object_type p WHERE p.tenant_id=$1 \
+                     AND p.object_id=$2 AND p.type_name=t.type_name AND p.valid_to=d.valid_from)))",
+            &[&tenant, &id],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+    }
+
+    /// The right to put object `id` into a room with places `at` (`Art::Place`) or to take it out
+    /// of one (`Art::Remove`), the one place every path asks it (an order's `place`, `remove` and
+    /// `move`, attaching an existing object as a part, placement rules for their carrier, and
+    /// `may(id, "remove")`). `None`: allowed; else the type a refusal names, as
+    /// [`Self::whole_right`] names it.
+    ///
+    /// The transition rule of deleting a whole: the right in that room on `*` or on one original
+    /// type of the object the caller may read; a type attached later, a facet and a failure type
+    /// never count, and they go along without a right of their own, as do the parts. `obj` is
+    /// what the caller already read of the object (see [`Placing`]). Blocks are checked by the
+    /// callers.
+    pub(crate) async fn placing_right<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        at: &Places,
+        obj: Placing<'_>,
+    ) -> Result<Option<String>> {
+        let scope = ctx.subject.check_scope(art);
+        let r = self.placing_right_in(c, ctx, art, id, at, obj).await?;
+        if let Some(s) = scope {
+            s.done(r.is_none());
+        }
+        Ok(r)
+    }
+
+    async fn placing_right_in<C: GenericClient>(
+        &self,
+        c: &C,
+        ctx: &Ctx,
+        art: Art,
+        id: Uuid,
+        at: &Places,
+        obj: Placing<'_>,
+    ) -> Result<Option<String>> {
+        if ctx.subject.may(art, ANY, at) {
+            return Ok(None);
+        }
+        let read;
+        let places: &Places = match obj.places {
+            Some(p) => p,
+            None => {
+                let Some(st) = state_of(c, ctx.tenant, id, None).await? else {
+                    return Ok(Some(ANY.to_string()));
+                };
+                read = st.places;
+                &read
+            }
+        };
+        let explicit: Vec<&String> = obj.types.iter().filter(|(_, imp)| !**imp).map(|(t, _)| t).collect();
+        let loaded;
+        let original: Option<&BTreeSet<String>> = match (obj.fresh, obj.original) {
+            // an object of the running order (or of the open transaction it was created in)
+            // carries only types of its first version
+            (Fresh::Created | Fresh::Own, _) => None,
+            (Fresh::No, Some(o)) => Some(o),
+            (Fresh::No, None) => {
+                loaded = Self::original_types(c, ctx.tenant, id).await?;
+                Some(&loaded)
+            }
+        };
+        let own = obj.fresh == Fresh::Own;
+        let counting: Vec<&String> = explicit
+            .iter()
+            .copied()
+            .filter(|t| original.is_none_or(|o| o.contains(*t)))
+            .filter(|t| !self.model.is_facet(t) && !self.model.is_failure_type(t) && t.as_str() != i3cm_core::catalog::FAILURE)
+            .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .collect();
+        // whether the caller reads the object as of a type, asked once per type
+        let mut shown: BTreeMap<&str, bool> = BTreeMap::new();
+        for t in &counting {
+            let ok = ctx.subject.may(art, t, at) || (art == Art::Place && own && ctx.subject.may(crate::order::create_art(t), t, at));
+            if !ok {
+                continue;
+            }
+            // the caller's own new object counts as readable
+            if own {
+                return Ok(None);
+            }
+            let s = self.type_shown(c, ctx, t, places, id).await?;
+            shown.insert(t.as_str(), s);
+            if s {
+                return Ok(None);
+            }
+        }
+        for t in counting.iter().chain(explicit.iter()) {
+            let s = match shown.get(t.as_str()) {
+                Some(s) => *s,
+                None => {
+                    let s = self.type_shown(c, ctx, t, places, id).await?;
+                    shown.insert(t.as_str(), s);
+                    s
+                }
+            };
+            if s {
+                return Ok(Some(t.to_string()));
+            }
+        }
+        Ok(Some(ANY.to_string()))
+    }
+
+    /// Whether the object `id` (lying at `places`) shows to the caller as of type `t`, as its view
+    /// decides it ([`Store::shows_as`]): the part of `t` or of a supertype is readable; never a type
+    /// of a module inactive in the tenant.
+    pub(crate) async fn type_shown<C: GenericClient>(&self, c: &C, ctx: &Ctx, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            return Ok(false);
+        }
+        for a in self.model.ancestors(t) {
+            if self.may_obj_raw(c, ctx, Art::Read, &a.name, places, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The parts of an object, transitively ("part of"), without the object itself.
@@ -1075,12 +1407,8 @@ impl Store {
             if x != id {
                 out.push(x);
             }
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", crate::schema::ref_table(r));
-                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
-                    todo.push(row.get(0));
-                }
-            }
+            // deleted parts keep their link to the whole: they are no parts any more
+            todo.extend(crate::parts::live_parts(c, &self.model, tenant, x).await?);
         }
         Ok(out)
     }
@@ -1293,16 +1621,8 @@ impl Store {
 
     /// A named filter that may carry events (and hooks): qualified name, entry type.
     pub fn event_filter(&self, name: &str) -> Result<(String, String)> {
-        let n = name.strip_prefix('@').unwrap_or(name);
-        if !n.contains(':') {
-            return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
-                .with("filter", name)
-                .hint("use the qualified name, for example dms:needsMd"));
-        }
-        let def = self
-            .model
-            .named_filter(n, "")
-            .ok_or_else(|| BaseError::not_found("filter.unknown", "no such named filter").with("filter", n))?;
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
         let ns = def.name.split(':').next().unwrap_or_default();
         let f = i3cm_core::paths::filter_in(
             &self.model,
@@ -1347,18 +1667,22 @@ impl Store {
     }
 
     /// A named filter whose events the caller may follow: its module is active in the tenant and
-    /// the caller may read its entry type somewhere (otherwise it is unknown to them).
+    /// the caller may read its entry type somewhere (otherwise it is unknown to them). Whether it
+    /// may carry events is asked only then: who may not know the filter learns nothing of it.
     pub fn event_filter_for(&self, ctx: &Ctx, name: &str) -> Result<(String, String)> {
-        let (n, t) = self.event_filter(name)?;
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", n.clone());
-        if ctx.inactive.contains(i3cm_core::Model::module_of(&n)) || ctx.inactive.contains(i3cm_core::Model::module_of(&t)) {
+        let n = qualified_filter(name)?;
+        let def = self.model.named_filter(n, "").ok_or_else(|| unknown_filter(n))?;
+        let unknown = || unknown_filter(&def.name);
+        if ctx.inactive.contains(i3cm_core::Model::module_of(&def.name))
+            || ctx.inactive.contains(i3cm_core::Model::module_of(&def.type_name))
+        {
             return Err(unknown());
         }
-        let a = self.access(ctx, Art::Read, &t)?;
+        let a = self.access(ctx, Art::Read, &def.type_name)?;
         if a.is_empty() {
             return Err(unknown());
         }
-        Ok((n, t))
+        self.event_filter(name)
     }
 
     /// The named filters of the catalog the caller can use: module active, type readable. Each with
@@ -1499,6 +1823,11 @@ impl Store {
         if name.is_empty() || name.len() > 100 {
             return Err(BaseError::invalid("drone.bad_name", "a drone needs a name of 1 to 100 characters"));
         }
+        // `drone:<module>:<form>` is the kernel's login for a module's drone form: a name with a
+        // colon could look like one
+        if name.contains(':') {
+            return Err(BaseError::invalid("drone.bad_name", "a drone's name has no colon").with("name", name.to_string()));
+        }
         // checked before anything is written
         crate::tenant::check_ttl(ttl_days)?;
         {
@@ -1528,7 +1857,7 @@ impl Store {
             for p in profiles {
                 self.assign(ctx, p, id).await?;
             }
-            self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days).await
+            self.create_token_with(ctx, auth, Some(id), Some("drone"), ttl_days, None).await
         }
         .await;
         let issued = match rest {
@@ -1770,7 +2099,7 @@ impl Store {
     /// `today()`.
     async fn queue_count(&self, c: &tokio_postgres::Client, dctx: &Ctx, filter: &str) -> Result<i64> {
         let name = filter.trim_start_matches('@');
-        let unknown = || BaseError::not_found("filter.unknown", "no such named filter").with("filter", filter.to_string());
+        let unknown = || unknown_filter(name);
         let def = self
             .model
             .named_filter(name, "")
@@ -2016,7 +2345,7 @@ mod secret_tests {
 }
 
 /// What a caller may do with an object now (see [`Store::may_now`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct May {
     pub write: bool,
     pub delete: bool,
@@ -2024,4 +2353,30 @@ pub struct May {
     /// May write the content (an office session edits): the right on the type part that holds
     /// the content, which a content write checks; `write` asks every explicit type.
     pub content: bool,
+    /// May clone it: it is readable and carries no type that cannot be cloned (`@notClonable`,
+    /// the structural types of the base). Says nothing about a target room.
+    #[serde(default)]
+    pub clone: bool,
+    /// Per explicit type the caller can see on the object: may it write that type part now.
+    #[serde(rename = "writeTypes", default)]
+    pub write_types: BTreeMap<String, bool>,
+}
+
+/// The name of a named filter as a request gives it (`ns:name` or `@ns:name`), without the `@`;
+/// a name without its module is 400 `filter.unknown` with a hint on spelling.
+pub(crate) fn qualified_filter(name: &str) -> Result<&str> {
+    let n = name.strip_prefix('@').unwrap_or(name);
+    if !n.contains(':') {
+        return Err(BaseError::invalid("filter.unknown", "name the filter with its module: ns:name")
+            .with("filter", n)
+            .hint("name the filter with its module, as GET /v1/filters lists it, for example dms:needsMd"));
+    }
+    Ok(n)
+}
+
+/// 404 `filter.unknown` for a named filter that does not exist, whose module is not active or
+/// whose type the caller may read nowhere: the three answer alike, named `ns:name` as
+/// `GET /v1/filters` lists it, with the hint of the error.
+pub(crate) fn unknown_filter(name: &str) -> BaseError {
+    BaseError::not_found("filter.unknown", "no such named filter").with("filter", name.strip_prefix('@').unwrap_or(name))
 }

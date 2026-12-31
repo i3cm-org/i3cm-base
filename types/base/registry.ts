@@ -31,10 +31,11 @@ export class Profile {
   module?: Ref<Module, "profiles">;
 }
 
-/** Marks an object the module sync created for a module: a declared room (`<module>:<path>`) or a
- * carrier (its name, `<module>:<name>`). The park room carries none; `Module.park` names it. An
- * upgrade finds the object again by `key`. Written by the module sync only (`base.managed`), which
- * also places, moves and deletes such a room or carrier. */
+/** Marks an object the module sync created for a module: a declared room (`<module>:<path>`), a
+ * carrier (its name, `<module>:<name>`) or the drone account the kernel made for a drone form
+ * (`<module>:drone:<form>`). The park room carries none; `Module.park` names it. An upgrade finds
+ * the object again by `key`. Written by the kernel only (`base.managed`), which also places, moves
+ * and deletes such a room or carrier; a registered drone account stays the tenant's to delete. */
 @ns("base")
 export class Registered {
   @unique @indexed key!: string;

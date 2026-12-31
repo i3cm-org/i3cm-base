@@ -4,7 +4,8 @@ import { iconCss } from "../lib/icons.js";
 import { searchPath, nextMarker, hitView, snippetParts, searchMessage, searchNotes, SEARCH_PAGE } from "../lib/search.js";
 import { searchAsYouType, hitCount, escapeAction, HEADER_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 /** A text of the frame with `{name}` filled in. */
 const fill = (s, args = {}) => s.replace(/\{(\w+)\}/g, (m, k) => (args[k] != null ? String(args[k]) : m));
 

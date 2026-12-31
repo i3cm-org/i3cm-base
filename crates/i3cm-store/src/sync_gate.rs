@@ -919,7 +919,17 @@ impl Store {
                         let force = q.forced.remove(&t);
                         (t, force, q.waiters.remove(&t).unwrap_or_default())
                     };
+                    // a stopping process starts no sync: the tenant stays as it is and the next
+                    // start syncs it (each module in one transaction, the record at the end)
+                    let Some(pass) = store.background_pass() else {
+                        store.gate.queue.lock().unwrap_or_else(|e| e.into_inner()).running.remove(&tenant);
+                        for w in waiters {
+                            let _ = w.send(Err(syncing(tenant)));
+                        }
+                        continue;
+                    };
                     let res = store.sync_modules_with(tenant, force).await;
+                    drop(pass);
                     store.count_in_pass(tenant, &res);
                     match &res {
                         Err(e) => {

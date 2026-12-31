@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 /// What `me` may do with a type part: the rooms where rights act, rooms readable as objects
 /// through an assignment there, and the rights that reach a part through its wholes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Access {
     /// The type part the access is for (the table `x` of the queries).
     pub t: String,
@@ -40,6 +40,36 @@ pub struct Access {
     /// The access is for reading: hidden objects count as not readable (see
     /// [`Store::hidden_sql`]).
     pub read: bool,
+    /// Rights on other types that cover the part in objects carrying (or not carrying) a type:
+    /// for `base:Structure` those on the room part of rooms and on the folder part of the rest,
+    /// for `base:Folder` those on each folder type (see [`i3cm_core::Model::rights_types`]). A
+    /// plus right of a variant allows its objects, a block of one stops them.
+    pub variants: Vec<Variant>,
+    /// For `base:Folder`: rights on a folder type that reach the folder part of the sub-folders
+    /// (and compartments) of folders of that type, one level down, as rights on a whole do;
+    /// only where the parent folder carries the type.
+    pub parents: Vec<ParentGrant>,
+}
+
+/// A right on folder type `ft` at the rooms `grant` (minus `block`), reaching the folder part of
+/// an object whose parent folder carries `ft` and lies there. `link` is the table of
+/// `base:Folder.parent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParentGrant {
+    pub link: String,
+    pub ft: String,
+    pub all: bool,
+    pub grant: Vec<Uuid>,
+    pub block: Vec<Uuid>,
+}
+
+/// The rights of another type part, for the objects that carry type `has` (`negate`: that do
+/// not carry it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Variant {
+    pub has: String,
+    pub negate: bool,
+    pub access: Access,
 }
 
 /// The rights reaching a part through the placements it has from its wholes: a placement whose
@@ -55,7 +85,20 @@ pub struct WholeAccess {
 
 impl Access {
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty() && self.own_rooms.is_empty() && self.wholes.is_empty()
+        self.sets.is_empty()
+            && self.own_rooms.is_empty()
+            && self.wholes.is_empty()
+            && self.variants.iter().all(|v| v.access.is_empty())
+            && self.parents.is_empty()
+    }
+
+    /// Whether two accesses give the same rights (whatever type part each is for).
+    pub fn same_rights(&self, o: &Access) -> bool {
+        self.sets == o.sets
+            && self.own_rooms == o.own_rooms
+            && self.wholes == o.wholes
+            && self.variants == o.variants
+            && self.parents == o.parents
     }
 }
 
@@ -136,6 +179,17 @@ impl Store {
         if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
             return Ok(a);
         }
+        // the name (`base:Structure`) of a room is covered as its room part, of a folder as its
+        // folder part; a right on `*` covers either
+        if t == STRUCTURE {
+            let room = self.access(ctx, art, ROOM)?;
+            let folder = self.access(ctx, art, FOLDER)?;
+            a.variants = vec![
+                Variant { has: ROOM.to_string(), negate: false, access: room },
+                Variant { has: ROOM.to_string(), negate: true, access: folder },
+            ];
+            return Ok(a);
+        }
         a.sets = ctx.subject.room_sets(art, t);
         a.parks = !ctx.subject.root.is_nil() && !ctx.subject.account.is_nil() && self.model.parkable(t);
         if a.parks && (t == i3cm_core::catalog::ANY || self.model.is_settings(t) || t == ROOM) {
@@ -143,6 +197,28 @@ impl Store {
         }
         if art == Art::Read && t == ROOM {
             a.own_rooms = ctx.subject.assigned_rooms.clone();
+        }
+        // rights on a folder type cover the folder part of its objects
+        if t == FOLDER {
+            let link = self.model.ref_def(i3cm_core::catalog::FOLDER_PARENT).map(crate::schema::ref_table);
+            for ft in self.model.folder_subtypes() {
+                let v = self.access(ctx, art, &ft)?;
+                if art.on_object()
+                    && let Some(link) = &link
+                    && !v.sets.is_empty()
+                {
+                    a.parents.push(ParentGrant {
+                        link: link.clone(),
+                        ft: ft.clone(),
+                        all: v.sets.all,
+                        grant: v.sets.grant.clone(),
+                        block: v.sets.block.clone(),
+                    });
+                }
+                if !v.is_empty() || !v.sets.block.is_empty() {
+                    a.variants.push(Variant { has: ft, negate: false, access: v });
+                }
+            }
         }
         if art.on_object() && !a.sets.all {
             // a branch through wholes whose rooms the direct right covers adds nothing: such a
@@ -187,8 +263,81 @@ impl Store {
         out
     }
 
-    /// ` AND NOT …` for the blocks of an access (none: empty).
+    /// ` AND …` for the blocks of an access and of its variants (none: empty).
     fn block_sql(a: &Access, params: &mut Vec<Param>) -> String {
+        let mut s = Self::own_block_sql(a, params);
+        for v in &a.variants {
+            let inner = Self::block_sql(&v.access, params);
+            if let Some(inner) = inner.strip_prefix(" AND ") {
+                let cond = Self::variant_cond(v, params);
+                s.push_str(&format!(" AND (NOT {cond} OR ({inner}))"));
+            }
+        }
+        s
+    }
+
+    /// Condition on `x`: it carries (or does not carry) the type of variant `v`.
+    fn variant_cond(v: &Variant, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(v.has.clone()));
+        format!(
+            "{}EXISTS (SELECT 1 FROM object_type vt WHERE vt.tenant_id=x.tenant_id AND vt.object_id=x.object_id AND vt.type_name=${} AND vt.valid_to IS NULL AND vt.deleted_at IS NULL)",
+            if v.negate { "NOT " } else { "" },
+            params.len()
+        )
+    }
+
+    /// Condition on `x`: its parent folder carries the folder type of `p` and lies below a room
+    /// where the right on that type acts (anywhere under the root for `all`), and below none of
+    /// its blocks.
+    fn parent_sql(a: &Access, p: &ParentGrant, params: &mut Vec<Param>) -> String {
+        params.push(Box::new(p.ft.clone()));
+        let t = params.len();
+        let below = |n: usize| {
+            format!(
+                "EXISTS (SELECT 1 FROM object_room pr WHERE pr.tenant_id=pl.tenant_id AND pr.object_id=pl.b_id AND pr.valid_to IS NULL \
+                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))))"
+            )
+        };
+        params.push(Box::new(if p.all { vec![a.root] } else { p.grant.clone() }));
+        let mut cond = below(params.len());
+        if !p.block.is_empty() {
+            params.push(Box::new(p.block.clone()));
+            cond = format!("{cond} AND NOT {}", below(params.len()));
+        }
+        format!(
+            "EXISTS (SELECT 1 FROM {} pl JOIN object_type pt ON pt.tenant_id=pl.tenant_id AND pt.object_id=pl.b_id AND pt.type_name=${t} \
+             AND pt.valid_to IS NULL AND pt.deleted_at IS NULL WHERE pl.tenant_id=x.tenant_id AND pl.a_id=x.object_id AND pl.valid_to IS NULL AND {cond})",
+            p.link
+        )
+    }
+
+    /// The plus branches of an access: direct, through wholes, and those of its variants (each
+    /// limited to the variant's objects).
+    fn grant_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
+        let mut out = Self::direct_branches(a, params);
+        if out.iter().any(|p| p == "true") {
+            return out;
+        }
+        for w in &a.wholes {
+            out.push(Self::whole_sql(a, w, params));
+        }
+        for p in &a.parents {
+            out.push(Self::parent_sql(a, p, params));
+        }
+        for v in &a.variants {
+            if v.access.is_empty() {
+                continue;
+            }
+            let cond = Self::variant_cond(v, params);
+            for b in Self::grant_branches(&v.access, params) {
+                out.push(if b == "true" { cond.clone() } else { format!("{cond} AND {b}") });
+            }
+        }
+        out
+    }
+
+    /// ` AND NOT …` for the blocks of an access itself (none: empty).
+    fn own_block_sql(a: &Access, params: &mut Vec<Param>) -> String {
         if a.sets.block.is_empty() {
             return String::new();
         }
@@ -264,12 +413,7 @@ impl Store {
     /// One boolean SQL condition on `x.object_id` (the object's state `s` joined as well, for
     /// callers that need it). Pushes its parameters; `$1` must be the tenant.
     pub fn rights_clause(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
-        let mut parts = Self::direct_branches(a, params);
-        if !parts.iter().any(|p| p == "true") {
-            for w in &a.wholes {
-                parts.push(format!("({})", Self::whole_sql(a, w, params)));
-            }
-        }
+        let mut parts: Vec<String> = Self::grant_branches(a, params).into_iter().map(|b| format!("({b})")).collect();
         let any = match parts.len() {
             0 => "false".to_string(),
             1 => parts.pop().unwrap(),
@@ -289,12 +433,7 @@ impl Store {
     /// branch 39 ms and 31 MB. One set per statement (a CTE at the top, or an array passed as a
     /// parameter) needs the callers that assemble the branches to share it.
     pub fn rights_branches(&self, a: &Access, ctx: &Ctx, params: &mut Vec<Param>) -> Result<Vec<String>> {
-        let mut out = Self::direct_branches(a, params);
-        if !out.iter().any(|p| p == "true") {
-            for w in &a.wholes {
-                out.push(Self::whole_sql(a, w, params));
-            }
-        }
+        let mut out = Self::grant_branches(a, params);
         let mut blocks = Self::block_sql(a, params);
         blocks.push_str(&self.hidden_sql(a, ctx, params)?);
         if !blocks.is_empty() {
@@ -310,13 +449,10 @@ impl Store {
     /// for a caller who may hide it (whatever `show_hidden` says: this is about one object), for
     /// every art: who may not hide it can neither read nor write it.
     pub async fn may_obj<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
-        if !self.may_obj_raw(c, ctx, art, t, places, id).await? {
-            return Ok(false);
-        }
-        if art == Art::Hide || !ctx.hides {
-            return Ok(true);
-        }
-        self.hidden_seen(c, ctx, id, places).await
+        let scope = ctx.subject.check_scope(art);
+        let may = self.may_obj_raw(c, ctx, art, t, places, id).await?
+            && (art == Art::Hide || !ctx.hides || self.hidden_seen(c, ctx, id, places).await?);
+        Ok(scope.map_or(may, |s| s.done(may)))
     }
 
     /// Whether object `id` (lying at `places`) is not hidden, or the caller may see it hidden.
@@ -360,36 +496,124 @@ impl Store {
         places: &Places,
         id: Uuid,
     ) -> Result<bool> {
-        match self.may_obj_direct(ctx, art, t, places, id) {
-            Direct::Yes => return Ok(true),
-            Direct::Blocked => return Ok(false),
-            Direct::No => {}
-        }
-        if !art.on_object() || ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+        // one check: what a protection refused in it is noted for this refusal alone
+        let scope = ctx.subject.check_scope(art);
+        let may = self.may_obj_raw_in(c, ctx, art, t, places, id).await?;
+        Ok(scope.map_or(may, |s| s.done(may)))
+    }
+
+    async fn may_obj_raw_in<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        // a protected room is written by nobody but the kernel: its own name and attributes, its
+        // placement and its delete (what lies in it is protected through its path)
+        if let Some(room) = self.protected_itself(ctx, art, id) {
+            if self.may_obj_unprotected(c, ctx, art, t, places, id).await? {
+                ctx.subject.note_protect_hit(room, art);
+            }
             return Ok(false);
         }
-        let wholes = self.whole_access(ctx, art, t);
+        // the part `base:Structure` (`name`) follows the right on the room part of the object,
+        // else on its folder part; rights on a folder type cover the folder part
+        let cands = if t == STRUCTURE || t == FOLDER {
+            let types = crate::read::types_of(c, ctx.tenant, id, None).await?;
+            self.model.rights_types(t, types.keys())
+        } else {
+            vec![t.to_string()]
+        };
+        let mut yes = false;
+        for t in &cands {
+            match self.may_obj_direct(ctx, art, t, places, id) {
+                Direct::Yes => yes = true,
+                Direct::Blocked => return Ok(false),
+                Direct::No => {}
+            }
+        }
+        if yes {
+            return Ok(true);
+        }
+        if !art.on_object() {
+            return Ok(false);
+        }
+        // a right on the folder type of the parent folder reaches the folder part one level down
+        if cands.first().is_some_and(|t| t == FOLDER)
+            && let Some(def) = self.model.ref_def(i3cm_core::catalog::FOLDER_PARENT)
+        {
+            let sql = format!("SELECT b_id FROM {} WHERE tenant_id=$1 AND a_id=$2 AND valid_to IS NULL", crate::schema::ref_table(def));
+            if let Some(row) = c.query_opt(&sql, &[&ctx.tenant, &id]).await.map_err(db)? {
+                let parent: Uuid = row.get(0);
+                let ptypes = crate::read::types_of(c, ctx.tenant, parent, None).await?;
+                let fts: Vec<&String> = ptypes.keys().filter(|t| *t != FOLDER && self.model.is_a(t, FOLDER)).collect();
+                if !fts.is_empty()
+                    && let Some(st) = crate::read::state_of(c, ctx.tenant, parent, None).await?
+                {
+                    for ft in fts {
+                        if !ctx.inactive.contains(i3cm_core::Model::module_of(ft)) && ctx.subject.may(art, ft, &st.places) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        let wholes: Vec<WholeAccess> = cands
+            .iter()
+            .filter(|t| !ctx.inactive.contains(i3cm_core::Model::module_of(t)))
+            .flat_map(|t| self.whole_access(ctx, art, t))
+            .collect();
         if wholes.is_empty() {
             return Ok(false);
         }
-        // the placements the part has from its wholes, each with the room's ancestors
-        crate::read::trip();
-        let rows = c
-            .query(
-                "SELECT p.origin, array_agg(a.anc_id) FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id \
-                 WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL AND p.origin LIKE 'whole:%' GROUP BY p.room_id, p.origin",
-                &[&ctx.tenant, &id],
-            )
-            .await
-            .map_err(db)?;
-        let rows: Vec<(String, Vec<Uuid>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-        Ok(wholes.iter().any(|w| {
-            let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
-            let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
-            mine().any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
-                && !w.block.contains(&ctx.root)
-                && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
-        }))
+        // the placements the part has from its wholes, each with the room's ancestors (from the
+        // state a stretch of reads of module code holds, else asked)
+        let rows: Vec<(String, Vec<Uuid>)> = match crate::read::whole_places_cached(ctx.tenant, id) {
+            Some(rows) => rows,
+            None => {
+                crate::read::trip();
+                c.query(
+                    "SELECT p.origin, array_agg(a.anc_id) FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id \
+                     WHERE p.tenant_id=$1 AND p.object_id=$2 AND p.valid_to IS NULL AND p.origin LIKE 'whole:%' GROUP BY p.room_id, p.origin",
+                    &[&ctx.tenant, &id],
+                )
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect()
+            }
+        };
+        // a placement through a protected room grants only the arts free under protection; its
+        // blocks still act
+        let protecting = |path: &Vec<Uuid>| ctx.subject.protecting(art, std::slice::from_ref(path)).is_some();
+        let decide = |free: bool| {
+            wholes.iter().any(|w| {
+                let mine = || rows.iter().filter(|(o, _)| w.origins.contains(o));
+                let all = |path: &Vec<Uuid>| w.all && ctx.subject.reaches_as_guardian(std::slice::from_ref(path));
+                mine().filter(|(_, path)| !free || !protecting(path)).any(|(_, path)| all(path) || path.iter().any(|r| w.grant.contains(r)))
+                    && !w.block.contains(&ctx.root)
+                    && !mine().any(|(_, path)| path.iter().any(|r| w.block.contains(r)))
+            })
+        };
+        if decide(true) {
+            return Ok(true);
+        }
+        if decide(false)
+            && let Some(room) = rows.iter().find_map(|(_, path)| ctx.subject.protecting(art, std::slice::from_ref(path)))
+        {
+            ctx.subject.note_protect_hit(room, art);
+        }
+        Ok(false)
+    }
+
+    /// The protected room `id` itself, when `art` does not count on it (see
+    /// [`i3cm_core::catalog::Art::free_under_protection`]): nobody but the kernel changes it.
+    pub(crate) fn protected_itself(&self, ctx: &Ctx, art: Art, id: Uuid) -> Option<Uuid> {
+        ctx.subject.protecting(art, &[vec![id]])
+    }
+
+    /// [`Store::may_obj_raw`] as it would answer without any protection (to tell a refusal for
+    /// the protection from one for want of a right).
+    async fn may_obj_unprotected<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, t: &str, places: &Places, id: Uuid) -> Result<bool> {
+        let mut free = ctx.clone();
+        free.subject.protected.clear();
+        Box::pin(self.may_obj_raw(c, &free, art, t, places, id)).await
     }
 
     /// The rights of `me` on this object's type part alone (none through wholes).
@@ -404,7 +628,9 @@ impl Store {
     }
 }
 
-const ROOM: &str = "base:Room";
+const ROOM: &str = i3cm_core::catalog::ROOM;
+const FOLDER: &str = i3cm_core::catalog::FOLDER;
+const STRUCTURE: &str = i3cm_core::catalog::STRUCTURE;
 
 /// How far down parts take the hidden state of their whole (see the constant in the catalog).
 const HIDDEN_DEPTH: usize = i3cm_core::catalog::HIDDEN_DEPTH;
@@ -562,9 +788,15 @@ impl Store {
     }
 
     /// Whether object `id` is hidden, itself or through a whole (the nearest one counts), and
-    /// how. Always asks the database; callers skip it while `ctx.hides` is off.
+    /// how. Asks the database, or inside a stretch of reads of module code takes what that
+    /// stretch read already (see [`crate::read::RawCache`]); callers skip it while `ctx.hides` is off.
     pub async fn hidden_of<C: GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid) -> Result<Option<Hidden>> {
-        self.hidden_from(c, ctx.tenant, id, 0).await
+        if let Some(h) = crate::read::hidden_cached(ctx.tenant, id) {
+            return Ok(h);
+        }
+        let h = self.hidden_from(c, ctx.tenant, id, 0).await?;
+        crate::read::hidden_keep(ctx.tenant, id, &h);
+        Ok(h)
     }
 
     /// The nearest whole that hides object `id` (the object's own state left aside).
@@ -597,18 +829,10 @@ impl Store {
         let mut out: Vec<Uuid> = vec![];
         let mut todo = vec![whole];
         while let Some(w) = todo.pop() {
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!(
-                    "SELECT x.a_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.a_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
-                     WHERE x.tenant_id=$1 AND x.b_id=$2 AND x.valid_to IS NULL",
-                    ref_table(r)
-                );
-                for row in c.query(&sql, &[&tenant, &w]).await.map_err(db)? {
-                    let p: Uuid = row.get(0);
-                    if p != whole && !out.contains(&p) && out.len() < 10_000 {
-                        out.push(p);
-                        todo.push(p);
-                    }
+            for p in crate::parts::live_parts(c, &self.model, tenant, w).await? {
+                if p != whole && !out.contains(&p) && out.len() < 10_000 {
+                    out.push(p);
+                    todo.push(p);
                 }
             }
         }
@@ -622,15 +846,9 @@ impl Store {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-            let sql = format!(
-                "SELECT x.b_id FROM {} x JOIN object_state s ON s.tenant_id=x.tenant_id AND s.object_id=x.b_id AND s.valid_to IS NULL \
-                 AND s.deleted_at IS NULL AND NOT s.frozen WHERE x.tenant_id=$1 AND x.a_id = ANY($2) AND x.valid_to IS NULL",
-                ref_table(r)
-            );
-            for row in c.query(&sql, &[&tenant, &ids]).await.map_err(db)? {
-                out.insert(row.get::<_, Uuid>(0));
-            }
+        use crate::parts::{By, Other, Valid};
+        for l in crate::parts::links(c, &self.model, tenant, By::Part, ids, Other::LiveNotFrozen, Valid::Current).await? {
+            out.insert(l.whole);
         }
         Ok(out.into_iter().collect())
     }
@@ -638,13 +856,30 @@ impl Store {
     /// The live, not frozen wholes of `ids` over all levels, each once, without `ids` themselves.
     /// More than [`MAX_WHOLES`] refuse with `partOf.too_many_wholes`.
     pub async fn wholes_deep<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
-        let mut seen: BTreeSet<Uuid> = ids.iter().copied().collect();
+        self.wholes_walk(c, tenant, ids, ids.iter().copied().collect(), MAX_WHOLES).await
+    }
+
+    /// The wholes of each of `ids` over all levels, together (as [`Store::wholes_deep`] of each
+    /// one alone, joined): one of `ids` that is a whole of another counts too. One statement per
+    /// level for all of them; at most [`MAX_WHOLES`] per object of `ids`.
+    pub async fn wholes_deep_each<C: GenericClient>(&self, c: &C, tenant: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        self.wholes_walk(c, tenant, ids, BTreeSet::new(), MAX_WHOLES.saturating_mul(ids.len().max(1))).await
+    }
+
+    async fn wholes_walk<C: GenericClient>(
+        &self,
+        c: &C,
+        tenant: Uuid,
+        ids: &[Uuid],
+        mut seen: BTreeSet<Uuid>,
+        max: usize,
+    ) -> Result<Vec<Uuid>> {
         let mut out = vec![];
         let mut level = ids.to_vec();
         while !level.is_empty() {
             level = self.wholes_of(c, tenant, &level).await?.into_iter().filter(|w| seen.insert(*w)).collect();
             out.extend(level.iter().copied());
-            if out.len() > MAX_WHOLES {
+            if out.len() > max {
                 return Err(i3cm_core::BaseError::conflict("partOf.too_many_wholes", "the changed objects are parts of too many wholes")
                     .with("max", MAX_WHOLES)
                     .hint("a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"));
@@ -667,7 +902,8 @@ impl Store {
         part: Option<Uuid>,
         whole: Uuid,
     ) -> Result<bool> {
-        if !def.part_of || def.holder.type_name != def.target.type_name {
+        // folders nest without a depth limit (only a cycle is refused, `folder.cycle`)
+        if !def.part_of || def.holder.type_name != def.target.type_name || def.name == i3cm_core::catalog::FOLDER_PARENT {
             return Ok(true);
         }
         let t = &def.holder.type_name;
@@ -751,7 +987,16 @@ impl Store {
             (a, b)
         };
         let tab = |s: &Step| step_table(&self.model, s).0;
+        // each object a step reaches is live: the links of a deleted object stay, a path does not
+        // lead through it
+        let alive = |i: usize, s: &Step| {
+            format!(
+                " JOIN object_state l{i} ON l{i}.tenant_id=r0.tenant_id AND l{i}.object_id=r{i}.{nx} AND l{i}.valid_to IS NULL AND l{i}.deleted_at IS NULL",
+                nx = ends(s).1
+            )
+        };
         let mut from = format!("FROM {} r0", tab(&steps[0]));
+        from.push_str(&alive(0, &steps[0]));
         for (i, s) in steps.iter().enumerate().skip(1) {
             from.push_str(&format!(
                 " JOIN {t} r{i} ON r{i}.tenant_id=r0.tenant_id AND r{i}.{c}=r{p}.{nx} AND r{i}.valid_to IS NULL",
@@ -760,6 +1005,7 @@ impl Store {
                 p = i - 1,
                 nx = ends(&steps[i - 1]).1
             ));
+            from.push_str(&alive(i, s));
         }
         let last = format!("r{}.{}", steps.len() - 1, ends(&steps[steps.len() - 1]).1);
         (format!("{from} WHERE r0.tenant_id=x.tenant_id AND r0.{}=x.object_id AND r0.valid_to IS NULL", ends(&steps[0]).0), last)

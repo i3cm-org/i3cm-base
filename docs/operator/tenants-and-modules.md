@@ -166,6 +166,20 @@ no new token for the drone (`deployment.active`). If the tenant deleted the dron
 you approved it, approving gives the deployment a new one. A module activated before the operator
 tenant exists requests its deployments at the next start of the server.
 
+From 0.13.0-beta.2 on the kernel marks the drone account it made for a form as the module's
+(`base:Registered`, key `<module>:drone:<form>`), and takes only an account it made itself. An
+account a tenant made under a form's login (possible before 0.13.0-beta.2, when
+`POST /v1/drones` took names with a colon) is a stray:
+
+* If a deployment already holds it, the deployment keeps it and the account stays unmarked. Stop
+  the deployment (`"state": "stopped"`), have the tenant's administrator delete the account, and
+  approve the deployment again: it gets an account the kernel makes.
+* If no deployment exists yet, activating the module answers the warning `deployment.bad_drone`
+  and requests nothing for the form. Once the tenant's administrator has deleted the account, the
+  module sync at the next start, or the next activation, requests the deployment.
+
+The new account has no profiles: the tenant's administrator gives it what it needs again.
+
 **The bridge.** A drone's token lives in its own tenant, where the controller has no right. The
 controller asks the kernel for it with a reason the kernel checks against what it records itself:
 `start` (no token acknowledged yet), `due` (the running token expires within 14 days), `replace`
@@ -371,8 +385,12 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
 * From a package file: `i3cm-server module install <name>-<version>.tar.gz [--trusted <hex key>]`;
   the signature is read from `<file>.sig`.
 * From the registry: `i3cm-server module install <name>[@<version>] --registry <url or file>`; the
-  checksum must match the registry entry and the signature one of the trusted keys. Set
-  `I3CM_REGISTRY_TOKEN` for private release assets.
+  checksum must match the registry entry and the signature one of the trusted keys. Without a
+  version the newest release by SemVer is installed (`0.10.0` after `0.9.0`); a pre-release, or
+  an entry whose version is no SemVer version (such as `1.0`), only when named. Set
+  `I3CM_REGISTRY_TOKEN` for private release assets; it is sent only over `https://`, and a plain
+  `http://` URL that would receive it is refused (`registry.insecure`), loopback hosts
+  (`localhost`, `127.0.0.1`, `::1`) aside.
 * Trusted keys: the key of i3cm-org is built in; add your own keys (for self-signed modules, e.g.
   customisations of your own) with `--trusted`, `I3CM_TRUSTED_KEYS` or `I3CM_TRUSTED_KEYS_FILE`.
   Your keys add to the built-in key and never replace it; the built-in key itself changes only with
@@ -436,6 +454,38 @@ runs in the background; how tenants are closed until their sync ran, what severa
 what happens when a sync fails is described under
 [Module sync and several containers](#module-sync-and-several-containers). The package format and signatures are described in
 [../developer/modules.md](../developer/modules.md).
+
+**A dry run before installing.** `POST /v1/operator/modules/install?dry_run=true` (also a bare
+`?dry_run`; another value than `true` or `false` is 400 `install.bad_dry_run`) fetches and checks
+the package as the installation does (checksum, signature, kernel version and features, module
+code, the merged catalog, the tables in a transaction that is rolled back) and keeps nothing: no
+file in the modules directory (only its lock file is taken), no download, no recorded package.
+Then, for every tenant in which the module is active under the new catalog (activated, mandatory
+or required by such a module), it runs the module's sync as the next start would run it, in a
+transaction per tenant that first creates the new tables and is rolled back. Module code does not
+run in a dry run: lifecycle hooks are named in a warning instead. A refusal is the same as
+without dry run. The answer:
+
+```json
+{"dry_run": true, "module": "crm", "version": "1.3.0",
+ "installed": {"module": "crm", "sha256": "…", "tables": 12, "files": ["crm.json", "…"]},
+ "tenants": [{"tenant": "…", "name": "acme", "report": {
+   "changes": ["crm: profile crm:auditor created", "crm: version 1.3.0 after 1.2.0"],
+   "withdraws": [{"id": "profiles.retired", "params": {"module": "crm", "profile": "crm:old"},
+                  "description": "crm: profile crm:old is no longer defined by the module (kept)"}],
+   "warnings": ["crm: upgrade hooks are not run in a dry run"]}}]}
+```
+
+`installed` is what the installation would do (`files` it would place, `tables` the statements
+of the catalog); `tenants` lists only the tenants the module reaches. A report has a fixed form:
+`changes` and `warnings` are texts, a module whose sync would fail is an entry `{"id", "params",
+"description", "hint"}` among the warnings, and `withdraws` lists what the sync takes away or opens
+up: `profiles.retired` (a profile the new version no longer defines; it is kept and its
+assignments act on) and `block_removed` (a block the profile's new version lacks, so its
+assignments no longer keep others out). The dry run takes the tables' locks while each tenant's
+check runs, as an installation does; run it when the change of tables is small or the servers are
+idle. The server offers it when `GET /v1/version` names the feature `install-dry-run`; a server
+started without a store for it answers 400 `install.dry_run_unsupported`.
 
 The UI frame loads `modules/<ns>.html` and the module's browser code (`modules/<ns>/<ns>.js`) for every
 active module. The server serves them from its modules directory under `/v1/ui/modules/{path}` (public, no
@@ -754,7 +804,8 @@ background, through the container's queue (a named tenant at the front, all tena
 background lane) and slots. It answers `202 {"job", "status": "running"}` at once
 (`404 tenant.not_found` for an unknown name). `GET /v1/operator/modules/sync/{job}` answers the
 status (`running`, `done`, `failed`) and, once done, per tenant what changed, what it noticed and
-which modules failed (`tenants`). Jobs live in the server process that runs them (the last 100):
+which modules failed (`tenants`), each tenant also as a `report` of the fixed form the dry run of
+an installation gives ([Installing modules](#installing-modules)). Jobs live in the server process that runs them (the last 100):
 ask the same container.
 
 The forced sync always syncs to the catalog of the container that receives it, also when a
@@ -782,7 +833,7 @@ operator session. The routes for people, marked below, are also open to a person
 | Call | Purpose | People |
 |---|---|---|
 | `GET /v1/operator/registry` | entries of the configured registry | |
-| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only) | |
+| `POST /v1/operator/modules/install` | `{"name", "version"?}`: install from the registry; reads `I3CM_TRUSTED_KEYS_FILE` anew, and a file it cannot read or check answers 500 `operator.trust_unreadable` (details in the server log only); `?dry_run=true` checks and keeps nothing ([above](#installing-modules)) | |
 | `GET /v1/operator/packages` | the installed module packages (below) | |
 | `GET /v1/operator/modules/sync` | sync state of the container (above) | |
 | `POST /v1/operator/modules/sync` | repeat the module sync of one tenant or all (above) | |

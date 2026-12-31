@@ -34,7 +34,7 @@ The operations in full: [Rooms and placements](../developer/api.md#rooms-and-pla
 A profile is a collection of rights; the word "role" is kept for business roles in a context (a team
 leader of one team). Profiles come with the modules (`profiles` in `module.ts`) and are listed by
 `GET /v1/profiles`. A right names a sign (`+` or `block`), kinds (`read`, `write`, `create`,
-`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, or `*` for all of them), types
+`place`, `remove`, `delete`, `grant`, `freeze`, `derive`, `history`, `hide`, `protect`, or `*` for all of them), types
 (or `*`) and, usually, a room. A right without a room acts only where its profile is assigned.
 `create` and `delete` on a type do not suffice to attach or detach it on an existing object: the
 profile also needs `read` (or `write`) there; otherwise `object.not_found`.
@@ -54,6 +54,10 @@ profile also needs `read` (or `write`) there; otherwise `object.not_found`.
   the types concerned (a module profile that holds `hide`, or one with `*`) at the room where the
   objects lie, as with any assignment (see below). The right acts like the others: only on those
   types and only downwards from that room.
+- `protect`: protect a room against writing and lift the protection again (see
+  [Protected rooms](#protected-rooms)). A right on rooms (`base:Room`), checked at the room
+  itself, so a right at a room above covers it. `*` includes it, and the guardian role
+  (`base:admin`) holds it; a module's carrier holds it on the module's own rooms.
 - `history`: read earlier versions: the version list of an object and its state, content and
   texts at an earlier version. Without it a person reads the current state only, and the version
   an object was frozen in; objects a frozen object points to are read in their state then through
@@ -189,6 +193,52 @@ Profiles carry no conditions and no minus rights. A module whose profile has a `
 (`module.conditions_unsupported`). To give a group of people access to a set of objects, put the
 objects into a room and assign the profile there.
 
+## Protected rooms
+
+A room can be protected against writing, for example an archive whose content must stay as it is
+for a while. `POST /v1/rooms/{id}/protect` protects it, `POST /v1/rooms/{id}/unprotect` lifts the
+protection (or the order operations `protect` and `unprotect`); both need `protect` on rooms at the
+room and change nothing when the room is protected (or not) already. `GET /v1/rooms/{id}` tells
+whether a room is protected, through which room (`protectedBy`: itself or the nearest protected
+room above it), since when, and whether the caller may change that (`_may.protect`). The root room
+is never protected (`room.root_fixed`).
+
+- **The path of a protected room grants reading only.** Where a protected room lies on the path of
+  an object's placement (the room itself or a room above it), that placement gives `read`,
+  `history` and `derive` and nothing else: no `write`, `create`, `place`, `remove`, `delete`,
+  `grant`, `freeze` or `hide`. Lifting the protection is the only write the room allows. The
+  refusal is `room.protected` (403), naming the protecting room (`room`) and the kind (`art`).
+- **Everyone is bound**, persons, agents, drones, the modules' carriers and the guardian role
+  (`base:admin`) alike: an administrator lifts the protection first. Only the kernel itself is not
+  bound (setting up the tenant, the module sync, its own scheduled work). A module's carrier may
+  lift and set again the protection of the module's own rooms, for example in an upgrade.
+- **Other rooms still count.** An object that also lies in an unprotected room can be written
+  through the rights there.
+- **Nothing moves in or out.** Putting an object into the protected area and taking it out are
+  refused, as are creating a room below it and renaming, moving or deleting the protected room or
+  a room below it. A room above it may still be moved; the protection goes with the room.
+- **Assignments stay.** Assignments in the protected area keep acting (for reading), but none is made,
+  ended, or filled or emptied as a seat until the protection is lifted; a holder cannot take
+  itself off a seat there either. The life of an account goes on, though: when an account or a
+  group is deleted, its assignments, memberships and seats end with it, also in a protected area.
+  Deactivating an account ends none of them.
+- **Placement rules wait.** A module's placement rule that would move an object into or out of
+  the protected area, or move a room there, passes the object over; lifting the protection lets
+  the rules place it then. Should a rule fail for such an object at that point, the object stays
+  where it is and the protection is lifted all the same; the rule acts again the next time the
+  object is written. After a restore from a backup, the objects passed over are no longer known:
+  the rules act on them only when they are next written or the module's rules change.
+- **Orders already running.** Rights are read when an order starts: an order that began before the
+  protection was set may still finish its writes, as after a right withdrawn while it ran.
+- **Frozen stays frozen.** Freezing is refused under the protection; objects frozen before stay
+  frozen, and lifting the protection changes no object. Hidden objects stay visible to who may
+  hide them; hiding and showing again are refused.
+- **Office sessions.** A save from an online office into a protected room is refused like a save
+  after the right to write was withdrawn: it is kept as a save conflict with the reason `denied`.
+- Protecting and lifting write no version of the room; each change is a line in the audit trail
+  (`protect`, `unprotect`) with the identity that acted. Nothing is written per object, so a room
+  of any size is protected at once.
+
 ## Types and kinds
 
 A right on a type covers that type's part of every object carrying it, also of objects of a
@@ -199,13 +249,17 @@ headers); that needs a right on mails.
 - A block on `read` or `write` of a supertype stops that supertype's part of an object. A block on
   `delete`, `place` or `remove` stops the whole object, whichever of its types or supertypes it
   names, and a block on a part stops deleting its whole.
-- `place` and `remove` are needed on each explicit type of the object (or on `*`). A right on a
-  supertype does not place or remove an object of a subtype. A facet (a type attached to objects
-  of another type) that its module marked `@movesWithHost` needs no `place` or `remove` of its
-  own on an object that carries its host: it goes with the host, like an implied type. A block
-  on the facet's type still stops the move.
-- Attaching an existing object as a part needs read on it and `place` in each room of the whole
-  where the object does not lie yet. A part created in the same order needs only `create`.
+- `place` and `remove` are needed in the room the object goes into or leaves, on `*` or on one
+  type the object has carried since its creation and that the holder may read (the same
+  transition rule as for deleting, below). Types attached later (by another module), facets and
+  failure types need no right of their own: they go with the object, and a right on them moves
+  nothing. An object created with several types moves by the right on one of them; to keep
+  holders of that right from moving it, block `place` or `remove` on another of its types. A
+  right on a supertype does not place or remove an object of a subtype. A block on any type of
+  the object still stops the move.
+- Attaching an existing object as a part needs read on it and `place`, by the same rule, in
+  each room of the whole where the object does not lie yet. A part created in the same order
+  needs only `create`.
 - **Parts take the rights of their whole.** Whoever may `read`, `write`, `delete`, `freeze`,
   `hide`, `derive` or `history` a whole may do so with its parts (`@partOf`), over up to four levels of
   parts, without a right on the parts' types. A block on a part's type still stops it. `create`,
@@ -217,8 +271,14 @@ headers); that needs a right on mails.
   rights reach the facet's data, not the data of the object's other types. Those need rights on
   their types; a right in a room of the whole reaches them, since parts lie in every room of
   their whole.
-- Deleting an object needs `delete` on `*` or on each type the object carries (implied types go
-  with the types that imply them).
+- Deleting or freezing a whole object needs `delete` (`freeze`) in one of its rooms (also one
+  it lies in through its whole or a placement rule) on `*` or on one type it has carried since
+  its creation and that the holder may read (a transition rule until profiles name no types
+  for it). Types attached later, facets and failure types do not count: a right on them only
+  detaches them, and they need no right of their own to go with the whole. A profile that
+  gives `delete` on such a type at `root` (to clear marks or work) therefore deletes no
+  objects. Blocks, `@noFreeze` and the modules' `delete` hooks still stop it. See
+  [Deleting, freezing and moving a whole](../developer/api.md#deleting-freezing-and-moving-a-whole).
 
 ## Rooms and the people who move them
 
@@ -309,10 +369,12 @@ upgrade; their module rooms and carrier accounts show one new version then.
 
 ## Settings of people
 
-Each person has a personal room, made the first time the person saves settings: a room outside the
-tree under the root, like a park room, where the kernel assigns the person the profile `base:self`
-(read, write, create and history on the settings of every module). It holds the person's settings
-only, one object per module. Settings are a person's own choices (a signature, notifications, a
+Each person has a personal room, made the first time the person saves settings or the kernel keeps
+a refused office save for them: a room outside the tree under the root, like a park room, where the
+kernel assigns the person the profile `base:self` (read, write, create and history on the settings
+of every module; read on their save conflicts). It holds the person's settings, one object per
+module, and their open save conflicts, which the person reads but cannot change; deleting an
+account with open save conflicts needs a confirmation. Settings are a person's own choices (a signature, notifications, a
 favourite color scheme), not data of the tenant: the kernel keeps them out of administration, so a
 person can trust that what they set for themselves stays theirs.
 

@@ -147,6 +147,13 @@ impl Order {
         self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref()}));
         self
     }
+    /// A link that first ends the links at a full end (an end whose maximum is reached), as
+    /// `unlink` would end them, in the same step: moves a part whose only room comes from its
+    /// whole to another whole.
+    pub fn link_replace(&mut self, reference: &str, from: impl IdRef, to: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "link", "reference": reference, "from": from.id_ref(), "to": to.id_ref(), "replace": true}));
+        self
+    }
     pub fn unlink(&mut self, reference: &str, link: Uuid) -> &mut Self {
         self.ops.push(json!({"op": "unlink", "reference": reference, "id": link}));
         self
@@ -179,9 +186,35 @@ impl Order {
         self.ops.push(json!({"op": "text", "id": id.id_ref(), "textType": text_type, "content": null}));
         self
     }
+    /// Clone object `id` (with its parts) into `room` (none: the root room), named `local` in
+    /// the operations after it.
+    pub fn clone_object(&mut self, local: &str, id: impl IdRef, room: Option<Uuid>) -> &mut Self {
+        let mut op = json!({"op": "clone", "ref": local, "id": id.id_ref()});
+        if let Some(r) = room {
+            op["room"] = json!(r);
+        }
+        self.ops.push(op);
+        self
+    }
     /// Freeze the object with its parts at the end of the order.
     pub fn freeze(&mut self, id: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "freeze", "id": id.id_ref()}));
+        self
+    }
+    /// Seat `holder` (an account or a group) on seat `seat` of room `room`.
+    pub fn seat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "seat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
+    /// Take `holder` off seat `seat` of room `room`.
+    pub fn unseat(&mut self, room: impl IdRef, seat: &str, holder: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unseat", "room": room.id_ref(), "seat": seat, "holder": holder.id_ref()}));
+        self
+    }
+    /// Make group `group`, lying in room `room`, the seat group of seat `seat` (module code of the
+    /// room kind's module only).
+    pub fn adopt(&mut self, room: impl IdRef, seat: &str, group: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "adopt", "room": room.id_ref(), "seat": seat, "group": group.id_ref()}));
         self
     }
     /// Hide the object (with its parts): only a caller with the right `hide` reads it then.
@@ -196,6 +229,17 @@ impl Order {
     /// Show a hidden object again.
     pub fn unhide(&mut self, id: impl IdRef) -> &mut Self {
         self.ops.push(json!({"op": "unhide", "id": id.id_ref()}));
+        self
+    }
+    /// Protect room `room` against writing: a path through it grants only reading, earlier
+    /// versions and derived texts until the protection is lifted.
+    pub fn protect(&mut self, room: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "protect", "room": room.id_ref()}));
+        self
+    }
+    /// Lift the protection of room `room`.
+    pub fn unprotect(&mut self, room: impl IdRef) -> &mut Self {
+        self.ops.push(json!({"op": "unprotect", "room": room.id_ref()}));
         self
     }
     /// Hold the object until the order ends, without writing it (serializes orders on it).
@@ -218,6 +262,9 @@ pub struct OrderResult {
     pub links: Vec<Uuid>,
     #[serde(default)]
     pub warnings: Vec<Value>,
+    /// What each clone of the order reports, by its `ref` (0.13).
+    #[serde(default)]
+    pub cloned: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,7 +331,7 @@ pub struct ObjectView {
 /// `_may` of an object: whether the reader may write, delete and freeze it now, and write its
 /// content (an office edit session); on a frozen object all false but `delete` (a frozen object
 /// may be deleted as a whole).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct May {
     pub write: bool,
     pub delete: bool,
@@ -292,6 +339,13 @@ pub struct May {
     /// None from a kernel that does not send it (unknown).
     #[serde(default)]
     pub content: Option<bool>,
+    /// May clone it (readable and no type that cannot be cloned); none from a kernel before 0.13.
+    #[serde(default)]
+    pub clone: Option<bool>,
+    /// Per explicit type the reader can see: may it write that type part now; none from a
+    /// kernel that does not send it.
+    #[serde(rename = "writeTypes", default)]
+    pub write_types: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 impl ObjectView {
@@ -366,6 +420,9 @@ pub struct ListQuery {
     /// With `q`: the last word also matches as the start of a word.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub prefix: bool,
+    /// `Some(false)`: seat groups are left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seats: Option<bool>,
 }
 
 /// A node of an aspect tree.

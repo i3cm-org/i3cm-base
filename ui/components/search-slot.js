@@ -1,8 +1,8 @@
 import { el } from "../lib/dom.js";
 import { searchMessage } from "../lib/search.js";
-import { searchAsYouType, queryable, hitCount, escapeAction, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
+import { frameTexts } from "../lib/frame-texts.js";
+import { searchAsYouType, queryable, hitCount, loadedCount, escapeAction, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
 
-const T0 = (s) => s;
 let slots = 0;
 
 /**
@@ -14,18 +14,21 @@ let slots = 0;
  * "No hits for …") or why the search failed; a holder that loads by itself sets it with
  * `report({ n, more })`. Escape clears a text (`clear`, the key goes no further, so a surrounding
  * dialog stays open); on an empty field it fires `leave` (a picker closes).
- * Properties: `t` (the frame's texts), `search` ((text, signal) => Promise<{ items, more, total? }>,
+ * Properties: `t` (the texts; without it the frame's texts in the person's language), `search` ((text, signal) => Promise<{ items, more, total? }>,
  * the list's own route; `total`: how many rows it holds in all, when the route says; without it
  * the slot only reports the text), `min`, `delay`, `value`.
- * Attributes: `label` (the accessible name, default "Search"), `placeholder` (default "Search…"),
- * both through `t`.
+ * Attributes: `label` (the accessible name, default "Search"), `placeholder` (default "Search…",
+ * with `loaded` "Filter loaded entries…"), both through `t`; `loaded` (no value): the slot filters
+ * only the entries already loaded (a server whose lists take no `q`). It then always shows the note
+ * "only loaded entries" (also the field's description), and a result with `loaded` (the number
+ * of entries looked at) is counted as "{n} of {loaded} loaded entries".
  * Events: `query` (detail: the trimmed text, when it is asked), `results` (detail: { text, items,
  * more, total }), `error` (detail: { text, error }), `clear` (the text was cleared or is too short again:
  * show everything), `leave`.
  */
 export class BaseSearchSlot extends HTMLElement {
-  static observedAttributes = ["label", "placeholder"];
-  #t = T0;
+  static observedAttributes = ["label", "placeholder", "loaded"];
+  #t = frameTexts;
   search = null;
   #ctl = searchAsYouType({
     min: SLOT_MIN, delay: SLOT_DELAY,
@@ -36,13 +39,15 @@ export class BaseSearchSlot extends HTMLElement {
       const items = Array.isArray(r.items) ? r.items : [];
       // a list that knows how many rows it holds in all (a tab's `total`) says so
       const total = Number.isInteger(r.total) && r.total >= 0 ? r.total : null;
-      this.say(hitCount({ n: total ?? items.length, more: total == null && !!r.more, q: text }, this.#t));
+      // a filter of what is loaded says how many of those it kept, never "hits" of the whole list
+      if (Number.isInteger(r.loaded)) this.say(loadedCount({ n: items.length, loaded: r.loaded }, this.#t));
+      else this.say(hitCount({ n: total ?? items.length, more: total == null && !!r.more, q: text }, this.#t));
       this.fire("results", { text, items, more: !!r.more, total });
     },
     onerror: (error, text) => { this.say(searchMessage(error, this.#t)[0], true); this.fire("error", { text, error }); },
     onclear: () => { this.say(""); this.fire("clear"); },
   });
-  set t(fn) { this.#t = fn ?? T0; this.render(); }
+  set t(fn) { this.#t = fn ?? frameTexts; this.render(); }
   get t() { return this.#t; }
   get min() { return this.#ctl.min; }
   set min(n) { this.#ctl.min = Number(n) || SLOT_MIN; }
@@ -52,19 +57,34 @@ export class BaseSearchSlot extends HTMLElement {
   /** Taken out of the document, the slot stops searching; moved (taken out and put back at once,
    *  as a holder that renders anew does), it goes on. */
   disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) this.#ctl.cancel(); }); }
-  /** A new label or placeholder changes the field in place (the focus stays). */
-  attributeChangedCallback() {
+  /** A new label, placeholder or `loaded` changes the field in place (the field and its focus
+   *  stay); `loaded` shows or hides the note. Setting `loaded` to what it is changes nothing. */
+  attributeChangedCallback(name, before, after) {
     if (!this.input) return;
-    this.input.setAttribute("placeholder", this.#t(this.getAttribute?.("placeholder") || "Search…"));
+    if (name === "loaded" && arguments.length > 1 && (before == null) === (after == null)) return;
+    this.input.setAttribute("placeholder", this.#placeholder());
     this.label.replaceChildren(this.#t(this.getAttribute?.("label") || "Search"));
+    this.#note();
   }
+  /** The note "only loaded entries": shown with `loaded` (and the field's description), else hidden. */
+  #note() {
+    this.note.replaceChildren(this.#t("only loaded entries"));
+    this.note.hidden = !this.local;
+    if (this.local) this.input.setAttribute("aria-describedby", this.note.getAttribute("id"));
+    else this.input.removeAttribute("aria-describedby");
+  }
+  /** Whether the slot filters only the entries already loaded (attribute `loaded`). */
+  get local() { return !!this.hasAttribute?.("loaded"); }
+  #placeholder() { return this.#t(this.getAttribute?.("placeholder") || (this.local ? "Filter loaded entries…" : "Search…")); }
   render() {
     const T = this.#t, value = this.input?.value ?? "";
     const id = this.input?.id ?? `search-slot-${++slots}`;
     this.input = el("input", {
       type: "search", id, class: "ss-input", autocomplete: "off", spellcheck: "false", maxlength: "1024",
-      placeholder: T(this.getAttribute?.("placeholder") || "Search…"),
-      oninput: () => this.#ctl.input(this.input.value),
+      placeholder: this.#placeholder(),
+      // a text being composed (an input method) is searched once it is done
+      oninput: (ev) => { if (!ev?.isComposing) this.#ctl.input(this.input.value); },
+      oncompositionend: () => this.#ctl.input(this.input.value),
       onkeydown: (ev) => this.key(ev),
     });
     this.input.id ??= id;
@@ -72,7 +92,11 @@ export class BaseSearchSlot extends HTMLElement {
     // the live region stays for the element's life, so that a screen reader announces its changes
     this.count ??= el("p", { class: "ss-count", role: "status", "aria-live": "polite" });
     this.label = el("label", { for: id, class: "sr-only" }, T(this.getAttribute?.("label") || "Search"));
-    this.replaceChildren(this.label, this.input, this.count);
+    // filtering only what is loaded is said before anything is typed, visibly and to a screen reader
+    // (the note is always there, hidden without `loaded`, so that the attribute changes it in place)
+    this.note = el("p", { id: `${id}-note`, class: "ss-note" });
+    this.#note();
+    this.replaceChildren(this.label, this.input, this.note, this.count);
   }
   get value() { return this.input?.value ?? ""; }
   /** Set the text (from an attribute of the module, say) and search it at once. */
@@ -82,8 +106,11 @@ export class BaseSearchSlot extends HTMLElement {
     if (queryable(this.input.value, this.#ctl.min)) this.#ctl.run(this.input.value);
     else this.#ctl.input(this.input.value);
   }
-  /** The count line for a holder that loads the hits itself (n hits, `more`: a further page). */
-  report({ n = 0, more = false } = {}) { this.say(hitCount({ n, more, q: this.value }, this.#t)); }
+  /** The count line for a holder that loads the hits itself (n hits, `more`: a further page;
+   *  `loaded`: n of that many loaded entries, for a filter of what is loaded). */
+  report({ n = 0, more = false, loaded = null } = {}) {
+    this.say(Number.isInteger(loaded) ? loadedCount({ n, loaded }, this.#t) : hitCount({ n, more, q: this.value }, this.#t));
+  }
   key(ev) {
     // keys of an input method that is still composing belong to it
     if (ev.isComposing || ev.keyCode === 229) return;

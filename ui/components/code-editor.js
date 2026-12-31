@@ -1,14 +1,17 @@
 import { el } from "../lib/dom.js";
 import { highlight } from "../lib/highlight.js";
 import { offsetOf, lineColumn } from "../lib/sources.js";
+import { frameTexts } from "../lib/frame-texts.js";
 
 /**
  * <base-code-editor>: a plain text editor with highlighting, line numbers and markers.
  *
  * Attributes: `language` (typescript, html, plain), `readonly`, `mode` (a free word the frame's
- * stylesheet maps to a background, e.g. type, aspect, view).
+ * stylesheet maps to a background, e.g. type, aspect, view), `label` (the accessible name, default
+ * "Source", through `t`).
  * Properties: `value` (text), `markers` ([{line, severity, message}]), `dirty` (changed since the
- * last `value` assignment or `markSaved()`).
+ * last `value` assignment or `markSaved()`), `t` (the texts; without it the frame's texts in the
+ * person's language).
  * Methods: `reveal(line, column)`, `insert(text)`, `markSaved()`, `focus()`.
  * Events: `change` (after typing, debounced 300 ms), `save` (Ctrl+S / Cmd+S).
  * The text is a textarea under a highlighted copy, so the browser's own editing, undo and IME work.
@@ -17,6 +20,7 @@ export class BaseCodeEditor extends HTMLElement {
   static observedAttributes = ["language", "readonly", "mode"];
   #markers = [];
   #saved = "";
+  #t = frameTexts;
   #timer = 0;
 
   connectedCallback() {
@@ -24,7 +28,7 @@ export class BaseCodeEditor extends HTMLElement {
     this.gutter = el("div", { class: "ce-gutter", "aria-hidden": "true" });
     this.hl = el("pre", { class: "ce-hl", "aria-hidden": "true" });
     this.area = el("textarea", { class: "ce-input", spellcheck: "false", autocapitalize: "off", autocomplete: "off",
-      "aria-label": this.getAttribute("label") || "Source", wrap: "off" });
+      "aria-label": this.label(), wrap: "off" });
     this.replaceChildren(el("div", { class: "ce" }, this.gutter, el("div", { class: "ce-body" }, this.hl, this.area)));
     this.area.addEventListener("input", () => { this.render(); clearTimeout(this.#timer); this.#timer = setTimeout(() => this.dispatchEvent(new Event("change")), 300); });
     this.area.addEventListener("scroll", () => this.sync());
@@ -32,6 +36,10 @@ export class BaseCodeEditor extends HTMLElement {
     this.attributeChangedCallback();
     this.render();
   }
+
+  set t(fn) { this.#t = fn ?? frameTexts; this.area?.setAttribute("aria-label", this.label()); }
+  get t() { return this.#t; }
+  label() { return this.#t(this.getAttribute("label") || "Source"); }
 
   attributeChangedCallback() {
     if (!this.area) return;

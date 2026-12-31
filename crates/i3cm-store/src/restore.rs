@@ -536,7 +536,8 @@ impl Store {
         // restore, in a transaction of its own after the restored ones: every token and open
         // invitation under a new name, when cut at --until, or when the directory ends before the
         // backup did (its last transaction is below the tenant's `seq` in tenants.json, or that
-        // `seq` is missing); otherwise the tokens of backup readers, which are set up anew.
+        // `seq` is missing); otherwise the tokens of backup readers, which are set up anew. The
+        // tokens of modules' carriers always (a carrier gets none).
         let all_credentials = renamed || opt.until.is_some() || behind || opt.revoke_credentials;
         let reason = if opt.revoke_credentials {
             "asked with --revoke-credentials"
@@ -554,7 +555,8 @@ impl Store {
             .query(
                 &format!(
                     "SELECT k.id FROM {TOKENS} k WHERE k.tenant_id=$1 AND k.revoked_at IS NULL \
-                     AND ($2 OR EXISTS (SELECT 1 FROM room_grant g WHERE g.tenant_id=k.tenant_id AND g.holder=k.account AND g.profile=$3)) ORDER BY k.id"
+                     AND ($2 OR EXISTS (SELECT 1 FROM room_grant g WHERE g.tenant_id=k.tenant_id AND g.holder=k.account AND g.profile=$3) \
+                     OR EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=k.tenant_id AND m.account=k.account)) ORDER BY k.id"
                 ),
                 &[&tenant, &all_credentials, &crate::backup::BACKUP_PROFILE],
             )
@@ -739,6 +741,14 @@ impl Store {
             .collect();
         files.sort();
         let maps: HashMap<String, BTreeMap<String, String>> = cols.iter().map(|(t, c)| (t.clone(), camel_map(c))).collect();
+        // the tables of rooms and of structures, when structures hold the names
+        let names: Option<(String, String)> =
+            match (self.model.type_def(i3cm_core::catalog::ROOM), self.model.type_def(i3cm_core::catalog::STRUCTURE)) {
+                (Some(r), Some(st)) if st.attributes.iter().any(|a| a.name == "name") => {
+                    Some((crate::schema::type_table(r), crate::schema::type_table(st)))
+                }
+                _ => None,
+            };
         let mut buf: Vec<Staged> = vec![];
         let mut later = vec![];
         let mut last: i64 = 0;
@@ -811,7 +821,25 @@ impl Store {
                     if !["opened", "closed", "object", "state", "purged", "redacted"].contains(&op) {
                         return Err(bad(format!("unknown op {op}")));
                     }
-                    let m: BTreeMap<String, Box<RawValue>> = serde_json::from_str(row.get()).map_err(|e| bad(format!("row: {e}")))?;
+                    let mut m: BTreeMap<String, Box<RawValue>> = serde_json::from_str(row.get()).map_err(|e| bad(format!("row: {e}")))?;
+                    // a backup of an earlier version holds the name of a room in the rows of
+                    // `base:Room`: it goes to those of `base:Structure`, which declares it now
+                    if let Some((room, structure)) = &names
+                        && table == room.as_str()
+                        && m.contains_key("name")
+                        && let Some(smap) = maps.get(structure)
+                    {
+                        let name = m.remove("name");
+                        let mut sm: BTreeMap<String, Box<RawValue>> =
+                            m.iter().filter(|(k, _)| *k != "name" && smap.contains_key(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                        if let Some(n) = name {
+                            sm.insert("name".into(), n);
+                        }
+                        let sspec = spec_of(structure).ok_or_else(|| {
+                            invalid("restore.unknown_table", "no backup of the structures").with("table", structure.clone())
+                        })?;
+                        buf.push(staged(&maps, structure, op, seq, txn, sm, sspec.key)?);
+                    }
                     buf.push(staged(&maps, table, op, seq, txn, m, spec.key)?);
                 }
                 if buf.len() >= 1000 {
@@ -1035,6 +1063,21 @@ impl Store {
             )
             .await
             .map_err(db)?;
+        // protected rooms: the last line protect or unprotect of the audit trail per room
+        let protected = tx
+            .execute(
+                "INSERT INTO room_protect (tenant_id, room_id, at, by_account, on_behalf_of) \
+                 SELECT $1, x.room_id, x.at, x.identity, x.on_behalf_of FROM ( \
+                   SELECT DISTINCT ON (a.target) a.target::uuid AS room_id, a.action, t.at, a.identity, a.on_behalf_of FROM txn_audit a \
+                   JOIN txn t ON t.tenant_id=a.tenant_id AND t.id=a.txn \
+                   WHERE a.tenant_id=$1 AND a.action IN ('protect', 'unprotect') AND a.module IS NULL AND a.function IS NULL \
+                   AND a.target ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                   ORDER BY a.target, t.seq DESC, a.seq DESC) x \
+                 JOIN object o ON o.tenant_id=$1 AND o.id=x.room_id WHERE x.action='protect' ON CONFLICT DO NOTHING",
+                &[&tenant],
+            )
+            .await
+            .map_err(db)?;
         tx.execute(
             "UPDATE object o SET last_txn = m.t FROM (SELECT object_id, max(txn) t FROM object_change WHERE tenant_id=$1 AND kind=0 GROUP BY object_id) m WHERE o.tenant_id=$1 AND o.id=m.object_id",
             &[&tenant],
@@ -1063,7 +1106,7 @@ impl Store {
                 advance_seq(tx, &name, r.get(1)).await?;
             }
         }
-        Ok(json!({"roomAncestors": rooms, "roomGrants": grants, "ownRooms": own_rooms, "hidden": hidden}))
+        Ok(json!({"roomAncestors": rooms, "roomGrants": grants, "ownRooms": own_rooms, "hidden": hidden, "protected": protected}))
     }
 }
 

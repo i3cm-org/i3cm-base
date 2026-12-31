@@ -320,6 +320,44 @@ async fn rollback_throws_away() {
     assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.not_open");
 }
 
+/// The failed attempts of work a request of a transaction detaches (or of an object it deletes)
+/// stay until the end: a rollback keeps the count, the end drops it.
+#[tokio::test]
+async fn attempts_of_detached_work_go_at_the_end() {
+    let e = env().await;
+    let db = sql().await;
+    let attempts = async |id: Uuid| -> i64 {
+        db.query_one("SELECT count(*) FROM failure_attempt WHERE tenant_id=$1 AND object_id=$2", &[&e.tenant, &id]).await.unwrap().get(0)
+    };
+    let mut ids = vec![];
+    for _ in 0..4 {
+        let mut o = Order::new();
+        o.create("i", None, json!({"x:Item": {"title": "work"}, "x:Tag": {"title": "t"}}));
+        let id = e.admin.order(&o).await.unwrap().created["i"];
+        db.execute(
+            "INSERT INTO failure_attempt (tenant_id, object_id, type_name, attempts, message) VALUES ($1,$2,'x:Tag',2,'failed')",
+            &[&e.tenant, &id],
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let detach = |id: Uuid| json!({"op": "detach", "id": id, "type": "x:Tag"});
+    let delete = |id: Uuid| json!({"op": "delete", "id": id});
+    for (id, op, end, left) in [
+        (ids[0], detach(ids[0]), "rollback", 1),
+        (ids[1], detach(ids[1]), "end", 0),
+        (ids[2], delete(ids[2]), "rollback", 1),
+        (ids[3], delete(ids[3]), "end", 0),
+    ] {
+        let t = begin(&e.admin, json!({})).await;
+        order(&e.admin, Some(t), vec![op]).await.unwrap();
+        assert_eq!(attempts(id).await, 1, "kept while the transaction is open");
+        e.admin.post_value(&format!("/transactions/{t}/{end}"), &json!({})).await.unwrap();
+        assert_eq!(attempts(id).await, left, "{end}");
+    }
+}
+
 /// Past its deadline a transaction is rolled back: by the next request (`tx.expired`) or by the
 /// sweep.
 #[tokio::test]
@@ -743,7 +781,11 @@ async fn link_targets_are_held_against_delete_only() {
     assert_eq!(mode(t, item).await.as_deref(), Some("write"));
     assert_eq!(mode(t, s).await.as_deref(), Some("delete"));
     order(&e.admin, None, vec![rename(s, "green")]).await.unwrap();
-    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    // the pending link protects the scheme like a live one: the refusal names the transaction
+    let err = order(&e.admin, None, vec![delete(s)]).await.unwrap_err();
+    let ClientError::Api { error_id, params, .. } = &err else { panic!("{err}") };
+    assert_eq!(error_id, "object.referenced", "{err}");
+    assert_eq!(params["blockers"], json!([{"object": item, "type": "x:Item", "field": "scheme", "target": s, "transaction": t}]), "{err}");
     assert_eq!(err_id(order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap_err()), "lock.held");
     // a lock for writing is free to take as well (presented by its holder)
     let g = e.admin.post_value("/locks", &json!({"objects": [s], "mode": "write", "ttl": 10})).await.unwrap();
@@ -769,7 +811,7 @@ async fn link_targets_are_held_against_delete_only() {
     let s = scheme("red").await;
     let t = begin(&u, json!({})).await;
     order(&u, Some(t), vec![link(item, s)]).await.unwrap();
-    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "lock.held");
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "object.referenced");
     u.post_value(&format!("/transactions/{t}/rollback"), &json!({})).await.unwrap();
     order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
     order(&e.admin, None, vec![delete(s)]).await.unwrap();
@@ -785,8 +827,8 @@ async fn link_targets_are_held_against_delete_only() {
     assert_eq!(err_id(order(&u, None, vec![update(item, json!({"title": "?"}))]).await.unwrap_err()), "lock.held");
     e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
 
-    // the end checks the target once more: gone meanwhile (here: its lock removed by hand), the
-    // end is refused
+    // without its lock (removed here by hand) the pending link still protects the target; the
+    // end checks the target once more: gone meanwhile (here: marked by hand), the end is refused
     let item = e.item("mine 4").await;
     let s = scheme("white").await;
     let t = begin(&u, json!({})).await;
@@ -796,7 +838,12 @@ async fn link_targets_are_held_against_delete_only() {
         .execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2 AND object_id=$3", &[&e.tenant, &format!("tx_{}", t.simple()), &s])
         .await
         .unwrap();
-    order(&e.admin, None, vec![delete(s)]).await.unwrap();
+    assert_eq!(err_id(order(&e.admin, None, vec![delete(s)]).await.unwrap_err()), "object.referenced");
+    sql()
+        .await
+        .execute("UPDATE object_state SET deleted_at=now() WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL", &[&e.tenant, &s])
+        .await
+        .unwrap();
     let err = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
     assert!(err.to_string().contains("reference.target_deleted"), "{err}");
     assert_eq!(err_id(err), "integrity.violated");
@@ -810,6 +857,13 @@ async fn link_targets_are_held_against_delete_only() {
     let err = e.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap_err();
     assert!(err.to_string().contains("reference.type_lost"), "{err}");
     assert_eq!(err_id(err), "integrity.violated");
+
+    // a deleted holder keeps its link open, but it holds no type: the target may lose it
+    let item = e.item("mine 6").await;
+    let s = scheme("grey").await;
+    order(&e.admin, None, vec![link(item, s)]).await.unwrap();
+    order(&e.admin, None, vec![delete(item)]).await.unwrap();
+    order(&e.admin, None, vec![detach(s, "x:Scheme")]).await.unwrap();
 
     // an object another transaction deletes is not linked to, in a transaction or outside
     let item = e.item("mine 6").await;
@@ -1267,4 +1321,81 @@ async fn ends_at_the_same_time_run_one_after_the_other() {
     e.admin.post_value(&format!("/transactions/{b}/end"), &json!({})).await.unwrap();
     assert_eq!(state(&e.admin, b).await["state"], "committed");
     assert_eq!(title(&e.admin, x).await.as_deref(), Some("pending"));
+}
+
+/// Group memberships change rights like assignments: creating or deleting one inside a
+/// transaction is refused with `tx.unsupported` (and aborts the transaction); outside of one it
+/// goes through.
+#[tokio::test]
+async fn memberships_are_refused_in_a_transaction() {
+    let e = env().await;
+    let (p, _) = e.user().await;
+    let g =
+        order(&e.admin, None, vec![json!({"op": "create", "ref": "g", "types": {"base:Group": {"name": "g"}}})]).await.unwrap()["created"]
+            ["g"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let member = |g: &str| {
+        vec![
+            json!({"op": "create", "ref": "m", "types": {"base:GroupMembership": {}}}),
+            json!({"op": "link", "reference": "base:GroupMembership.group", "from": "m", "to": g}),
+            json!({"op": "link", "reference": "base:GroupMembership.member", "from": "m", "to": p.to_string()}),
+        ]
+    };
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), member(&g)).await.unwrap_err();
+    assert_eq!((err.status(), err_id(err)), (Some(400), "tx.unsupported".to_string()));
+    assert_eq!(state(&e.admin, t).await["state"], "aborted");
+    // outside of a transaction it goes through; deleting it in one is refused as well
+    let m = order(&e.admin, None, member(&g)).await.unwrap()["created"]["m"].as_str().unwrap().to_string();
+    let t = begin(&e.admin, json!({})).await;
+    let err = order(&e.admin, Some(t), vec![json!({"op": "delete", "id": m})]).await.unwrap_err();
+    assert_eq!(err_id(err), "tx.unsupported");
+    assert!(e.admin.get_object(m.parse().unwrap(), None).await.is_ok(), "the membership stays");
+}
+
+/// An end the client stops waiting for (it closes the connection while the end runs) runs on to
+/// its outcome: the transaction does not stay `ending` until its deadline.
+#[tokio::test]
+async fn an_end_runs_on_when_the_client_goes() {
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let t = begin(&u, json!({})).await;
+    let ops: Vec<Value> = (0..1500).map(|i| create(&format!("n{i}"), json!({"title": format!("item {i}")}))).collect();
+    let r = order(&u, Some(t), ops).await.unwrap();
+    let last: Uuid = r["created"]["n1499"].as_str().unwrap().parse().unwrap();
+    // the client gives up long before the end is done: its request future and connection go
+    let gone =
+        tokio::time::timeout(std::time::Duration::from_millis(20), u.post_value(&format!("/transactions/{t}/end"), &json!({}))).await;
+    assert!(gone.is_err(), "the end of 1500 objects took less than 20 ms; the test proves nothing: {gone:?}");
+    let mut st = state(&u, t).await;
+    for _ in 0..600 {
+        if st["state"] != "ending" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        st = state(&u, t).await;
+    }
+    assert_eq!(st["state"], "committed", "{st}");
+    assert_eq!(title(&u, last).await.as_deref(), Some("item 1499"));
+}
+
+/// Measurement, not run by default: the end of a transaction of `I3CM_TX_OBJECTS` (10,001) new
+/// objects, its time (`cargo test … -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore]
+async fn measure_a_large_end() {
+    let n: usize = std::env::var("I3CM_TX_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_001);
+    let e = env().await;
+    let (_, u) = e.user().await;
+    let t = begin(&u, json!({})).await;
+    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+        let ops: Vec<Value> = chunk.iter().map(|i| create(&format!("n{i}"), json!({"title": format!("item {i}")}))).collect();
+        order(&u, Some(t), ops).await.unwrap();
+    }
+    let start = std::time::Instant::now();
+    let r = u.post_value(&format!("/transactions/{t}/end"), &json!({})).await;
+    eprintln!("end of {n} objects: {:?}, ok={}", start.elapsed(), r.is_ok());
+    assert!(r.is_ok(), "{r:?}");
 }

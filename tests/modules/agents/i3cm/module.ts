@@ -21,6 +21,8 @@ export const profiles: ProfileDef[] = [
   { name: "outsider", rights: [ { sign: "+", art: ["read"], types: ["agents:Note"] } ] },
   /** Meant for people only. */
   { name: "personal", assign: "person", rights: [ { sign: "+", art: ["read"], types: ["agents:Note"] } ] },
+  /** Reads and deletes groups and memberships everywhere. */
+  { name: "groupKeeper", rights: [ { sign: "+", art: ["read", "delete"], types: ["base:Group", "base:GroupMembership"], room: "root" } ] },
   /** Keeps documents from being deleted. */
   { name: "keeper", rights: [ { sign: "block", art: ["delete"], types: ["agents:Doc"] } ] },
 ];
@@ -34,6 +36,9 @@ export const operations: OperationDef[] = [
   { name: "noteData", dataSource: true },
   /** As the carrier `system`, runs the order it is given: hands out rights, and is not humanOnly. */
   { name: "orderAsSystem", impersonates: ["system"] },
+  /** Explicit transactions and `blockers` of module code (the component built against 0.13.0):
+   * on the caller's handle, or as the carrier `system`. */
+  { name: "tx", impersonates: ["system"] },
   /** Hook: when `agents:Archived` is detached from a document titled `lift:<assignment>`, the
    * carrier `system` ends that assignment (a block, say). */
   { name: "liftBlock", impersonates: ["system"], hookOnly: true },

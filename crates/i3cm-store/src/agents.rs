@@ -122,7 +122,9 @@ pub(crate) fn kernel_of(ctx: &Ctx) -> Ctx {
         requested: false,
         delegated: None,
         pane_op: None,
+        module_code: None,
         session: false,
+        personal_tool: false,
         token: None,
     }
 }
@@ -145,7 +147,7 @@ fn copy_ops(local: &str, profile: &str, room: Uuid, profile_rooms: bool, mask: b
             same_rooms_as: None,
             same_whole_as: None,
         },
-        Op::Link { reference: crate::order::ASSIGNMENT_HOLDER.into(), from: local.into(), to: agent.into(), rank: None },
+        Op::Link { reference: crate::order::ASSIGNMENT_HOLDER.into(), from: local.into(), to: agent.into(), rank: None, replace: false },
     ]
 }
 
@@ -333,6 +335,8 @@ impl Store {
         ttl_minutes: Option<i64>,
         token_days: Option<i64>,
     ) -> Result<Value> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         let label = label.trim();
         if label.is_empty() || label.chars().count() > LABEL_MAX {
             return Err(
@@ -397,10 +401,10 @@ impl Store {
             let login = format!("agent:{}", &Uuid::new_v4().simple().to_string()[..12]);
             let mut ops = vec![
                 Op::Create { local: Some("agent".into()), room: Some(park.to_string()), types: [("base:AgentAccount".to_string(), json!({"login": login, "purpose": label}).as_object().cloned().unwrap_or_default())].into(), same_rooms_as: None, same_whole_as: None },
-                Op::Link { reference: SPONSOR.into(), from: "agent".into(), to: person.to_string(), rank: None },
+                Op::Link { reference: SPONSOR.into(), from: "agent".into(), to: person.to_string(), rank: None, replace: false },
                 Op::Create { local: Some("delegation".into()), room: Some(park.to_string()), types: [(DELEGATION.to_string(), json!({"mode": mode, "state": STATE_ACTIVE, "label": label}).as_object().cloned().unwrap_or_default())].into(), same_rooms_as: None, same_whole_as: None },
-                Op::Link { reference: DELEGATION_PERSON.into(), from: "delegation".into(), to: person.to_string(), rank: None },
-                Op::Link { reference: DELEGATION_AGENT.into(), from: "delegation".into(), to: "agent".into(), rank: None },
+                Op::Link { reference: DELEGATION_PERSON.into(), from: "delegation".into(), to: person.to_string(), rank: None, replace: false },
+                Op::Link { reference: DELEGATION_AGENT.into(), from: "delegation".into(), to: "agent".into(), rank: None, replace: false },
             ];
             for (i, (profile, room, profile_rooms, masked)) in pairs.iter().enumerate() {
                 ops.extend(copy_ops(&format!("a{i}"), profile, *room, *profile_rooms, mode == MODE_READ || *masked, "agent"));
@@ -814,6 +818,8 @@ impl Store {
     /// at most 365 days from now. Only the sponsor, only with `base:agentInviter`; an expired token
     /// needs a new invitation.
     pub async fn renew_agent(&self, ctx: &Ctx, id: Uuid, days: Option<i64>) -> Result<Value> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         let days = days.unwrap_or(TOKEN_DAYS_DEFAULT);
         if !(1..=TOKEN_DAYS_MAX).contains(&days) {
             return Err(ttl_error("tokenDays", days, TOKEN_DAYS_MAX));
@@ -873,6 +879,8 @@ impl Store {
     /// is deactivated, its tokens revoked, every assignment it holds ended and its record set to
     /// `revoked`. The sponsor or a tenant administrator.
     pub async fn revoke_agent(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         let r = {
             let c = self.client().await?;
             self.invitation_for_admin(&**c, ctx, id).await?
@@ -885,6 +893,8 @@ impl Store {
     /// sponsor is active and its record active: by the sponsor (with `base:agentInviter`) or a
     /// tenant administrator. Its tokens stay as they were (revoked ones stay revoked).
     pub async fn reactivate_agent(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
+        // a second line behind the route guard: a personal tool's token issues and ends nothing
+        crate::credentials::refuse_personal_tool(ctx)?;
         let r = {
             let c = self.client().await?;
             self.invitation_for_admin(&**c, ctx, id).await?

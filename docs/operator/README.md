@@ -100,6 +100,25 @@ waiting and failed (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiti
 0}}`; [tenants-and-modules.md](tenants-and-modules.md#module-sync-and-several-containers)). It
 names no tenant; through the UI image it is reachable from outside like `/health` itself.
 
+Stopping: `serve` ends on SIGTERM (what `docker stop` and `podman stop` send) or SIGINT. It takes
+no new connection, ends open event streams and long polls (of named filters, and the host
+controller's `GET /v1/operator/hosts/me/events`) at once (clients reconnect, with `Last-Event-ID`,
+to another container or after the restart), waits for the other open requests at most 5 seconds
+and exits with code 0. Background work starts nothing new from the signal on: no scheduler pass
+(module schedules and generators; a pass under way runs no further occurrence), no sweep, no step
+of a search index rebuild, no further tenant of the module sync. A pass already under way gets
+what is left of the same 5 seconds, then the process ends.
+
+Work cut off this way is safe to repeat. An order (also a module sync of one module, a sweep step,
+a rebuild batch) is one database transaction: its rows, its filter events, the notes and writes
+of its hooks (`commit` and `transaction` hooks included) and its audit lines commit together or
+not at all. The module sync records a tenant as done only at its end, so the next start (or
+another container) syncs it again; a search index build goes on from its last batch. What follows
+a commit outside the database is only the removal of staging copies of uploaded files; one left
+behind is removed by the blob collector. A client whose request was cut off does not learn whether
+its order committed: send orders with an idempotency key (`Idempotency-Key`) and repeat them with
+the same key after the restart, or read the objects again before repeating.
+
 ### Running the UI image
 
 The UI image serves the files of `ui/` and passes `/v1`, `/wopi`, `/health` and the
@@ -577,6 +596,15 @@ Checks that became stricter (a module that passed before may be refused on insta
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
   `offers/office.local.yaml` still wins over the new `I3CM_OFFICE_IMAGE`; the check reports it as
   `warn`. Start ONLYOFFICE with `up -d --wait` ([office.md](office.md#upgrading-to-0113)).
+- **0.13.0-beta.6:** a module that declares `@partOf` on a list of references no longer loads
+  (`reference.part_of_list`): an object is a part of at most one whole. The server starts with the
+  other modules: the log says `module not loaded`, and `GET /v1/modules` lists the module with
+  `"loaded": false` and `loadError` `reference.part_of_list` (see below); installing such a package
+  is refused. A mandatory module of the image, or the base, with such a reference stops the start.
+  Before upgrading, run the module's types through `typecat` of the new version: it refuses such a
+  reference with the same id. The module's data stays as it is; objects that are parts of more than
+  one whole are counted at every start (the warning `objects that are parts of more than one
+  whole`, described further down).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
@@ -637,7 +665,12 @@ signature is missing; package and signature are written under temporary names an
 Development instances do not fetch: they load such modules marked untrusted; install them again to
 have them trusted. `I3CM_REGISTRY_TOKEN` is sent only to the registry's own host and to the hosts
 listed in `I3CM_REGISTRY_TOKEN_HOSTS` (comma separated, for example the host serving release assets),
-never to another host a registry entry points to.
+never to another host a registry entry points to, and only over `https://`: a plain `http://` URL
+(registry, package, signature, or the target of a redirect) that would receive it is refused with
+`registry.insecure`, unless its host is loopback (`localhost`, `127.0.0.1`, `::1`). Redirects
+(at most 10) are followed one by one, and each one gets the token only when its own host is one of
+these. Fetches honour `HTTPS_PROXY` and `HTTP_PROXY` as usual (the token reaches an `https://` host
+through the proxy's tunnel, encrypted); loopback hosts are always reached directly.
 
 The server refuses to start when the catalog names a module with operations whose code is not in
 the modules directory (`module code missing … <module>.wasm`); it never runs such a module without
@@ -914,6 +947,27 @@ and the type, logged at every start until it is resolved): the tenant holds two 
 a module from before the server kept one per tenant. Delete all but one of them; the next start
 makes the index, and from then on the server refuses a second one (`config.exists`). Until then a
 second configuration can be created in every tenant for that type.
+
+A warning `objects that are parts of more than one whole` at the start (with the tenant, the
+number in `objects` and in `examples` the ids of at most five of them, the lowest ids, so the
+same ones until they are fixed; logged at every start while any is left): these objects are linked to
+two or more wholes over `@partOf` references, from before the server kept an object to one whole,
+or from a module update that made an existing reference a part reference (objects that already
+hang at a whole over another part reference and are linked over this one). They stay as they
+are, and leaving them is valid: writes to them pass, and so do orders that only end links to
+their wholes. An order that links one of them to a whole (a further one, one it already has, or
+with `replace`) is refused (`object.second_whole`) while the object ends it with more than one
+whole. To clear the warning, end the links to all but one whole: `GET /v1/objects/{id}/ends/{end}`
+lists the objects at an end of an object (for a part, `{end}` is the name of a `@partOf` reference
+of its types, as the module's catalog names it; call it once per part reference; see the
+[API reference](../developer/api.md#parts)), and an order
+`{"op": "unlink", "id": "<object>", "end": "<end>", "target": "<whole>"}` ends one such link. Both
+are API calls of an account that may read the object and end the link, not operator commands.
+Fix the five named, restart, and the next start names the next five. The count runs in the
+background and does not hold up the start. After 60 seconds it gives up with the warning
+`objects with more than one whole were not counted: the count gave up`; when it fails otherwise
+the warning is `objects with more than one whole could not be counted` (with the error). Either
+way nothing else is affected, and the next start counts again.
 
 ## Removing data for good
 

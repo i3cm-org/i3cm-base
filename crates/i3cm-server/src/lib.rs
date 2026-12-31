@@ -16,7 +16,23 @@ pub use i3cm_store;
 /// Load and check catalog.json.
 pub fn load_catalog(path: &Path) -> Result<Model> {
     let json = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    Model::from_json(&json).map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))
+    let m = Model::from_json(&json)
+        .map_err(|e| anyhow::anyhow!("{}: {} {}", e.error_id, e.description, serde_json::Value::Object(e.params)))?;
+    warn_reserved_ends(&m);
+    Ok(m)
+}
+
+/// Log the ends of module references named like an end of `base:clonedFrom` (`clonedFrom`,
+/// `clones`): packages built before typecat reserved the names load, and at the module's type its
+/// end keeps the name (the kernel's end is hidden there).
+pub fn warn_reserved_ends(m: &Model) {
+    for (reference, end) in m.reserved_end_clashes() {
+        tracing::warn!(
+            reference = %reference,
+            end = %end,
+            "a module reference has an end named like an end of base:clonedFrom (reserved): at its type the module's end keeps the name and hides the kernel's; rebuild the module with a new name"
+        );
+    }
 }
 
 /// Default location of catalog.json (repository root), overridable by I3CM_CATALOG.
@@ -60,6 +76,12 @@ pub struct EmbeddedDb {
 impl EmbeddedDb {
     /// Start a server. `data_dir = None` gives a temporary cluster removed afterwards.
     pub async fn start(data_dir: Option<PathBuf>) -> Result<EmbeddedDb> {
+        Self::start_with(data_dir, &[]).await
+    }
+
+    /// [`EmbeddedDb::start`] with further server settings (`postgresql.conf` names and values),
+    /// e.g. `shared_preload_libraries` for a test that counts statements.
+    pub async fn start_with(data_dir: Option<PathBuf>, settings: &[(&str, &str)]) -> Result<EmbeddedDb> {
         let mut s = Settings::default();
         match data_dir {
             Some(d) => {
@@ -74,6 +96,9 @@ impl EmbeddedDb {
         s.configuration.insert("fsync".into(), "off".into());
         s.configuration.insert("synchronous_commit".into(), "off".into());
         s.configuration.insert("shared_buffers".into(), "256MB".into());
+        for (k, v) in settings {
+            s.configuration.insert((*k).into(), (*v).into());
+        }
         // the default wait for pg_ctl (5 s) is too short where many test binaries start their
         // servers at once on a loaded build host; I3CM_PG_START_TIMEOUT (seconds) overrides 120
         let secs = std::env::var("I3CM_PG_START_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
@@ -195,10 +220,17 @@ pub fn runtime_with(store: &Store, dir: &Path, trust: &install::Trust) -> Result
 pub fn spawn_scheduler(rt: i3cm_wasm::Runtime, worker: String, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
+            // a stopping process starts no pass ([`i3cm_store::Store::stop`]); one under way runs
+            // on within the grace of the stop
+            let store = rt.store().clone();
+            let Some(pass) = store.background_pass() else { return };
             if let Err(e) = rt.tick(&worker).await {
                 tracing::warn!(error = %e.description, "scheduler pass failed");
             }
-            tokio::time::sleep(every).await;
+            drop(pass);
+            if store.pause(every).await {
+                return;
+            }
         }
     })
 }
@@ -212,12 +244,76 @@ pub async fn serve_with(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let app = i3cm_api::router_with(store, rt);
-    let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
-            tracing::error!(%e, "server stopped");
+    Ok((bound, spawn_server(listener, app, std::future::pending())))
+}
+
+/// How long a stopping server waits for responses still being sent (downloads, backups) before it
+/// ends anyway. Event streams and long polls end at once when the server stops.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends at SIGTERM or SIGINT (Ctrl-C), the signals a container runtime or a terminal stops the
+/// server with. The handlers are installed when this is called, not when it is first awaited.
+pub fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    #[cfg(unix)]
+    let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+    async move {
+        let int = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await
+            }
+        };
+        #[cfg(unix)]
+        let term = async move {
+            match term {
+                Ok(mut t) => {
+                    t.recv().await;
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "cannot listen for SIGTERM");
+                    std::future::pending::<()>().await
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let term = std::future::pending::<()>();
+        tokio::select! {
+            _ = int => tracing::info!("SIGINT: stopping"),
+            _ = term => tracing::info!("SIGTERM: stopping"),
         }
-    });
-    Ok((bound, task))
+    }
+}
+
+/// Serve `app` until `stop` ends: then no new connection is taken, open event streams and long
+/// polls end (`i3cm_api::Stopping`), and the task ends when the open requests are answered, at the
+/// latest after [`SHUTDOWN_GRACE`] (requests still open then are cut off).
+fn spawn_server<F>(listener: tokio::net::TcpListener, app: axum::Router, stop: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let app = app.layer(axum::Extension(i3cm_api::Stopping::new(rx.clone())));
+    let mut stopped = rx;
+    tokio::spawn(async move {
+        let graceful = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
+            stop.await;
+            let _ = tx.send(true);
+        });
+        let bound = async move {
+            if stopped.wait_for(|s| *s).await.is_ok() {
+                tokio::time::sleep(SHUTDOWN_GRACE).await
+            } else {
+                std::future::pending::<()>().await
+            }
+        };
+        tokio::select! {
+            r = graceful => {
+                if let Err(e) = r {
+                    tracing::error!(%e, "server stopped");
+                }
+            }
+            _ = bound => tracing::warn!(grace = ?SHUTDOWN_GRACE, "stopping: requests still open are cut off"),
+        }
+    })
 }
 
 /// Operator surface over HTTP (proposal admin-surface-over-http): off unless a root secret is
@@ -244,8 +340,15 @@ impl Operator {
 }
 
 /// `GET /v1/operator/registry`, `POST /v1/operator/modules/install` (`{"name", "version"?}` from
-/// the registry); in force after the next start of the main container.
+/// the registry); in force after the next start of the main container. Without a store the
+/// install route refuses a dry run (`install.dry_run_unsupported`).
 pub fn operator_router(op: Operator) -> axum::Router {
+    operator_router_with(op, None)
+}
+
+/// [`operator_router`] with the store of this server: the install route then offers its dry run
+/// (`?dry_run=true`), which reports per tenant the sync the next start would run.
+pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router {
     use axum::Json;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -278,73 +381,137 @@ pub fn operator_router(op: Operator) -> axum::Router {
         )
         .route(
             "/v1/operator/modules/install",
-            post(|State(op): State<Operator>, h: HeaderMap, Json(b): Json<Value>| async move {
-                if !ok(&op, &h) {
-                    return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
-                }
-                let Some(src) = &op.registry else {
-                    return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
-                };
-                let Some(name) = b["name"].as_str() else {
-                    return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into());
-                };
-                // the key file as it is now (changed keys hold without a restart)
-                let trust = match op.trust_now() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        // the details (path, line) go to the log, not to the caller
-                        tracing::error!("trusted keys unreadable: {e:#}");
+            post(move |State(op): State<Operator>, h: HeaderMap, uri: axum::http::Uri, Json(b): Json<Value>| {
+                let store = store.clone();
+                async move {
+                    if !ok(&op, &h) {
+                        return fail(StatusCode::UNAUTHORIZED, "operator.denied", "operator secret required".into());
+                    }
+                    let asked = uri.query().unwrap_or_default().split('&').find_map(|kv| match kv.split_once('=') {
+                        Some(("dry_run", v)) => Some(v.to_string()),
+                        None if kv == "dry_run" => Some(String::new()),
+                        _ => None,
+                    });
+                    let dry = match i3cm_api::dry_run_asked(asked.as_deref()) {
+                        Ok(d) => d,
+                        Err(e) => return fail(StatusCode::BAD_REQUEST, &e.error_id, e.description),
+                    };
+                    // the dry run reports per tenant: it needs the store of this server
+                    if dry && store.is_none() {
                         return fail(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "operator.trust_unreadable",
-                            "the trusted keys of this instance cannot be read; see the server log".into(),
+                            StatusCode::BAD_REQUEST,
+                            "install.dry_run_unsupported",
+                            "this server offers no dry run of an install".into(),
                         );
                     }
-                };
-                match install::install_from_registry_with(
-                    &op.db_url,
-                    &op.catalog,
-                    &op.modules_dir,
-                    src,
-                    name,
-                    b["version"].as_str(),
-                    &trust,
-                )
-                .await
-                {
-                    Ok(r) => {
-                        // the note in the caller's language (Accept-Language), English otherwise
-                        let lang =
-                            i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
-                        let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default())
-                            .unwrap_or_else(|| "the installation is in force after the next start of the server".into());
-                        (StatusCode::OK, Json(json!({"installed": r, "note": note})))
-                    }
-                    Err(e) => {
-                        // refusals with their own error id (`<id>: <text>`) keep it
-                        let msg = format!("{e:#}");
-                        let id = [
-                            "attribute.type_changed",
-                            "install.supertype_changed",
-                            "profile.guardian_not_allowed",
-                            i3cm_wasm::CODE_MISMATCH,
-                            i3cm_wasm::CODE_INVALID,
-                            install::KERNEL_FEATURE_MISSING,
-                            install::KERNEL_TOO_OLD,
-                        ]
-                        .into_iter()
-                        .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
-                        .unwrap_or("operator.install_failed");
-                        // a fault of the kernel (its engine), not of the package
-                        if msg.starts_with(&format!("{}:", install::INTERNAL)) {
-                            tracing::error!("module install failed: {msg}");
+                    let Some(src) = &op.registry else {
+                        return fail(StatusCode::NOT_FOUND, "operator.no_registry", "no registry configured".into());
+                    };
+                    let Some(name) = b["name"].as_str() else {
+                        return fail(StatusCode::BAD_REQUEST, "operator.bad_request", "name required".into());
+                    };
+                    // the key file as it is now (changed keys hold without a restart)
+                    let trust = match op.trust_now() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            // the details (path, line) go to the log, not to the caller
+                            tracing::error!("trusted keys unreadable: {e:#}");
                             return fail(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal",
-                                "the kernel could not check the module code; see the server log".into(),
+                                "operator.trust_unreadable",
+                                "the trusted keys of this instance cannot be read; see the server log".into(),
                             );
                         }
-                        fail(StatusCode::BAD_REQUEST, id, msg)
+                    };
+                    let lang = i3cm_core::hints::pick_language(h.get(axum::http::header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok()));
+                    let result = if let (true, Some(store)) = (dry, &store) {
+                        // everything the installation checks, then per tenant the sync the next
+                        // start would run, all rolled back
+                        match install::dry_install_from_registry_with(
+                            &op.db_url,
+                            &op.catalog,
+                            &op.modules_dir,
+                            src,
+                            name,
+                            b["version"].as_str(),
+                            &trust,
+                        )
+                        .await
+                        {
+                            Ok((version, d)) => {
+                                let module = d.installed.module.clone();
+                                match store.install_dry_run(d.model, &module).await {
+                                    Ok(tenants) => Ok(json!({"installed": d.installed, "dry_run": true, "module": module,
+                                        "version": version, "tenants": tenants})),
+                                    Err(e) => {
+                                        tracing::error!(error_id = %e.error_id, "dry run of an installation failed: {}", e.description);
+                                        let mut v = serde_json::to_value(&e).unwrap_or_default();
+                                        if v.get("hint").is_none_or(Value::is_null) {
+                                            v["hint"] = json!(i3cm_core::hints::hint_in(&e.error_id, lang, &e.params));
+                                        }
+                                        let code = match e.kind {
+                                            i3cm_core::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                                            i3cm_core::ErrorKind::Conflict => StatusCode::CONFLICT,
+                                            i3cm_core::ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+                                            i3cm_core::ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+                                            _ => StatusCode::BAD_REQUEST,
+                                        };
+                                        return (code, Json(v));
+                                    }
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        install::install_from_registry_with(
+                            &op.db_url,
+                            &op.catalog,
+                            &op.modules_dir,
+                            src,
+                            name,
+                            b["version"].as_str(),
+                            &trust,
+                        )
+                        .await
+                        .map(|r| {
+                            // the note in the caller's language (Accept-Language), English otherwise
+                            let note = i3cm_core::hints::hint_in("operator.install_note", lang, &Default::default())
+                                .unwrap_or_else(|| "the installation is in force after the next start of the server".into());
+                            json!({"installed": r, "note": note})
+                        })
+                    };
+                    match result {
+                        Ok(v) => (StatusCode::OK, Json(v)),
+                        Err(e) => {
+                            // refusals with their own error id (`<id>: <text>`) keep it
+                            let msg = format!("{e:#}");
+                            let id = [
+                                "attribute.type_changed",
+                                "install.supertype_changed",
+                                "folder.attach_room",
+                                "profile.guardian_not_allowed",
+                                i3cm_wasm::CODE_MISMATCH,
+                                i3cm_wasm::CODE_INVALID,
+                                install::KERNEL_FEATURE_MISSING,
+                                install::KERNEL_TOO_OLD,
+                                "registry.insecure",
+                                "registry.bad_version",
+                                "registry.only_prereleases",
+                            ]
+                            .into_iter()
+                            .find(|id| msg.starts_with(&format!("{id}:")) || msg.contains(&format!(": {id}:")))
+                            .unwrap_or("operator.install_failed");
+                            // a fault of the kernel (its engine), not of the package
+                            if msg.starts_with(&format!("{}:", install::INTERNAL)) {
+                                tracing::error!("module install failed: {msg}");
+                                return fail(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal",
+                                    "the kernel could not check the module code; see the server log".into(),
+                                );
+                            }
+                            fail(StatusCode::BAD_REQUEST, id, msg)
+                        }
                     }
                 }
             }),
@@ -458,7 +625,18 @@ pub fn purge_router(token: String, store: Store) -> axum::Router {
                         None => store.sync_modules_all_with(true).await,
                     };
                     let v = match res {
-                        Ok(v) => json!({"job": id, "status": "done", "tenant": tenant, "tenants": v}),
+                        Ok(v) => {
+                            // each tenant's sync also as a report of the fixed form
+                            let tenants: Vec<Value> = v
+                                .iter()
+                                .map(|s| {
+                                    let mut t = serde_json::to_value(s).unwrap_or_default();
+                                    t["report"] = s.report();
+                                    t
+                                })
+                                .collect();
+                            json!({"job": id, "status": "done", "tenant": tenant, "tenants": tenants})
+                        }
                         Err(e) => json!({"job": id, "status": "failed", "tenant": tenant, "error": e}),
                     };
                     jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, v);
@@ -511,16 +689,32 @@ pub async fn serve_full(
     op: Option<Operator>,
     addr: SocketAddr,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    serve_full_until(store, rt, op, addr, std::future::pending()).await
+}
+
+/// Like [`serve_full`], until `stop` ends (for instance [`shutdown_signal`]); see `spawn_server`
+/// for how the server stops. The store stops with it ([`Store::stop`]): its background work
+/// starts no new pass.
+pub async fn serve_full_until<F>(
+    store: Store,
+    rt: Option<i3cm_wasm::Runtime>,
+    op: Option<Operator>,
+    addr: SocketAddr,
+    stop: F,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     let mut app = i3cm_api::router_full(store.clone(), rt, op.as_ref().map(|o| o.token.clone()));
+    let stopping = store.clone();
     if let Some(op) = op {
-        app = app.merge(purge_router(op.token.clone(), store)).merge(operator_router(op));
+        app = app.merge(purge_router(op.token.clone(), store.clone())).merge(operator_router_with(op, Some(store)));
     }
-    let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await {
-            tracing::error!(%e, "server stopped");
-        }
-    });
-    Ok((bound, task))
+    let stop = async move {
+        stop.await;
+        stopping.stop();
+    };
+    Ok((bound, spawn_server(listener, app, stop)))
 }

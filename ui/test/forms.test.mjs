@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { widgetOf, fieldsOf, toInput, fromInput, valuesOf, byType, buildOrder, errorsByField, merge, mergeRefs, same } from "../lib/forms.js";
-import { fakeApi, installDom, settle } from "../lib/testing.js";
+import { fakeApi, installDom, settle, resetFocus } from "../lib/testing.js";
 
 const taskDef = { type: { name: "tasks:Task", attributes: [
   { name: "subject", required: true, list: false, vt: { kind: "string" } },
@@ -403,18 +403,12 @@ test("references are read by I3cm-Next: short pages are not the end, the hint sa
 });
 
 test("after a check the focus returns to the control that sent it, unless it moved elsewhere meanwhile", async () => {
-  // the test DOM has no focus: the browser's part is played here (activeElement, contains, [data-focus])
+  // the test DOM keeps the focus (document.activeElement); where it moves while the order runs is played here
+  resetFocus();
   const all = (e) => (e?.children ?? []).flatMap((c) => (c instanceof HTMLElement ? [c, ...all(c)] : []));
   let moveTo = null;
   const f = form({ "GET /v1/objects/o": { body: obj(7) }, "POST /v1/orders": ({ body }) => { document.activeElement = moveTo();
     return body.dry_run ? { body: { txn: 8, dry_run: true } } : { status: 500, body: { error_id: "internal", description: "refused" } }; } });
-  f.contains = (e) => all(f).includes(e);
-  f.querySelector = (sel) => { const m = /^\[data-focus="(.*)"\]$/.exec(sel); return m ? all(f).find((e) => e.getAttribute("data-focus") === m[1]) ?? null : HTMLElement.prototype.querySelector.call(f, sel); };
-  const hadCss = "CSS" in globalThis;
-  globalThis.CSS ??= { escape: (s) => s };
-  const prior = HTMLElement.prototype.focus;
-  HTMLElement.prototype.focus = function () { document.activeElement = this; };
-  document.body = new HTMLElement("body");
   try {
     await f.edit("o");
     f.setValue("tasks:Task.status", "done");
@@ -454,7 +448,7 @@ test("after a check the focus returns to the control that sent it, unless it mov
     moveTo = () => elsewhere;
     await f.save();
     assert.equal(document.activeElement, elsewhere);
-  } finally { HTMLElement.prototype.focus = prior; delete document.activeElement; delete document.body; if (hadCss === false) delete globalThis.CSS; }
+  } finally { resetFocus(); }
 });
 
 test("a header that does not lead on ends the list; the cut hint is per field", async () => {

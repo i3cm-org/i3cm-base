@@ -133,12 +133,71 @@ const TICK_MS: u64 = 10;
 /// Hard deadline of an order.
 pub const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default of `I3CM_MODULE_CALL_LOG_MS`: a call of module code taking at least this many
+/// milliseconds is logged at `info`, a faster one at `debug`.
+pub const CALL_LOG_MS: u64 = 1000;
+
+/// The threshold of the call log from `I3CM_MODULE_CALL_LOG_MS` ([`CALL_LOG_MS`] when unset or
+/// empty); see [`parse_call_log_ms`].
+pub fn call_log_ms() -> IResult<u64> {
+    parse_call_log_ms(std::env::var("I3CM_MODULE_CALL_LOG_MS").ok().as_deref())
+}
+
+/// A whole number of milliseconds, 0 or more (0: every call at `info`); unset or empty:
+/// [`CALL_LOG_MS`]; anything else is `config.bad_value` and stops the start.
+pub fn parse_call_log_ms(v: Option<&str>) -> IResult<u64> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(CALL_LOG_MS),
+        Some(s) => s.parse::<u64>().map_err(|_| {
+            BaseError::invalid("config.bad_value", "I3CM_MODULE_CALL_LOG_MS must be a whole number of milliseconds (0 or more)")
+                .with("setting", "I3CM_MODULE_CALL_LOG_MS")
+                .with("value", s.to_string())
+        }),
+    }
+}
+
 /// The end of an explicit transaction gives each hook the whole [`ORDER_TIMEOUT`] from its start,
-/// but runs at most this many of them in all (5 min): `module.timeout` after that.
+/// and its module code at most this many of them in all (5 min, counted only while module code
+/// runs): `module.timeout` after that. The kernel's own work of the end is bounded by the
+/// transaction's deadline instead (see [`EndClock`]).
 pub const END_BUDGET_FACTOR: u64 = 30;
 
-/// The whole time of the end of an explicit transaction (`END_BUDGET_FACTOR` × `ORDER_TIMEOUT`).
+/// The whole time of module code at the end of an explicit transaction (`END_BUDGET_FACTOR` ×
+/// `ORDER_TIMEOUT`).
 pub const END_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The clocks of the end of an explicit transaction: the time of module code (its hooks), which
+/// the budget of module code bounds, and the time of the kernel's own work (everything else),
+/// which the transaction's deadline bounds.
+struct EndClock {
+    tx: Uuid,
+    tenant: Uuid,
+    /// A dry run of the end (the transaction stays open whatever happens).
+    dry: bool,
+    started: std::time::Instant,
+    /// How long the kernel's own work may take: until the transaction's deadline, as it stood at
+    /// the start of the end.
+    kernel_until: Duration,
+    /// Module code in all ([`END_BUDGET_FACTOR`] budgets).
+    module_total: Duration,
+    /// Module code of the hooks that returned.
+    module_done: Duration,
+    /// The start of the outermost hook running, and how many hooks run (hooks within hooks).
+    running: Option<std::time::Instant>,
+    depth: u32,
+}
+
+impl EndClock {
+    /// Module code so far.
+    fn module(&self) -> Duration {
+        self.module_done + self.running.map(|s| s.elapsed()).unwrap_or_default()
+    }
+
+    /// The kernel's own work so far.
+    fn kernel(&self) -> Duration {
+        self.started.elapsed().saturating_sub(self.module())
+    }
+}
 
 tokio::task_local! {
     /// While module code ends a transaction (`end-transaction`): the tick of that code's own
@@ -184,15 +243,19 @@ struct Shared {
     store: Store,
     session: Mutex<Option<Session>>,
     /// The tick at which module code of the order is interrupted (`module.timeout`); the end of
-    /// an explicit transaction sets it anew for each hook (see [`Shared::fresh_deadline`]).
+    /// an explicit transaction sets it anew for each hook (see [`Shared::hook_starts`]).
     deadline_tick: Arc<AtomicU64>,
     /// The budget of module code in ticks.
     budget_ticks: u64,
-    /// Each hook gets the whole budget, counted from its start: the end of an explicit
-    /// transaction, where applying the transaction is the kernel's work and must not eat it.
-    per_hook: std::sync::atomic::AtomicBool,
-    /// The tick no deadline of the order goes past (the end of an explicit transaction: at most
-    /// [`END_BUDGET_FACTOR`] budgets in all, and not past the module code that ended it).
+    /// The bound on statements of the running frame of module code in milliseconds (0: none,
+    /// kernel work), restored when a frame returns.
+    statement_ms: AtomicU64,
+    /// The end of an explicit transaction: each hook gets the whole budget, counted from its
+    /// start, as long as module code has not used up [`END_BUDGET_FACTOR`] budgets in all;
+    /// applying the transaction is the kernel's work and does not count (see [`EndClock`]).
+    end: std::sync::Mutex<Option<EndClock>>,
+    /// The tick no deadline of the order goes past (the end of an explicit transaction that
+    /// module code called: not past that code's own deadline).
     cap_tick: AtomicU64,
     /// Bound filters an object written in this order belonged to when the order first touched
     /// it (empty for objects created in it), later the state last reported to filter hooks.
@@ -217,17 +280,83 @@ struct Shared {
     /// in the open transaction, so the whole order is aborted with this error even if the module
     /// goes on and returns a result (an order is never committed half done).
     failed: std::sync::Mutex<Option<BaseError>>,
+    /// Wholes the kernel linked new objects to for the caller (`sameWholeAs`, a clone) that an
+    /// answer never names: also not the errors of link hooks fired for those links, nor a failure
+    /// of module code. Each with the generic error that replaces a link hook's refusal when the
+    /// caller cannot read the whole (`create.link_refused`, `clone.link_refused`).
+    unnamed: std::sync::Mutex<BTreeMap<Uuid, &'static str>>,
 }
 
 /// A hook in phase `commit` to run: module, operation, object, parameters.
 type CommitHook = (String, String, Option<Uuid>, Value);
 
+/// The kernel's own work at the end of a transaction is still within the transaction's deadline;
+/// past it, the end stops with `tx.expired` (the transaction is aborted as expired) and an error
+/// is logged with the transaction, the tenant, the phase and the times.
+fn kernel_within(clock: &EndClock, phase: &str) -> IResult<()> {
+    let kernel = clock.kernel();
+    if kernel <= clock.kernel_until {
+        return Ok(());
+    }
+    let elapsed = clock.started.elapsed();
+    tracing::error!(
+        tx = %clock.tx,
+        tenant = %clock.tenant,
+        phase,
+        elapsed_ms = elapsed.as_millis() as u64,
+        kernel_ms = kernel.as_millis() as u64,
+        module_ms = clock.module().as_millis() as u64,
+        allowed_ms = clock.kernel_until.as_millis() as u64,
+        dry_run = clock.dry,
+        "the kernel's own work at the end of a transaction passed the transaction's deadline; the end stops and the transaction is aborted (a dry run only answers)"
+    );
+    Err(BaseError::conflict("tx.expired", "the kernel's own work at the end of the transaction passed the transaction's deadline")
+        .with("transaction", clock.tx.to_string())
+        .with("phase", phase.to_string())
+        .with("kernelMs", kernel.as_millis() as u64)
+        .with("elapsedMs", elapsed.as_millis() as u64)
+        .hint("end the transaction well before its deadline, or open it with a longer `ttl`"))
+}
+
 impl Shared {
-    /// Module code gets its whole budget again from now on (the end of an explicit transaction:
-    /// the kernel's work before a hook does not count against the hook).
-    fn fresh_deadline(&self, rt: &Inner) {
-        let next = (rt.ticks.load(Ordering::SeqCst) + self.budget_ticks).min(self.cap_tick.load(Ordering::SeqCst));
+    /// At the end of an explicit transaction, before a hook: the kernel's work so far must be
+    /// within the transaction's deadline (`tx.expired` otherwise, logged), and the hook gets its
+    /// whole budget from now on, as far as the budget of module code in all reaches (the kernel's
+    /// work before a hook does not count against it). Nothing outside such an end.
+    fn hook_starts(&self, rt: &Inner) -> IResult<()> {
+        let mut g = self.end.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clock) = g.as_mut() else { return Ok(()) };
+        if clock.depth == 0 {
+            kernel_within(clock, "hooks")?;
+            clock.running = Some(std::time::Instant::now());
+        }
+        clock.depth += 1;
+        let left = clock.module_total.saturating_sub(clock.module());
+        let left_ticks = left.as_millis() as u64 / TICK_MS;
+        let next = (rt.ticks.load(Ordering::SeqCst) + self.budget_ticks.min(left_ticks)).min(self.cap_tick.load(Ordering::SeqCst));
         self.deadline_tick.store(next, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// After a hook at the end of an explicit transaction: its time counts as module code.
+    fn hook_ended(&self) {
+        let mut g = self.end.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(clock) = g.as_mut() else { return };
+        clock.depth = clock.depth.saturating_sub(1);
+        if clock.depth == 0
+            && let Some(s) = clock.running.take()
+        {
+            clock.module_done += s.elapsed();
+        }
+    }
+
+    /// At the end of an explicit transaction, after a phase of the kernel's own work: within the
+    /// transaction's deadline, or `tx.expired` (logged).
+    fn kernel_check(&self, phase: &str) -> IResult<()> {
+        match self.end.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(clock) => kernel_within(clock, phase),
+            None => Ok(()),
+        }
     }
 
     /// Remember the first failed `order` or `call` of module code (see `failed`).
@@ -238,9 +367,30 @@ impl Shared {
         }
     }
 
-    /// The failure that aborts the order, if module code went on after one.
+    /// The failure that aborts the order, if module code went on after one (naming no whole of
+    /// `unnamed`: module code may have failed on one in a nested `call` or `order`).
     fn failure(&self) -> Option<BaseError> {
-        self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let f = self.failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        f.map(|e| self.scrub(e))
+    }
+
+    /// A refusal that stands for the first failure as well: module code that failed in a nested
+    /// `call` or `order` and refused with it is answered with `e` (see [`hook_refusal`]).
+    fn replace_failure(&self, e: &BaseError) {
+        let mut g = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() {
+            *g = Some(e.clone());
+        }
+    }
+
+    /// The wholes no answer of the order names (see `unnamed`).
+    fn unnamed_ids(&self) -> Vec<Uuid> {
+        self.unnamed.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect()
+    }
+
+    /// `e` naming none of the wholes of `unnamed`.
+    fn scrub(&self, e: BaseError) -> BaseError {
+        unnamed_in(e, &self.unnamed_ids())
     }
 
     /// Note a hook in phase `commit` for the end of the order (once per module, op and object).
@@ -271,7 +421,18 @@ struct HostState {
     wasi: WasiCtx,
     rt: Arc<Inner>,
     order: Arc<Shared>,
+    /// The raw rows `get`, `ends` and `query` of this frame read, kept while no other host call
+    /// came in between (see [`i3cm_store::read::RawCache`]): every other host call may write and
+    /// clears them ([`HostState::conn`]), and a new frame starts with none.
+    raw: Arc<i3cm_store::read::RawCache>,
+    /// The last answer of `blockers` in this frame while no other host call came in between (its
+    /// trial deletes are undone, so asking again finds the same), for the handle that asked.
+    blockers_memo: std::sync::Mutex<Option<BlockersMemo>>,
 }
+
+/// An answer of `blockers`: (the handle, its module, its account, ids asked, answer). Another
+/// handle (another identity or other rights, also of the same account) asks anew.
+type BlockersMemo = (u32, String, Uuid, Vec<String>, String);
 
 impl WasiView for HostState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
@@ -299,6 +460,14 @@ struct Inner {
     /// The deadline of module code in an order, in milliseconds ([`ORDER_TIMEOUT`]; tests set
     /// a shorter one with [`Runtime::set_order_timeout`]).
     order_timeout_ms: AtomicU64,
+    /// Tests ([`Runtime::set_end_kernel`]): the kernel's own work at the end of a transaction
+    /// may take at most this many milliseconds (`u64::MAX`: until the transaction's deadline),
+    /// and it pauses this long after applying the transaction (slow kernel work).
+    end_kernel_ms: AtomicU64,
+    end_pause_ms: AtomicU64,
+    /// Calls of module code taking at least this many milliseconds are logged at `info`, the
+    /// others at `debug` ([`call_log_ms`]).
+    call_log_ms: AtomicU64,
 }
 
 /// A named filter bound to filter hooks (`on: enter | leave`).
@@ -423,6 +592,10 @@ fn err(e: BaseError) -> String {
 fn engine_and_linker() -> IResult<(Engine, Linker<HostState>)> {
     let mut cfg = Config::new();
     cfg.epoch_interruption(true);
+    // the host functions of module code run on the fiber's stack: an order with hooks that
+    // write (a seat taken back runs the delete of its membership, then the `seat` hook) goes
+    // deeper than the default 2 MiB in a debug build
+    cfg.async_stack_size(8 << 20);
     let engine = Engine::new(&cfg).map_err(|e| BaseError::internal(format!("wasm engine: {e}")))?;
     let mut linker: Linker<HostState> = Linker::new(&engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|e| BaseError::internal(format!("wasi: {e}")))?;
@@ -605,6 +778,7 @@ impl Runtime {
     /// Load `<dir>/<module>.wasm` for every module of the catalog that declares operations, and
     /// the workers in `<dir>/workers`, their signatures checked against `trust`.
     pub fn new(store: Store, dir: &Path, trust: &worker::WorkerTrust) -> IResult<Runtime> {
+        let call_log = call_log_ms()?;
         let (engine, linker) = engine_and_linker()?;
         let mut pres = HashMap::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -680,6 +854,9 @@ impl Runtime {
             synced: Default::default(),
             workers: workers.clone(),
             order_timeout_ms: AtomicU64::new(ORDER_TIMEOUT.as_millis() as u64),
+            end_kernel_ms: AtomicU64::new(u64::MAX),
+            end_pause_ms: AtomicU64::new(0),
+            call_log_ms: AtomicU64::new(call_log),
         });
         // every order of the base (shortcuts, files of aspects, tools) runs the hooks as well
         store.set_order_runner(Arc::new(HookRunner { inner: inner.clone() }));
@@ -693,6 +870,21 @@ impl Runtime {
     /// The deadline of module code in an order (10 s, [`ORDER_TIMEOUT`]); tests shorten it.
     pub fn set_order_timeout(&self, d: Duration) {
         self.inner.order_timeout_ms.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// The threshold of the call log in milliseconds (`I3CM_MODULE_CALL_LOG_MS` at the start;
+    /// 0: every call of module code at `info`).
+    pub fn set_call_log_ms(&self, ms: u64) {
+        self.inner.call_log_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Tests: the kernel's own work at the end of a transaction may take at most `limit` (as if
+    /// the transaction's deadline came then; `None`: the deadline itself), and it takes `pause`
+    /// longer after applying the transaction (as a large transaction would).
+    #[doc(hidden)]
+    pub fn set_end_kernel(&self, limit: Option<Duration>, pause: Duration) {
+        self.inner.end_kernel_ms.store(limit.map(|d| d.as_millis() as u64).unwrap_or(u64::MAX), Ordering::SeqCst);
+        self.inner.end_pause_ms.store(pause.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// The installed workers.
@@ -811,6 +1003,14 @@ impl Runtime {
             session.abort().await;
             return Err(hook_only_error(module, op));
         }
+        // an operation only the kernel starts (folder operations, uploads) runs from no request,
+        // schedule or user function either
+        // TODO(folder operations, uploads): the kernel's own start of these operations comes with
+        // the folder routes on coincident structures and uploads into folders
+        if op_def(&self.inner.model, module, op).is_some_and(|d| d.kernel_only) {
+            session.abort().await;
+            return Err(kernel_only_error(module, op));
+        }
         // an agent a person invited read only runs data sources only
         if ctx.delegated.as_ref().is_some_and(|d| d.read_only) && !op_def(&self.inner.model, module, op).is_some_and(|d| d.data_source) {
             session.abort().await;
@@ -852,7 +1052,7 @@ impl Runtime {
             session.abort().await;
             return Err(e.with("op", op));
         }
-        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, true).await?;
+        let (mut session, v) = run_open(&self.inner, &self.store, session, ctx, module, op, params, "operation", "").await?;
         let mut c = ctx.clone();
         // the answer is recorded with the data: a repeat after a crash finds it; an answer with a
         // secret only as the marker (a repeat answers `idempotency.secret_result`)
@@ -960,20 +1160,32 @@ async fn run_open(
     module: &str,
     op: &str,
     params: &Value,
-    grant: bool,
+    kind: &'static str,
+    on: &str,
 ) -> IResult<(Session, Value)> {
-    let _ = grant;
     let order = shared_with(inner, store, session);
     // the person who made the request (not an agent a person invited, not the kernel)
     let requester = (ctx.requested && ctx.delegated.is_none() && !ctx.me().is_nil()).then(|| i3cm_store::module_agents::Requester {
         account: ctx.me(),
         guardian: ctx.subject.guardian,
         session: ctx.session,
+        personal_tool: ctx.personal_tool,
     });
     let asked = Asked { requester, secret: op_def(&inner.model, module, op).is_some_and(|d| d.secret_result) };
-    let res =
-        run_frame(inner.clone(), order.clone(), ctx.clone(), module.to_string(), op.to_string(), 0, true, "", params.to_string(), asked)
-            .await;
+    let res = run_frame(
+        inner.clone(),
+        order.clone(),
+        ctx.clone(),
+        module.to_string(),
+        op.to_string(),
+        0,
+        true,
+        "",
+        (kind, "", on),
+        params.to_string(),
+        asked,
+    )
+    .await;
     // a kernel error keeps its kind (status): it is not passed through the module's error text
     let mut kernel: Option<BaseError> = None;
     match &res {
@@ -1021,7 +1233,7 @@ async fn run_open(
     if let Some(e) = kernel {
         session.discard_staged(store);
         session.abort().await;
-        return Err(e.with("module", module).with("op", op));
+        return Err(order.scrub(e).with("module", module).with("op", op));
     }
     match res {
         Ok(Ok(out)) => {
@@ -1031,12 +1243,14 @@ async fn run_open(
         Ok(Err(e)) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(module_error(&e).with("module", module).with("op", op))
+            // the module may pass on the error of a nested order naming a whole it may not
+            Err(order.scrub(module_error(&e)).with("module", module).with("op", op))
         }
         Err(trap) => {
             session.discard_staged(store);
             session.abort().await;
             let timeout = is_timeout(&trap);
+            tracing::warn!(module = %module, op = %op, timeout, "module code failed, order aborted: {trap:#}");
             Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "module code failed, order aborted")
                 .with("module", module)
                 .with("op", op)
@@ -1058,7 +1272,8 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         session: Mutex::new(Some(session)),
         deadline_tick: Arc::new(AtomicU64::new(now + (budget.as_millis() as u64 / TICK_MS).max(1))),
         budget_ticks: (budget.as_millis() as u64 / TICK_MS).max(1),
-        per_hook: std::sync::atomic::AtomicBool::new(false),
+        statement_ms: AtomicU64::new(0),
+        end: std::sync::Mutex::new(None),
         cap_tick: AtomicU64::new(u64::MAX),
         trans: std::sync::Mutex::new(BTreeMap::new()),
         puts: std::sync::atomic::AtomicU32::new(0),
@@ -1069,6 +1284,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
         failed: std::sync::Mutex::new(None),
+        unnamed: std::sync::Mutex::new(BTreeMap::new()),
     })
 }
 
@@ -1122,7 +1338,8 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(e)
+            // no answer names a whole the kernel linked a new object to (`unnamed`)
+            Err(shared.scrub(e))
         }
     }
 }
@@ -1133,14 +1350,36 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
 /// hooks, and the kernel's end checks in `finish`.
 async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ctx: &mut Ctx, objects: Vec<Uuid>) -> IResult<OrderResult> {
     let shared = shared_with(inner, store, session);
+    // the wholes the requests of the transaction linked new objects to: named by no answer
+    transaction::take_unnamed(&shared).await?;
     // applying a large transaction takes the kernel a while: each hook of the end gets the whole
-    // budget of module code from its own start, all of them together at most END_BUDGET_FACTOR
-    // budgets, and an end that module code called not past that code's own deadline
-    shared.per_hook.store(true, Ordering::SeqCst);
-    let mut cap = inner.ticks.load(Ordering::SeqCst) + shared.budget_ticks * END_BUDGET_FACTOR;
-    if let Ok(caller) = END_CALLER.try_with(|t| *t) {
-        cap = cap.min(caller);
-    }
+    // budget of module code from its own start, the time of module code in all at most
+    // END_BUDGET_FACTOR budgets (the kernel's work does not count), and an end that module code
+    // called not past that code's own deadline; the kernel's own work is bounded by the
+    // transaction's deadline
+    let started = std::time::Instant::now();
+    let tx = ctx.order.transaction.unwrap_or_default();
+    let kernel_until = {
+        let g = shared.session.lock().await;
+        let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        store.tx_time_left(s.client(), ctx.tenant, tx).await?
+    };
+    let kernel_until = match inner.end_kernel_ms.load(Ordering::SeqCst) {
+        u64::MAX => kernel_until,
+        ms => kernel_until.min(Duration::from_millis(ms)),
+    };
+    *shared.end.lock().unwrap_or_else(|e| e.into_inner()) = Some(EndClock {
+        tx,
+        tenant: ctx.tenant,
+        dry: ctx.order.tx_dry,
+        started,
+        kernel_until,
+        module_total: Duration::from_millis(shared.budget_ticks * TICK_MS * END_BUDGET_FACTOR),
+        module_done: Duration::ZERO,
+        running: None,
+        depth: 0,
+    });
+    let cap = END_CALLER.try_with(|t| *t).unwrap_or(u64::MAX);
     shared.cap_tick.store(cap, Ordering::SeqCst);
     shared.deadline_tick.fetch_min(cap, Ordering::SeqCst);
     // module code inside the end cannot end a transaction again (`tx.nested_end`)
@@ -1152,22 +1391,32 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
                     let m = membership(inner, &shared, ctx, *id).await?;
                     shared.trans.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, m);
                 }
+                // what a request deleted leaves the filters it was in before that request
+                transaction::take_gone(inner, &shared).await?;
+                shared.kernel_check("memberships")?;
             }
             {
                 let mut g = shared.session.lock().await;
                 let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
                 s.tx_apply(store).await?;
             }
+            let pause = inner.end_pause_ms.load(Ordering::SeqCst);
+            if pause > 0 {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+            shared.kernel_check("apply")?;
             settle(inner, &shared, ctx).await.map_err(first)?;
             if let Some(e) = shared.failure() {
                 return Err(e);
             }
+            shared.kernel_check("settle")?;
             settle_rules(&shared, ctx).await.map_err(first)?;
+            shared.kernel_check("placement rules")?;
             // the transaction hooks: once per type, on the end state, over all its requests
             transaction::end_phase(inner, &shared, ctx).await.map_err(first)?;
             match shared.failure() {
                 Some(e) => Err(e),
-                None => Ok(()),
+                None => shared.kernel_check("transaction hooks"),
             }
         })
         .await;
@@ -1180,7 +1429,7 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
         Err(e) => {
             session.discard_staged(store);
             session.abort().await;
-            Err(e)
+            Err(shared.scrub(e))
         }
     }
 }
@@ -1240,6 +1489,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
         0,
         false,
         "data source",
+        ("view provider", "", ""),
         params.to_string(),
         Asked::default(),
     )
@@ -1272,6 +1522,7 @@ async fn provide_view(inner: &Arc<Inner>, store: &Store, ctx: &Ctx, op: &str, pa
             .with("moduleError", i3cm_store::defaultview::module_error_id(&module_error(&e).error_id))),
         Err(trap) => {
             let timeout = is_timeout(&trap);
+            tracing::warn!(module = %module, op = %name, timeout, "the view provider failed: {trap:#}");
             Err(BaseError::invalid(if timeout { "module.timeout" } else { "module.trap" }, "the view provider failed")
                 .with("module", module)
                 .with("op", name)
@@ -1400,7 +1651,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                         session.abort().await;
                         return Err(e);
                     }
-                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, false).await?;
+                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle", on).await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
                         break;
@@ -1561,6 +1812,8 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     let resolve = |id: String| async move { shared.session.lock().await.as_ref().and_then(|s| s.resolve_id(&id)) };
     Ok(match op {
         Op::Create { types, .. } => Some(("create", types.keys().cloned().collect(), None, None)),
+        // each object of a clone is created as by `create`, with the types taken over
+        Op::CloneOne { step } => Some(("create", step.types.keys().cloned().collect(), None, None)),
         Op::Update { id, .. } | Op::Delete { id } => {
             let Some(uid) = resolve(id.clone()).await else { return Ok(None) };
             Some((if matches!(op, Op::Delete { .. }) { "delete" } else { "update" }, types_of(uid).await?, Some(uid), None))
@@ -1608,6 +1861,120 @@ async fn hook_event(shared: &Shared, ctx: &Ctx, op: &Op) -> IResult<Option<HookE
     })
 }
 
+/// A part a delete takes along whose modules' delete hooks run for it: the part, its types, and
+/// the modules whose hooks run (see `i3cm_store::order::cascade_fires`).
+pub(crate) type PartEvent = i3cm_store::order::CascadePart;
+
+/// The parts of a `delete` (event `ev`) that fire delete hooks: a part deleted with its whole
+/// fires the delete hooks of every module whose type it carries, unless it hangs at the wholes
+/// the delete takes along over part references of that module only (the module's own whole-part
+/// structure, guarded by its own link hooks; a folder of a module with thousands of documents
+/// filed over the module's own reference reads their types not even). The kernel's references
+/// and those of other modules count as foreign, whatever types the object deleted carries. Read
+/// only when an active module has a delete hook (or a transaction hook on deletes); then the
+/// session lays out the parts in one read per level and the types of the parts reached over a
+/// foreign reference in one more, and the delete refuses if they change meanwhile. Kernel types
+/// have no module hooks.
+async fn cascade_events(rt: &Inner, shared: &Shared, ctx: &mut Ctx, op: &Op, ev: &Option<HookEvent>) -> IResult<Vec<PartEvent>> {
+    let (Op::Delete { .. }, Some(("delete", _, Some(_), _))) = (op, ev) else { return Ok(vec![]) };
+    let watching: BTreeSet<String> = rt
+        .model
+        .catalog
+        .modules
+        .iter()
+        .filter(|m| !ctx.inactive.contains(&m.name) && m.name != "base")
+        .filter(|m| {
+            m.hooks.iter().any(|h| {
+                h.filter.is_none()
+                    && if h.phase == i3cm_core::catalog::TRANSACTION_PHASE { h.wants_any(["delete"]) } else { h.on == "delete" }
+            })
+        })
+        .map(|m| m.name.clone())
+        .collect();
+    if watching.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut g = shared.session.lock().await;
+    let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+    let parts = s.cascade_parts(&shared.store, ctx, op, &watching).await?;
+    // transaction hooks see these parts as deleted: those the caller cannot read are named by
+    // no answer, and a transaction hook refusing over them is the generic `delete.part_refused`
+    if !parts.is_empty() && transaction::record(&rt.model, &ctx.inactive) != transaction::Record::Nothing {
+        let ids: Vec<Uuid> = parts.iter().map(|p| p.id).collect();
+        let hidden = s.unreadable(&shared.store, ctx, &ids).await?;
+        let mut u = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+        for x in hidden {
+            u.entry(x).or_insert(PART_REFUSED);
+        }
+    }
+    Ok(parts)
+}
+
+/// The generic refusals that stand for errors over objects no answer names (`Shared::unnamed`).
+const PART_REFUSED: &str = "delete.part_refused";
+const GENERIC_REFUSALS: [&str; 5] = ["create.link_refused", "clone.link_refused", "link.replace_refused", "unlink.refused", PART_REFUSED];
+
+/// The generic refusal `id` (one of [`GENERIC_REFUSALS`]).
+fn generic_refusal(id: &str) -> BaseError {
+    match id {
+        "clone.link_refused" => BaseError::conflict("clone.link_refused", "a module refused a link of an object of the clone to a whole"),
+        "link.replace_refused" => i3cm_store::order::replace_refused(),
+        "unlink.refused" => i3cm_store::order::unlink_refused(),
+        PART_REFUSED => BaseError::conflict(PART_REFUSED, "a module refused the delete of a part of the object"),
+        _ => BaseError::conflict("create.link_refused", "a module refused a link of the new object to a whole"),
+    }
+}
+
+/// The answer to a delete hook that failed with `e` for `part`, a part deleted with the object
+/// named: for a part the caller cannot read, one generic error (`delete.part_refused`) naming
+/// nothing of the part or the hook's error (it also stands for a failed `call` or `order` of the
+/// hook); otherwise the hook's own error.
+async fn part_refusal(shared: &Shared, ctx: &Ctx, e: BaseError, part: Uuid) -> BaseError {
+    let known = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).get(&part) == Some(&PART_REFUSED);
+    let unreadable = if known {
+        vec![part]
+    } else {
+        let mut g = shared.session.lock().await;
+        match g.as_mut() {
+            Some(s) => s.unreadable(&shared.store, &mut ctx.clone(), &[part]).await.unwrap_or_else(|_| vec![part]),
+            None => vec![part],
+        }
+    };
+    if unreadable.is_empty() {
+        return shared.scrub(e);
+    }
+    let generic = retry_or(e, PART_REFUSED);
+    shared.replace_failure(&generic);
+    generic
+}
+
+/// The generic refusal `id` for a hook's error `e` over an object the caller cannot read; a
+/// refusal that only asks to repeat the request stays that, without its parameters (so a client
+/// still repeats it).
+fn retry_or(e: BaseError, id: &str) -> BaseError {
+    if i3cm_store::transactions::is_transient(&e) {
+        let mut e = e;
+        e.params.clear();
+        return e;
+    }
+    generic_refusal(id)
+}
+
+/// The answer to a transaction hook that failed with `e` (`params`: its page of changes): over a
+/// part a delete took along that the caller cannot read (in `Shared::unnamed` as
+/// `delete.part_refused`), the generic refusal; otherwise `e` naming nothing of `unnamed`.
+pub(crate) fn tx_hook_refusal(shared: &Shared, e: BaseError, params: &Value) -> BaseError {
+    let text = params.to_string();
+    let over_part =
+        shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(w, id)| *id == PART_REFUSED && text.contains(&w.to_string()));
+    if !over_part {
+        return shared.scrub(e);
+    }
+    let generic = retry_or(e, PART_REFUSED);
+    shared.replace_failure(&generic);
+    generic
+}
+
 /// Attaching or detaching a type as the object's own hooks see it (`on: "attach" | "detach"`):
 /// event, every type of the object (those it carries before the operation and the type named),
 /// object, the type attached or detached. Hooks on any of these types run, so a module sees a type
@@ -1644,35 +2011,237 @@ async fn typing_event(model: &Model, shared: &Shared, ctx: &Ctx, op: &Op) -> IRe
 /// end's name, the object at the other end, the reference.
 type LinkEvent = (&'static str, Vec<String>, Uuid, String, Uuid, String);
 
+/// The link events of an operation and what goes with them (see [`link_events`]).
+#[derive(Default)]
+struct LinkPlan {
+    /// Both ends of every link the operation makes or ends.
+    events: Vec<LinkEvent>,
+    /// The wholes among their ends no answer names, each with the generic error that replaces a
+    /// link hook's refusal when the caller cannot read the whole.
+    unnamed: Vec<(Uuid, &'static str)>,
+    /// The object a `create` with `sameWholeAs` or a clone step makes: in phase `before` it does
+    /// not exist yet (hook parameter `new`).
+    new: Option<Uuid>,
+    /// The other ends (not named by the operation) of the links a `link` with `replace` or an
+    /// `unlink` at an end ends, where a hook watches them, each with the generic error that
+    /// replaces a refusal naming it when the caller cannot read it.
+    others: Vec<(Uuid, &'static str)>,
+}
+
+/// Whether an active module watches the links of `reference` at end `end`: a link hook (any
+/// phase) on that end, meant for that reference (as [`hooks_for_link`] matches it, before the
+/// types of the object are known).
+fn end_watched(model: &Model, inactive: &BTreeSet<String>, reference: &str, end: &str) -> bool {
+    model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).any(|m| {
+        m.hooks.iter().any(|h| {
+            h.filter.is_none()
+                && h.on == "link"
+                && h.end.as_deref() == Some(end)
+                && !i3cm_core::paths::step_for(model, &h.type_name, end, Some(&m.name)).is_ok_and(|s| s.reference != reference)
+        })
+    })
+}
+
 /// The link events of an operation (both ends of every link it makes or ends), read before it
-/// runs.
-async fn link_events(shared: &Shared, ctx: &Ctx, model: &Model, op: &Op) -> IResult<Vec<LinkEvent>> {
+/// runs. Besides `link` and `unlink`: the links the kernel makes for a new object, which module
+/// code sees like explicit links (a module guarding its wholes is asked for them as well): to the
+/// wholes of a `create` with `sameWholeAs` (`planned`: the new object's id and those links, see
+/// `Session::reserve_create`), and the wholes, links and incoming links of an object of a clone
+/// (not `base:clonedFrom`, the kernel's). The new object does not exist yet: its types come from
+/// the operation. Of a clone step only the ends some hook watches are laid out (a link hook on
+/// that end, or a transaction hook that sees links), their types read in one batch.
+async fn link_events(
+    shared: &Shared,
+    ctx: &Ctx,
+    model: &Model,
+    op: &Op,
+    planned: Option<(Uuid, Vec<(String, Uuid)>)>,
+    replaced: Vec<(String, Uuid, Uuid, Uuid)>,
+) -> IResult<LinkPlan> {
     let g = shared.session.lock().await;
-    let Some(s) = g.as_ref() else { return Ok(vec![]) };
+    let Some(s) = g.as_ref() else { return Ok(LinkPlan::default()) };
     let c = s.client();
+    // the object a create or clone makes, with its types (as it will carry them)
+    let mut new_object: Option<(Uuid, Vec<String>)> = None;
+    let mut unnamed = vec![];
     let (on, links): (&'static str, Vec<(String, Uuid, Uuid)>) = match op {
         Op::Link { reference, from, to, .. } => {
-            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok(vec![]) };
+            let (Some(a), Some(b)) = (s.resolve_id(from), s.resolve_id(to)) else { return Ok(LinkPlan::default()) };
             ("link", vec![(reference.clone(), a, b)])
         }
         Op::Unlink { reference: Some(r), id, end: None, .. } => {
-            let Ok(lid) = Uuid::parse_str(id) else { return Ok(vec![]) };
+            let Ok(lid) = Uuid::parse_str(id) else { return Ok(LinkPlan::default()) };
             ("unlink", shared.store.link_ends(c, ctx.tenant, r, lid).await?.map(|(a, b)| vec![(r.clone(), a, b)]).unwrap_or_default())
         }
         Op::Unlink { reference, id, end: Some(end), target } => {
-            let Some(obj) = s.resolve_id(id) else { return Ok(vec![]) };
+            let Some(obj) = s.resolve_id(id) else { return Ok(LinkPlan::default()) };
             let tgt = target.as_deref().and_then(|t| s.resolve_id(t));
-            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt).await?)
+            // a target the caller cannot see: the kernel answers as for one not linked, so no
+            // hook hears of a link to it (nor is it locked here); the caller's own account and
+            // groups need no read right
+            if let Some(t) = tgt
+                && !s.is_new(t)
+                && !ctx.subject.carriers.contains(&t)
+                && !shared.store.sees(c, ctx, t).await?
+            {
+                return Ok(LinkPlan::default());
+            }
+            ("unlink", shared.store.links_at_end(c, ctx.tenant, obj, end, reference.as_deref(), tgt, ctx.module_code.as_deref()).await?)
         }
-        _ => return Ok(vec![]),
+        Op::Create { types, same_whole_as: Some(_), .. } => {
+            let Some((id, wholes)) = planned else { return Ok(LinkPlan::default()) };
+            let explicit: BTreeSet<String> = types.keys().filter(|t| model.type_def(t).is_some()).cloned().collect();
+            new_object = Some((id, model.implied_closure_in(&explicit, &ctx.inactive).into_iter().collect()));
+            // the wholes of a model object: never named in an answer
+            unnamed.extend(wholes.iter().map(|(_, w)| (*w, "create.link_refused")));
+            ("link", wholes.into_iter().map(|(r, w)| (r, id, w)).collect())
+        }
+        Op::CloneOne { step } => {
+            if !links_watched(model, &ctx.inactive) {
+                return Ok(LinkPlan::default());
+            }
+            let id = step.id;
+            new_object = Some((id, model.implied_closure_in(&step.explicit, &ctx.inactive).into_iter().collect()));
+            unnamed.extend(step.wholes.iter().map(|(_, w, _)| *w).filter(|w| step.hidden.contains(w)).map(|w| (w, "clone.link_refused")));
+            let mut l: Vec<(String, Uuid, Uuid)> = vec![];
+            l.extend(step.wholes.iter().map(|(r, w, _)| (r.clone(), id, *w)));
+            l.extend(step.links.iter().map(|(r, b, _)| (r.clone(), id, *b)));
+            l.extend(step.incoming.iter().map(|(r, h, _)| (r.clone(), *h, id)));
+            // `base:clonedFrom` is the kernel's (an explicit link over it is refused): no hooks
+            ("link", l)
+        }
+        _ => return Ok(LinkPlan::default()),
     };
-    let mut out = vec![];
-    for (r, a, b) in links {
+    let new = new_object.as_ref().map(|(n, _)| *n);
+    // the objects the operation names: every other end of a link it ends may be one the caller
+    // cannot read
+    let (named, generic): (Vec<Uuid>, &'static str) = match op {
+        Op::Link { replace: true, .. } => (links.iter().flat_map(|(_, a, b)| [*a, *b]).collect(), "link.replace_refused"),
+        Op::Unlink { id, end: Some(_), .. } => (s.resolve_id(id).into_iter().collect(), "unlink.refused"),
+        _ => (vec![], ""),
+    };
+    // a `link` with `replace`: the links it ends first (laid out by `Session::reserve_replace`)
+    // get unlink events before the link's own
+    let links: Vec<(&'static str, String, Uuid, Uuid)> =
+        replaced.into_iter().map(|(r, _, a, b)| ("unlink", r, a, b)).chain(links.into_iter().map(|(r, a, b)| (on, r, a, b))).collect();
+    // the ends to lay out: of an explicit link or unlink both; of a link the kernel makes for a
+    // new object only those a hook watches (a clone may take over thousands of links)
+    let all = new.is_none() || transaction::hooks(model, &ctx.inactive).iter().any(|(_, h)| h.wants_any(["link", "part"]));
+    let mut ends: Vec<(&'static str, String, Uuid, String, Uuid)> = vec![];
+    for (on, r, a, b) in links {
         let Some(def) = model.ref_def(&r) else { continue };
-        out.push((on, shared.store.types_in(c, ctx.tenant, a).await?, a, def.holder.end.clone(), b, r.clone()));
-        out.push((on, shared.store.types_in(c, ctx.tenant, b).await?, b, def.target.end.clone(), a, r.clone()));
+        for (x, end, other) in [(a, &def.holder.end, b), (b, &def.target.end, a)] {
+            if all || end_watched(model, &ctx.inactive, &r, end) {
+                ends.push((on, r.clone(), x, end.clone(), other));
+            }
+        }
     }
-    Ok(out)
+    // a deleted end gets no unlink hook: only the live object lets go (and is written)
+    let deleted = |on: &'static str, x: Uuid| async move {
+        if on != "unlink" {
+            return Ok::<bool, BaseError>(false);
+        }
+        let r = c
+            .query_opt(
+                "SELECT 1 FROM object_state WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL AND deleted_at IS NOT NULL",
+                &[&ctx.tenant, &x],
+            )
+            .await
+            .map_err(|e| BaseError::internal(e.to_string()))?;
+        Ok(r.is_some())
+    };
+    let mut types: std::collections::HashMap<Uuid, Vec<String>> = std::collections::HashMap::new();
+    if let Some((n, t)) = &new_object {
+        // the other ends of a new object's links: one read
+        let mut ids: Vec<Uuid> = ends.iter().map(|(_, _, x, _, _)| *x).filter(|x| x != n).collect();
+        ids.sort();
+        ids.dedup();
+        types = shared.store.types_in_many(c, ctx.tenant, &ids).await?;
+        types.insert(*n, t.clone());
+    }
+    let mut events = vec![];
+    for (on, r, x, end, other) in ends {
+        if deleted(on, x).await? {
+            continue;
+        }
+        let t = match types.get(&x) {
+            Some(t) => t.clone(),
+            None if new_object.is_some() => vec![],
+            None => shared.store.types_in(c, ctx.tenant, x).await?,
+        };
+        events.push((on, t, x, end, other, r));
+    }
+    let mut others: Vec<(Uuid, &'static str)> = vec![];
+    if !named.is_empty() {
+        for (_, _, x, _, o, _) in &events {
+            for y in [*x, *o] {
+                if !named.contains(&y) && !others.iter().any(|(z, _)| *z == y) {
+                    others.push((y, generic));
+                }
+            }
+        }
+    }
+    Ok(LinkPlan { events, unnamed, new, others })
+}
+
+/// Whether module code watches links in the tenant at all: a hook on `link` of an active module,
+/// or a transaction hook (which sees the objects linked). The kernel's own links of a new object
+/// are laid out for hooks only then.
+fn links_watched(model: &Model, inactive: &BTreeSet<String>) -> bool {
+    transaction::record(model, inactive) != transaction::Record::Nothing
+        || model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)).any(|m| m.hooks.iter().any(|h| h.on == "link"))
+}
+
+/// `e` without the ids of `unnamed` (wholes taken from a model object or a clone's source):
+/// parameters that mention one are left out, the description and hint name none.
+fn unnamed_in(mut e: BaseError, unnamed: &[Uuid]) -> BaseError {
+    if unnamed.is_empty() {
+        return e;
+    }
+    let ids: Vec<String> = unnamed.iter().map(Uuid::to_string).collect();
+    e.params.retain(|_, v| {
+        let t = v.to_string();
+        !ids.iter().any(|i| t.contains(i.as_str()))
+    });
+    for i in &ids {
+        e.description = e.description.replace(i.as_str(), "(a whole)");
+        if let Some(h) = &mut e.hint {
+            *h = h.replace(i.as_str(), "(a whole)");
+        }
+    }
+    e
+}
+
+/// The answer to a link hook that failed with `e` (`params`: what the hook was given). When the
+/// link has a whole of `unnamed` at one end that the caller cannot read, one generic error
+/// (`create.link_refused`, `clone.link_refused`) without anything of the hook's, which also stands
+/// for a failure of a nested `call` or `order` of the hook: a refusal must not tell the caller how
+/// a module sees a whole it cannot read. Otherwise the hook's own error, naming no whole of
+/// `unnamed`.
+async fn hook_refusal(shared: &Shared, ctx: &Ctx, e: BaseError, params: &Value) -> BaseError {
+    let named: Vec<(Uuid, &'static str)> = {
+        let text = params.to_string();
+        let g = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().filter(|(w, _)| text.contains(&w.to_string())).map(|(w, id)| (*w, *id)).collect()
+    };
+    if !named.is_empty() {
+        let ids: Vec<Uuid> = named.iter().map(|(w, _)| *w).collect();
+        let unreadable = {
+            let mut g = shared.session.lock().await;
+            match g.as_mut() {
+                Some(s) => s.unreadable(&shared.store, &mut ctx.clone(), &ids).await,
+                None => Ok(ids.clone()),
+            }
+        };
+        // a failed read: as if unreadable (the generic error says least)
+        let unreadable = unreadable.unwrap_or(ids);
+        if let Some((_, id)) = named.iter().find(|(w, _)| unreadable.contains(w)) {
+            let generic = retry_or(e, id);
+            shared.replace_failure(&generic);
+            return generic;
+        }
+    }
+    shared.scrub(e)
 }
 
 /// Hooks on link or unlink at end `end` of objects of these types, in this phase.
@@ -1683,11 +2252,17 @@ fn hooks_for_link<'a>(
     phase: &str,
     types: &[String],
     end: &str,
+    reference: &str,
 ) -> Vec<(&'a str, &'a HookDef)> {
     let mut out = vec![];
     for m in model.catalog.modules.iter().filter(|m| !inactive.contains(&m.name)) {
         for h in &m.hooks {
             if h.filter.is_some() || h.on != on || h.phase != phase || h.end.as_deref() != Some(end) {
+                continue;
+            }
+            // the end as the hook's module means it (its own types first): a link of a reference
+            // of another module with an end of the same name is not the hook's
+            if i3cm_core::paths::step_for(model, &h.type_name, end, Some(&m.name)).is_ok_and(|s| s.reference != reference) {
                 continue;
             }
             if hook_sees(model, types, &m.name, &h.type_name) {
@@ -1710,7 +2285,15 @@ async fn settle_rules(shared: &Shared, ctx: &mut Ctx) -> IResult<()> {
 async fn run_commit_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult<()> {
     let todo: Vec<CommitHook> = shared.commit.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (module, op, _, params) in todo {
-        hook_frame(rt, shared, ctx, &module, &op, 0, false, params).await?;
+        if let Err(e) = hook_frame(rt, shared, ctx, &module, &op, 0, false, params.clone()).await {
+            // a part a delete took along (see `cascade_events`), by any event the hook ran for
+            let cascaded =
+                std::iter::once(&params).chain(params["triggers"].as_array().into_iter().flatten()).any(|t| !t["deletedWith"].is_null());
+            if cascaded && let Some(part) = params["id"].as_str().and_then(|x| Uuid::parse_str(x).ok()) {
+                return Err(part_refusal(shared, ctx, e, part).await);
+            }
+            return Err(hook_refusal(shared, ctx, e, &params).await);
+        }
     }
     Ok(())
 }
@@ -1752,8 +2335,11 @@ fn foreign_settings(model: &Model, t: &str, module: &str) -> bool {
 /// extends `hook_type`, not counting the settings of other modules (a person's settings reach
 /// module code only of their own module). Only that facet is left out: the object's other types
 /// keep the hooks of their modules, whatever else the object carries.
+///
+/// A hook on a type of a save conflict never runs (the module check refuses one as well).
 fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, module: &str, hook_type: &str) -> bool {
-    types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
+    !i3cm_core::checker::is_save_conflict_type(hook_type)
+        && types.into_iter().any(|t| !foreign_settings(model, t, module) && (t == hook_type || model.is_a(t, hook_type)))
 }
 
 /// Whether a hook of `module` on a filter over `filter_type` sees an object of `types` (as it is
@@ -1762,7 +2348,7 @@ fn hook_sees<'a>(model: &Model, types: impl IntoIterator<Item = &'a String>, mod
 /// settings; an object without a type of the filter's (its state before is unknown: a delete in
 /// a long transaction) is left out only when all that is known of it are such settings.
 fn filter_hook_sees(model: &Model, types: &[String], module: &str, filter_type: &str) -> bool {
-    if foreign_settings(model, filter_type, module) {
+    if foreign_settings(model, filter_type, module) || i3cm_core::checker::is_save_conflict_type(filter_type) {
         return false;
     }
     let matching: Vec<&String> = types.iter().filter(|t| *t == filter_type || model.is_a(t, filter_type)).collect();
@@ -1812,8 +2398,15 @@ async fn membership(rt: &Inner, shared: &Shared, ctx: &Ctx, id: Uuid) -> IResult
     let g = shared.session.lock().await;
     let s = g.as_ref().ok_or_else(|| BaseError::internal("order lost its session"))?;
     let mut out = BTreeSet::new();
+    // the object's types (implied ones included) first, in one statement: a filter over a type
+    // it is not (itself, implied or through `extends`) is not asked
+    let types: BTreeSet<String> =
+        if rt.bound.len() > 1 { shared.store.types_in(s.client(), ctx.tenant, id).await?.into_iter().collect() } else { BTreeSet::new() };
     for (i, b) in rt.bound.iter().enumerate() {
         if !bound_active(b, &ctx.inactive) {
+            continue;
+        }
+        if rt.bound.len() > 1 && !shared.store.model.set_is_a(&types, &b.type_name) {
             continue;
         }
         if shared.store.object_matches(s.client(), ctx, &b.type_name, &b.filter, id).await? {
@@ -1892,41 +2485,55 @@ async fn note_before(rt: &Inner, shared: &Shared, ctx: &Ctx, op: &Op) -> IResult
             }
         }
     }
+    for id in &ids {
+        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+            continue;
+        }
+        let m = membership(rt, shared, ctx, *id).await?;
+        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(m);
+    }
     if matches!(op, Op::Delete { .. }) {
         // `leave` hooks fired by the delete learn the state before it (what the caller may read)
         let g = shared.session.lock().await;
         if let Some(s) = g.as_ref() {
+            // the states kept so far: at most OLD_MAX per order (the rest leave with `old: null`)
+            let mut kept = shared.old.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|v| !v.is_null()).count();
             for id in &ids {
+                if shared.old.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                    continue;
+                }
+                // only an object in a bound filter can leave one: no state for the others
+                let member = shared.trans.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|m| !m.is_empty());
+                if !member || kept >= OLD_MAX {
+                    shared.old.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, Value::Null);
+                    continue;
+                }
                 // the state as `get` shows it, references included; null if the caller cannot
                 // read it (the hook still learns that the object was deleted)
                 let old = match shared.store.view_in(s.client(), ctx, *id, "en").await {
                     Ok(v) => {
                         let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-                        if let (Some(o), Ok((refs, truncated))) =
+                        if let (Some(o), Ok(refs)) =
                             (out.as_object_mut(), shared.store.references_in(s.client(), ctx, *id, REFS_PER_END).await)
                         {
-                            o.insert("references".into(), json!(refs));
-                            if !truncated.is_empty() {
-                                o.insert("referencesTruncated".into(), json!(truncated));
-                            }
+                            refs.put(o);
                         }
                         out
                     }
                     Err(_) => Value::Null,
                 };
+                kept += usize::from(!old.is_null());
                 shared.old.lock().unwrap_or_else(|e| e.into_inner()).entry(*id).or_insert(old);
             }
         }
     }
-    for id in ids {
-        if shared.trans.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id) {
-            continue;
-        }
-        let m = membership(rt, shared, ctx, id).await?;
-        shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_insert(m);
-    }
     Ok(())
 }
+
+/// The most states before a delete (`old` of a `leave` hook) one order or request keeps, as many
+/// as `_written` names one by one; the hooks of further deleted objects get `deleted` without
+/// `old`.
+pub(crate) const OLD_MAX: usize = i3cm_store::order::WRITTEN_MAX;
 
 /// At the end of an order: run the filter hooks of every object written in it that entered or
 /// left a bound filter (state at first touch against now); what they write is evaluated again,
@@ -2018,6 +2625,15 @@ async fn settle(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx) -> IResult
 fn hook_op_json(op: &Op) -> Value {
     match op {
         Op::Attach { id, type_name, values } => json!({ "op": "attach", "id": id, "types": { type_name.clone(): values } }),
+        // an object of a clone: as a `create` of the types and values taken over, in its first
+        // room (`null` for a room of the source the caller cannot read)
+        Op::CloneOne { step } => {
+            let mut o = json!({ "op": "create", "room": step.hook_room, "types": step.types });
+            if let Some(l) = &step.local {
+                o["ref"] = json!(l);
+            }
+            o
+        }
         _ => serde_json::to_value(op).unwrap_or(Value::Null),
     }
 }
@@ -2048,6 +2664,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
     let skipped = {
         let mut gs = shared.session.lock().await;
         let s = gs.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+        s.drop_reserved(op);
         s.frozen_guard_end(g, ctx, op, r.as_ref().err()).await?
     };
     if skipped {
@@ -2063,6 +2680,33 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
 }
 
 async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
+    // a clone: laid out first (read, `object.no_clone`, the rights to create), then each of its
+    // objects is created with the create hooks of its types
+    if matches!(op, Op::Clone { .. }) {
+        let steps = {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.check_before_hooks(&shared.store, ctx, op).await?;
+            s.clone_plan(&shared.store, ctx, op).await?
+        };
+        let mut root = None;
+        for step in &steps {
+            let c = Box::pin(apply_hooked(rt, shared, ctx, step, depth)).await?;
+            root = root.or(c);
+        }
+        return Ok(root);
+    }
+    // the source of an object of a clone (hook parameter `clonedFrom`)
+    let cloned_from = match op {
+        Op::CloneOne { step } => Some(step.from),
+        _ => None,
+    };
+    let with_source = |mut p: Value| {
+        if let (Some(f), Some(o)) = (cloned_from, p.as_object_mut()) {
+            o.insert("clonedFrom".into(), json!(f));
+        }
+        p
+    };
     // an object the caller cannot read does not exist for it: no hook sees the operation, which
     // is refused as without hooks (after the guards for invited agents), and nothing is written
     {
@@ -2071,7 +2715,45 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         s.check_before_hooks(&shared.store, ctx, op).await?;
     }
     let ev = hook_event(shared, ctx, op).await?;
-    let links = link_events(shared, ctx, &rt.model, op).await?;
+    // a `create` with `sameWholeAs`: its id and links to the wholes laid out now, so the link
+    // hooks see them like explicit links (only when module code watches links)
+    let planned = match op {
+        Op::Create { same_whole_as: Some(_), .. } if links_watched(&rt.model, &ctx.inactive) => {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.reserve_create(&shared.store, ctx, op).await?
+        }
+        _ => None,
+    };
+    // a `link` with `replace`: the links it ends laid out now, so their unlink hooks run as for
+    // an explicit unlink (the link refuses if they change before it runs)
+    let replaced = match op {
+        Op::Link { replace: true, .. } => {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.reserve_replace(&shared.store, ctx, op).await?
+        }
+        _ => vec![],
+    };
+    let LinkPlan { events: links, unnamed, new, others } = link_events(shared, ctx, &rt.model, op, planned, replaced).await?;
+    if !unnamed.is_empty() {
+        shared.unnamed.lock().unwrap_or_else(|e| e.into_inner()).extend(unnamed.iter().copied());
+    }
+    // the other ends of links a replacing link or an unlink at an end ends, where hooks hear of
+    // them: those the caller cannot read are named by no answer, and a hook refusing over one is
+    // the generic `link.replace_refused` or `unlink.refused`
+    if !others.is_empty() {
+        let ids: Vec<Uuid> = others.iter().map(|(x, _)| *x).collect();
+        let hidden = {
+            let mut g = shared.session.lock().await;
+            let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
+            s.unreadable(&shared.store, ctx, &ids).await?
+        };
+        let mut u = shared.unnamed.lock().unwrap_or_else(|e| e.into_inner());
+        for (x, id) in others.into_iter().filter(|(x, _)| hidden.contains(x)) {
+            u.entry(x).or_insert(id);
+        }
+    }
     let op_json = hook_op_json(op);
     let typed = Box::pin(typing_event(&rt.model, shared, ctx, op)).await?;
     if let Some((on, types, id, t)) = &typed {
@@ -2082,15 +2764,47 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
     }
     if let Some((on, types, id, tt)) = &ev {
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "before", types, tt.as_deref()) {
-            let params = json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
+            let params = with_source(
+                json!({ "phase": "before", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json }),
+            );
             // before freezing the hook may still write (render, complete the object)
             hook_frame(rt, shared, ctx, module, &h.op, depth, *on == "freeze", params).await?;
         }
     }
+    // a delete takes its parts along: the delete hooks of the parts' other modules run for them
+    // (a refusal refuses the delete), before anything is deleted
+    let cascade = Box::pin(cascade_events(rt, shared, ctx, op, &ev)).await?;
+    let named = ev.as_ref().and_then(|(_, _, id, _)| *id);
+    let part_params = |phase: &str, h: &HookDef, p: &PartEvent| {
+        let mut v = json!({ "phase": phase, "on": "delete", "type": h.type_name, "id": p.id, "textType": null, "deleted": false, "deletedWith": named });
+        if phase != "commit" {
+            v["op"] = op_json.clone();
+        }
+        v
+    };
+    for p in &cascade {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "before", &p.types, None) {
+            if !p.modules.contains(module) {
+                continue;
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, false, part_params("before", h, p)).await {
+                return Err(part_refusal(shared, ctx, e, p.id).await);
+            }
+        }
+    }
     let link_params = |phase: &str, h: &HookDef, (on, _, id, end, other, reference): &LinkEvent| json!({ "phase": phase, "on": on, "type": h.type_name, "id": id, "end": end, "other": other, "reference": reference, "op": op_json });
     for le in &links {
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, false, link_params("before", h, le)).await?;
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "before", &le.1, &le.3, &le.5) {
+            let mut params = link_params("before", h, le);
+            // a link the kernel makes for a new object: which end does not exist yet
+            match new {
+                Some(n) if n == le.2 => params["new"] = json!("id"),
+                Some(n) if n == le.4 => params["new"] = json!("other"),
+                _ => {}
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, false, params.clone()).await {
+                return Err(hook_refusal(shared, ctx, e, &params).await);
+            }
         }
     }
     note_before(rt, shared, ctx, op).await?;
@@ -2101,35 +2815,41 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         Op::Unhide { id } => hidden_before(rt, shared, ctx, id).await?,
         _ => vec![],
     };
-    let created = {
+    let (created, seated) = {
         let mut g = shared.session.lock().await;
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
         // also after a failed operation: what it did stays in the open transaction (or, at a
         // frozen object in a lifecycle hook, is undone with the guard in `apply_with_hooks`)
-        s.apply(&shared.store, ctx, op).await?
+        let created = s.apply(&shared.store, ctx, op).await?;
+        (created, s.take_seat_changes())
     };
     if let Some(c) = created {
         shared.trans.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_default();
     }
-    // a freeze goes through (the caller may freeze), or an `@autoFreeze` type is created
+    // a freeze goes through (the caller may freeze), or an `@autoFreeze` type is created (not
+    // by a clone: it is frozen only by an explicit `freeze`)
+    let auto_frozen = |types: &Vec<String>| cloned_from.is_none() && created.is_some() && rt.model.auto_freezes(types.iter());
     let freezes = match &ev {
-        Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && created.is_some() && rt.model.auto_freezes(types.iter())),
+        Some((on, types, _, _)) => *on == "freeze" || (*on == "create" && auto_frozen(types)),
         None => false,
     };
     Box::pin(transaction::note_op(rt, shared, ctx, op, created, &links, pre, freezes)).await?;
+    transaction::note_parts_deleted(rt, shared, ctx, &cascade);
     if !was_hidden.is_empty() {
         shown_again(rt, shared, ctx, &was_hidden).await?;
     }
     if let Some((on, types, id, tt)) = &ev {
         let id = id.or(created);
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "after", types, tt.as_deref()) {
-            let params = json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json });
+            let params = with_source(
+                json!({ "phase": "after", "on": on, "type": h.type_name, "id": id, "textType": tt, "deleted": matches!(op, Op::Text { content: None, .. }), "op": op_json }),
+            );
             hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
         }
         // one event counts once per hook operation and type, however many of its hooks match it
         let mut noted: Vec<(&str, &str, Value)> = vec![];
         for (module, h) in hooks_for(&rt.model, &ctx.inactive, on, "commit", types, tt.as_deref()) {
-            let p = json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt });
+            let p = with_source(json!({ "phase": "commit", "on": on, "type": h.type_name, "id": id, "textType": tt }));
             if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
                 continue;
             }
@@ -2138,7 +2858,7 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         }
         // created with an `@autoFreeze` type: it is frozen at the end of the order, so the freeze
         // hooks run as for the operation `freeze`
-        if *on == "create" && created.is_some() && rt.model.auto_freezes(types.iter()) {
+        if *on == "create" && auto_frozen(types) {
             for (module, h) in hooks_for(&rt.model, &ctx.inactive, "freeze", "before", types, None) {
                 let params = json!({ "phase": "before", "on": "freeze", "type": h.type_name, "id": id, "textType": null, "deleted": false, "op": op_json });
                 hook_frame(rt, shared, ctx, module, &h.op, depth, true, params).await?;
@@ -2169,12 +2889,43 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
             shared.note_commit(module, &h.op, Some(*id), p);
         }
     }
+    // the parts a delete took along: their other modules' after hooks, and commit hooks noted
+    for p in &cascade {
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "after", &p.types, None) {
+            if !p.modules.contains(module) {
+                continue;
+            }
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, true, part_params("after", h, p)).await {
+                return Err(part_refusal(shared, ctx, e, p.id).await);
+            }
+        }
+        let mut noted: Vec<(&str, &str)> = vec![];
+        for (module, h) in hooks_for(&rt.model, &ctx.inactive, "delete", "commit", &p.types, None) {
+            if !p.modules.contains(module) || noted.contains(&(module, h.op.as_str())) {
+                continue;
+            }
+            noted.push((module, &h.op));
+            shared.note_commit(module, &h.op, Some(p.id), part_params("commit", h, p));
+        }
+    }
+    // each change of seating, for the `seat` hooks of the room kind (phase after)
+    for c in &seated {
+        for m in rt.model.catalog.modules.iter().filter(|m| !ctx.inactive.contains(&m.name)) {
+            for h in m.hooks.iter().filter(|h| h.on == "seat" && h.kind.as_deref() == Some(c.kind.as_str())) {
+                let params = json!({ "phase": "after", "on": "seat", "room": c.room, "kind": c.kind, "seat": c.seat, "holder": c.holder, "change": if c.add { "add" } else { "remove" } });
+                hook_frame(rt, shared, ctx, &m.name, &h.op, depth, true, params).await?;
+            }
+        }
+    }
     for le in &links {
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3) {
-            hook_frame(rt, shared, ctx, module, &h.op, depth, true, link_params("after", h, le)).await?;
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "after", &le.1, &le.3, &le.5) {
+            let params = link_params("after", h, le);
+            if let Err(e) = hook_frame(rt, shared, ctx, module, &h.op, depth, true, params.clone()).await {
+                return Err(hook_refusal(shared, ctx, e, &params).await);
+            }
         }
         let mut noted: Vec<(&str, &str, Value)> = vec![];
-        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3) {
+        for (module, h) in hooks_for_link(&rt.model, &ctx.inactive, le.0, "commit", &le.1, &le.3, &le.5) {
             let mut p = link_params("commit", h, le);
             p.as_object_mut().map(|o| o.remove("op"));
             if noted.iter().any(|(m, o, q)| *m == module && *o == h.op && *q == p) {
@@ -2209,6 +2960,13 @@ pub struct PaneCheck {
 fn room_fields(op: &Op) -> Vec<&str> {
     match op {
         Op::Create { room, same_rooms_as, .. } => {
+            let fallback = match same_rooms_as {
+                Some(SameRooms::WithFallback(w)) => w.fallback.as_deref(),
+                _ => None,
+            };
+            room.as_deref().into_iter().chain(fallback).collect()
+        }
+        Op::Clone { room, same_rooms_as, .. } => {
             let fallback = match same_rooms_as {
                 Some(SameRooms::WithFallback(w)) => w.fallback.as_deref(),
                 _ => None,
@@ -2262,6 +3020,11 @@ fn hook_only_error(module: &str, op: &str) -> BaseError {
         .hint("the operation runs only as a hook of its module; call the operation the module offers for this instead")
 }
 
+fn kernel_only_error(module: &str, op: &str) -> BaseError {
+    BaseError::conflict("operation.kernel_only", "the operation runs only when the kernel starts it for a caller")
+        .with("op", format!("{module}:{op}"))
+}
+
 /// The error of a module whose code changed after the start check.
 pub fn code_changed(module: &str) -> BaseError {
     BaseError::invalid(
@@ -2297,13 +3060,12 @@ async fn hook_frame(
     // a module still waiting for its lifecycle hooks refuses the order its hooks are called in
     module_gate_in(rt, shared, ctx.tenant, module).await.map_err(|e| e.with("hook", format!("{module}:{op}")))?;
     // a hook never writes for the person of the order that fired it (its own `order` sets the
-    // requester anew as well)
+    // requester anew as well), nor with what that order confirmed
     let mut hctx = ctx.clone();
     hctx.order.requester = None;
-    if shared.per_hook.load(Ordering::SeqCst) {
-        shared.fresh_deadline(rt);
-    }
-    match Box::pin(run_frame(
+    hctx.order.confirm.clear();
+    shared.hook_starts(rt)?;
+    let ran = Box::pin(run_frame(
         rt.clone(),
         shared.clone(),
         hctx,
@@ -2312,15 +3074,18 @@ async fn hook_frame(
         depth + 1,
         writable,
         "hook",
+        ("hook", params["phase"].as_str().unwrap_or_default(), params["on"].as_str().unwrap_or_default()),
         params.to_string(),
         Asked::default(),
     ))
-    .await
-    {
+    .await;
+    shared.hook_ended();
+    match ran {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) => Err(module_error(&e).with("hook", format!("{module}:{op}"))),
         // the deadline ran out inside the hook: a timeout, as for an operation
         Err(trap) => {
+            tracing::warn!(hook = %format!("{module}:{op}"), timeout = is_timeout(&trap), "hook failed, order aborted: {trap:#}");
             Err(BaseError::invalid(if is_timeout(&trap) { "module.timeout" } else { "module.trap" }, "hook failed, order aborted")
                 .with("hook", format!("{module}:{op}"))
                 .with("detail", format!("{trap:#}")))
@@ -2328,7 +3093,11 @@ async fn hook_frame(
     }
 }
 
-/// One frame: fresh store and instance of the module, a new handle, call `run`.
+/// One frame (see [`frame`]), timed: a line of the log per call of module code, at `info` from
+/// the threshold of [`call_log_ms`] on, else at `debug`. `call` is the kind (`operation`,
+/// `lifecycle`, `hook`, `view provider` or `call` from other module code) with the phase and
+/// event of a hook (empty for the others). A nested call has its own line; its time counts in
+/// its caller's as well.
 #[allow(clippy::too_many_arguments)]
 async fn run_frame(
     rt: Arc<Inner>,
@@ -2339,17 +3108,89 @@ async fn run_frame(
     depth: u32,
     writable: bool,
     reason: &'static str,
+    call: (&'static str, &str, &str),
     params: String,
     asked: Asked,
 ) -> wasmtime::Result<std::result::Result<String, String>> {
-    let pre = rt.pres.get(&module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
+    let started = std::time::Instant::now();
+    let tenant = ctx.tenant;
+    let r = frame(&rt, order, ctx, &module, &op, depth, writable, reason, params, asked).await;
+    log_call(&rt, &module, &op, call, tenant, started.elapsed(), &r);
+    r
+}
+
+/// An error id as a module returned it, if it looks like one (`[a-z0-9_.:-]`, at most 100
+/// characters, case ignored); anything else is logged as `invalid_id` (no data of the module's
+/// in the log).
+fn id_shaped(id: &str) -> &str {
+    let ok = !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+    if ok { id } else { "invalid_id" }
+}
+
+/// The line of [`run_frame`]: module and its version, kind, operation, a hook's phase and event,
+/// tenant, `duration_ms` and `outcome` (`ok`, the error id the code returned, `trap`, `timeout`,
+/// or `error` when the code did not start or a host call failed); never arguments, answers or
+/// other data. Fields are only computed for a line that is written.
+fn log_call(
+    rt: &Inner,
+    module: &str,
+    op: &str,
+    (kind, phase, on): (&'static str, &str, &str),
+    tenant: Uuid,
+    took: Duration,
+    r: &wasmtime::Result<std::result::Result<String, String>>,
+) {
+    let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+    let version = || rt.model.catalog.modules.iter().find(|m| m.name == module).and_then(|m| m.version.clone()).unwrap_or_default();
+    let outcome = || match r {
+        Ok(Ok(_)) => "ok".to_string(),
+        Ok(Err(e)) => id_shaped(&module_error(e).error_id).to_string(),
+        Err(trap) if is_timeout(trap) => "timeout".to_string(),
+        Err(e) if e.downcast_ref::<wasmtime::Trap>().is_some() => "trap".to_string(),
+        Err(_) => "error".to_string(),
+    };
+    macro_rules! line {
+        ($level:ident) => {
+            tracing::$level!(module, version = ?version(), kind, op, phase, on, tenant = %tenant, duration_ms = ms, outcome = ?outcome(), "module call")
+        };
+    }
+    if ms >= rt.call_log_ms.load(Ordering::Relaxed) {
+        line!(info);
+    } else {
+        line!(debug);
+    }
+}
+
+/// One frame: fresh store and instance of the module, a new handle, call `run`.
+#[allow(clippy::too_many_arguments)]
+async fn frame(
+    rt: &Arc<Inner>,
+    order: Arc<Shared>,
+    ctx: Ctx,
+    module: &str,
+    op: &str,
+    depth: u32,
+    writable: bool,
+    reason: &'static str,
+    params: String,
+    asked: Asked,
+) -> wasmtime::Result<std::result::Result<String, String>> {
+    let pre = rt.pres.get(module).ok_or_else(|| wasmtime::format_err!("no code for module {module}"))?.clone();
     let limits = match order.memory {
         Some(m) => wasmtime::StoreLimitsBuilder::new().memory_size(m).build(),
         None => wasmtime::StoreLimits::default(),
     };
     let mut store = wasmtime::Store::new(
         &rt.engine,
-        HostState { limits, table: ResourceTable::new(), wasi: WasiCtx::builder().build(), rt: rt.clone(), order: order.clone() },
+        HostState {
+            limits,
+            table: ResourceTable::new(),
+            wasi: WasiCtx::builder().build(),
+            rt: rt.clone(),
+            order: order.clone(),
+            raw: Default::default(),
+            blockers_memo: Default::default(),
+        },
     );
     if order.memory.is_some() {
         store.limiter(|s| &mut s.limits);
@@ -2369,7 +3210,7 @@ async fn run_frame(
     {
         let mut g = order.session.lock().await;
         if let Some(s) = g.as_mut() {
-            let _ = s.audit(&ctx, depth as i32, Some(&module), Some(&op), "run", None).await;
+            let _ = s.audit(&ctx, depth as i32, Some(module), Some(op), "run", None).await;
         }
     }
     // a data source only reads, whoever called it; what it calls inherits that
@@ -2378,16 +3219,42 @@ async fn run_frame(
     let writable = writable && !source;
     // the person's settings reach module code only for its own module
     let mut ctx = ctx;
-    ctx.subject = ctx.subject.for_module(&module);
-    let conn = store.data_mut().table.push(ConnRep { ctx, module, op: op.clone(), depth, writable, read_only, asked })?;
+    ctx.subject = ctx.subject.for_module(module);
+    // bare end names this code reads mean the ends of its module's own types
+    ctx.module_code = Some(module.to_string());
+    let conn =
+        store.data_mut().table.push(ConnRep { ctx, module: module.to_string(), op: op.to_string(), depth, writable, read_only, asked })?;
     // local names (`ref`) belong to the frame: it starts with none, and the caller's come back
     // when it returns (a module called twice may name its objects the same)
-    let outer = order.session.lock().await.as_mut().map(|s| s.swap_local(Default::default()));
-    let r = inst.call_run(&mut store, conn, &op, &params).await;
-    if let Some(names) = outer
-        && let Some(s) = order.session.lock().await.as_mut()
-    {
-        s.swap_local(names);
+    // what this code makes the database do ends with its deadline too: a statement still
+    // running then is cancelled (`module.timeout`) instead of holding the connection and its
+    // locks long after; the caller's bound comes back when it returns
+    let left_ms = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)).max(1) * TICK_MS;
+    let prev_ms = order.statement_ms.swap(left_ms, Ordering::SeqCst);
+    let outer = {
+        let mut g = order.session.lock().await;
+        match g.as_mut() {
+            Some(s) => {
+                let _ = s.limit_statements(Some(left_ms)).await;
+                Some(s.swap_local(Default::default()))
+            }
+            None => None,
+        }
+    };
+    let r = i3cm_store::context::MODULE_FRAME.scope(true, inst.call_run(&mut store, conn, op, &params)).await;
+    // back in the caller's frame: what is left of its time now (never more than it had), none
+    // for the kernel's own work
+    let back = (prev_ms > 0).then(|| {
+        let left = order.deadline_tick.load(Ordering::SeqCst).saturating_sub(rt.ticks.load(Ordering::SeqCst)).max(1) * TICK_MS;
+        left.min(prev_ms)
+    });
+    order.statement_ms.store(back.unwrap_or(0), Ordering::SeqCst);
+    if let Some(s) = order.session.lock().await.as_mut() {
+        // an aborted transaction refuses this as well; it is rolled back anyway
+        let _ = s.limit_statements(back).await;
+        if let Some(names) = outer {
+            s.swap_local(names);
+        }
     }
     r
 }
@@ -2395,6 +3262,13 @@ async fn run_frame(
 impl Host for HostState {}
 
 impl HostState {
+    /// The deadline of the running module code as a point in time (side requests end with it).
+    fn until(&self) -> std::time::Instant {
+        let left = self.order.deadline_tick.load(Ordering::SeqCst).saturating_sub(self.rt.ticks.load(Ordering::SeqCst)) * TICK_MS;
+        let now = std::time::Instant::now();
+        now.checked_add(Duration::from_millis(left)).unwrap_or(now + ORDER_TIMEOUT * END_BUDGET_FACTOR as u32)
+    }
+
     /// `may` of every WIT version: `on` says what `create@ns:Type` on an object that is not a
     /// room asks (0.10.0: as a create like that object, with `fallback`; older: in its rooms).
     async fn may_as(
@@ -2405,6 +3279,23 @@ impl HostState {
         on: i3cm_store::CreateOn,
         fallback: Option<String>,
         except_own: bool,
+    ) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_for(s, id, art, on, fallback, except_own, false).await
+    }
+
+    /// `may` for the handle's identity, or (`caller`) for the person whose request started the
+    /// operation, asked only of objects the handle's identity reads (`false` for others, and
+    /// without such a person).
+    #[allow(clippy::too_many_arguments)]
+    async fn may_for(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        art: String,
+        on: i3cm_store::CreateOn,
+        fallback: Option<String>,
+        except_own: bool,
+        caller: bool,
     ) -> wasmtime::Result<std::result::Result<bool, String>> {
         let c = self.conn(&s)?;
         // "write" or "write@ns:Type": the right on the whole object or on one of its types
@@ -2465,6 +3356,19 @@ impl HostState {
             places => places,
         };
         let own = except_own.then_some(c.module.as_str());
+        if caller {
+            let Some(req) = c.asked.requester else { return Ok(Ok(false)) };
+            match self.order.store.readable_on(sess.client(), &c.ctx, uid).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(false)),
+                Err(e) => return Ok(Err(err(e))),
+            }
+            let ctx = match self.order.store.ctx_on(sess.client(), c.ctx.tenant, req.account).await {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(err(e))),
+            };
+            return Ok(self.order.store.may_on_except(sess.client(), &ctx, uid, art, only.as_deref(), on, own).await.map_err(err));
+        }
         Ok(self.order.store.may_on_except(sess.client(), &c.ctx, uid, art, only.as_deref(), on, own).await.map_err(err))
     }
 
@@ -2580,11 +3484,23 @@ impl HostState {
             }
         }
         // `conflicts` is the key of the look ahead in the answer: no object may be named so
-        if ops.iter().any(|o| matches!(o, Op::Create { local: Some(l), .. } if l == "conflicts")) {
+        let local_of = |o: &Op| match o {
+            Op::Create { local: Some(l), .. } | Op::Clone { local: l, .. } => Some(l.clone()),
+            _ => None,
+        };
+        if ops.iter().any(|o| local_of(o).as_deref() == Some("conflicts")) {
             return Ok(Err(err(BaseError::invalid("order.bad_local", "`conflicts` is reserved in the answer of order()")
                 .with("ref", "conflicts")
                 .hint("name the object differently"))));
         }
+        // `cloned` is the key of what the clones report, in an order with a clone
+        let cloning = ops.iter().any(|o| matches!(o, Op::Clone { .. }));
+        if cloning && ops.iter().any(|o| local_of(o).as_deref() == Some("cloned")) {
+            return Ok(Err(err(BaseError::invalid("order.bad_local", "`cloned` is reserved in the answer of an order() with a clone")
+                .with("ref", "cloned")
+                .hint("name the object differently"))));
+        }
+        let mut cloned = Map::new();
         let mut created = Map::new();
         // every room-valued field (`room`, the fallback of `sameRoomsAs`, `from` of a move) may
         // name a room of this module
@@ -2624,6 +3540,16 @@ impl HostState {
                         let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
                         Op::Move { id, room: named(room), from: from.map(named) }
                     }
+                    Op::Clone { id, local, room, same_rooms_as, types } => {
+                        let named = |r: String| rooms.get(&r).map(|u| u.to_string()).unwrap_or(r);
+                        let same_rooms_as = match same_rooms_as {
+                            Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback })) => {
+                                Some(SameRooms::WithFallback(i3cm_store::order::SameRoomsOf { of, fallback: fallback.map(named) }))
+                            }
+                            other => other,
+                        };
+                        Op::Clone { id, local, room: room.map(named), same_rooms_as, types }
+                    }
                     Op::Place { id, room } if rooms.contains_key(&room) => Op::Place { id, room: rooms[&room].to_string() },
                     Op::Remove { id, room } if rooms.contains_key(&room) => Op::Remove { id, room: rooms[&room].to_string() },
                     o => o,
@@ -2642,16 +3568,24 @@ impl HostState {
         for (i, op) in ops.iter().enumerate() {
             match apply_with_hooks(&self.rt, &self.order, &mut ctx, op, depth).await {
                 Ok(Some(id)) => {
-                    let key = match op {
-                        Op::Create { local: Some(l), .. } => l.clone(),
-                        _ => i.to_string(),
-                    };
+                    let key = local_of(op).unwrap_or_else(|| i.to_string());
+                    if matches!(op, Op::Clone { .. }) {
+                        let g = self.order.session.lock().await;
+                        if let Some(r) = g.as_ref().and_then(|sess| sess.clone_report(id)) {
+                            cloned.insert(key.clone(), r);
+                        }
+                    }
                     created.insert(key, Value::String(id.to_string()));
                 }
                 Ok(None) => {}
                 Err(e) => {
                     return Ok(Err(err(e.with("op_index", i))));
                 }
+            }
+            // a protection set or lifted acts at once for the frame: its later reads and orders
+            // see the new state (each order() starts from the frame's context)
+            if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
+                self.table.get_mut(&s)?.ctx.subject.protected = ctx.subject.protected.clone();
             }
             let mut g = self.order.session.lock().await;
             if let Some(sess) = g.as_mut() {
@@ -2690,6 +3624,9 @@ impl HostState {
             }
         };
         created.insert("conflicts".into(), Value::Array(conflicts));
+        if cloning {
+            created.insert("cloned".into(), Value::Object(cloned));
+        }
         Ok(Ok(Ordered::Done(Value::Object(created).to_string())))
     }
 
@@ -2712,15 +3649,20 @@ impl HostState {
         let audit = Audit { module: ctx.order.module.clone(), function: Some("order".into()), tool: None };
         let order = Order { ops, ..Default::default() };
         let (inner, store) = (self.rt.clone(), self.order.store.clone());
-        let res = Box::pin(side(&store, async {
+        let until = Some(self.until());
+        let res = Box::pin(side(&store, until, async {
             let session = store.begin(&ctx, &audit).await?;
             execute_session(&inner, &store, session, &mut ctx, &order).await
         }))
         .await;
         match res {
             Ok(r) => {
+                let cloning = order.ops.iter().any(|o| matches!(o, Op::Clone { .. }));
                 let mut m: Map<String, Value> = r.created.into_iter().map(|(k, v)| (k, Value::String(v.to_string()))).collect();
                 m.insert("conflicts".into(), Value::Array(vec![]));
+                if cloning {
+                    m.insert("cloned".into(), Value::Object(r.cloned.into_iter().collect()));
+                }
                 Ok(Value::Object(m).to_string())
             }
             Err(e) => {
@@ -2754,6 +3696,9 @@ impl HostState {
         if hook_only(&self.rt.model, module, name) {
             return Ok(Err(err(hook_only_error(module, name))));
         }
+        if op_def(&self.rt.model, module, name).is_some_and(|d| d.kernel_only) {
+            return Ok(Err(err(kernel_only_error(module, name))));
+        }
         // an operation only a request starts: no module code calls it, not even its own module's
         if direct_only(&self.rt.model, module, name) {
             return Ok(Err(err(direct_only_error(module, name))));
@@ -2775,6 +3720,7 @@ impl HostState {
             depth,
             writable,
             reason,
+            ("call", "", ""),
             params,
             asked,
         ))
@@ -2945,38 +3891,165 @@ impl HostState {
         Ok(agent_done(&order, sess, &c, if active { "agent.activate" } else { "agent.deactivate" }, res).await)
     }
 
-    /// The handle.
+    /// The handle, for a host call that may write: what the frame's reads kept is forgotten
+    /// (every host function but the plain reads takes its handle here).
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
+        self.raw.clear();
+        *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(self.table.get(r)?.clone())
     }
+
+    /// The handle, for `get`, `ends`, `query` and `blockers`, which change nothing: what the
+    /// frame's reads kept stays.
+    fn read_conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
+        Ok(self.table.get(r)?.clone())
+    }
+
+    /// `blockers` asked anew (see [`HostConnection::blockers`]).
+    async fn blockers_asked(&mut self, c: ConnRep, ids: &[String]) -> std::result::Result<String, String> {
+        let mut g = self.order.session.lock().await;
+        let Some(sess) = g.as_mut() else { return Err(err(BaseError::internal("order lost its session"))) };
+        let mut want = vec![];
+        for id in ids {
+            match sess.resolve_id(id) {
+                Some(u) => want.push(u),
+                None => return Err(err(BaseError::not_found("object.not_found", "object not found").with("id", id.clone()))),
+            }
+        }
+        let store = self.order.store.clone();
+        // asked by this module's code: a refusal reads as that of an order it would make
+        let mut ctx = c.ctx.clone();
+        ctx.order.module = Some(c.module.clone());
+        // in a request or at the end of an explicit transaction: asked against its state (its own
+        // links and locks are not someone else's)
+        if let Some((t, end)) = sess.tx_call() {
+            ctx.order.transaction = Some(t);
+            ctx.order.tx_end = end;
+        }
+        sess.blockers_if_deleted(&store, &ctx, &want, i3cm_store::order::REFERENCED_NAMED_MAX).await.map(|v| v.to_string()).map_err(err)
+    }
+
+    /// `get` and `get-with`: the object, with `references` for the ends named in `only` (all
+    /// filled ends without it; none, and no `references`, for an empty set).
+    async fn get_ends(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        only: Option<BTreeSet<String>>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let c = self.read_conn(&s)?;
+        let reads_deleted = reads_deleted(&self.order.store, &c.module);
+        let mut ctx = c.ctx;
+        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            let v = match store.view_in(sess.client(), &ctx, uid, "en").await {
+                Ok(v) => v,
+                // an object this order deleted: as it was before the order, marked `deleted`, with
+                // its links as they are now
+                Err(e) if e.error_id == "object.not_found" && reads_deleted => match deleted_here(store, sess, &mut ctx, uid).await {
+                    Ok(Some(at)) => match store.view_at_in(sess.client(), &ctx, uid, at, "en").await {
+                        // marked: the state is from before the order, the object is gone
+                        Ok(v) => i3cm_store::read::ObjectView { deleted: true, ..v },
+                        Err(e) => return Err(err(e)),
+                    },
+                    Ok(None) => return Err(err(e)),
+                    Err(e) => return Err(err(e)),
+                },
+                Err(e) => return Err(err(e)),
+            };
+            let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
+            // an empty choice of ends: no `references` at all
+            if only.as_ref().is_none_or(|o| !o.is_empty()) {
+                let refs = store.references_of(sess.client(), &ctx, uid, REFS_PER_END, only.as_ref()).await.map_err(err)?;
+                if let Some(o) = out.as_object_mut() {
+                    refs.put(o);
+                }
+            }
+            Ok(out.to_string())
+        })
+        .await)
+    }
+}
+
+/// The first kernel version whose module code reads an object its own order deleted.
+const READS_DELETED_SINCE: &str = "0.13.0-beta.2";
+
+/// Whether the code of `module` reads an object its own order deleted: only a module that names
+/// `minKernel` 0.13.0-beta.2 or later (ordered as SemVer); for any other such an object stays
+/// `object.not_found`, as older kernels answered.
+fn reads_deleted(store: &Store, module: &str) -> bool {
+    store
+        .model
+        .catalog
+        .modules
+        .iter()
+        .find(|m| m.name == module)
+        .and_then(|m| m.min_kernel.as_deref())
+        .and_then(|v| i3cm_store::tenant::version_order(Some(v), Some(READS_DELETED_SINCE)))
+        .is_some_and(|o| o != std::cmp::Ordering::Less)
+}
+
+/// Whether module code reads object `id` that its own order deleted (and could read just
+/// before): then `ctx` reads its ends with the types of the version before the delete, which is
+/// returned.
+async fn deleted_here(store: &Store, sess: &Session, ctx: &mut Ctx, id: Uuid) -> IResult<Option<i64>> {
+    let at = store.deleted_in_order(sess.client(), ctx, id, sess.txn).await?;
+    if let Some(at) = at {
+        ctx.order.read_deleted = Some((id, at));
+    }
+    Ok(at)
 }
 
 impl HostConnection for HostState {
     async fn me(&mut self, s: Resource<ConnRep>) -> wasmtime::Result<String> {
-        Ok(self.conn(&s)?.ctx.me().to_string())
+        Ok(self.read_conn(&s)?.ctx.me().to_string())
     }
 
     async fn get(&mut self, s: Resource<ConnRep>, id: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
-        let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
+        self.get_ends(s, id, None).await
+    }
+
+    async fn get_with(
+        &mut self,
+        s: Resource<ConnRep>,
+        id: String,
+        options: String,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct GetOptions {
+            #[serde(default)]
+            ends: Option<BTreeSet<String>>,
+        }
+        let o: GetOptions = if options.trim().is_empty() {
+            GetOptions::default()
+        } else {
+            match serde_json::from_str(&options) {
+                Ok(o) => o,
+                Err(e) => {
+                    return Ok(Err(err(BaseError::invalid(
+                        "module.bad_get_options",
+                        "the options of get-with are JSON {\"ends\": [\"<end>\", ...]}",
+                    )
+                    .with("detail", e.to_string()))));
+                }
+            }
+        };
+        self.get_ends(s, id, o.ends).await
+    }
+
+    async fn room_protection(&mut self, s: Resource<ConnRep>, room: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(rid) = Uuid::parse_str(&room) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room))));
+        };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        let v = match self.order.store.view_in(sess.client(), &ctx, uid, "en").await {
-            Ok(v) => v,
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let (refs, truncated) = match self.order.store.references_in(sess.client(), &ctx, uid, REFS_PER_END).await {
-            Ok(r) => r,
-            Err(e) => return Ok(Err(err(e))),
-        };
-        let mut out = serde_json::to_value(&v).unwrap_or(Value::Null);
-        if let Some(o) = out.as_object_mut() {
-            o.insert("references".into(), json!(refs));
-            if !truncated.is_empty() {
-                o.insert("referencesTruncated".into(), json!(truncated));
-            }
-        }
-        Ok(Ok(out.to_string()))
+        // in the order's transaction: what this order protected or lifted so far counts
+        Ok(self.order.store.room_protection_on(sess.client(), &ctx, rid).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn ends(
@@ -2987,27 +4060,37 @@ impl HostConnection for HostState {
         offset: u32,
         limit: u32,
     ) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let c = self.read_conn(&s)?;
+        let reads_deleted = reads_deleted(&self.order.store, &c.module);
+        let mut ctx = c.ctx;
         let Ok(uid) = Uuid::parse_str(&id) else { return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID")))) };
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        Ok(match self.order.store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
-            Ok(ids) => Ok(json!(ids).to_string()),
-            Err(e) => Err(err(e)),
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            // an object this order deleted: its links as they are now, with the rights from before
+            if reads_deleted && let Err(e) = deleted_here(store, sess, &mut ctx, uid).await {
+                return Err(err(e));
+            }
+            match store.end_ids_in(sess.client(), &ctx, uid, &end, offset as i64, limit.clamp(1, 500) as i64).await {
+                Ok(ids) => Ok(json!(ids).to_string()),
+                Err(e) => Err(err(e)),
+            }
         })
+        .await)
     }
 
     async fn query(&mut self, s: Resource<ConnRep>, t: String, filter: String) -> wasmtime::Result<std::result::Result<String, String>> {
-        let ctx = self.conn(&s)?.ctx.clone();
+        let ctx = self.read_conn(&s)?.ctx.clone();
         let f: Map<String, Value> = match serde_json::from_str(&filter) {
             Ok(Value::Object(m)) => m,
             _ if filter.trim().is_empty() => Map::new(),
             _ => return Ok(Err(err(BaseError::invalid("query.bad_filter", "filter must be a JSON object")))),
         };
-        // reserved keys page through a filter expression (no `where`: all readable objects);
-        // `equals` is equality over attributes (no paging, at most 200); a map of attributes
-        // only is the older form of `equals`
-        const PAGED: [&str; 4] = ["where", "after", "limit", "references"];
+        // reserved keys page through a filter expression (no `where`: all readable objects;
+        // `room`: only those placed in that room); `equals` is equality over attributes (no
+        // paging, at most 200); a map of attributes only is the older form of `equals`
+        const PAGED: [&str; 5] = ["where", "after", "limit", "references", "room"];
         let paged = f.keys().any(|k| PAGED.contains(&k.as_str()));
         let unknown: Vec<String> = f.keys().filter(|k| !PAGED.contains(&k.as_str()) && k.as_str() != "equals").cloned().collect();
         let equals: Option<Map<String, Value>> = match f.get("equals") {
@@ -3018,7 +4101,7 @@ impl HostConnection for HostState {
         if equals.is_some() && (paged || !unknown.is_empty()) {
             return Ok(Err(err(BaseError::invalid(
                 "query.bad_filter",
-                "equals takes no other keys (no limit, after, where or references)",
+                "equals takes no other keys (no limit, after, where, room or references)",
             )
             .with("keys", f.keys().cloned().collect::<Vec<_>>()))));
         }
@@ -3027,60 +4110,69 @@ impl HostConnection for HostState {
         }
         let g = self.order.session.lock().await;
         let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
-        if paged {
-            let w = match f.get("where") {
-                None | Some(Value::Null) => "",
-                Some(Value::String(w)) => w.as_str(),
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_filter", "where must be a string")))),
-            };
-            let after = match f.get("after") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(a)) => match Uuid::parse_str(a) {
-                    Ok(u) => Some(u),
-                    Err(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-                },
-                Some(_) => return Ok(Err(err(BaseError::invalid("query.bad_after", "after must be an object id")))),
-            };
-            let limit = match f.get("limit") {
-                None | Some(Value::Null) => 100,
-                Some(l) => match l.as_i64() {
-                    Some(n) => n,
-                    None => {
-                        return Ok(Err(err(
-                            BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())
-                        )));
-                    }
-                },
-            };
-            let (items, next) = match self.order.store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(err(e))),
-            };
-            let mut out = vec![];
-            for v in items {
-                let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
-                if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
-                    match self.order.store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await {
-                        Ok((refs, truncated)) => {
-                            if let Some(m) = o.as_object_mut() {
-                                m.insert("references".into(), json!(refs));
-                                if !truncated.is_empty() {
-                                    m.insert("referencesTruncated".into(), json!(truncated));
-                                }
-                            }
+        let store = &self.order.store;
+        Ok(i3cm_store::read::with_raw_cache(self.raw.clone(), async {
+            if paged {
+                let w = match f.get("where") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(w)) => w.as_str(),
+                    Some(_) => return Err(err(BaseError::invalid("query.bad_filter", "where must be a string"))),
+                };
+                let after = match f.get("after") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(a)) => match Uuid::parse_str(a) {
+                        Ok(u) => Some(u),
+                        Err(_) => return Err(err(BaseError::invalid("query.bad_after", "after must be an object id"))),
+                    },
+                    Some(_) => return Err(err(BaseError::invalid("query.bad_after", "after must be an object id"))),
+                };
+                let limit = match f.get("limit") {
+                    None | Some(Value::Null) => 100,
+                    Some(l) => match l.as_i64() {
+                        Some(n) => n,
+                        None => {
+                            return Err(err(
+                                BaseError::invalid("query.bad_filter", "limit must be a whole number").with("limit", l.to_string())
+                            ));
                         }
-                        Err(e) => return Ok(Err(err(e))),
+                    },
+                };
+                let room = match f.get("room") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(r)) => match Uuid::parse_str(r) {
+                        Ok(u) => Some(u),
+                        Err(_) => {
+                            return Err(err(BaseError::invalid("query.bad_filter", "room must be a room id").with("room", r.clone())));
+                        }
+                    },
+                    Some(r) => {
+                        return Err(err(BaseError::invalid("query.bad_filter", "room must be a room id").with("room", r.to_string())));
                     }
+                };
+                let (items, next) = match room {
+                    Some(r) => store.query_in_room(sess.client(), &ctx, &t, w, r, after, limit, "en").await.map_err(err)?,
+                    None => store.query_in(sess.client(), &ctx, &t, w, after, limit, "en").await.map_err(err)?,
+                };
+                let mut out = vec![];
+                for v in items {
+                    let mut o = serde_json::to_value(&v).unwrap_or(Value::Null);
+                    if f.get("references").and_then(|r| r.as_bool()).unwrap_or(false) {
+                        let refs = store.references_in(sess.client(), &ctx, v.id, REFS_PER_END).await.map_err(err)?;
+                        if let Some(m) = o.as_object_mut() {
+                            refs.put(m);
+                        }
+                    }
+                    out.push(o);
                 }
-                out.push(o);
+                return Ok(json!({ "items": out, "next": next }).to_string());
             }
-            return Ok(Ok(json!({ "items": out, "next": next }).to_string()));
-        }
-        let eq = equals.unwrap_or(f);
-        Ok(match self.order.store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
-            Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
-            Err(e) => Err(err(e)),
+            let eq = equals.unwrap_or(f);
+            match store.find_in(sess.client(), &ctx, &t, &eq, 200, "en").await {
+                Ok(v) => Ok(serde_json::to_string(&v).unwrap_or_default()),
+                Err(e) => Err(err(e)),
+            }
         })
+        .await)
     }
 
     async fn order(&mut self, s: Resource<ConnRep>, ops: String) -> wasmtime::Result<std::result::Result<String, String>> {
@@ -3166,11 +4258,14 @@ impl HostConnection for HostState {
         // an order of an agent a person invited stays one under the carrier: it creates no
         // assignment, membership or token
         ctx.delegated = from.delegated.clone();
+        // as does a request with a personal tool's token: it issues and ends no credential
+        ctx.personal_tool = from.personal_tool;
         if let Some(sess) = g.as_mut() {
             let _ = sess.audit(&from, depth as i32, Some(&module), Some(&op), "impersonate", Some(&carrier)).await;
         }
         drop(g);
         let (read_only, asked) = (c.read_only, c.asked);
+        ctx.module_code = Some(module.clone());
         Ok(Ok(self.table.push(ConnRep { ctx, module, op, depth, writable, read_only, asked })?))
     }
 
@@ -3508,6 +4603,35 @@ impl HostConnection for HostState {
         Ok(tenant_time(&store.zone_of(&c.ctx), store.now(), &request).map(|v| v.to_string()).map_err(err))
     }
 
+    async fn may_caller(&mut self, s: Resource<ConnRep>, id: String, art: String) -> wasmtime::Result<std::result::Result<bool, String>> {
+        self.may_for(s, id, art, i3cm_store::CreateOn::Like(None), None, false, true).await
+    }
+
+    async fn seat_holders(
+        &mut self,
+        s: Resource<ConnRep>,
+        room: String,
+        seat: Option<String>,
+    ) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(rid) = Uuid::parse_str(&room) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", room))));
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.seat_holders_on(sess.client(), &ctx, rid, seat.as_deref()).await.map(|v| v.to_string()).map_err(err))
+    }
+
+    async fn seats_of(&mut self, s: Resource<ConnRep>, carrier: String) -> wasmtime::Result<std::result::Result<String, String>> {
+        let ctx = self.conn(&s)?.ctx;
+        let Ok(x) = Uuid::parse_str(&carrier) else {
+            return Ok(Err(err(BaseError::invalid("object.bad_id", "not a UUID").with("id", carrier))));
+        };
+        let g = self.order.session.lock().await;
+        let Some(sess) = g.as_ref() else { return Ok(Err("order lost its session".into())) };
+        Ok(self.order.store.seats_of_on(sess.client(), &ctx, x).await.map(|v| v.to_string()).map_err(err))
+    }
+
     async fn may_with(
         &mut self,
         s: Resource<ConnRep>,
@@ -3540,6 +4664,27 @@ impl HostConnection for HostState {
         self.may_as(s, id, art, i3cm_store::CreateOn::Like(None), o.fallback, o.except_own).await
     }
 
+    async fn blockers(&mut self, s: Resource<ConnRep>, ids: Vec<String>) -> wasmtime::Result<std::result::Result<String, String>> {
+        // asked again with nothing in between: the same answer (the trial deletes are undone)
+        let rep = s.rep();
+        let c = self.read_conn(&s)?;
+        let me = c.ctx.me();
+        if let Some((h, m, a, i, answer)) = self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *h == rep
+            && *m == c.module
+            && *a == me
+            && *i == ids
+        {
+            return Ok(Ok(answer.clone()));
+        }
+        let module = c.module.clone();
+        let out = self.blockers_asked(c, &ids).await;
+        if let Ok(answer) = &out {
+            *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some((rep, module, me, ids, answer.clone()));
+        }
+        Ok(out)
+    }
+
     async fn begin_transaction(&mut self, s: Resource<ConnRep>, request: String) -> wasmtime::Result<std::result::Result<String, String>> {
         let c = self.conn(&s)?;
         if let Some(e) = read_only(&c) {
@@ -3550,7 +4695,7 @@ impl HostConnection for HostState {
             Err(e) => return Ok(Err(err(e))),
         };
         let store = self.order.store.clone();
-        Ok(side(&store, store.begin_transaction(&tx_ctx(&c), &req)).await.map(|v| v.to_string()).map_err(err))
+        Ok(side(&store, Some(self.until()), store.begin_transaction(&tx_ctx(&c), &req)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn end_transaction(
@@ -3580,7 +4725,9 @@ impl HostConnection for HostState {
         // the end runs the hooks it sets off in module code of its own, not past the deadline of
         // the code that ends it
         let caller = self.order.deadline_tick.load(Ordering::SeqCst);
-        let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, store.end_transaction(&ctx, t, &req)).await })).await;
+        // the kernel's own work of the end (applying, checks, lock waits) is not bound by the
+        // deadline of the code that ends it; the hooks it sets off still are (END_CALLER)
+        let res = Box::pin(END_CALLER.scope(caller, async move { side(&store, None, store.end_transaction(&ctx, t, &req)).await })).await;
         Ok(res.map(|r| serde_json::to_value(r).unwrap_or_default().to_string()).map_err(err))
     }
 
@@ -3594,7 +4741,8 @@ impl HostConnection for HostState {
         if let Err(e) = self.refuse_written(store.pending_objects(ctx.tenant, t).await.unwrap_or_default()).await {
             return Ok(Err(err(e)));
         }
-        Ok(side(&store, store.rollback_transaction(&ctx, t)).await.map(|v| v.to_string()).map_err(err))
+        // a rollback is clean-up: it always finishes, not bound by the deadline
+        Ok(side(&store, None, store.rollback_transaction(&ctx, t)).await.map(|v| v.to_string()).map_err(err))
     }
 
     async fn transaction_lock(
@@ -3616,7 +4764,7 @@ impl HostConnection for HostState {
             return Ok(Err(err(e)));
         }
         let store = self.order.store.clone();
-        Ok(side(&store, store.lock_for_transaction(&tx_ctx(&c), t, &req))
+        Ok(side(&store, Some(self.until()), store.lock_for_transaction(&tx_ctx(&c), t, &req))
             .await
             .map(|g| serde_json::to_value(g).unwrap_or_default().to_string())
             .map_err(err))
@@ -3629,7 +4777,7 @@ impl HostConnection for HostState {
             Err(e) => return Ok(Err(err(e))),
         };
         let store = self.order.store.clone();
-        Ok(side(&store, store.transactions(&tx_ctx(&c), false, req.state.as_deref()))
+        Ok(side(&store, Some(self.until()), store.transactions(&tx_ctx(&c), false, req.state.as_deref()))
             .await
             .map(|items| json!({ "items": items }).to_string())
             .map_err(err))
@@ -3659,7 +4807,7 @@ impl HostConnection for HostState {
             .with("id", uid.to_string()))));
         }
         let store = self.order.store.clone();
-        Ok(side(&store, store.fail(&tx_ctx(&c), uid, &req))
+        Ok(side(&store, Some(self.until()), store.fail(&tx_ctx(&c), uid, &req))
             .await
             .map(|a| serde_json::to_value(a).unwrap_or_default().to_string())
             .map_err(err))
@@ -3728,10 +4876,12 @@ fn read_only(c: &ConnRep) -> Option<BaseError> {
 }
 
 /// Run a side request of module code (see [`i3cm_store::context::side_request`]) in a slot of
-/// its own (`server.busy` when none comes free in time).
-async fn side<T, F: std::future::Future<Output = IResult<T>>>(store: &Store, f: F) -> IResult<T> {
+/// its own (`server.busy` when none comes free in time); the statements of its database
+/// transactions end with `until`, the deadline of the module code that started it (`None`: the
+/// kernel's own work, an end or a rollback, which is not bound by that deadline).
+async fn side<T, F: std::future::Future<Output = IResult<T>>>(store: &Store, until: Option<std::time::Instant>, f: F) -> IResult<T> {
     let _slot = store.side_slot().await?;
-    i3cm_store::context::side_request(f).await
+    i3cm_store::context::side_request(until, f).await
 }
 
 /// Every string in `v` that is an object id.
@@ -4643,6 +5793,36 @@ impl v12::i3cm::module::host::HostConnection for HostState {
 }
 
 #[cfg(test)]
+mod call_log_tests {
+    use super::{CALL_LOG_MS, id_shaped, parse_call_log_ms};
+
+    /// Only an id reaches the log: nothing a module could hide data or a line break in.
+    #[test]
+    fn only_id_shaped_errors_are_logged() {
+        assert_eq!(id_shaped("example.forbidden_title"), "example.forbidden_title");
+        assert_eq!(id_shaped("acme:Bad-Thing_2"), "acme:Bad-Thing_2");
+        for bad in ["", "a b", "x\nINFO forged", "x=\"y\"", &"a".repeat(101)] {
+            assert_eq!(id_shaped(bad), "invalid_id", "{bad}");
+        }
+    }
+
+    /// Unset or empty: the default; a whole number (0 included): that; anything else stops the
+    /// start with `config.bad_value` naming the setting.
+    #[test]
+    fn the_call_log_threshold_is_read_strictly() {
+        assert_eq!(parse_call_log_ms(None).unwrap(), CALL_LOG_MS);
+        assert_eq!(parse_call_log_ms(Some("")).unwrap(), CALL_LOG_MS);
+        assert_eq!(parse_call_log_ms(Some(" 250 ")).unwrap(), 250);
+        assert_eq!(parse_call_log_ms(Some("0")).unwrap(), 0);
+        for bad in ["-1", "1.5", "1s", "many"] {
+            let e = parse_call_log_ms(Some(bad)).unwrap_err();
+            assert_eq!(e.error_id, "config.bad_value", "{bad}");
+            assert!(e.description.contains("I3CM_MODULE_CALL_LOG_MS"), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod settings_hook_tests {
     use super::{filter_hook_sees, hook_sees, without_foreign_settings};
     use i3cm_core::catalog::{Catalog, Model};
@@ -4705,5 +5885,61 @@ mod settings_hook_tests {
         assert_eq!(seen["parts"], json!([{"type": "a:Note", "attributes": {"title": "t"}}]));
         assert_eq!(seen["types"], json!([{"type": "a:Note"}]));
         assert_eq!(without_foreign_settings(&m, &old, "b"), old);
+    }
+}
+
+#[cfg(test)]
+mod folder_hook_tests {
+    use super::{hooks_for, hooks_for_link};
+    use i3cm_core::catalog::{Catalog, Model};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn ty(name: &str, extends: Option<&str>, is_abstract: bool, attrs: serde_json::Value) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        json!({"name": name, "ns": ns, "local": local, "abstract": is_abstract, "extends": extends, "attributes": attrs,
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+    }
+
+    /// `base:Structure` with its name, `base:Folder` with `parent`, and a module folder type
+    /// `fx:Binder` with an update hook and a link hook on the inherited end `parent`.
+    fn model() -> Model {
+        let name = json!([{"name": "name", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": true, "unique": false}]);
+        let types = vec![
+            ty("base:Structure", None, true, name),
+            ty("base:Folder", Some("base:Structure"), false, json!([])),
+            ty("fx:Binder", Some("base:Folder"), false, json!([])),
+        ];
+        let refs = vec![json!({"name": "base:Folder.parent", "holder": {"type": "base:Folder", "end": "parent", "min": 0, "max": 1},
+            "target": {"type": "base:Folder", "end": "children", "min": 0, "max": null}, "partOf": true, "ordered": false})];
+        let modules = vec![
+            json!({"name": "base", "requires": [], "rooms": [], "profiles": [], "i18n": {}}),
+            json!({"name": "fx", "requires": ["base"], "rooms": [], "profiles": [], "i18n": {},
+                "operations": [{"name": "onUpdate"}, {"name": "onLink"}],
+                "hooks": [{"type": "fx:Binder", "on": "update", "phase": "before", "op": "onUpdate"},
+                          {"type": "fx:Binder", "on": "link", "end": "parent", "phase": "before", "op": "onLink"}]}),
+        ];
+        let c: Catalog =
+            serde_json::from_value(json!({"format": 1, "modules": modules, "types": types, "references": refs, "textTypes": []})).unwrap();
+        Model::new(c).unwrap()
+    }
+
+    /// A module folder type is the object's type: its update hook fires for any update of the
+    /// object, a change of `base:Structure.name` included (the hook sees the object's types, not
+    /// the part written), and its link hook on the inherited end `parent` fires for a link of
+    /// `base:Folder.parent`.
+    #[test]
+    fn hooks_of_a_folder_type_fire_for_inherited_parts_and_ends() {
+        let m = model();
+        let none = BTreeSet::new();
+        let types: Vec<String> = ["fx:Binder", "base:Folder", "base:Structure"].iter().map(|t| t.to_string()).collect();
+        let upd = hooks_for(&m, &none, "update", "before", &types, None);
+        assert_eq!(upd.iter().map(|(_, h)| h.op.as_str()).collect::<Vec<_>>(), vec!["onUpdate"]);
+        let link = hooks_for_link(&m, &none, "link", "before", &types, "parent", "base:Folder.parent");
+        assert_eq!(link.iter().map(|(_, h)| h.op.as_str()).collect::<Vec<_>>(), vec!["onLink"]);
+        // a plain folder has no hook of the folder type
+        let plain: Vec<String> = ["base:Folder", "base:Structure"].iter().map(|t| t.to_string()).collect();
+        assert!(hooks_for(&m, &none, "update", "before", &plain, None).is_empty());
+        assert!(hooks_for_link(&m, &none, "link", "before", &plain, "parent", "base:Folder.parent").is_empty());
     }
 }

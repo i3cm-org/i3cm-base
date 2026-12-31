@@ -78,7 +78,8 @@ The transaction as answered:
   is `ending`: the transaction takes no further orders and keeps its locks, and the state leads
   to `committed` or `aborted`, or back to `open` when the end ran into a lock (`order.retry`, see
   [End](#end)). A caller that lost the answer of `end` reads the transaction until it is one of
-  them: `open` again means repeat the end.
+  them: `open` again means repeat the end. An end over HTTP runs on when its client closes the
+  connection (a client that stops waiting for a long end): it still reaches its outcome.
 - `cause` of an aborted one: `expired`, `rejected` (with the error in `error`: `error_id`,
   `description`, `params`) or `broken`.
 - `txn`: the number of the end (the version of what it wrote); `seq`: the place of the end in the
@@ -158,6 +159,21 @@ and a failure only answers.
   state: per type, with every object the orders of the transaction changed and the kinds of
   change of all of them together (an object created in one order and changed in a later one has
   `create` and `update`). A transaction hook that refuses aborts the transaction.
+- `changed` lists what the operations themselves change. When a delete ends a weak link (see
+  [References, rights and deletion](api.md#references-rights-and-deletion)), no transaction hook
+  sees the link's holder for it: it has no `unlink` or other kind there, as no `link` or `unlink`
+  hook runs for that end. A module that must react registers a `delete` hook on the target's
+  type (a hook may name any type the catalog knows) or a `leave` hook of a filter the target is
+  in.
+- Parts a delete takes along with their whole are in `changed` as deleted, and the links the
+  kernel makes for a new object (`sameWholeAs`, clone) count like explicit links. A transaction
+  hook that refuses over a part the caller cannot read is answered with the generic 409
+  `delete.part_refused`, also at the end; its refusal never names a whole taken from a model
+  object or a clone's source.
+- An end with a maximum is checked at each link within an order of the transaction as well,
+  against the pending state of the transaction: a link past the maximum is refused at once
+  (`integrity.violated`, `cardinality.violated`) and aborts the transaction. To replace a link,
+  end the old one first or link with `"replace": true`.
 
 ## Locks
 
@@ -166,21 +182,30 @@ the transaction ends (`lock.held`). New objects need no lock: nobody else sees t
 
 An existing object the transaction does not write, but links to (the target of a lookup link it
 creates or ends, an object it holds with `hold`), gets a delete lock of the transaction instead
-(mode `delete`, see [Delete locks](api.md#delete-locks)). Others still write it: its attributes,
-its content, its other links, and may take a write lock on it. Until the transaction ends or rolls back,
-nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of
-(`lock.held` with `holders`), or detaches a type that a link pending in the transaction needs
-(`lock.held` with `reference` and `type`); a purge waits as for every object of an open
-transaction (`purge.in_transaction`). A person who may only read a shared object (a color scheme
-picked in their settings) thus blocks nobody's writes to it. Once the transaction writes the
-object as well, the lock becomes a write lock. Conversely, nobody else can link to an object
-that an open transaction deletes until that transaction ends (`lock.held`). The end checks the
-targets of the transaction's links once more: one that is gone or lacks the type its reference
-needs refuses the end (`integrity.violated` with `reference.target_deleted` or
-`reference.type_lost`), and so does a committed link of another object that points at an object
-the transaction deletes (`reference.target_deleted`). An object the transaction only holds, without a link, is protected by its delete lock
-alone; the end does not check it again. `GET /v1/locks` names the transaction's lock once, with
-the strongest mode it holds on any object.
+(mode `delete`, see [Delete locks](api.md#delete-locks)). Others still write it: its attributes, its
+content, its other links, and may take a write lock on it. Until the transaction ends or rolls back,
+nobody else (the owner outside the transaction included) deletes it, or a whole it is a part of: a
+pending reference of the transaction to it counts as a live reference (409 `object.referenced`, its
+entry naming the `transaction`), a lock without such a reference refuses with `lock.held` and
+`holders`. A pending link of a reference marked `@weak` holds its target by that lock alone: a
+weak reference protects no target, so a delete by someone else is refused with `lock.held`, not
+with `object.referenced`. `holders` names the accounts that hold the lock, for every caller;
+the refusal names no object, so it does not tell which object holds the link. Nor does anyone
+detach a type that a link pending in the transaction needs (`lock.held` with `reference` and
+`type`); a purge waits as for every object of an open transaction
+(`purge.in_transaction`). A person who may only read a shared object (a color scheme picked in their
+settings) thus blocks nobody's writes to it. Once the transaction writes the object as well, the
+lock becomes a write lock. Conversely, nobody else can link to an object that an open transaction
+deletes until that transaction ends (`lock.held`). The end checks the targets of the transaction's
+links once more: one that is gone or lacks the type its reference needs refuses the end
+(`integrity.violated` with `reference.target_deleted` or `reference.type_lost`). What the
+transaction deletes is checked at its end like the deletes of any order: a live reference from
+outside that points at it refuses the end with `object.referenced` (see
+[Deleting](api.md#references-rights-and-deletion)). The request that deletes it is not refused for
+such a reference: a later request may still unlink it. Module code asks `blockers` inside the
+transaction to learn beforehand what the end will refuse. An object the transaction only holds, without a
+link, is protected by its delete lock alone; the end does not check it again. `GET /v1/locks` names
+the transaction's lock once, with the strongest mode it holds on any object.
 
 | Object | Lock of the transaction |
 |---|---|
@@ -260,13 +285,22 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
   it comes back to the code, which may catch it and go on; the operation, schedule run or worker
   that made the call is not aborted by it (a schedule run that catches it and returns normally
   succeeds).
+- A temporary conflict that module code catches is not temporary for the order the code runs in:
+  a lock wait that ran out (`order.retry`) or any other failure in the database aborts that
+  order's database transaction, and its end answers `order.aborted` (400) instead of committing;
+  repeating it does not help while the code goes on after such an error. Let the error end the
+  operation, so the caller sees `order.retry` and repeats it.
+- A request module code makes (an `order` naming the transaction, `transaction-lock`, `fail`) ends
+  with the deadline of that code: a statement still running then is cancelled (`module.timeout`);
+  a cancelled `order` aborts the transaction, as any failed `order` does. `end-transaction` and `rollback-transaction` are the kernel's own
+  work and are not bounded by it (see [modules.md](modules.md#module-code-webassembly)).
 
 | Error | Status | When | Params | Aborts |
 |---|---|---|---|---|
 | `tx.not_found` | 404 | no such transaction, or not the caller's | | no |
 | `tx.bad_id` | 400 | `transaction` is not an id | | no |
 | `tx.not_open` | 409 | the transaction is not open (any more) | `state` | no |
-| `tx.expired` | 409 | an order or `end` after the deadline | | yes (`expired`) |
+| `tx.expired` | 409 | an order or `end` after the deadline, or an `end` whose kernel work passes it | at the end: `transaction`, `phase`, `kernelMs`, `elapsedMs` | yes (`expired`; a dry run: no) |
 | `tx.bad_ttl` | 400 | `ttl` out of range at `begin` | `min`, `max` | – |
 | `tx.too_many` | 409 | the account has too many open transactions at `begin` | `max` | – |
 | `tx.too_large` | 409 | the transaction wrote more objects than allowed | `max`, `objects` | yes |
@@ -281,6 +315,7 @@ transaction on a busy whole blocks it for everyone. Lock what you will write rig
 | `order.bad_expect` | 400 | `expect` or `expectVersions` names something that is not an object id | `id` | no |
 | `version.changed` | 409 | an expected version differs at the end | as for orders | yes |
 | `order.retry` | 409 | an object is busy; at `end`: a lock the end runs into (its locks not free within 5 s, a deadlock, an object committed meanwhile) | `id` (where known) | no (at `end`: no, unless module code made a side request during the end) |
+| `order.aborted` | 400 | an earlier statement of the order failed in the database and module code went on; at the order's end or any further statement of it | `sqlstate` | as any other error |
 | `rights.denied` | 404 | `?all=true` or `DELETE` without `grant` in the root room | `art` | no |
 
 ## Data model
@@ -328,9 +363,9 @@ written in the order get `pending_tx` from a row trigger (`i3cm_tx_row`, active 
 setting `i3cm.tx` names a transaction); the same trigger marks closed versions with `closing_tx`
 and refuses what cannot be parked (deleting or changing a valid version in place:
 `tx.unsupported`). Derived tables without versions (`room_anc`, `room_grant`, `person_room`,
-`token_hash`, `object_hidden`, the module tables) refuse writes inside a transaction
-(`tx.unsupported`): creating or moving rooms, assignments, memberships, tokens and hiding are not
-possible in a transaction yet.
+`token_hash`, `object_hidden`, `room_protect`, the module tables) refuse writes inside a
+transaction (`tx.unsupported`): creating or moving rooms, assignments, memberships, tokens,
+hiding and protecting rooms are not possible in a transaction yet.
 
 The rest of what an order writes beside versions is held back as well:
 
@@ -366,11 +401,19 @@ at the end only (see "Open").
    tree): what an order changes there meanwhile is checked as in any order, not against the end;
 2. the expected versions are compared with the valid versions (`version.changed`);
 3. the transaction is applied; filter hooks and placement rules run on the end state (the filter
-   transitions against the state before the transaction);
+   transitions against the state before the transaction). An object a request deleted also leaves
+   the filters it was in just before that request, with `deleted` and `old` as at the end of an
+   order, also when an earlier request created it (the hook removes what module code recorded
+   for the object within the transaction): a `leave` hook releases what points at it before the
+   reference check. Within one request, as within an order, out and back is nothing. The
+   requests keep `old` for at most 1,000 deleted objects each and 10,000 together; the hooks of
+   further ones get `deleted` without `old`;
 4. the hooks of the phase `commit` for what the end itself changed; then the objects the
    transaction marked are frozen, and the **transaction hooks** run once over all orders of the
    transaction, on the end state with those objects frozen;
-5. the kernel's checks of the end state (integrity, `@requires`, cardinalities, `@uniqueIn`);
+5. the kernel's checks of the end state (integrity, the references to what it deleted,
+   `@requires`, cardinalities, `@uniqueIn`); a link the transaction made whose holder it deleted too
+   is no longer checked;
 6. switching to valid: in one database transaction all pending versions get `valid_from` and all
    ended versions `valid_to` = the number of the end, the marks go, change rows, `created_txn` and
    `last_txn` are written with that number, the full-text index is written, the locks end, the
@@ -395,6 +438,19 @@ does not extend it. An order after the deadline aborts the transaction (`tx.expi
 that runs every minute aborts the others, so a transaction past its deadline may stay `open` (or
 `ending`) for up to a minute and keep its locks and reserved values that long. A transaction
 whose end is still running is left to the next round.
+
+The deadline also bounds the end itself: the kernel's own work of the end (applying the
+transaction, filter memberships, settling, the placement rules; `phase` `memberships`, `apply`,
+`settle`, `placement rules`, `hooks`, `transaction hooks`) may take the time that was left until
+the deadline when the end started; the time module code runs in hooks of the end does not count
+against it, it has a budget of its own (each
+hook 10 s from its start, all of them together at most 5 min of running module code,
+`END_TIMEOUT`). So an end can commit after the deadline by up to the time its hooks ran plus
+the kernel's final checks and commit. When the kernel's work passes the deadline, the end stops
+at its next step (a running step is not interrupted), the
+transaction is aborted as `expired` (`tx.expired`, with `phase`, `kernelMs` and `elapsedMs`) and
+an error is logged with the transaction, the tenant, the phase and the times; it never stays in
+`ending`. A dry run answers the same error (logged as well) and leaves the transaction open.
 
 Rollback and abort delete the pending versions, clear `closing_tx`, remove the objects the
 transaction created with everything keyed on them (as a purge does), end its locks and give

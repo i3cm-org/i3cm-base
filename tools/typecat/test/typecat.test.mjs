@@ -98,6 +98,17 @@ test("rejects reserved names as opposite end", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "_id">; }`)), (e) => e.id === "typecat.reserved_name");
 });
 
+test("rejects the end names of base:clonedFrom at either end of a module reference", () => {
+  for (const src of [
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clones">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { b!: Ref<B, "clonedFrom">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clonedFrom!: Ref<B, "copies">; }`,
+    `@ns("m") export class B {}\n@ns("m") export class A { clones?: Ref<B, "originals">[]; }`,
+  ])
+    assert.throws(() => buildCatalog(one(src)), (e) => e.id === "reference.reserved_end" && e.params.reference.startsWith("m:A."), src);
+  assert.doesNotThrow(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { origin!: Ref<B, "copies">; }`)));
+});
+
 test("rejects the removed @card decorator", () => {
   assert.throws(() => buildCatalog(one(`@ns("m") export class B {}\n@ns("m") export class A { @card("1") b!: Ref<B, "as">; }`)), (e) => e.id === "typecat.compile_error");
 });
@@ -810,7 +821,87 @@ test("@autoFreeze and @noFreeze: flags in the catalog and the checks", () => {
   assert.deepEqual(warns(`@ns("x") @noFreeze @requires(Doc) export class Job {}\n`), [], "no @autoFreeze host");
 });
 
-test("@movesWithHost only on a facet, and into the catalog", () => {
+test("@weak: into the catalog, not on a part or a required end", () => {
+  const head = `import { ns, weak, mutual, partOf, min, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const build = (src) => {
+    const issues = [];
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return { cat, issues, errs: issues.filter((i) => i.severity === "error").map((i) => i.error_id) };
+  };
+  const ok = build(`@ns("x") export class Note { @weak about?: Ref<Doc, "notes">; @weak seen!: Ref<Doc, "seenBy">[]; plain?: Ref<Doc, "plain">; @weak @mutual pair?: Ref<Doc, "pairs", "0..n">; }\n`);
+  assert.deepEqual(ok.errs, [], JSON.stringify(ok.issues));
+  const ref = (n) => ok.cat.references.find((r) => r.name === n);
+  assert.equal(ref("x:Note.about").weak, true);
+  assert.equal(ref("x:Note.seen").weak, true);
+  assert.equal(ref("x:Note.pair").weak, true);
+  assert.ok(!("weak" in ref("x:Note.plain")), "left out when not set");
+  assert.deepEqual(build(`@ns("x") export class Page { @weak @partOf doc!: Ref<Doc, "pages">; }\n`).errs, ["weak.part_of"]);
+  assert.deepEqual(build(`@ns("x") export class Must { @weak doc!: Ref<Doc, "musts">; }\n`).errs, ["weak.required"]);
+  assert.deepEqual(build(`@ns("x") export class Many { @weak @min(1) docs!: Ref<Doc, "manys">[]; }\n`).errs, ["weak.required"]);
+  assert.deepEqual(build(`@ns("x") export class Both { @weak @mutual doc?: Ref<Doc, "boths", "1">; }\n`).errs, ["weak.required"], "the other end of a mutual one");
+});
+
+test("@partOf: one whole, never a list of references", () => {
+  const head = `import { ns, partOf, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n@ns("x") export class Box { title?: string; }\n`;
+  const errs = (src) => {
+    const issues = [];
+    buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return issues.filter((i) => i.severity === "error").map((i) => i.error_id);
+  };
+  assert.deepEqual(errs(`@ns("x") export class Page { @partOf docs!: Ref<Doc, "pages">[]; }\n`), ["reference.part_of_list"]);
+  assert.deepEqual(errs(`@ns("x") export class Page { @partOf doc?: Ref<Doc, "pages">; @partOf box?: Ref<Box, "pages">; }\n`), [], "several single part references stay allowed");
+});
+
+test("@noClone, @keepOnClone and @notClonable: where they go, conflicts, into the catalog", () => {
+  const head = `import { ns, noClone, keepOnClone, notClonable, noFreeze, requires, partOf, unique, uniqueIn, Ref } from "../../lib";\n@ns("x") export class Doc { title?: string; }\n`;
+  const build = (src) => {
+    const issues = [];
+    const cat = buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": head + src }), { issues });
+    return { cat, issues, errs: issues.filter((i) => i.severity === "error").map((i) => i.error_id) };
+  };
+  const ok = build(`@ns("x") @noClone @requires(Doc) export class Job { step?: string; }
+@ns("x") @keepOnClone @requires(Doc) export class Mark { n?: string; }
+@ns("x") @notClonable export class Ticket { @noClone counter?: string; @noClone owner?: Ref<Doc, "ownedTickets">; }
+@ns("x") export class Sub extends Ticket {}
+`);
+  assert.deepEqual(ok.errs, [], JSON.stringify(ok.issues));
+  const ty = (n) => ok.cat.types.find((t) => t.name === n);
+  assert.equal(ty("x:Job").noClone, true);
+  assert.equal(ty("x:Mark").keepOnClone, true);
+  assert.equal(ty("x:Ticket").notClonable, true);
+  assert.ok(!("notClonable" in ty("x:Sub")), "inherited in the kernel, not repeated in the catalog");
+  assert.ok(!("noClone" in ty("x:Doc")), "left out when not set");
+  assert.equal(ty("x:Ticket").attributes.find((a) => a.name === "counter").noClone, true);
+  assert.equal(ok.cat.references.find((r) => r.name === "x:Ticket.owner").noClone, true);
+  assert.ok(!("noClone" in ty("x:Doc").attributes[0]));
+  // on a type that is no facet as well (decided per object by the kernel); @keepOnClone only on a facet
+  const alone = build(`@ns("x") @noClone export class Alone {}\n`);
+  assert.deepEqual(alone.errs, []);
+  assert.equal(alone.cat.types.find((t) => t.name === "x:Alone").noClone, true);
+  assert.deepEqual(build(`@ns("x") @keepOnClone export class Alone {}\n`).errs, ["keepOnClone.not_facet"]);
+  // conflicts in one line of inheritance
+  assert.deepEqual(build(`@ns("x") @noClone @keepOnClone @requires(Doc) export class Both {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noClone @requires(Doc) export class A {}\n@ns("x") @keepOnClone export class B extends A {}\n`).errs, ["clone.conflict"], "inherited");
+  assert.deepEqual(build(`@ns("x") @notClonable @keepOnClone @requires(Doc) export class C {}\n`).errs, ["clone.conflict"]);
+  assert.deepEqual(build(`@ns("x") @noFreeze @keepOnClone @requires(Doc) export class W {}\n`).errs, ["clone.conflict"], "not lifted at @noFreeze");
+  // not at a part reference; a warning at a required attribute
+  assert.deepEqual(build(`@ns("x") export class Page { @noClone @partOf doc!: Ref<Doc, "pages">; }\n`).errs, ["noClone.part_of"]);
+  const req = build(`@ns("x") export class Num { @noClone no!: string; }\n`);
+  assert.deepEqual(req.errs, []);
+  assert.deepEqual(req.issues.filter((i) => i.error_id === "noClone.required").map((i) => i.params), [{ type: "x:Num", attribute: "no" }]);
+  // a required unique value on a part: a clone of the whole leaves it empty (not so on a part
+  // that is never cloned, an optional value, or an object that is no part)
+  const parts = build(`@ns("x") export class Page { @partOf doc!: Ref<Doc, "pages">; @unique no!: string; @uniqueIn("room") code!: string; @unique opt?: string; }
+@ns("x") export class SubPage extends Page { @unique more!: string; }
+@ns("x") @notClonable export class Seal { @partOf doc!: Ref<Doc, "seals">; @unique no!: string; }
+@ns("x") export class Loose { @unique no!: string; }
+`);
+  assert.deepEqual(parts.errs, [], JSON.stringify(parts.issues));
+  assert.deepEqual(parts.issues.filter((i) => i.error_id === "unique.required_part").map((i) => i.params),
+    [{ type: "x:Page", attribute: "no" }, { type: "x:Page", attribute: "code" }, { type: "x:SubPage", attribute: "more" }]);
+});
+
+test("@movesWithHost only on a facet, into the catalog, with a warning that it has no effect", () => {
   const src = `import { ns, requires, imprintsOn, movesWithHost } from "../../lib";
 @ns("x") export class Task { subject!: string; }
 @ns("x") @requires(Task) @movesWithHost export class Step { phase?: string; }
@@ -822,6 +913,8 @@ test("@movesWithHost only on a facet, and into the catalog", () => {
   assert.ok(!issues.some((i) => i.severity === "error"), JSON.stringify(issues));
   assert.deepEqual(cat.types.filter((t) => t.movesWithHost).map((t) => t.name).sort(), ["x:Mark", "x:Step"]);
   assert.ok(!("movesWithHost" in cat.types.find((t) => t.name === "x:Plain")), "left out when not set");
+  assert.deepEqual(issues.filter((i) => i.error_id === "movesWithHost.no_effect").map((i) => [i.severity, i.params.type]).sort(),
+    [["warning", "x:Mark"], ["warning", "x:Step"]]);
   const bad = [];
   buildCatalog(tmpTypes({ "modules/x/module.ts": mod("x"), "modules/x/types.ts": `import { ns, movesWithHost } from "../../lib";\n@ns("x") @movesWithHost export class Alone {}\n` }), { issues: bad });
   assert.deepEqual(bad.filter((i) => i.severity === "error").map((i) => i.error_id), ["movesWithHost.not_facet"], JSON.stringify(bad));
@@ -1035,6 +1128,7 @@ test("settings, configuration, color start and profile assign", () => {
     "base/backup.ts": fs.readFileSync(path.join(typesDir, "base/backup.ts"), "utf8"),
     "base/generators.ts": fs.readFileSync(path.join(typesDir, "base/generators.ts"), "utf8"),
     "base/failures.ts": fs.readFileSync(path.join(typesDir, "base/failures.ts"), "utf8"),
+    "base/saveconflicts.ts": fs.readFileSync(path.join(typesDir, "base/saveconflicts.ts"), "utf8"),
     "modules/x/module.ts": moduleTs, "modules/x/types.ts": typesTs,
     // the base's types name its icons
     ...Object.fromEntries(fs.readdirSync(path.join(typesDir, "base/ui/icons")).map((f) => [`base/ui/icons/${f}`, fs.readFileSync(path.join(typesDir, "base/ui/icons", f), "utf8")])),
@@ -1081,9 +1175,11 @@ test("placement rules and assurances: data ends on rooms, one step, a fallback",
       `export const profiles = [{ name: "guest", rights: [{ sign: "+", art: ["read"], types: ["pr:Doc", "pr:Project"] }] }, { name: "worker", rights: [{ sign: "+", art: ["place"], types: ["pr:Project"], room: "pr" }] }];\n` +
       `export const carriers = [{ name: "pr-carrier", profiles: ["worker"] }];\n` + rules);
     fs.writeFileSync(path.join(repo, "i3cm/types/a.ts"),
-      `import { ns, Ref } from "@i3cm/lib";\nimport { Room } from "@i3cm/base";\n` +
+      `import { ns, requires, Ref } from "@i3cm/lib";\nimport { Room, Carrier, Account, Group } from "@i3cm/base";\n` +
       `@ns("pr") export class Project { status?: string; room?: Ref<Room, "prProjects">; contracts?: Ref<Room, "prContracts">; parent?: Ref<Project, "children">; }\n` +
-      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n`);
+      `@ns("pr") export class Doc { project?: Ref<Project, "docs">; }\n` +
+      `@ns("pr") export class Task { assignees?: Ref<Carrier, "prTasks">[]; }\n` +
+      `@ns("pr") @requires(Account, Group) export class Tray { taskRoom?: Ref<Room, "prTrays">; }\n`);
     return repo;
   };
   const build = (p, a = []) => buildCatalog(typesDir, { modules: [mkRepo(`export const placements = ${JSON.stringify(p)};\nexport const assurances = ${JSON.stringify(a)};\n`)] });
@@ -1101,6 +1197,10 @@ test("placement rules and assurances: data ends on rooms, one step, a fallback",
   fails([{ name: "x", type: "pr:Project", on: "status", action: "reparent", room: "children", target: "@pr/archive", fallback: "@pr" }], [], "placement.bad_target", "room");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room", leave: "children", fallback: "@pr" }], [], "placement.bad_target", "leave");
   fails([{ name: "x", type: "pr:Doc", on: "project", action: "place", target: "project.parent.room", fallback: "@pr" }], [], "placement.bad_target", "target");
+  // the second step may name an end of a type of the module attached to the object reached
+  assert.equal(build([{ name: "tasks", type: "pr:Task", on: "assignees", action: "place", target: "assignees.taskRoom", fallback: "@pr" }]).modules.find((x) => x.name === "pr").placements.length, 1);
+  fails([{ name: "x", type: "pr:Task", on: "assignees", action: "place", target: "assignees.nothing", fallback: "@pr" }], [], "placement.bad_target", "target");
+  fails([{ name: "x", type: "pr:Task", on: "assignees", action: "place", target: "assignees.room", fallback: "@pr" }], [], "placement.bad_target", "target");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "@park", fallback: "@pr" }], [], "placement.bad_target");
   fails([{ name: "x", type: "pr:Project", on: "children", action: "place", target: "room", fallback: "@pr" }], [], "placement.trigger_not_datum");
   fails([{ name: "x", type: "pr:Project", on: "status", action: "place", target: "room" }], [], "placement.no_fallback");
@@ -1246,6 +1346,42 @@ customElements.define("test-bench", TestBench);
   assert.deepEqual(issues, []);
   // a wrong use is reported
   fs.writeFileSync(path.join(dir, "test.ts"), `import { modeOf } from "@i3cm/ui";\nconst m: "view" = modeOf("ui/x.ts");\ndocument.createElement("base-code-editor").markers = [{ line: "1" }];\nexport { m };\n`);
+  assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
+});
+
+test("module browser code: the search slot helpers and <base-search-slot> are typed", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-uislot-"));
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { I3cmElement, el, slotParams, withSlot, listSearch, aborted } from "@i3cm/ui";
+import type { Api } from "@i3cm/ui";
+class TestPicker extends I3cmElement {
+  override update(): void {
+    const api: Api = (p, init) => fetch(p, init);
+    const params: { q?: string; prefix?: "true" } = slotParams("gar", { prefix: true, min: 2 });
+    const path: string = withSlot("/v1/types/test:A/objects?limit=50", "gar");
+    const slot = document.createElement("base-search-slot");
+    slot.setAttribute("label", "Search in A");
+    slot.t = (k: string) => k;
+    slot.min = 2;
+    slot.delay = 150;
+    slot.search = (text: string, signal: AbortSignal) => api(withSlot(path, text), { signal })
+      .then((r) => r.json())
+      .then((items: unknown[]) => ({ items, more: false }));
+    slot.addEventListener("results", () => slot.report({ n: 1, more: false }));
+    void listSearch(api).then((yes: boolean) => { slot.hidden = !yes; }, (e: unknown) => { if (!aborted(e)) throw e; });
+    slot.value = params.q ?? "";
+    slot.focus();
+    const texts = (k: string) => k;
+    document.createElement("base-diagram").t = texts;
+    document.createElement("base-issue-list").t = null;
+    document.createElement("base-code-editor").t = texts;
+    document.createElement("base-source-workbench").t = texts;
+    this.replaceChildren(el("div", {}, slot));
+  }
+}
+customElements.define("test-picker", TestPicker);
+`);
+  assert.deepEqual(compileUi("test", dir).issues, []);
+  fs.writeFileSync(path.join(dir, "test.ts"), `import { withSlot } from "@i3cm/ui";\nconst n: number = withSlot("/x", "y");\ndocument.createElement("base-search-slot").min = "2";\nexport { n };\n`);
   assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
 });
 
@@ -1579,4 +1715,80 @@ test("@retries: processing types and their generated failure types", () => {
   assert.deepEqual(errs(`@ns("x") @retries(0) export class A {}\n`), ["failure.bad_retries"]);
   assert.deepEqual(errs(`@ns("x") @failureContext("c") export class A {}\n`), ["failure.context_without_retries"]);
   assert.deepEqual(errs(`@ns("x") @retries(2) export class A {}\n@ns("x") export class AFailure {}\n`), ["failure.name_taken"]);
+});
+
+/** A module repo with room kinds: `files` replace or add files of the repo. */
+function kindRepo(files = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-kinds-"));
+  const all = {
+    "i3cm/module.ts": `import type { ProfileDef, RoomKindDef, HookDef } from "@i3cm/lib";
+export const module = { name: "mb", requires: ["base"] };
+export const rooms: string[] = [];
+export const profiles: ProfileDef[] = [
+  { name: "owner", rights: [{ sign: "+", art: ["read", "write"], types: ["mb:Mailbox"] }] },
+  { name: "reader", rights: [{ sign: "+", art: ["read"], types: ["mb:Mailbox"] }] },
+];
+export const operations = [{ name: "pickClerk" }];
+export const hooks: HookDef[] = [{ kind: "mailbox", on: "seat", phase: "after", op: "pickClerk" }];
+export const roomKinds: RoomKindDef[] = [{
+  name: "mailbox", title: { en: "Mailbox" }, serves: { type: "Mailbox", via: "room" },
+  seats: [
+    { name: "owner", title: { en: "Owner" }, profiles: ["owner"], single: true, fill: "grant" },
+    { name: "clerk", title: { en: "Clerk" }, profiles: ["reader"], fill: "operation", operation: "pickClerk" },
+  ],
+}];
+`,
+    "i3cm/types/mail.ts": `import { ns, seat, Ref } from "@i3cm/lib";
+import { Room, Account, Carrier } from "@i3cm/base";
+@ns("mb") export class Mailbox {
+  title!: string;
+  room?: Ref<Room, "mailboxes">;
+  @seat("mailbox", "owner") owner?: Ref<Account, "ownedMailboxes">;
+  @seat("mailbox", ["owner", "clerk"]) staff?: Ref<Carrier, "staffedMailboxes">[];
+}
+`,
+    ...files,
+  };
+  for (const [name, content] of Object.entries(all)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  return dir;
+}
+
+test("reads room kinds, seat hooks and @seat; qualifies names", () => {
+  const cat = buildCatalog(typesDir, { modules: [kindRepo()] });
+  const m = cat.modules.find((x) => x.name === "mb");
+  const k = m.roomKinds[0];
+  assert.equal(k.name, "mailbox");
+  assert.deepEqual(k.serves, { type: "mb:Mailbox", via: "room" });
+  assert.deepEqual(k.seats[0].profiles, ["mb:owner"]);
+  assert.equal(k.seats[1].operation, "pickClerk");
+  const h = m.hooks.find((x) => x.on === "seat");
+  assert.equal(h.kind, "mb:mailbox");
+  const owner = cat.references.find((r) => r.name === "mb:Mailbox.owner");
+  assert.deepEqual(owner.seat, { kind: "mb:mailbox", seats: ["owner"] });
+  const staff = cat.references.find((r) => r.name === "mb:Mailbox.staff");
+  assert.deepEqual(staff.seat, { kind: "mb:mailbox", seats: ["owner", "clerk"] });
+  assert.ok(cat.types.find((t) => t.name === "base:Room").attributes.some((a) => a.name === "kind"));
+  assert.ok(cat.types.find((t) => t.name === "base:Group").attributes.some((a) => a.name === "seat"));
+});
+
+test("refuses bad room kinds and @seat", () => {
+  const fails = (files, id) => {
+    let e;
+    try {
+      buildCatalog(typesDir, { modules: [kindRepo(files)] });
+    } catch (x) {
+      e = x;
+    }
+    assert.ok(e, `expected ${id}`);
+    assert.equal(e.id ?? e.error_id ?? e.errorId, id, String(e));
+  };
+  const base = fs.readFileSync(path.join(kindRepo(), "i3cm/module.ts"), "utf8");
+  fails({ "i3cm/module.ts": base.replace(`name: "owner", title`, `name: "own:er", title`) }, "roomKinds.bad_definition");
+  fails({ "i3cm/module.ts": base.replace(`profiles: ["owner"]`, `profiles: ["base:admin"]`) }, "seat.foreign_profile");
+  fails({ "i3cm/module.ts": base.replace(`op: "pickClerk" }];`, `op: "nothing" }];`) }, "typecat.unknown_operation");
+  const types = fs.readFileSync(path.join(kindRepo(), "i3cm/types/mail.ts"), "utf8");
+  fails({ "i3cm/types/mail.ts": types.replace(`@seat("mailbox", "owner")`, `@seat("mailbox", "nobody")`) }, "seat.bad_derived");
 });

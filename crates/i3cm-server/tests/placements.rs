@@ -124,8 +124,8 @@ struct Env {
     tenant: Uuid,
     name: String,
     http: reqwest::Client,
-    /// A token of the rules module's carrier account (`rules:system`), made past the API (which
-    /// issues none for carriers).
+    /// A token of the rules module's carrier account (`rules:system`), made with the test hook
+    /// (the kernel issues none for carriers).
     carrier: String,
     carrier_id: Uuid,
     _rt: Option<i3cm_wasm::Runtime>,
@@ -157,7 +157,7 @@ impl Env {
             assert_eq!(code, 200, "{v}");
         }
         e.carrier_id = e.store.account_by_login(e.tenant, "rules:system").await.unwrap();
-        e.carrier = e.store.create_token_unchecked(e.tenant, e.carrier_id, None).await.unwrap().token;
+        e.carrier = e.store.test_token_unguarded(e.tenant, e.carrier_id, None).await.unwrap().token;
         e
     }
 
@@ -355,6 +355,104 @@ fn place_rules_follow_their_trigger_and_fall_back() {
     });
 }
 
+/// A step whose second end belongs to a type of the module attached to the object reached: a task
+/// lies in the room of the tray attached to its assignee. An assignee without a tray reaches no
+/// room, and the rule counts as not holding (no error; the last placement falls back as without
+/// the link); a tray attached later files the task there.
+#[test]
+fn a_step_reads_the_room_end_of_an_attached_type() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_attached")).await;
+        let (root, home) = (e.root().await, e.module_room("rules").await);
+        let trays = e.rooms_new(&[("tray a", None), ("tray b", None)]).await;
+        let account = |n: &str| json!({"base:Person": {"lastName": n}, "base:PersonAccount": {"login": format!("{n}-{}", Uuid::new_v4())}});
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "a", "types": account("a")}, {"op": "create", "ref": "b", "types": account("b")}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (a, b) = (id(&v["created"]["a"]), id(&v["created"]["b"]));
+        let (code, v) = e.order(json!([{"op": "attach", "id": a, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": a, "to": trays[0]}])).await;
+        assert_eq!(code, 200, "{v}");
+        // given to the account with a tray: into the tray's room
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "t", "types": {"rules:Task": {"title": "t"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "t", "to": a}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let t = id(&v["created"]["t"]);
+        assert_eq!(e.rooms(t).await, sorted(vec![(root, String::new()), (trays[0], "rule:rules:tasksAtTray".into())]));
+        // given to the account without one: no room, and no error
+        let (code, v) = e
+            .order(json!([
+                {"op": "create", "ref": "u", "types": {"rules:Task": {"title": "u"}}},
+                {"op": "link", "reference": "rules:Task.assignees", "from": "u", "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(id(&v["created"]["u"])).await, vec![(root, String::new())]);
+        // the tray's room is the task's last: handed to the account without a tray, it falls back
+        let (code, v) = e.order(json!([{"op": "remove", "id": t, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .order(json!([
+                {"op": "unlink", "id": t, "end": "assignees", "target": a},
+                {"op": "link", "reference": "rules:Task.assignees", "from": t, "to": b}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, vec![(home, String::new())], "into the fallback room");
+        // a tray attached to that account later files the task there
+        let (code, v) = e.order(json!([{"op": "attach", "id": b, "type": "rules:Tray", "values": {}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "link", "reference": "rules:Tray.taskRoom", "from": b, "to": trays[1]}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(t).await, sorted(vec![(home, String::new()), (trays[1], "rule:rules:tasksAtTray".into())]));
+    });
+}
+
+/// Deleting a whole counts every live placement, a rule's included: a pin that lies only where its
+/// rule put it is deleted by who may delete pins in that room.
+#[test]
+fn an_object_placed_only_by_a_rule_is_deleted_by_a_right_there() {
+    rt().block_on(async {
+        let cat = variant("pindel", |m| {
+            let mut p = m["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "rules:guest").unwrap().clone();
+            p["name"] = json!("rules:pinDeleter");
+            p["rights"][0]["art"] = json!(["read", "delete"]);
+            p["rights"][0]["types"] = json!(["rules:Pin"]);
+            m["profiles"].as_array_mut().unwrap().push(p);
+        });
+        let e = Env::new(&cat, &db_named("rules_pindel")).await;
+        let root = e.root().await;
+        let rooms = e.rooms_new(&[("d1", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Pin": {"title": "pin"}}},
+                {"op": "link", "reference": "rules:Pin.at", "from": "p", "to": rooms[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "remove", "id": p, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(p).await, vec![(rooms[0], "rule:rules:pinned".to_string())]);
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "u", "types": {"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": "u"}}}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let u = id(&v["created"]["u"]);
+        let (code, v) = e.post("/v1/assignments", json!({"profile": "rules:pinDeleter", "carrier": u, "room": rooms[0]})).await;
+        assert_eq!(code, 200, "{v}");
+        let ut = e.store.create_token_unchecked(e.tenant, u, None).await.unwrap().token;
+        let (code, v) = e.post_as(&ut, "/v1/orders", json!({"ops": [{"op": "delete", "id": p}]})).await;
+        assert_eq!(code, 200, "{v}");
+    });
+}
+
 /// A placement rule on a type of a module it requires, its target a room of its own: a note of
 /// `example` that is done lies in the archive of `rules` while it is done. The placement is the
 /// rule's: neither the administrator nor the carrier of the module the type belongs to takes it
@@ -391,8 +489,8 @@ fn a_rule_files_objects_of_a_required_module_into_its_own_room() {
 }
 
 /// A rule does not carry a person's settings out of the person's own room: a rule of `rules` that
-/// would file the settings of `example` into its archive refuses the person's write, and the
-/// settings stay where they were (here: nowhere, the first write is undone).
+/// would file the settings of `example` into its archive passes them over, the person's write
+/// goes through, and the settings stay in the person's room.
 #[test]
 fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
     rt().block_on(async {
@@ -423,21 +521,53 @@ fn a_rule_does_not_carry_settings_out_of_the_personal_room() {
             }
         };
         let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "the rule may not file the settings: {code} {v}");
-        let (code, v) = put(json!({"notify": false})).await;
-        assert_eq!(code, 200, "{v}");
+        assert_eq!(code, 200, "the rule passes the settings over, the write goes through: {v}");
         let settings = id(&v["id"]);
         let room = id(&v["room"]);
-        assert_eq!(e.rooms(settings).await, vec![(room, String::new())]);
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
+        let (code, v) = put(json!({"notify": false})).await;
+        assert_eq!(code, 200, "{v}");
         let (code, v) = put(json!({"notify": true})).await;
-        assert!((400..500).contains(&code), "{code} {v}");
+        assert_eq!(code, 200, "{v}");
         assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "the settings stay in the person's room");
     });
 }
 
-/// The catalog with `rules` filing done notes of `example` into its archive, and two facets of
-/// `example` on notes: `example:Tag` moves with its host (`@movesWithHost`), `example:Stamp` does
-/// not; `block` adds a block on `place` of tags to the carrier of `rules`.
+/// An object in a person's own room that a rule would file once it is given to something over the
+/// rule's first end (here the person's settings, given a favourite label): the order goes through,
+/// and the object is not moved; it stays private.
+#[test]
+fn a_rule_passes_over_an_object_in_the_personal_room() {
+    rt().block_on(async {
+        let cat = variant("personal", |m| {
+            m["requires"].as_array_mut().unwrap().push(json!("example"));
+            m["placements"].as_array_mut().unwrap().push(json!({"name": "favouritesOut", "type": "example:Settings", "on": "favourite", "action": "place", "target": "@rules/archive", "fallback": "@rules"}));
+        });
+        let e = Env::new(&cat, &db_named("rules_personal")).await;
+        let (code, v) = e.order(json!([{"op": "create", "ref": "l", "types": {"example:Label": {"code": "F"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let label = id(&v["created"]["l"]);
+        let r = e
+            .http
+            .put(format!("{}/v1/settings/example", e.base))
+            .bearer_auth(&e.token)
+            .json(&json!({"values": {"notify": true}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let v: Value = r.json().await.unwrap();
+        let (settings, room) = (id(&v["id"]), id(&v["room"]));
+        let (code, v) = e.order(json!([{"op": "link", "reference": "example:Settings.favourite", "from": settings, "to": label}])).await;
+        assert_eq!(code, 200, "the rule passes the object over, the order goes on: {v}");
+        assert_eq!(e.rooms(settings).await, vec![(room, String::new())], "not moved");
+    });
+}
+
+/// The catalog with `rules` filing done notes of `example` into its archive, two facets of
+/// `example` on notes: `example:Tag` marked `@movesWithHost` (without effect), `example:Stamp`
+/// not, and `example:Todo`, a type of its own that can be attached to any object; `block` adds a
+/// block on `place` of tags to the carrier of `rules`.
 fn facet_catalog(tag: &str, block: bool) -> PathBuf {
     let (cat, dir) = build();
     let mut v: Value = serde_json::from_str(&std::fs::read_to_string(cat).unwrap()).unwrap();
@@ -452,6 +582,9 @@ fn facet_catalog(tag: &str, block: bool) -> PathBuf {
     };
     v["types"].as_array_mut().unwrap().push(facet("Tag", true));
     v["types"].as_array_mut().unwrap().push(facet("Stamp", false));
+    let mut todo = facet("Todo", false);
+    todo["requires"]["types"] = json!([]);
+    v["types"].as_array_mut().unwrap().push(todo);
     let m = v["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
     m["requires"].as_array_mut().unwrap().push(json!("example"));
     for p in m["profiles"].as_array_mut().unwrap() {
@@ -476,46 +609,38 @@ fn facet_catalog(tag: &str, block: bool) -> PathBuf {
     p
 }
 
-/// A facet marked `@movesWithHost` goes with its host like an implied type: a placement rule of
-/// another module files a note carrying such a facet with `place` on notes only, and module code
-/// (or a person) places it the same way; a facet without the mark still needs `place` of its own,
-/// and a block on the marked facet's type still refuses.
+/// A facet goes with its host without a right of its own, marked `@movesWithHost` or not: a
+/// placement rule of another module files a note carrying a facet with `place` on notes only, and
+/// module code (or a person) places it the same way; a block on the facet's type still refuses.
 #[test]
-fn facets_that_move_with_their_host_need_no_place_of_their_own() {
+fn facets_go_with_their_host_without_a_right_of_their_own() {
     rt().block_on(async {
         let e = Env::new(&facet_catalog("moves", false), &db_named("rules_moves")).await;
         let (root, archive, home) = (e.root().await, e.module_room("rules/archive").await, e.module_room("rules").await);
-        // the rule files a note with the marked facet
-        let (code, v) = e
-            .order(json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": "tagged", "status": "done"}, "example:Tag": {"mark": "t"}}}]))
-            .await;
-        assert_eq!(code, 200, "{v}");
-        let n = id(&v["created"]["n"]);
-        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
-        // with an unmarked facet the carrier lacks `place` on it: refused, naming the rule
-        let (code, v) = e
-            .order(json!([{"op": "create", "ref": "l", "types": {"example:Note": {"title": "labelled", "status": "done"}, "example:Stamp": {"mark": "l"}}}]))
-            .await;
-        refused(code, &v, "placement.denied");
-        assert_eq!((v["params"]["rule"].as_str(), v["params"]["art"].as_str()), (Some("rules:doneNotes"), Some("place")), "{v}");
+        // the rule files a note with either facet
+        for (local, mark) in [("example:Tag", "t"), ("example:Stamp", "l")] {
+            let (code, v) = e
+                .order(json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": mark, "status": "done"}, local: {"mark": mark}}}]))
+                .await;
+            assert_eq!(code, 200, "{v}");
+            let n = id(&v["created"]["n"]);
+            assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+        }
         // an order (module code as the carrier, as a person's order is checked) places and removes
-        // the note with the marked facet on `place` and `remove` on notes
+        // the notes with `place` and `remove` on notes
         let (code, v) = e
             .order(json!([{"op": "create", "ref": "a", "types": {"example:Note": {"title": "a", "status": "open"}, "example:Tag": {"mark": "a"}}},
                 {"op": "create", "ref": "b", "types": {"example:Note": {"title": "b", "status": "open"}, "example:Stamp": {"mark": "b"}}}]))
             .await;
         assert_eq!(code, 200, "{v}");
-        let (a, b) = (id(&v["created"]["a"]), id(&v["created"]["b"]));
-        let (code, v) = e.carrier_order(json!([{"op": "place", "id": a, "room": home}])).await;
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(e.rooms(a).await, sorted(vec![(root, String::new()), (home, String::new())]));
-        let (code, v) = e.carrier_order(json!([{"op": "remove", "id": a, "room": root}])).await;
-        assert_eq!(code, 200, "{v}");
-        assert_eq!(e.rooms(a).await, vec![(home, String::new())]);
-        let (code, v) = e.carrier_order(json!([{"op": "place", "id": b, "room": home}])).await;
-        assert_ne!(code, 200, "the unmarked facet needs `place` of its own: {v}");
-        assert!(v.to_string().contains("rights.denied"), "{v}");
-        assert_eq!(e.rooms(b).await, vec![(root, String::new())]);
+        for x in [id(&v["created"]["a"]), id(&v["created"]["b"])] {
+            let (code, v) = e.carrier_order(json!([{"op": "place", "id": x, "room": home}])).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(e.rooms(x).await, sorted(vec![(root, String::new()), (home, String::new())]));
+            let (code, v) = e.carrier_order(json!([{"op": "remove", "id": x, "room": root}])).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(e.rooms(x).await, vec![(home, String::new())]);
+        }
 
         // a block on the marked facet's type still stops the rule and the order
         let e = Env::new(&facet_catalog("moves-block", true), &db_named("rules_moves_block")).await;
@@ -531,6 +656,179 @@ fn facets_that_move_with_their_host_need_no_place_of_their_own() {
         let (code, v) = e.carrier_order(json!([{"op": "place", "id": id(&v["created"]["a"]), "room": home}])).await;
         assert_ne!(code, 200, "a block on the facet's type: {v}");
         assert!(v.to_string().contains("rights.denied"), "{v}");
+    });
+}
+
+/// A type another account attached later (not a facet) goes with the object: a placement rule
+/// whose carrier has `place` on notes only files a note that carries it, and the carrier moves it
+/// by `place`, `remove` and `move`. A note created with that type has two original types: the
+/// right on one of them suffices.
+#[test]
+fn types_attached_later_go_with_the_object() {
+    rt().block_on(async {
+        let e = Env::new(&facet_catalog("later", false), &db_named("rules_later")).await;
+        let (root, archive, home) = (e.root().await, e.module_room("rules/archive").await, e.module_room("rules").await);
+        let (code, v) = e.order(json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": "n", "status": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        let (code, v) = e.order(json!([{"op": "attach", "id": n, "type": "example:Todo", "values": {"mark": "work"}}])).await;
+        assert_eq!(code, 200, "{v}");
+        // the rule files it once it is done
+        let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+        // the carrier places, removes and moves it with its rights on notes
+        let (code, v) = e.carrier_order(json!([{"op": "place", "id": n, "room": home}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.carrier_order(json!([{"op": "remove", "id": n, "room": root}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, sorted(vec![(home, String::new()), (archive, "rule:rules:doneNotes".into())]));
+        let (code, v) = e.carrier_order(json!([{"op": "move", "id": n, "room": root, "from": home}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+        // created with both types: one original type the carrier may place suffices
+        let (code, v) = e
+            .order(json!([{"op": "create", "ref": "m", "types": {"example:Note": {"title": "m", "status": "done"}, "example:Todo": {"mark": "m"}}}]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let m = id(&v["created"]["m"]);
+        assert_eq!(e.rooms(m).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+    });
+}
+
+/// A placement rule fires in an explicit transaction for a note created in an earlier request
+/// of it: every type the note carries there counts as original, so the carrier's `place` on
+/// notes suffices, also with a type it has no right on.
+#[test]
+fn a_rule_files_an_object_created_earlier_in_the_transaction() {
+    rt().block_on(async {
+        let e = Env::new(&facet_catalog("tx", false), &db_named("rules_tx")).await;
+        let (root, archive) = (e.root().await, e.module_room("rules/archive").await);
+        let (code, t) = e.post("/v1/transactions", json!({})).await;
+        assert_eq!(code, 200, "{t}");
+        let t = t["id"].as_str().unwrap().to_string();
+        let ops = json!([{"op": "create", "ref": "n", "types": {"example:Note": {"title": "n", "status": "open"}}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        let ops = json!([{"op": "attach", "id": n, "type": "example:Todo", "values": {"mark": "work"}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let ops = json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}]);
+        let (code, v) = e.post("/v1/orders", json!({"transaction": t, "ops": ops})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/transactions/{t}/end"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, sorted(vec![(root, String::new()), (archive, "rule:rules:doneNotes".into())]));
+    });
+}
+
+/// The catalog of [`facet_catalog`] whose rule takes a done note out of `rules/active` once it
+/// filed it (`leave`); `block` adds a block on `remove` of stamps to the carrier.
+fn leave_catalog(tag: &str, block: bool) -> PathBuf {
+    let p = facet_catalog(tag, false);
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let m = v["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
+    let r = m["placements"].as_array_mut().unwrap().iter_mut().find(|r| r["name"] == "doneNotes").unwrap();
+    r["leave"] = json!("@rules/active");
+    if block {
+        for p in m["profiles"].as_array_mut().unwrap() {
+            if p["name"] == "rules:worker" {
+                p["rights"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"sign": "block", "art": ["remove"], "types": ["example:Stamp"], "room": "root"}));
+            }
+        }
+    }
+    std::fs::write(&p, v.to_string()).unwrap();
+    p
+}
+
+/// A rule that takes an object out of a room (`leave`) needs `remove` there on `*` or on one
+/// original type: a facet goes along without a right of its own, a block on any type of the
+/// object stops it.
+#[test]
+fn a_rule_leaves_a_room_by_the_original_type_and_stops_at_a_block() {
+    rt().block_on(async {
+        let note = |stamp: bool| {
+            let mut types = json!({"example:Note": {"title": "n", "status": "open"}});
+            if stamp {
+                types["example:Stamp"] = json!({"mark": "s"});
+            }
+            types
+        };
+        let e = Env::new(&leave_catalog("leave", false), &db_named("rules_leave")).await;
+        let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note(true)}])).await;
+        assert_eq!(code, 200, "{v}");
+        let n = id(&v["created"]["n"]);
+        let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.rooms(n).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+
+        let e = Env::new(&leave_catalog("leave-block", true), &db_named("rules_leave_block")).await;
+        let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        for stamp in [false, true] {
+            let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note(stamp)}])).await;
+            assert_eq!(code, 200, "{v}");
+            let n = id(&v["created"]["n"]);
+            let (code, v) = e.order(json!([{"op": "update", "id": n, "types": {"example:Note": {"status": "done"}}}])).await;
+            if stamp {
+                refused(code, &v, "placement.denied");
+                assert_eq!(e.rooms(n).await, vec![(active, String::new())]);
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(n).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+            }
+        }
+    });
+}
+
+/// Taking an object this order created out of a room again (`remove`, here by the carrier) needs
+/// no `remove` there, but a block on `remove` of one of its types still stops it; a rule that
+/// takes such an object out of a room (`leave`) stops at the block as well.
+#[test]
+fn a_block_on_remove_stops_taking_out_an_object_of_the_same_order() {
+    rt().block_on(async {
+        for block in [false, true] {
+            let tag = if block { "remove-new-block" } else { "remove-new" };
+            // the carrier creates stamps as well
+            let cat = leave_catalog(tag, block);
+            let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&cat).unwrap()).unwrap();
+            let m = c["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "rules").unwrap();
+            let worker = m["profiles"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == "rules:worker").unwrap();
+            worker["rights"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"sign": "+", "art": ["read", "create"], "types": ["example:Stamp"], "room": "root"}));
+            std::fs::write(&cat, c.to_string()).unwrap();
+            let e = Env::new(&cat, &db_named(&format!("rules_{}", tag.replace('-', "_")))).await;
+            let (active, archive) = (e.module_room("rules/active").await, e.module_room("rules/archive").await);
+            let note = |status: &str| json!({"example:Note": {"title": "n", "status": status}, "example:Stamp": {"mark": "s"}});
+            let (code, v) = e
+                .carrier_order(json!([
+                    {"op": "create", "ref": "n", "room": active, "types": note("open")},
+                    {"op": "place", "id": "n", "room": archive},
+                    {"op": "remove", "id": "n", "room": active}
+                ]))
+                .await;
+            if block {
+                assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+                assert_eq!((v["params"]["art"].as_str(), v["params"]["type"].as_str()), (Some("remove"), Some("example:Stamp")), "{v}");
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(id(&v["created"]["n"])).await, vec![(archive, String::new())]);
+            }
+            // the rule's `leave` for an object of the same order
+            let (code, v) = e.order(json!([{"op": "create", "ref": "n", "room": active, "types": note("done")}])).await;
+            if block {
+                refused(code, &v, "placement.denied");
+            } else {
+                assert_eq!(code, 200, "{v}");
+                assert_eq!(e.rooms(id(&v["created"]["n"])).await, vec![(archive, "rule:rules:doneNotes".to_string())]);
+            }
+        }
     });
 }
 
@@ -613,9 +911,9 @@ fn room_ends_belong_to_the_carrier() {
         refused(code, &v, "placement.end_reserved");
         assert_eq!(v["params"]["end"], json!("room"), "{v}");
         assert!(v["params"]["rule"].is_string() || v["params"]["assurance"].is_string(), "{v}");
-        // a token of the carrier's account: the API issues none, and one made anyway is no module code
+        // a token of the carrier's account: the kernel issues none, and one made anyway is no module code
         let (code, v) = e.post("/v1/tokens", json!({"account": e.carrier_id})).await;
-        assert_eq!((code, v["error_id"].as_str()), (400, Some("token.carrier_account")), "{v}");
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("token.carrier_refused")), "{v}");
         let (code, v) = e.post_as(&e.carrier, "/v1/orders", json!({"ops": link(r[1])})).await;
         refused(code, &v, "placement.end_reserved");
         // on creation, and for a room of the same order
@@ -962,5 +1260,194 @@ fn upgrade_hooks_run_in_sections() {
         assert_eq!(marker, None, "no section left open");
         let (code, v) = e.post("/v1/modules/example/ops/greet", json!({"name": "x"})).await;
         assert_eq!(code, 200, "the module answers again: {v}");
+    });
+}
+
+/// A room whose room end belonged to an object deleted since is free again: the deleted holder
+/// keeps its link for its history, but deleting the room is no longer the carrier's alone.
+#[test]
+fn a_room_end_of_a_deleted_object_no_longer_holds_its_room() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let r = e.rooms_new(&[("left", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+                {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        refused(code, &v, "placement.end_reserved");
+        let (code, v) = e.order(json!([{"op": "delete", "id": p}])).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "delete", "id": r[0]}])).await;
+        assert_eq!(code, 200, "the room is free once its project is gone: {v}");
+    });
+}
+
+/// A rule neither puts an object into a protected room nor takes one out of it, nor moves a
+/// protected room: the object is passed over and the order goes on. The order that lifts the
+/// protection lets the rules act on it.
+#[test]
+fn rules_wait_at_a_protected_room() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_test")).await;
+        let (root, active, archive) = (e.root().await, e.module_room("rules/active").await, e.module_room("rules/archive").await);
+        let er = &e;
+        let protect = |room: Uuid, on: bool| {
+            let path = format!("/v1/rooms/{room}/{}", if on { "protect" } else { "unprotect" });
+            async move {
+                let (code, v) = er.post(&path, json!({})).await;
+                assert_eq!(code, 200, "{v}");
+            }
+        };
+        let rule = (active, "rule:rules:openCard".to_string());
+        // into the protected room: passed over, placed once it is lifted
+        protect(active, true).await;
+        let (code, v) = e.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let c = id(&v["created"]["c"]);
+        assert_eq!(e.rooms(c).await, vec![(root, String::new())]);
+        protect(active, false).await;
+        assert!(e.rooms(c).await.contains(&rule), "placed after the lift");
+        // out of it: the placement stays while protected
+        protect(active, true).await;
+        let (code, v) = e.order(json!([{"op": "update", "id": c, "types": {"rules:Card": {"state": "closed"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.rooms(c).await.contains(&rule), "not taken out");
+        protect(active, false).await;
+        assert_eq!(e.rooms(c).await, vec![(root, String::new())], "taken out after the lift");
+        // a protected room is not moved by a rule
+        let r = e.rooms_new(&[("protected project", None)]).await;
+        let (code, v) = e
+            .carrier_order(json!([
+                {"op": "create", "ref": "p", "types": {"rules:Project": {"title": "p"}}},
+                {"op": "link", "reference": "rules:Project.room", "from": "p", "to": r[0]}
+            ]))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let p = id(&v["created"]["p"]);
+        let before = e.parent(r[0]).await;
+        protect(r[0], true).await;
+        let (code, v) = e.order(json!([{"op": "update", "id": p, "types": {"rules:Project": {"status": "archived"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(e.parent(r[0]).await, before, "stays while protected");
+        protect(r[0], false).await;
+        assert_eq!(e.parent(r[0]).await, archive, "moved after the lift");
+    });
+}
+
+/// A rules run that would place an object into a protected room passes it over and completes:
+/// the module is not held and its rules are not pending; lifting the protection places it.
+#[test]
+fn a_rules_run_passes_over_a_protected_room() {
+    rt().block_on(async {
+        let url = db_named("rules_protect");
+        let one = Env::new(&build().0, &url).await;
+        let (active, archive) = (one.module_room("rules/active").await, one.module_room("rules/archive").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        let (code, v) = one.post(&format!("/v1/rooms/{archive}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let changed = variant("protect", |m| {
+            for p in m["placements"].as_array_mut().unwrap() {
+                if p["name"] == "openCard" {
+                    p["target"] = json!("@rules/archive");
+                }
+            }
+        });
+        let one2 = one.other(&changed, &url).await;
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        let rooms = one.rooms(card).await;
+        assert!(!rooms.iter().any(|(r, _)| *r == archive || *r == active), "passed over: {rooms:?}");
+        let (code, v) = one2.post(&format!("/v1/rooms/{archive}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(one.rooms(card).await.contains(&(archive, "rule:rules:openCard".into())), "placed after the lift");
+    });
+}
+
+/// The notes of the objects rules passed over at `room`.
+async fn deferred(e: &Env, room: Uuid) -> Vec<Uuid> {
+    let c = e.store.client().await.unwrap();
+    c.query("SELECT object_id FROM rules_deferred WHERE tenant_id=$1 AND room_id=$2", &[&e.tenant, &room])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+/// Lifting a protection always succeeds when its own checks pass: a rule that fails for an
+/// object it passed over there leaves that object as it was, and its note stays for the next
+/// time the rules look at it.
+#[test]
+fn a_failing_rule_does_not_hold_the_lift() {
+    rt().block_on(async {
+        let e = Env::new(&build().0, &db_named("rules_protect_fail")).await;
+        let (root, active) = (e.root().await, e.module_room("rules/active").await);
+        let (code, v) = e.post(&format!("/v1/rooms/{active}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        assert_eq!(deferred(&e, active).await, vec![card], "noted");
+        // the database refuses the rule's placement of this card
+        let c = e.store.client().await.unwrap();
+        c.batch_execute(&format!(
+            "CREATE FUNCTION rules_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.object_id = '{card}' AND NEW.origin = 'rule:rules:openCard' THEN RAISE EXCEPTION 'refused'; END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER rules_test_refuse BEFORE INSERT ON object_room FOR EACH ROW EXECUTE FUNCTION rules_test_refuse();"
+        ))
+        .await
+        .unwrap();
+        let (code, v) = e.post(&format!("/v1/rooms/{active}/unprotect"), json!({})).await;
+        c.batch_execute("DROP TRIGGER rules_test_refuse ON object_room; DROP FUNCTION rules_test_refuse()").await.unwrap();
+        assert_eq!(code, 200, "the lift succeeds: {v}");
+        let lifted: bool = c
+            .query_one("SELECT NOT EXISTS (SELECT 1 FROM room_protect WHERE tenant_id=$1 AND room_id=$2)", &[&e.tenant, &active])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(lifted, "lifted");
+        assert_eq!(e.rooms(card).await, vec![(root, String::new())], "the card stays as it was");
+        assert_eq!(deferred(&e, active).await, vec![card], "the note stays");
+        // the next write of the card lets the rule act
+        let (code, v) = e.order(json!([{"op": "update", "id": card, "types": {"rules:Card": {"title": "c2"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(e.rooms(card).await.contains(&(active, "rule:rules:openCard".into())), "placed at the next write");
+    });
+}
+
+/// A module version that drops a rule does not take an object out of a protected room: the
+/// placement of the dropped rule stays and is noted; lifting the protection ends it.
+#[test]
+fn a_dropped_rule_waits_at_a_protected_room() {
+    rt().block_on(async {
+        let url = db_named("rules_protect_drop");
+        let one = Env::new(&build().0, &url).await;
+        let (root, active) = (one.root().await, one.module_room("rules/active").await);
+        let (code, v) = one.order(json!([{"op": "create", "ref": "c", "types": {"rules:Card": {"title": "c", "state": "open"}}}])).await;
+        assert_eq!(code, 200, "{v}");
+        let card = id(&v["created"]["c"]);
+        let rule = (active, "rule:rules:openCard".to_string());
+        assert!(one.rooms(card).await.contains(&rule));
+        let (code, v) = one.post(&format!("/v1/rooms/{active}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let changed = variant("drop", |m| m["placements"].as_array_mut().unwrap().retain(|p| p["name"] != "openCard"));
+        let one2 = one.other(&changed, &url).await;
+        let s = one2.store.sync_modules(one.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(one2.store.pending_rules(one.tenant).await.unwrap().is_empty());
+        assert!(one.rooms(card).await.contains(&rule), "not taken out while protected");
+        assert_eq!(deferred(&one, active).await, vec![card], "noted");
+        let (code, v) = one2.post(&format!("/v1/rooms/{active}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(one.rooms(card).await, vec![(root, String::new())], "taken out after the lift");
+        assert!(deferred(&one, active).await.is_empty(), "the note is gone");
     });
 }

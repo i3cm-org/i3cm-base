@@ -22,6 +22,24 @@ of their secret, never the secret: a dump or a backup of the objects holds the h
 restored whole under its id lets its tokens in again (the server rebuilds its index of hashes at
 start; `i3cm-server repair token-hash` does so on demand).
 
+`create-token --label` and `init-tenant --label` refuse a label that starts with `personal tool`
+(compared without regard to case, leading blanks ignored; `token.bad_label`, exit code 2): that
+name is kept for personal tool tokens, which a person issues over the API for a tool of their own
+([api.md](../developer/api.md#tokens)). A transaction whose `token_label` reads `personal tool` or
+`personal tool: <label>` was written with such a token, on behalf of the person in `account`.
+Such a token issues no credential: among the operator routes it is refused (`token.tool_cannot_issue`)
+at `POST /v1/operator/session`, `POST /v1/operator/tenants`, `POST /v1/operator/tenants/{id}/claim`,
+`POST /v1/operator/hosts` and `POST /v1/operator/hosts/{id}/account`.
+
+The account a module acts as (its carrier) gets no token: `create-token` and `invite` for it
+answer `token.carrier_refused`. The sign-in refuses any token of such an account (as an unknown
+token, `auth.invalid_token`, logged as `a token of a module's carrier was refused`). Tokens it
+holds from an earlier version are revoked whenever the server, or a command that opens the
+database, starts: per tenant the log has `tokens of modules' carriers revoked` (with `tenant` and
+`revoked`) or `tokens of modules' carriers could not be revoked` (with the error; that tenant is
+tried again at the next start), then `tokens of modules' carriers revoked at start` with the total
+(`revoked`). A restore revokes them too.
+
 ## Backups
 
 Objects, versions and texts live in the database; binary contents live in the file store of the data

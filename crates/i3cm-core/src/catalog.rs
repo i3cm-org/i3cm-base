@@ -8,6 +8,30 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub const FORMAT: u32 = 1;
 /// Pseudo type name for "any object" (reference targets) and "all types" (rights).
 pub const ANY: &str = "*";
+
+/// The link of a clone to the object it was cloned from (`{"op": "clone"}`).
+pub const CLONED_FROM: &str = "base:clonedFrom";
+/// The end names of `base:clonedFrom`, reserved for it (typecat: `reference.reserved_end`).
+pub const RESERVED_ENDS: [&str; 2] = ["clonedFrom", "clones"];
+
+/// `base:clonedFrom`: held by any object, a lookup at the source. No cardinality: the kernel sets
+/// one link per clone, and an end without bounds costs no check at the end of every order.
+fn cloned_from_ref() -> RefDef {
+    RefDef {
+        name: CLONED_FROM.into(),
+        holder: End { type_name: ANY.into(), end: "clonedFrom".into(), min: 0, max: None, kind: String::new() },
+        target: End { type_name: ANY.into(), end: "clones".into(), min: 0, max: None, kind: String::new() },
+        part_of: false,
+        inherit_rights: false,
+        rights_widened: false,
+        ordered: false,
+        mutual: false,
+        rights_relevant: false,
+        no_clone: true,
+        weak: false,
+        seat: None,
+    }
+}
 /// The fields every failure type carries (generated per processing type, `@retries`).
 pub const FAILURE: &str = "base:Failure";
 /// The technical log of a failure: an object of the kernel in the park room of `base`.
@@ -20,6 +44,34 @@ pub const PERSON_SETTINGS: &str = "base:PersonSettings";
 pub const MODULE_CONFIG: &str = "base:ModuleConfig";
 /// The profile the kernel assigns to each person at the person's own room.
 pub const SELF_PROFILE: &str = "base:self";
+/// The abstract supertype of rooms and folders (`name`). Its part follows the right on
+/// `base:Room`, else on `base:Folder` of the same object; rights never name it.
+pub const STRUCTURE: &str = "base:Structure";
+/// A room: carrier of rights.
+pub const ROOM: &str = "base:Room";
+/// A folder: orders objects without giving rights.
+pub const FOLDER: &str = "base:Folder";
+/// A sub-folder is a part of its parent folder: a chain without a depth limit (only cycles are
+/// refused, `folder.cycle`).
+pub const FOLDER_PARENT: &str = "base:Folder.parent";
+/// The reference of a room to its parent room; on a room that is a folder too its ends `parent`
+/// and `children` win over the folder's.
+pub const ROOM_PARENT: &str = "base:Room.parent";
+/// A top folder as a part of the object it belongs to.
+pub const FOLDER_OF: &str = "base:Folder.of";
+/// What a folder files: a weak reference to any object.
+pub const FOLDER_ITEMS: &str = "base:Folder.items";
+/// Content the kernel kept for a person from a refused save (a case in the person's own room).
+pub const SAVED_DOCUMENT: &str = "base:SavedDocument";
+/// Why a save did not reach its object: the part that makes a kept document an open case.
+pub const SAVE_CONFLICT: &str = "base:SaveConflict";
+/// The kind of a room (`base:Room.kind`, `<module>:<kind>`): set once, never changed.
+pub const ROOM_KIND_ATTR: &str = "kind";
+/// The seat a group is (`base:Group.seat`, `<module>:<kind>/<seat>`): set by the kernel only.
+pub const GROUP_SEAT_ATTR: &str = "seat";
+/// Prefix of the names of seat groups (`seat:<room>:<seat>`), reserved for them, and of the
+/// `origin` of their assignments (`seat:<module>:<kind>/<seat>`).
+pub const SEAT_PREFIX: &str = "seat:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -100,6 +152,172 @@ pub struct Module {
     /// and `POST /v1/agents/{a}/pane/keys` run its operations `show` and `keys`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<PaneDef>,
+    /// The module's folder types (`folderTypes` in `module.ts`): subtypes of `base:Folder` of
+    /// its own, with their compartments and what may be filed in them.
+    #[serde(rename = "folderTypes", default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_types: Vec<FolderTypeDef>,
+    /// The module's room kinds (`roomKinds` in `module.ts`): templates of rooms with seats.
+    #[serde(rename = "roomKinds", default, skip_serializing_if = "Vec::is_empty")]
+    pub room_kinds: Vec<RoomKindDef>,
+}
+
+/// The text of a title in language `lang`, else in English, else in any language; `None` without
+/// any.
+pub fn title_in(title: &BTreeMap<String, String>, lang: &str) -> Option<String> {
+    let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+    title.get(primary).or_else(|| title.get("en")).or_else(|| title.values().next()).cloned()
+}
+
+/// A room kind of a module (`roomKinds` in `module.ts`): the template of rooms that carry it in
+/// `base:Room.kind` (`<module>:<name>`). It names the seats of such a room, each with the
+/// profiles of the module a holder gets at the room (and below it). `serves`: the type of the
+/// module's objects such a room serves and their reference to the room (`via`). `folder`: rooms
+/// of the kind are coincident structures (`true`, or `{types}` to limit what the folder shows),
+/// with the module's operations for the folder routes (`folderOperations`). `retired`: no new
+/// rooms of the kind and no new seating.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoomKindDef {
+    pub name: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<ServesDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<KindFolder>,
+    #[serde(rename = "folderOperations", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_operations: BTreeMap<String, FolderOperationDef>,
+    #[serde(default)]
+    pub seats: Vec<SeatDef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+}
+
+impl RoomKindDef {
+    /// Rooms of the kind are coincident structures (room and folder in one).
+    pub fn is_folder(&self) -> bool {
+        match &self.folder {
+            Some(KindFolder::Flag(b)) => *b,
+            Some(KindFolder::Types { .. }) => true,
+            None => false,
+        }
+    }
+
+    /// The seat `name` of the kind.
+    pub fn seat(&self, name: &str) -> Option<&SeatDef> {
+        self.seats.iter().find(|s| s.name == name)
+    }
+}
+
+/// The keys `folderOperations` of a room kind may name: the folder routes on a coincident
+/// structure run these operations of the module.
+pub const FOLDER_OPERATION_KEYS: [&str; 6] = ["file", "unfile", "mkdir", "rmdir", "rename", "upload"];
+
+/// The type a room kind serves, and the reference of that type to the room (`Ref<base:Room>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServesDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub via: String,
+}
+
+/// `folder` of a room kind: `true`, or the types the folder shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KindFolder {
+    Flag(bool),
+    Types { types: Vec<String> },
+}
+
+/// An operation of the module the folder routes run on a coincident structure of the kind, with
+/// its title per language.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderOperationDef {
+    pub op: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+}
+
+/// How a seat is filled: only by the module's code (`operation`), or also directly by anyone who
+/// may grant its profiles there (`grant`).
+pub const SEAT_FILL: [&str; 2] = ["operation", "grant"];
+
+/// A seat of a room kind: holders (accounts and groups; with `single` one account) get the
+/// profiles of the seat at the room. `fill` says who seats (see [`SEAT_FILL`]); `operation` names
+/// the module's operation the frame offers for seating (input `{room, seat, holder, change}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SeatDef {
+    pub name: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub description: BTreeMap<String, String>,
+    pub profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub single: bool,
+    pub fill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(rename = "operationTitle", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operation_title: BTreeMap<String, String>,
+}
+
+impl SeatDef {
+    /// Seated directly (`grant`) as well as by the module's code.
+    pub fn by_grant(&self) -> bool {
+        self.fill == "grant"
+    }
+}
+
+/// A reference whose links the kernel derives from the holders of seats (`@seat(kind, seats)`):
+/// the kind (`<module>:<name>`) and its seats, whose holders the reference names (a union).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeatSource {
+    pub kind: String,
+    pub seats: Vec<String>,
+}
+
+/// A folder type of a module: a subtype of `base:Folder` the module defines. The kernel creates
+/// its compartments as sub-folders with each new folder of the type (not for a coincident
+/// structure), and files only objects of the types `accepts` names (`folder.type_not_accepted`;
+/// none: any). `upload` names the operation of the module that uploads into such a folder.
+/// `itemsFrom` and `nameFrom` name, for a type that became a folder type later (`extends
+/// base:Folder` added in an update), the stored names its items and its name had under the
+/// type's own part before: the module sync moves those values into `base:Folder.items` and
+/// `base:Structure.name` of each existing object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FolderTypeDef {
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compartments: Vec<CompartmentDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepts: Vec<String>,
+    #[serde(rename = "itemsFrom", default, skip_serializing_if = "Option::is_none")]
+    pub items_from: Option<String>,
+    #[serde(rename = "nameFrom", default, skip_serializing_if = "Option::is_none")]
+    pub name_from: Option<String>,
+    /// The folder type a new sub-folder of such a folder takes when the route is given none
+    /// (`children`); none: the folder's own type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<String>,
+}
+
+/// A compartment of a folder type: a sub-folder that always exists, with its key (`compartment`
+/// of the sub-folder) and its title per language.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CompartmentDef {
+    pub key: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+}
+
+impl CompartmentDef {
+    /// The title in language `lang`, else in English, else any, else the key.
+    pub fn title_in(&self, lang: &str) -> String {
+        title_in(&self.title, lang).unwrap_or_else(|| self.key.clone())
+    }
 }
 
 /// A module as provider of agent panes: the type of its objects that point to an agent account
@@ -228,6 +446,11 @@ pub struct OperationDef {
     /// `idempotency.secret_result`), nor as the result of a generator run.
     #[serde(rename = "secretResult", default, skip_serializing_if = "std::ops::Not::not")]
     pub secret_result: bool,
+    /// Runs only when the kernel starts it for a caller (the operations of folder routes and
+    /// uploads): a request, a hook, a schedule or module code calling it is refused with
+    /// `operation.kernel_only`; `caller` is in the call's context, never in its input.
+    #[serde(rename = "kernelOnly", default, skip_serializing_if = "std::ops::Not::not")]
+    pub kernel_only: bool,
 }
 
 impl OperationDef {
@@ -276,6 +499,9 @@ pub struct FirstDef {
 pub struct HookDef {
     #[serde(rename = "type", default, skip_serializing_if = "String::is_empty")]
     pub type_name: String,
+    /// Only for `on: "seat"`: the room kind (`<module>:<name>`) whose seating changes fire it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Named filter (`@name` or `@ns:name`) of a filter hook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -529,6 +755,9 @@ pub enum Art {
     History,
     /// Hide an object and show it again, and see hidden objects.
     Hide,
+    /// Protect a room against writing and lift the protection again (a right on `base:Room`,
+    /// checked at the room itself).
+    Protect,
     /// Read the backup of tenants (the routes under `/v1/backup/` and contents named with
     /// `tenant`); never part of the joker `*`.
     Backup,
@@ -539,7 +768,7 @@ pub enum Art {
 
 impl Art {
     /// Every art a right can name, without the joker.
-    pub const EVERY: [Art; 11] = [
+    pub const EVERY: [Art; 12] = [
         Art::Read,
         Art::Write,
         Art::Create,
@@ -551,11 +780,20 @@ impl Art {
         Art::Derive,
         Art::History,
         Art::Hide,
+        Art::Protect,
     ];
 
     /// Arts checked on an object (not on a room or a type): a part takes them from its whole.
     pub fn on_object(&self) -> bool {
         matches!(self, Art::Read | Art::Write | Art::Delete | Art::Freeze | Art::Derive | Art::History | Art::Hide)
+    }
+
+    /// Arts a path through a protected room still grants: reading, earlier versions, derived
+    /// texts (they change no data), the protection itself, and reading the backup. Hiding counts
+    /// here too, because the same right lets a caller see hidden objects; hiding and showing again
+    /// under a protection are refused by the order operation itself.
+    pub fn free_under_protection(&self) -> bool {
+        matches!(self, Art::Read | Art::History | Art::Derive | Art::Protect | Art::Backup | Art::Hide)
     }
 
     /// The arts of a right with the joker `*` expanded, each once.
@@ -579,6 +817,7 @@ impl Art {
             Art::Derive => "derive",
             Art::History => "history",
             Art::Hide => "hide",
+            Art::Protect => "protect",
             Art::Backup => "backup",
             Art::All => "*",
         }
@@ -617,10 +856,19 @@ pub struct TypeDef {
     /// An object carrying this type cannot be frozen (`@noFreeze`).
     #[serde(rename = "noFreeze", default, skip_serializing_if = "std::ops::Not::not")]
     pub no_freeze: bool,
-    /// A facet that moves with its host (`@movesWithHost`, only on a type with `@requires`,
-    /// `@requiresAll` or `@imprintsOn`): on an object that carries a host, placing and removing
-    /// need no `place` or `remove` on it, as for an implied type. The facet's own module gives
-    /// this consent; blocks on it still count. Not inherited by subtypes.
+    /// A facet left out of a clone (`@noClone`; see [`Model::drops_on_clone`]).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
+    /// A facet that comes along with a clone although a named filter names it (`@keepOnClone`).
+    #[serde(rename = "keepOnClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_on_clone: bool,
+    /// An object carrying this type cannot be cloned (`@notClonable`, `object.no_clone`).
+    #[serde(rename = "notClonable", default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_clonable: bool,
+    /// The mark `@movesWithHost` (only on a type with `@requires`, `@requiresAll` or
+    /// `@imprintsOn`). Accepted so that catalogs carrying it keep loading, without effect: moving
+    /// an object needs the right on `*` or on one original type, and every other type, facets
+    /// included, goes along without a right of its own.
     #[serde(rename = "movesWithHost", default, skip_serializing_if = "std::ops::Not::not")]
     pub moves_with_host: bool,
     /// How an object of this type shows in mixed lists (`@defaultView`); subtypes without their
@@ -708,6 +956,9 @@ pub struct AttrDef {
     /// to `D`; `B` when the decorator names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub searchable: Option<String>,
+    /// Not taken over by a clone (`@noClone`).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -761,6 +1012,19 @@ pub struct RefDef {
     /// the rights paths of the profiles (`Model::is_rights_relevant`).
     #[serde(rename = "rightsRelevant", default, skip_serializing_if = "std::ops::Not::not")]
     pub rights_relevant: bool,
+    /// The link the holder holds is not taken over by a clone of the holder (`@noClone`).
+    #[serde(rename = "noClone", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_clone: bool,
+    /// The reference protects neither end from being deleted (`@weak`): when its target is
+    /// deleted (with `@mutual`, either object), the kernel ends the link in the same order, and
+    /// the live object at the other end gets a version. Never on `@partOf` or on an end that needs
+    /// a link (min 1) at an object that keeps living (`reference.weak_not_allowed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
+    /// The kernel writes the links from the holders of seats (`@seat`): nobody else writes them
+    /// (`attribute.derived`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatSource>,
 }
 
 impl RefDef {
@@ -954,6 +1218,10 @@ pub fn guardian_reached_with(part: &Catalog, others: &[&Catalog]) -> Option<(Str
 
 impl Model {
     pub fn new(mut catalog: Catalog) -> Result<Model> {
+        // the link of a clone to its source: a datum end at every object, a lookup at the source
+        if catalog.types.iter().any(|t| t.name == "base:Room") && !catalog.references.iter().any(|r| r.name == CLONED_FROM) {
+            catalog.references.push(cloned_from_ref());
+        }
         for r in catalog.references.iter_mut() {
             r.holder.kind = r.end_kind(Side::Holder).to_string();
             r.target.kind = r.end_kind(Side::Target).to_string();
@@ -1147,6 +1415,66 @@ impl Model {
     /// Type that defines attribute `attr`, searching `t` and its supertypes.
     pub fn defining_type(&self, t: &str, attr: &str) -> Option<&TypeDef> {
         self.ancestors(t).into_iter().find(|a| a.attributes.iter().any(|x| x.name == attr))
+    }
+
+    /// The folder type a module declares for `t` or its nearest supertype that has one.
+    pub fn folder_type(&self, t: &str) -> Option<&FolderTypeDef> {
+        self.ancestors(t)
+            .into_iter()
+            .find_map(|a| self.catalog.modules.iter().flat_map(|m| &m.folder_types).find(|f| f.type_name == a.name))
+    }
+
+    /// The types whose rights cover type part `t` of an object carrying `types` (its types,
+    /// implied ones and supertypes included): `t` itself, with two exceptions. The part
+    /// `base:Structure` (the name) follows the room part of a room, else the folder part. The
+    /// part `base:Folder` is covered by rights on `base:Folder` and on the folder types (subtypes
+    /// of `base:Folder`) the object carries. A block on any of them stops what a plus right on
+    /// another allows ([`crate::rights::Subject::may_part`]).
+    pub fn rights_types<'a>(&self, t: &str, types: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+        let types: Vec<&String> = types.into_iter().collect();
+        let t = if t == STRUCTURE { if types.iter().any(|x| *x == ROOM) { ROOM } else { FOLDER } } else { t };
+        let mut out = vec![t.to_string()];
+        if t == FOLDER {
+            for x in types {
+                if x != FOLDER && self.is_a(x, FOLDER) && !out.contains(x) {
+                    out.push(x.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The module types that derive from `base:Folder` (folder types), as rights on them cover
+    /// the folder part of their objects ([`Model::rights_types`]).
+    pub fn folder_subtypes(&self) -> Vec<String> {
+        self.catalog.types.iter().filter(|t| t.name != FOLDER && self.is_a(&t.name, FOLDER)).map(|t| t.name.clone()).collect()
+    }
+
+    /// The reference type `t` (or a supertype of it) holds at its end `end`.
+    pub fn ref_at(&self, t: &str, end: &str) -> Option<&RefDef> {
+        self.catalog.references.iter().find(|r| r.holder.end == end && (r.holder.type_name == t || self.is_a(t, &r.holder.type_name)))
+    }
+
+    /// The room kind `full` (`<module>:<name>`) with its module.
+    pub fn room_kind(&self, full: &str) -> Option<(&Module, &RoomKindDef)> {
+        let (module, name) = full.split_once(':')?;
+        let m = self.catalog.modules.iter().find(|m| m.name == module)?;
+        m.room_kinds.iter().find(|k| k.name == name).map(|k| (m, k))
+    }
+
+    /// Every room kind of the module declarations with its full name (`<module>:<name>`).
+    pub fn room_kinds(&self) -> impl Iterator<Item = (String, &Module, &RoomKindDef)> {
+        self.catalog.modules.iter().flat_map(|m| m.room_kinds.iter().map(move |k| (format!("{}:{}", m.name, k.name), m, k)))
+    }
+
+    /// The references the kernel derives from the holders of seats of kind `kind`.
+    pub fn seat_refs(&self, kind: &str) -> impl Iterator<Item = &RefDef> {
+        self.catalog.references.iter().filter(move |r| r.seat.as_ref().is_some_and(|s| s.kind == kind))
+    }
+
+    /// The folder types of the module declarations, with the module that declares each.
+    pub fn folder_types(&self) -> impl Iterator<Item = (&str, &FolderTypeDef)> {
+        self.catalog.modules.iter().flat_map(|m| m.folder_types.iter().map(move |f| (m.name.as_str(), f)))
     }
 
     /// Module (namespace) of a type or reference name.
@@ -1355,12 +1683,99 @@ impl Model {
         out
     }
 
-    /// Find an end by name for an object carrying `set`.
+    /// Find an end by name for an object carrying `set`. An end of a module named like an end of
+    /// `base:clonedFrom` (see [`Model::reserved_end_clashes`]) hides the kernel's.
     pub fn end_by_name(&self, set: &BTreeSet<String>, name: &str) -> Option<(&RefDef, Side)> {
-        self.ends_for(set).into_iter().find(|(r, side)| match side {
-            Side::Holder => r.holder.end == name,
-            Side::Target => r.target.end == name,
-        })
+        let found: Vec<(&RefDef, Side)> = self
+            .ends_for(set)
+            .into_iter()
+            .filter(|(r, side)| match side {
+                Side::Holder => r.holder.end == name,
+                Side::Target => r.target.end == name,
+            })
+            .collect();
+        let room = found.iter().any(|(r, _)| r.name == ROOM_PARENT);
+        found.iter().find(|(r, _)| r.name != CLONED_FROM && !(room && r.name == FOLDER_PARENT)).or(found.first()).copied()
+    }
+
+    /// The end `name` of an object carrying `set` as a read names it (`GET …/ends/{end}`, the
+    /// references of an object, module code): `None` when the object has no end of this name. When
+    /// several references have an end of this name there, a module end named like an end of
+    /// `base:clonedFrom` hides the kernel's (as in [`Model::end_by_name`]); then, for module code
+    /// (`prefer`: the module whose code reads), the ends of the module's own types win, else those
+    /// of the base (see [`Model::prefer_module`]). Still several: 400 `path.ambiguous`, as a write
+    /// naming the bare end answers.
+    pub fn read_end(&self, set: &BTreeSet<String>, name: &str, prefer: Option<&str>) -> Result<Option<(&RefDef, Side)>> {
+        let mut found: Vec<(&RefDef, Side)> = self
+            .ends_for(set)
+            .into_iter()
+            .filter(|(r, side)| match side {
+                Side::Holder => r.holder.end == name,
+                Side::Target => r.target.end == name,
+            })
+            .collect();
+        if found.len() > 1 && found.iter().any(|(r, _)| r.name == CLONED_FROM) {
+            found.retain(|(r, _)| r.name != CLONED_FROM);
+        }
+        // a room that is a folder too: `parent` and `children` are the room's ends
+        if found.len() > 1 && found.iter().any(|(r, _)| r.name == ROOM_PARENT) {
+            found.retain(|(r, _)| r.name != FOLDER_PARENT);
+        }
+        if found.len() > 1
+            && let Some(ns) = prefer
+        {
+            found = self.prefer_module(ns, found, |(r, side)| {
+                let at = match side {
+                    Side::Holder => r.holder.type_name.as_str(),
+                    Side::Target => r.target.type_name.as_str(),
+                };
+                (at, Some(r.name.as_str()))
+            });
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => Err(BaseError::invalid("path.ambiguous", "several references of the object have an end with this name")
+                .with("end", name)
+                .with("references", found.iter().map(|(r, _)| r.name.clone()).collect::<Vec<_>>())
+                .hint("the end is named by several types the object carries; module code reads the end of its own types")),
+        }
+    }
+
+    /// Whether type `t` is one of module `ns`'s own for name resolution: declared by it, or a type
+    /// one of its types extends (a supertype).
+    pub fn owned_by(&self, ns: &str, t: &str) -> bool {
+        Self::module_of(t) == ns
+            || self.catalog.types.iter().any(|d| Self::module_of(&d.name) == ns && d.name != t && self.is_a(&d.name, t))
+    }
+
+    /// Of several candidates for a bare name (an attribute or reference end that more than one
+    /// type at an object declares), those module `ns` means: the ones of its own types (or
+    /// references), else the ones of the base, else all of them (still ambiguous). `of` gives a
+    /// candidate's type and, for an end, its reference. A name thus never changes its meaning for
+    /// a module because another module brings a type with the same name.
+    pub fn prefer_module<T>(&self, ns: &str, items: Vec<T>, of: impl Fn(&T) -> (&str, Option<&str>)) -> Vec<T> {
+        if items.len() < 2 {
+            return items;
+        }
+        let module = |x: &T| {
+            let (t, r) = of(x);
+            r.map(Self::module_of).unwrap_or_else(|| Self::module_of(t)).to_string()
+        };
+        let own: Vec<bool> = items
+            .iter()
+            .map(|x| {
+                let (t, r) = of(x);
+                r.is_some_and(|r| Self::module_of(r) == ns) || self.owned_by(ns, t)
+            })
+            .collect();
+        if own.iter().any(|o| *o) {
+            return items.into_iter().zip(own).filter(|(_, o)| *o).map(|(x, _)| x).collect();
+        }
+        if items.iter().any(|x| module(x) == "base") {
+            return items.into_iter().filter(|x| module(x) == "base").collect();
+        }
+        items
     }
 
     /// The type and all its subtypes, transitively.
@@ -1451,38 +1866,86 @@ impl Model {
         set.into_iter().any(|t| self.ancestors(t).iter().any(|d| d.auto_freeze))
     }
 
-    /// Whether type `t`, carried by an object with the types `set`, moves with its host there
-    /// (`@movesWithHost`): the object carries what `t` requires (or a type `t` imprints on)
-    /// through types that are not themselves marked facets (no facet is its own host, and two
-    /// marked facets do not carry each other).
-    pub fn moves_with_host<'a>(&self, t: &str, set: impl IntoIterator<Item = &'a String>) -> bool {
-        let Some(d) = self.type_def(t) else { return false };
-        if !d.moves_with_host {
-            return false;
+    /// Whether an object carrying type `t` cannot be cloned (`object.no_clone`): `t` or a
+    /// supertype is marked `@notClonable`, or `t` is a structural type of the base or a subtype of
+    /// one, also in a module (rooms, groups, memberships, assignments, accounts, settings such as
+    /// `base:ModuleConfig` and `base:PersonSettings`, and the other types of the base marked
+    /// `@noFreeze` that are not facets).
+    pub fn not_clonable(&self, t: &str) -> bool {
+        let chain = self.ancestors(t);
+        if chain.iter().any(|d| d.not_clonable) {
+            return true;
         }
-        let hosts: Vec<&String> = set.into_iter().filter(|x| self.type_def(x).is_none_or(|xd| !xd.moves_with_host)).collect();
-        let set = hosts.iter().copied();
-        let req = &d.requires;
-        let required = !req.types.is_empty()
-            && match req.mode {
-                RequireMode::Any => req.types.iter().any(|x| self.set_is_a(set.clone(), x)),
-                RequireMode::All => req.types.iter().all(|x| self.set_is_a(set.clone(), x)),
-            };
-        required || d.imprints_on.iter().any(|x| self.set_is_a(set.clone(), x))
+        chain
+            .iter()
+            .filter(|d| Self::module_of(&d.name) == "base")
+            .any(|d| d.name == "base:Account" || (d.no_freeze && !self.is_facet(&d.name)))
     }
 
-    /// The types `place` and `remove` are needed on for an object with the types `types`
-    /// (`true`: implied): its explicit types, without facets that move with a host it carries
-    /// (`@movesWithHost`); all explicit ones when only such facets are explicit (their host is
-    /// implied), `*` when the object has no explicit type.
-    pub fn placing_types<'a>(&self, types: &'a BTreeMap<String, bool>) -> Vec<&'a str> {
-        let explicit: Vec<&str> = types.iter().filter(|(_, implied)| !**implied).map(|(t, _)| t.as_str()).collect();
-        let own: Vec<&str> = explicit.iter().copied().filter(|t| !self.moves_with_host(t, types.keys())).collect();
-        match (own.is_empty(), explicit.is_empty()) {
-            (false, _) => own,
-            (true, false) => explicit,
-            (true, true) => vec![ANY],
+    /// Whether `t` (or a supertype) is a facet: a type with `@requires`, `@requiresAll` or
+    /// `@imprintsOn`.
+    pub fn is_facet(&self, t: &str) -> bool {
+        self.ancestors(t).iter().any(|d| !d.requires.types.is_empty() || !d.imprints_on.is_empty())
+    }
+
+    /// Whether what type `t` requires (`@requires`, `@requiresAll`) is met by the type set `set`,
+    /// as the end of an order checks it (`type.precondition`). A type without such a mark always
+    /// meets it.
+    pub fn requires_met(&self, t: &str, set: &BTreeSet<String>) -> bool {
+        let Some(req) = self.type_def(t).map(|d| &d.requires) else { return true };
+        match req.mode {
+            RequireMode::Any => req.types.is_empty() || req.types.iter().any(|x| self.set_is_a(set, x)),
+            RequireMode::All => req.types.iter().all(|x| self.set_is_a(set, x)),
         }
+    }
+
+    /// Whether facet `t` is left out of a clone: marked `@noClone` (or a supertype), or by
+    /// default when it is marked `@noFreeze` (work still to do) or a named filter names it (or a
+    /// supertype) as its `type`, unless `@keepOnClone` lifts that (never at `@noFreeze`). Types that
+    /// are not facets are never left out.
+    pub fn drops_on_clone(&self, t: &str) -> bool {
+        if !self.is_facet(t) {
+            return false;
+        }
+        let chain = self.ancestors(t);
+        if chain.iter().any(|d| d.no_clone || d.no_freeze) {
+            return true;
+        }
+        if chain.iter().any(|d| d.keep_on_clone) {
+            return false;
+        }
+        self.catalog.modules.iter().flat_map(|m| m.filters.iter()).any(|f| chain.iter().any(|d| d.name == f.type_name))
+    }
+
+    /// Whether the clone of an object with the explicit types `explicit` leaves type `t` out: a
+    /// facet as [`Model::drops_on_clone`] says; a type that is no facet only when it (or a
+    /// supertype) is marked `@noClone` and the object carries a type of another module that is
+    /// not so marked (a task attached to a foreign object stays with the original; an object of
+    /// the module's types alone is cloned whole).
+    pub fn drops_on_clone_in<'a>(&self, t: &str, explicit: impl IntoIterator<Item = &'a String>) -> bool {
+        if self.is_facet(t) {
+            return self.drops_on_clone(t);
+        }
+        if !self.ancestors(t).iter().any(|d| d.no_clone) {
+            return false;
+        }
+        let module = Self::module_of(t);
+        explicit.into_iter().any(|x| Self::module_of(x) != module && !self.ancestors(x).iter().any(|d| d.no_clone))
+    }
+
+    /// Ends of module references named like an end of `base:clonedFrom` (`clonedFrom`,
+    /// `clones`), as packages built before the names were reserved bring them: (reference, end).
+    /// At its type the module's end keeps the name and hides the kernel's.
+    pub fn reserved_end_clashes(&self) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for r in self.catalog.references.iter().filter(|r| r.name != CLONED_FROM) {
+            for e in [&r.holder.end, &r.target.end] {
+                if RESERVED_ENDS.contains(&e.as_str()) {
+                    out.push((r.name.clone(), e.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// The first type of `set` (or a supertype) marked `@noFreeze`.
@@ -1654,23 +2117,78 @@ mod moves_with_host_tests {
         Model::new(c)
     }
 
+    /// The mark is still accepted on a facet (catalogs carrying it keep loading) and refused on
+    /// a type without a host.
     #[test]
-    fn a_marked_facet_on_its_host_needs_no_place_of_its_own() {
-        let m = model(vec![ty("x:Task", &[], false), ty("x:Step", &["x:Task"], true), ty("x:Plain", &["x:Task"], false)]).unwrap();
-        let set = |ts: &[(&str, bool)]| ts.iter().map(|(t, i)| (t.to_string(), *i)).collect::<BTreeMap<String, bool>>();
-        assert_eq!(m.placing_types(&set(&[("x:Task", false), ("x:Step", false)])), vec!["x:Task"]);
-        assert_eq!(m.placing_types(&set(&[("x:Task", false), ("x:Plain", false)])), vec!["x:Plain", "x:Task"]);
-        // without its host the facet counts as before (only explicit types: all of them)
-        assert_eq!(m.placing_types(&set(&[("x:Step", false)])), vec!["x:Step"]);
-        assert_eq!(m.placing_types(&set(&[("x:Task", true)])), vec![ANY]);
-        // two marked facets do not carry each other, and a marked facet is not its own host
-        let pair = model(vec![ty("x:C", &[], false), ty("x:A", &["x:B"], true), ty("x:B", &["x:A"], true)]).unwrap();
-        assert_eq!(pair.placing_types(&set(&[("x:A", false), ("x:B", false), ("x:C", false)])), vec!["x:A", "x:B", "x:C"]);
-        let mut sub = ty("x:Sub", &["x:Task"], true);
-        sub["extends"] = serde_json::json!("x:Task");
-        let own = model(vec![ty("x:Task", &[], false), sub, ty("x:C", &[], false)]).unwrap();
-        assert_eq!(own.placing_types(&set(&[("x:Sub", false), ("x:C", false)])), vec!["x:C", "x:Sub"]);
-        // the checker refuses the mark on a type without a host
+    fn the_mark_loads_on_a_facet_only() {
+        let m = model(vec![ty("x:Task", &[], false), ty("x:Step", &["x:Task"], true)]).unwrap();
+        assert!(m.type_def("x:Step").unwrap().moves_with_host);
         assert_eq!(model(vec![ty("x:Alone", &[], true)]).unwrap_err().error_id, "type.moves_with_host_not_facet");
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+
+    fn ty(name: &str, extends: Option<&str>, requires: &[&str], extra: serde_json::Value) -> serde_json::Value {
+        let (ns, local) = name.split_once(':').unwrap();
+        let mut t = serde_json::json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": [],
+            "requires": {"mode": "any", "types": requires}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []});
+        for (k, v) in extra.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        t
+    }
+
+    fn model() -> Model {
+        let module = |n: &str| serde_json::json!({"name": n, "requires": [], "rooms": [], "profiles": [], "i18n": {}});
+        let no_freeze = serde_json::json!({"noFreeze": true, "abstract": true});
+        let types = vec![
+            ty("base:ModuleConfig", None, &[], no_freeze.clone()),
+            ty("base:PersonSettings", None, &[], no_freeze),
+            ty("base:Document", None, &[], serde_json::json!({})),
+            ty("x:Config", Some("base:ModuleConfig"), &[], serde_json::json!({})),
+            ty("x:Settings", Some("base:PersonSettings"), &[], serde_json::json!({})),
+            ty("x:Plain", None, &[], serde_json::json!({})),
+            ty("x:Locked", None, &[], serde_json::json!({"notClonable": true})),
+            ty("x:Sub", Some("x:Locked"), &[], serde_json::json!({})),
+            ty("tasks:Task", None, &[], serde_json::json!({"noClone": true})),
+            ty("tasks:Step", None, &[], serde_json::json!({})),
+            ty("tasks:Hidden", None, &[], serde_json::json!({"noClone": true})),
+            ty("tasks:Job", None, &["base:Document"], serde_json::json!({"noClone": true})),
+        ];
+        let c: Catalog = serde_json::from_value(serde_json::json!({"format": 1,
+            "modules": [module("base"), module("x"), module("tasks")], "types": types, "references": [], "textTypes": []}))
+        .unwrap();
+        Model::new(c).unwrap()
+    }
+
+    #[test]
+    fn subtypes_of_types_that_cannot_be_cloned_cannot_be_cloned_either() {
+        let m = model();
+        for t in ["base:ModuleConfig", "base:PersonSettings", "x:Config", "x:Settings", "x:Locked", "x:Sub"] {
+            assert!(m.not_clonable(t), "{t}");
+        }
+        for t in ["base:Document", "x:Plain", "tasks:Task"] {
+            assert!(!m.not_clonable(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_type_marked_no_clone_that_is_no_facet_stays_with_a_foreign_object() {
+        let m = model();
+        let set = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<Vec<String>>();
+        // at an object of another module: left out
+        assert!(m.drops_on_clone_in("tasks:Task", &set(&["base:Document", "tasks:Task"])));
+        assert!(m.drops_on_clone_in("tasks:Task", &set(&["x:Plain", "tasks:Task", "tasks:Step"])));
+        // the module's own types alone, or only other types so marked: cloned whole
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task"])));
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task", "tasks:Step"])));
+        assert!(!m.drops_on_clone_in("tasks:Task", &set(&["tasks:Task", "tasks:Hidden"])));
+        // unmarked types never, facets as before (always)
+        assert!(!m.drops_on_clone_in("tasks:Step", &set(&["base:Document", "tasks:Step"])));
+        assert!(m.drops_on_clone_in("tasks:Job", &set(&["tasks:Job"])));
+        assert!(!m.drops_on_clone("tasks:Task"), "no facet: decided per object");
     }
 }

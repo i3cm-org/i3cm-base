@@ -7,7 +7,6 @@
 use crate::Store;
 use crate::context::{Ctx, db};
 use crate::read::{state_of, types_of};
-use crate::schema::ref_table;
 use i3cm_core::catalog::{ANY, Art};
 use i3cm_core::{BaseError, Result};
 use serde::{Deserialize, Serialize};
@@ -78,6 +77,13 @@ pub struct ObjectLock {
     pub expires: String,
 }
 
+/// The refusal of a lock on object `id`: `room.protected` where a protected room took the right
+/// away (see [`crate::order::protected_refusal`]), else `rights.denied`.
+fn lock_refused(ctx: &Ctx, id: Uuid) -> BaseError {
+    let e = BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write").with("id", id.to_string());
+    crate::order::protected_refusal(e, ctx.subject.take_protect_hit())
+}
+
 fn ttl_of(ttl: Option<u64>) -> Result<u64> {
     let t = ttl.unwrap_or(LOCK_TTL_DEFAULT);
     if !(LOCK_TTL_MIN..=LOCK_TTL_MAX).contains(&t) {
@@ -94,6 +100,13 @@ impl Store {
     /// May the caller lock this object in `mode`: a delete lock needs read, the others what
     /// [`Store::may_lock`] needs.
     async fn may_lock_as<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
+        // one check: a refusal a protected room caused is told as such (see [`lock_refused`])
+        let scope = ctx.subject.check_scope(if mode == "delete" { Art::Delete } else { Art::Write });
+        let may = self.may_lock_as_in(c, ctx, id, mode).await?;
+        Ok(scope.map_or(may, |s| s.done(may)))
+    }
+
+    async fn may_lock_as_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, mode: &str) -> Result<bool> {
         // an agent a person invited: read only, no lock at all; otherwise a lock needs the right
         // it protects (a delete lock `delete`, a write lock `write`)
         if let Some(d) = &ctx.delegated {
@@ -180,12 +193,8 @@ impl Store {
                 continue;
             }
             out.push(x);
-            for r in self.model.catalog.references.iter().filter(|r| r.part_of) {
-                let sql = format!("SELECT a_id FROM {} WHERE tenant_id=$1 AND b_id=$2 AND valid_to IS NULL", ref_table(r));
-                for row in c.query(&sql, &[&tenant, &x]).await.map_err(db)? {
-                    todo.push(row.get(0));
-                }
-            }
+            // deleted parts keep their link to the whole: they are no parts any more
+            todo.extend(crate::parts::live_parts(c, &self.model, tenant, x).await?);
         }
         Ok(out)
     }
@@ -210,7 +219,7 @@ impl Store {
     pub async fn lock_objects(&self, ctx: &Ctx, req: &LockRequest) -> Result<LockGrant> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
-        tx.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        tx.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = self.lock_in(tx, ctx, req).await;
         match &res {
             Ok(_) => tx.batch_execute("COMMIT").await.map_err(db)?,
@@ -237,17 +246,19 @@ impl Store {
                 if !req.objects.is_empty() {
                     return Err(BaseError::invalid("lock.source", "give either `objects` or `filter`"));
                 }
-                let name = f.trim_start_matches('@');
+                let name = crate::drones::qualified_filter(f)?;
+                let unknown = || crate::drones::unknown_filter(name);
                 let def = self
                     .model
                     .named_filter(name, "")
                     .filter(|d| !ctx.inactive.contains(i3cm_core::Model::module_of(&d.name)))
-                    .ok_or_else(|| {
-                        BaseError::invalid("filter.unknown", "no such named filter")
-                            .with("filter", f.clone())
-                            .hint("name the filter with its module, e.g. `@dms:needsMd`")
-                    })?
+                    .ok_or_else(unknown)?
                     .clone();
+                // a filter whose entry type the caller may read nowhere does not exist for them
+                // (as for its events)
+                if self.access(ctx, Art::Read, &def.type_name)?.is_empty() {
+                    return Err(unknown());
+                }
                 // a paused drone fetches no new work: the answer is that of a filter that found
                 // nothing; locks it holds stay
                 if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {
@@ -304,9 +315,7 @@ impl Store {
                 }
                 for id in &req.objects {
                     if !self.may_lock_as(tx, ctx, *id, &mode).await? {
-                        return Err(BaseError::not_found("rights.denied", "not allowed or not found")
-                            .with("art", "write")
-                            .with("id", id.to_string()));
+                        return Err(lock_refused(ctx, *id));
                     }
                 }
                 let mut set: Vec<Uuid> = req.objects.clone();
@@ -344,9 +353,7 @@ impl Store {
             if still {
                 kept.push(*id);
             } else if req.filter.is_none() {
-                return Err(BaseError::not_found("rights.denied", "not allowed or not found")
-                    .with("art", "write")
-                    .with("id", id.to_string()));
+                return Err(lock_refused(ctx, *id));
             }
         }
         chosen = kept;
@@ -530,7 +537,7 @@ impl Store {
     pub async fn release_objects(&self, ctx: &Ctx, lock: &str, force: bool, ids: Option<&[Uuid]>) -> Result<i64> {
         let c = self.client().await?;
         let tx: &tokio_postgres::Client = &c;
-        tx.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        tx.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = self.release_in(tx, ctx, lock, force, ids).await;
         match &res {
             Ok(_) => {

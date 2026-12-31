@@ -51,6 +51,7 @@ const SEARCHED: i32 = 32;
 const FREEZE: i32 = 64;
 const FREEZE_EXPLICIT: i32 = 128;
 const UNNAMED: i32 = 256;
+const CLONED: i32 = 512;
 
 /// The id of the lock a transaction holds on what it writes.
 pub fn lease_id(t: Uuid) -> String {
@@ -83,6 +84,8 @@ pub struct TxSets {
     pub freeze: BTreeSet<Uuid>,
     pub freeze_explicit: BTreeSet<Uuid>,
     pub unnamed: BTreeSet<Uuid>,
+    /// Objects made by a clone: their required values are checked at the end.
+    pub cloned: BTreeSet<Uuid>,
 }
 
 /// `POST /v1/transactions`.
@@ -125,6 +128,12 @@ fn db_fault(e: &BaseError) -> bool {
     // lost connection (08…), serialization failure, too many connections, shutdown; not a lack of
     // resources a repeat would meet again (53200 out of shared memory, 53100 disk full)
     matches!(e.params.get("sqlstate").and_then(Value::as_str), Some(s) if s.starts_with("08") || s == "40001" || s == "53300" || s.starts_with("57P"))
+}
+
+/// Whether an error may not come again when the order is repeated: another order in the way
+/// (deadlock, lock timeout, a later version), a serialization failure, a lost connection.
+pub(crate) fn retryable(e: &BaseError) -> bool {
+    e.error_id == "order.retry" || crate::schema_ensure::is_retryable(e) || db_fault(e)
 }
 
 /// Errors about the transaction itself (not of the work in it): nothing to abort.
@@ -282,6 +291,7 @@ pub(crate) async fn sets_of(c: &tokio_postgres::Client, t: &TxCall) -> Result<Tx
             (FREEZE, &mut s.freeze),
             (FREEZE_EXPLICIT, &mut s.freeze_explicit),
             (UNNAMED, &mut s.unnamed),
+            (CLONED, &mut s.cloned),
         ] {
             if f & bit != 0 {
                 set.insert(id);
@@ -327,6 +337,7 @@ pub(crate) async fn park(
         (FREEZE, &sets.freeze),
         (FREEZE_EXPLICIT, &sets.freeze_explicit),
         (UNNAMED, &sets.unnamed),
+        (CLONED, &sets.cloned),
     ] {
         for id in set {
             *flags.entry(*id).or_default() |= bit;
@@ -441,6 +452,18 @@ pub(crate) async fn switch(store: &Store, c: &tokio_postgres::Client, t: &TxCall
     )
     .await
     .map_err(db)?;
+    // the attempts of work its requests detached, or of objects they deleted, go now (an order of
+    // its own drops them at once; a rollback keeps them)
+    c.execute(
+        "DELETE FROM failure_attempt f USING tx_object b WHERE b.tenant_id=$1 AND b.tx=$2 AND f.tenant_id=b.tenant_id AND f.object_id=b.object_id \
+         AND (NOT EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=f.tenant_id AND y.object_id=f.object_id AND y.type_name=f.type_name \
+           AND y.valid_to IS NULL AND y.deleted_at IS NULL) \
+         OR EXISTS (SELECT 1 FROM object_state s WHERE s.tenant_id=f.tenant_id AND s.object_id=f.object_id AND s.valid_to IS NULL \
+           AND s.deleted_at IS NOT NULL))",
+        &[&tenant, &t.id],
+    )
+    .await
+    .map_err(db)?;
     c.execute("DELETE FROM lease WHERE tenant_id=$1 AND id=$2", &[&tenant, &lease_id(t.id)]).await.map_err(db)?;
     // the tickets its requests attached are used now
     c.execute("DELETE FROM pickup WHERE tenant_id=$1 AND held_tx=$2", &[&tenant, &t.id]).await.map_err(db)?;
@@ -474,7 +497,11 @@ async fn discard_in(
     skip: bool,
 ) -> Result<bool> {
     let c = store.client().await?;
-    c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+    c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
+    // the clean-up after a side request ran into its deadline is not bound by that deadline
+    if crate::context::side_statement_ms().is_some() {
+        c.batch_execute("SET LOCAL statement_timeout TO DEFAULT").await.map_err(db)?;
+    }
     let res = async {
         let lock = if skip { "FOR UPDATE SKIP LOCKED" } else { "FOR UPDATE" };
         let Some(r) =
@@ -681,7 +708,7 @@ impl Store {
         let owner = ctx.me();
         let id = Uuid::new_v4();
         // count and insert under one lock per account: parallel begins do not both pass the limit
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended('i3cm.tx.open:' || $1::uuid::text || ':' || $2::uuid::text, 0))", &[&ctx.tenant, &owner])
                 .await
@@ -774,6 +801,20 @@ impl Store {
         Ok(v)
     }
 
+    /// How long transaction `t` has until its deadline, now (zero when it passed; no limit for a
+    /// transaction not found): what the kernel's own work at its end may take.
+    pub async fn tx_time_left(&self, c: &tokio_postgres::Client, tenant: Uuid, t: Uuid) -> Result<std::time::Duration> {
+        let left: Option<f64> = c
+            .query_opt(
+                "SELECT greatest(extract(epoch FROM deadline - clock_timestamp()), 0)::float8 FROM tx WHERE tenant_id=$1 AND id=$2",
+                &[&tenant, &t],
+            )
+            .await
+            .map_err(db)?
+            .map(|r| r.get(0));
+        Ok(left.map(|l| std::time::Duration::from_secs_f64(l.min(1e9))).unwrap_or(std::time::Duration::MAX))
+    }
+
     /// `POST /v1/transactions/{id}/resume`: whether the caller can go on with it.
     pub async fn resume_transaction(&self, ctx: &Ctx, id: Uuid) -> Result<Value> {
         self.owned_open(ctx, id).await
@@ -843,7 +884,7 @@ impl Store {
         let mut g = self.lock_objects(&tc, req).await?;
         let Some(lk) = g.lock.clone() else { return Ok(g) };
         let c = self.client().await?;
-        c.batch_execute(crate::context::begin_sql()).await.map_err(db)?;
+        c.batch_execute(&crate::context::begin_sql()).await.map_err(db)?;
         let res = async {
             c.execute(
                 "INSERT INTO lease (tenant_id, id, object_id, mode, holder, expires_at, part) \

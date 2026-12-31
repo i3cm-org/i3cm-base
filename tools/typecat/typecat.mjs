@@ -283,6 +283,8 @@ export function buildCatalog(typesDir, opts = {}) {
             if (d.name.getText() === "pane") mod.pane = v;
             if (d.name.getText() === "placements") mod.placements = v;
             if (d.name.getText() === "assurances") mod.assurances = v;
+            if (d.name.getText() === "folderTypes") mod.folderTypes = v;
+            if (d.name.getText() === "roomKinds") mod.roomKinds = v;
           }
         }
         continue;
@@ -348,6 +350,9 @@ export function buildCatalog(typesDir, opts = {}) {
               }
               case "autoFreeze": t.autoFreeze = true; break;
               case "noFreeze": t.noFreeze = true; break;
+              case "noClone": t.noClone = true; break;
+              case "keepOnClone": t.keepOnClone = true; break;
+              case "notClonable": t.notClonable = true; break;
               case "retries": {
                 // a processing type: the kernel counts failed attempts and attaches its failure type
                 const txt = d.args.length === 1 ? d.args[0].getText() : d.args.length === 0 ? "3" : "";
@@ -413,9 +418,15 @@ export function buildCatalog(typesDir, opts = {}) {
               const [target, end, back] = tn.typeArguments ?? [];
               if (!target || !end) throw new CatError("typecat.ref_args", "Ref<T, End> needs two arguments", { type: full, attribute: name });
               for (const d of decos) {
-                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min"].includes(d.name))
+                if (!["partOf", "inheritsRights", "mutual", "ordered", "rightsRelevant", "min", "noClone", "weak", "seat"].includes(d.name))
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
+              // a part is cloned with its whole or not at all: its link to the whole always comes along
+              // an object is a part of at most one whole: a part reference names one whole
+              if (list && has("partOf"))
+                throw new CatError("reference.part_of_list", "@partOf on a list of references: an object is a part of one whole", { type: full, attribute: name });
+              if (has("noClone") && has("partOf"))
+                throw new CatError("noClone.part_of", "@noClone on a @partOf reference: a cloned part always hangs at the clone of its whole", { type: full, attribute: name });
               if (has("rightsRelevant") && issues) {
                 // no longer needed: a reference is rights-relevant when a profile's rights path runs over it
                 issues.push({ severity: "warning", source: "typecat", error_id: "ref.rights_relevant_ignored",
@@ -443,18 +454,39 @@ export function buildCatalog(typesDir, opts = {}) {
               const minDeco = decos.find((d) => d.name === "min");
               const targetCard = back ? cardOf(literalStrings(back)[0]) : { min: 0, max: null };
               const holderMin = list ? (minDeco ? Number(minDeco.args[0].text) : 0) : (optional ? 0 : 1);
+              // a weak link ends when its target is deleted (with @mutual, either object): never
+              // a part's link to its whole, never at an end that needs a link
+              if (has("weak") && has("partOf"))
+                throw new CatError("weak.part_of", "@weak on a @partOf reference: a part goes with its whole", { type: full, attribute: name });
+              if (has("weak") && (holderMin >= 1 || (has("mutual") && targetCard.min >= 1)))
+                throw new CatError("weak.required", "@weak on a reference whose end needs a link: a weak link ends when its target is deleted", { type: full, attribute: name });
+              // `@seat(kind, seat | [seats])`: the kernel writes the links from the holders of seats
+              const seatDeco = decos.find((d) => d.name === "seat");
+              let seatSrc;
+              if (seatDeco) {
+                const [k, st] = seatDeco.args;
+                const seats = st && ts.isArrayLiteralExpression(st) ? st.elements : st ? [st] : [];
+                if (!k || !ts.isStringLiteral(k) || !seats.length || !seats.every((x) => ts.isStringLiteral(x)))
+                  throw new CatError("seat.bad_derived", "@seat(kind, seat) or @seat(kind, [seats]) with string literals", { type: full, attribute: name });
+                seatSrc = { kind: k.text.includes(":") ? k.text : `${ns}:${k.text}`, seats: seats.map((x) => x.text) };
+              }
               return ownRefs.push({
+                ...(seatSrc ? { seat: seatSrc } : {}),
                 name: `${full}.${name}`,
                 holder: { type: full, end: name, min: holderMin, max: list ? null : 1 },
                 target: { type: classFullName(target.typeName ?? target), end: literalStrings(end)[0], ...targetCard },
-                partOf: has("partOf"), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
+                partOf: has("partOf"), ...(has("noClone") ? { noClone: true } : {}), ...(has("weak") ? { weak: true } : {}), ...((has("partOf") && !anyWhole) || has("inheritsRights") ? { inheritRights: true } : {}), ...(has("partOf") && !anyWhole && !has("inheritsRights") ? { rightsWidened: true } : {}), ...(has("mutual") && !has("partOf") ? { mutual: true } : {}), ordered: has("ordered"),
               });
             }
             const vt = valueType(tn, full, name);
             for (const d of decos) {
-              if (!["indexed", "unique", "uniqueIn", "identifying", "searchable"].includes(d.name))
+              if (!["indexed", "unique", "uniqueIn", "identifying", "searchable", "noClone"].includes(d.name))
                 throw new CatError("typecat.unknown_decorator", "decorator not allowed on attribute", { type: full, attribute: name, decorator: d.name });
             }
+            // left empty in a clone: a required one makes the clone fail unless a hook or a later update sets it
+            if (has("noClone") && !optional && issues)
+              issues.push({ severity: "warning", source: "typecat", error_id: "noClone.required",
+                description: "@noClone on a required attribute: a clone fails with value.required unless a hook or a later update in the same order sets it", params: { type: full, attribute: name }, ...(posOf(m) ?? {}) });
             if (name.startsWith("_")) throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { type: full, attribute: name });
             const uIn = decos.find((d) => d.name === "uniqueIn");
             const scope = uIn && uIn.args[0] && ts.isStringLiteral(uIn.args[0]) ? uIn.args[0].text : undefined;
@@ -473,7 +505,7 @@ export function buildCatalog(typesDir, opts = {}) {
               if (!["string", "text", "enum", "date", "formatted"].includes(vt.kind))
                 throw new CatError("typecat.bad_searchable", "only string, text, enum, date and formatted attributes can be searchable", { type: full, attribute: name, kind: vt.kind });
             }
-            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(has("identifying") ? { identifying: true } : {}), ...(weight ? { searchable: weight } : {}) });
+            t.attributes.push({ name, vt, required: !optional, list, indexed: has("indexed") || has("unique") || !!uIn, unique: has("unique"), ...(scope ? { uniqueIn: scope } : {}), ...(has("identifying") ? { identifying: true } : {}), ...(weight ? { searchable: weight } : {}), ...(has("noClone") ? { noClone: true } : {}) });
             });
           }
           ownTypes.push(t);
@@ -564,12 +596,15 @@ export function buildCatalog(typesDir, opts = {}) {
           throw new CatError("typecat.secret_result", "an operation marked secretResult answers a request: it is no data source and not for hooks only", { module: mod.name, operation: o.name });
         if ((o.directOnly === true || o.humanOnly === true) && o.hookOnly === true)
           throw new CatError("typecat.direct_only_hook", "an operation only a request starts is not for hooks only", { module: mod.name, operation: o.name });
+        if (o.kernelOnly === true && (o.hookOnly === true || o.dataSource === true || o.directOnly === true || o.humanOnly === true))
+          throw new CatError("operation.kernel_only", "an operation only the kernel starts is not for hooks only, no data source and not only for requests", { module: mod.name, operation: o.name });
         const out = { name: o.name, impersonates: imp };
         if (o.dataSource === true) out.dataSource = true;
         if (o.hookOnly === true) out.hookOnly = true;
         if (o.directOnly === true) out.directOnly = true;
         if (o.humanOnly === true) out.humanOnly = true;
         if (o.secretResult === true) out.secretResult = true;
+        if (o.kernelOnly === true) out.kernelOnly = true;
         return out;
       });
       mod.hooks = mod.hooks.map((h) => ({ ...h, phase: h.phase ?? "after" }));
@@ -593,6 +628,13 @@ export function buildCatalog(typesDir, opts = {}) {
         const onLife = ["activate", "upgrade"].includes(h.on) && !h.type && !h.filter && !h.end && !h.textType && h.phase === "after" && mod.carriers.length > 0;
         const onFreeze = h.on === "freeze" && h.type && !h.filter && !h.end && !h.textType && ["before", "commit"].includes(h.phase);
         const onHide = ["hide", "unhide", "attach", "detach"].includes(h.on) && h.type && !h.filter && !h.end && !h.textType;
+        // a change of seating at rooms of a kind: `kind` alone, phase after
+        if (h.on === "seat" || h.kind !== undefined) {
+          if (h.on !== "seat" || typeof h.kind !== "string" || h.type || h.filter || h.end || h.textType || h.phase !== "after")
+            throw new CatError("typecat.bad_hook", "a hook on seat names a room kind (kind: \"<ns>:<kind>\") alone, in phase after", { module: mod.name, op: h.op });
+          h.kind = q(h.kind);
+          continue;
+        }
         if (!(onType || onLink || onFilter || onLife || onFreeze || onHide) || !["before", "after", "commit"].includes(h.phase) || (h.textType && h.on !== "text"))
           throw new CatError("typecat.bad_hook",
             "a hook needs type with on: create|update|delete|content|text (textType only with text) or on: link|unlink with end, in phase before|after|commit, or type with on: freeze in phase before|commit, or type with on: hide|unhide|attach|detach, or filter with on: enter|leave in phase after, or on: activate|upgrade alone (phase after, the module needs a carrier), or type in phase transaction",
@@ -641,7 +683,14 @@ export function buildCatalog(typesDir, opts = {}) {
         if (!/^FREQ=/.test(sc.rrule)) throw new CatError("typecat.bad_rrule", "schedule needs an RRULE starting with FREQ=", { module: mod.name, op: sc.op });
       }
       mod.pages = checkPages(mod, uiDirs.get(mod.name) ?? null, q);
+      if (mod.folderTypes !== undefined) mod.folderTypes = folderTypesOf(mod, opNames, q);
+      if (mod.roomKinds !== undefined) mod.roomKinds = roomKindsOf(mod, opNames, q);
+      for (const o of mod.operations.filter((o) => o.kernelOnly))
+        if (mod.hooks.some((h) => h.op === o.name) || mod.schedules.some((sc) => sc.op === o.name))
+          throw new CatError("operation.kernel_only", "an operation only the kernel starts is run by no hook or schedule", { module: mod.name, operation: o.name });
     }, path.join(dir, "module.ts"));
+    if (!mod.folderTypes?.length) delete mod.folderTypes;
+    if (!mod.roomKinds?.length) delete mod.roomKinds;
     if (!mod.pages?.length) delete mod.pages;
     if (!mod.placements?.length) delete mod.placements;
     if (!mod.assurances?.length) delete mod.assurances;
@@ -787,6 +836,96 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("pane.agent_ref", "the type of a pane provider has exactly one reference to base:AgentAccount or a subtype", { module: m.name, type: m.pane.type, references: refs.map((r) => r.name).join(", ") });
         });
   }
+  // a folder type is a subtype of base:Folder its module defines; accepted types exist
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const isA = (t, of) => { for (let c = byName.get(t), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === of) return true; return false; };
+    for (const m of modules)
+      for (const f of m.folderTypes ?? [])
+        guarded(issues, null, () => {
+          if (f.type.split(":")[0] !== m.name || f.type === "base:Folder" || !isA(f.type, "base:Folder"))
+            throw new CatError("folderTypes.bad_definition", "a folder type is a subtype of base:Folder its module defines", { module: m.name, type: f.type });
+          for (const a of f.accepts ?? [])
+            if (a !== "*" && !byName.has(a))
+              throw new CatError("folderTypes.bad_definition", "accepts names types of the build", { module: m.name, type: f.type, accepts: a });
+        }, moduleFiles.get(m.name));
+  }
+  // room kinds: seat profiles are the module's own, without a fixed room and no data profiles
+  // (also what they include); a served type holds the reference `via` to base:Room; `@seat` on
+  // the served type, pointing to carriers. Warnings for broad seat profiles.
+  {
+    const byName = new Map(types.map((t) => [t.name, t]));
+    const isA = (t, of) => { for (let c = byName.get(t), d = 0; c && d < 64; c = byName.get(c.extends), d++) if (c.name === of) return true; return false; };
+    const kinds = new Map(modules.flatMap((m) => (m.roomKinds ?? []).map((k) => [`${m.name}:${k.name}`, { m, k }])));
+    for (const m of modules) {
+      const profiles = new Map(m.profiles.map((p) => [p.name, p]));
+      for (const k of m.roomKinds ?? [])
+        guarded(issues, null, () => {
+          const full = `${m.name}:${k.name}`;
+          if (k.serves) {
+            const r = references.find((x) => x.holder.end === k.serves.via && (x.holder.type === k.serves.type || isA(k.serves.type, x.holder.type)));
+            if (!r || r.holder.max !== 1 || !(r.target.type === "base:Room" || isA(r.target.type, "base:Room")))
+              throw new CatError("roomKinds.bad_definition", "serves.via names a reference of the served type to one base:Room", { module: m.name, kind: full, type: k.serves.type, via: k.serves.via });
+          }
+          for (const st of k.seats) {
+            const seen = new Set();
+            const visit = (pn) => {
+              if (seen.has(pn)) return;
+              seen.add(pn);
+              const p = profiles.get(pn);
+              if (!p) throw new CatError("seat.foreign_profile", "a seat names a profile of its own module only", { module: m.name, kind: full, seat: st.name, profile: pn });
+              if (p.assign === "data" || (p.rights ?? []).some((r) => r.room))
+                throw new CatError("seat.profile_fixed_room", "a profile of a seat names no fixed room and is no data profile", { module: m.name, kind: full, seat: st.name, profile: pn });
+              if (issues) {
+                const why = (p.rights ?? []).filter((r) => r.sign === "+").flatMap((r) => [
+                  ...((r.types ?? []).includes("*") ? ["*"] : []),
+                  ...((r.types ?? []).some((t) => t !== "*" && t.split(":")[0] !== m.name) ? ["foreign types"] : []),
+                  ...((r.art ?? []).some((a) => ["grant", "place", "remove", "*"].includes(a)) ? ["reserved arts"] : []),
+                ]);
+                if (why.length)
+                  issues.push({ severity: "warning", source: "typecat", error_id: "seat.profile_broad",
+                    description: `a profile of a seat gives ${[...new Set(why)].join(", ")}: every holder gets it at the room and below`,
+                    params: { module: m.name, kind: full, seat: st.name, profile: pn }, ...(moduleFiles.get(m.name) ? { file: moduleFiles.get(m.name), line: 1, column: 1 } : {}) });
+              }
+              for (const i of p.includes ?? []) visit(i.includes(":") ? i : `${m.name}:${i}`);
+            };
+            for (const pn of st.profiles) visit(pn);
+          }
+        }, moduleFiles.get(m.name));
+    }
+    for (const r of references.filter((r) => r.seat))
+      guarded(issues, null, () => {
+        const bad = (what) => new CatError("seat.bad_derived", what, { reference: r.name, kind: r.seat.kind });
+        const e = kinds.get(r.seat.kind);
+        if (!e || e.m.name !== r.name.split(":")[0]) throw bad("@seat names a room kind of the reference's own module");
+        if (!e.k.serves || !(r.holder.type === e.k.serves.type || isA(r.holder.type, e.k.serves.type))) throw bad("@seat belongs to the type the room kind serves");
+        const defs = r.seat.seats.map((n) => e.k.seats.find((x) => x.name === n));
+        if (defs.some((d) => !d)) throw bad("@seat names seats of the room kind");
+        const single = defs.every((d) => d.single);
+        if (!(r.target.type === "base:Carrier" || (single && ["base:Account", "base:PersonAccount"].includes(r.target.type))))
+          throw bad("@seat points to base:Carrier (to base:Account only for single seats)");
+        if (r.holder.max === 1 && !(single && defs.length === 1)) throw bad("a single reference derives from one single seat; else it is a list");
+        if (r.partOf || r.holder.min > 0) throw bad("@seat on an optional reference that is no part");
+      }, moduleFiles.get(r.name.split(":")[0]));
+  }
+  // rights never name base:Structure: its part follows the rights on base:Room and base:Folder
+  for (const m of modules)
+    for (const p of m.profiles)
+      for (const r of p.rights ?? [])
+        if ((r.types ?? []).includes("base:Structure"))
+          guarded(issues, null, () => {
+            throw new CatError("rights.structure_type", "a right names base:Structure: name base:Room or base:Folder, the part base:Structure follows them", { module: m.name, profile: p.name });
+          }, moduleFiles.get(m.name));
+  // write on base:Folder in a profile for people reaches the folder part of every folder in the
+  // room, of every module's folder types
+  if (issues)
+    for (const m of modules)
+      for (const p of m.profiles)
+        if ((p.assign ?? "person") === "person"
+          && (p.rights ?? []).some((r) => r.sign === "+" && (r.types ?? []).includes("base:Folder") && (r.art ?? []).some((a) => a === "write" || a === "*")))
+          issues.push({ severity: "warning", source: "typecat", error_id: "rights.folder_broad",
+            description: "write on base:Folder in a profile for people: it writes every folder in the room, also those of other modules' folder types",
+            params: { module: m.name, profile: p.name }, ...(moduleFiles.get(m.name) ? { file: moduleFiles.get(m.name), line: 1, column: 1 } : {}) });
   for (const m of modules) checkPlacements(m, types, references, issues);
   for (const m of modules) for (const e of checkSteps({ modules: [m], types, references })) guarded(issues, null, () => { throw e; }, moduleFiles.get(m.name));
   guarded(issues, null, () => checkNames(types, references, moduleOf));
@@ -807,13 +946,135 @@ export function buildCatalog(typesDir, opts = {}) {
   return catalog;
 }
 
+// `folderTypes` in module.ts: [{ type, compartments?: [{ key, title: { de, en } }], upload?, accepts?,
+// itemsFrom?, nameFrom?, children? }], the types qualified with the module
+function folderTypesOf(mod, opNames, q) {
+  const bad = (what, params = {}) => new CatError("folderTypes.bad_definition", `folderTypes: ${what}`, { module: mod.name, ...params });
+  if (!Array.isArray(mod.folderTypes)) throw bad("a list of { type, compartments?, upload?, accepts?, itemsFrom?, nameFrom?, children? }");
+  const seen = new Set();
+  return mod.folderTypes.map((f) => {
+    if (f === null || typeof f !== "object" || Array.isArray(f) || typeof f.type !== "string")
+      throw bad("each entry is { type, compartments?, upload?, accepts?, itemsFrom?, nameFrom?, children? }");
+    const extra = Object.keys(f).filter((k) => !["type", "compartments", "upload", "accepts", "itemsFrom", "nameFrom", "children"].includes(k));
+    if (extra.length) throw bad(`unknown field ${extra[0]}`, { type: f.type });
+    const type = q(f.type);
+    if (seen.has(type)) throw bad("a folder type is declared once", { type });
+    seen.add(type);
+    const out = { type };
+    if (f.compartments !== undefined) {
+      if (!Array.isArray(f.compartments)) throw bad("compartments is a list of { key, title }", { type });
+      const keys = new Set();
+      out.compartments = f.compartments.map((c) => {
+        if (c === null || typeof c !== "object" || typeof c.key !== "string" || !c.key || keys.has(c.key))
+          throw bad("each compartment has a key of its own", { type });
+        keys.add(c.key);
+        const title = c.title ?? {};
+        if (typeof title !== "object" || Array.isArray(title) || Object.values(title).some((v) => typeof v !== "string"))
+          throw bad("a compartment title is { de, en, … }, a text per language", { type, key: c.key });
+        return { key: c.key, title };
+      });
+      if (!out.compartments.length) delete out.compartments;
+    }
+    if (f.upload !== undefined) {
+      if (typeof f.upload !== "string" || !opNames.has(f.upload.replace(new RegExp(`^${mod.name}:`), "")))
+        throw bad("upload names an operation of the module", { type, upload: f.upload });
+      out.upload = f.upload.replace(new RegExp(`^${mod.name}:`), "");
+    }
+    if (f.accepts !== undefined) {
+      if (!Array.isArray(f.accepts) || f.accepts.some((a) => typeof a !== "string")) throw bad("accepts is a list of type names", { type });
+      if (f.accepts.length) out.accepts = f.accepts;
+    }
+    if (f.itemsFrom !== undefined) {
+      if (typeof f.itemsFrom !== "string" || !f.itemsFrom) throw bad("itemsFrom names an attribute", { type });
+      out.itemsFrom = f.itemsFrom;
+    }
+    if (f.nameFrom !== undefined) {
+      if (typeof f.nameFrom !== "string" || !f.nameFrom) throw bad("nameFrom names an attribute", { type });
+      out.nameFrom = f.nameFrom;
+    }
+    if (f.children !== undefined) {
+      if (typeof f.children !== "string" || !f.children) throw bad("children names a folder type", { type });
+      out.children = q(f.children);
+    }
+    return out;
+  });
+}
+
+const titleOk = (t) => t !== null && typeof t === "object" && !Array.isArray(t) && Object.values(t).every((v) => typeof v === "string");
+
+// `roomKinds` in module.ts: [{ name, title, serves?, folder?, folderOperations?, seats: [{ name,
+// title, description?, profiles, single?, fill, operation?, operationTitle? }], retired? }];
+// profiles qualified with the module, operations by their bare name
+function roomKindsOf(mod, opNames, q) {
+  const bad = (what, params = {}) => new CatError("roomKinds.bad_definition", `roomKinds: ${what}`, { module: mod.name, ...params });
+  if (!Array.isArray(mod.roomKinds)) throw bad("a list of { name, title, serves?, folder?, folderOperations?, seats, retired? }");
+  const bare = (op) => op.replace(new RegExp(`^${mod.name}:`), "");
+  const names = new Set();
+  return mod.roomKinds.map((k) => {
+    if (k === null || typeof k !== "object" || Array.isArray(k) || typeof k.name !== "string" || !k.name || /[:/]/.test(k.name) || names.has(k.name))
+      throw bad("each room kind has a name of its own, without : or /");
+    names.add(k.name);
+    const kind = `${mod.name}:${k.name}`;
+    const extra = Object.keys(k).filter((x) => !["name", "title", "serves", "folder", "folderOperations", "seats", "retired"].includes(x));
+    if (extra.length) throw bad(`unknown field ${extra[0]}`, { kind });
+    if (!titleOk(k.title ?? {})) throw bad("title is { de, en, … }, a text per language", { kind });
+    const out = { name: k.name, title: k.title ?? {} };
+    if (k.serves !== undefined) {
+      if (k.serves === null || typeof k.serves !== "object" || typeof k.serves.type !== "string" || typeof k.serves.via !== "string")
+        throw bad("serves is { type, via }", { kind });
+      out.serves = { type: q(k.serves.type), via: k.serves.via };
+    }
+    if (k.folder !== undefined) {
+      const ok = k.folder === true || k.folder === false || (k.folder && typeof k.folder === "object" && Array.isArray(k.folder.types) && k.folder.types.every((t) => typeof t === "string"));
+      if (!ok) throw bad("folder is true or { types }", { kind });
+      if (k.folder !== false) out.folder = k.folder === true ? true : { types: k.folder.types };
+    }
+    if (k.folderOperations !== undefined) {
+      if (!out.folder) throw bad("folderOperations belong to a room kind with folder", { kind });
+      if (k.folderOperations === null || typeof k.folderOperations !== "object" || Array.isArray(k.folderOperations)) throw bad("folderOperations is an object", { kind });
+      out.folderOperations = {};
+      for (const [key, o] of Object.entries(k.folderOperations)) {
+        if (!["file", "unfile", "mkdir", "rmdir", "rename", "upload"].includes(key)) throw bad("folderOperations takes file, unfile, mkdir, rmdir, rename and upload", { kind, key });
+        if (o === null || typeof o !== "object" || typeof o.op !== "string" || !opNames.has(bare(o.op)) || !titleOk(o.title ?? {}))
+          throw bad("a folder operation is { op, title } with an operation of the module", { kind, key });
+        out.folderOperations[key] = { op: bare(o.op), title: o.title ?? {} };
+      }
+    }
+    if (!Array.isArray(k.seats)) throw bad("seats is a list", { kind });
+    const seats = new Set();
+    out.seats = k.seats.map((st) => {
+      if (st === null || typeof st !== "object" || typeof st.name !== "string" || !st.name || /[:/]/.test(st.name) || seats.has(st.name))
+        throw bad("each seat has a name of its own, without : or /", { kind });
+      seats.add(st.name);
+      const extra = Object.keys(st).filter((x) => !["name", "title", "description", "profiles", "single", "fill", "operation", "operationTitle"].includes(x));
+      if (extra.length) throw bad(`unknown field ${extra[0]}`, { kind, seat: st.name });
+      if (!["operation", "grant"].includes(st.fill)) throw bad("fill is operation or grant", { kind, seat: st.name });
+      if (!Array.isArray(st.profiles) || !st.profiles.length || st.profiles.some((p) => typeof p !== "string"))
+        throw bad("profiles names at least one profile of the module", { kind, seat: st.name });
+      for (const t of [st.title ?? {}, st.description ?? {}, st.operationTitle ?? {}])
+        if (!titleOk(t)) throw bad("titles are { de, en, … }, a text per language", { kind, seat: st.name });
+      const o = { name: st.name, title: st.title ?? {}, profiles: st.profiles.map(q), fill: st.fill };
+      if (st.description && Object.keys(st.description).length) o.description = st.description;
+      if (st.single === true) o.single = true;
+      if (st.operation !== undefined) {
+        if (typeof st.operation !== "string" || !opNames.has(bare(st.operation))) throw bad("a seat's operation is an operation of the module", { kind, seat: st.name });
+        o.operation = bare(st.operation);
+      }
+      if (st.operationTitle && Object.keys(st.operationTitle).length) o.operationTitle = st.operationTitle;
+      return o;
+    });
+    if (k.retired === true) out.retired = true;
+    return out;
+  });
+}
+
 const PROFILE_ASSIGN = ["person", "account", "data"];
 const PAGE_LEVELS = ["work", "self", "useradmin", "moduleadmin", "tenantadmin", "operator"];
 // names the frame keeps for its own pages
 const PAGE_RESERVED = ["admin", "devices", "modules", "drones", "profiles", "module", "invite-agent"];
 const PAGE_KEYS = ["name", "level", "title", "titleKey", "icon", "requires"];
 // a page requires one art: rights are loaded art by art, `*` would never hold
-const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide"];
+const ARTS = ["read", "write", "create", "place", "remove", "delete", "grant", "freeze", "derive", "history", "hide", "protect"];
 
 /** The page templates of module `ns` in its template file (ui/<ns>.html): `{ name, line }`, the
  *  name null for a template without `data-name` (the page `main`). */
@@ -1145,7 +1406,34 @@ function checkPlacements(m, types, references, issues) {
     const first = shapeOf(types, references, t).ends.get(parts[0]);
     if (!first) return "unknown end";
     if (!first.datum) return "a lookup end, not a data end";
-    return roomEnd(first.other, parts[1]);
+    const own = first.other === "*" ? "unknown end" : roomEnd(first.other, parts[1]);
+    return own === "unknown end" ? attachedRoomEnd(first.other, parts[1]) : own;
+  };
+  // the second step may name an end of a type of the module that objects of `via` carry beside
+  // it (joined by requires, brings or imprintsOn, or a subtype; any type of the module for "*"):
+  // one such end, by the type declaring it
+  const byName = new Map(types.map((x) => [x.name, x]));
+  const ancestors = (x) => {
+    const out = [];
+    for (let c = byName.get(x); c && out.length <= 64; c = c.extends ? byName.get(c.extends) : null) out.push(c);
+    return out;
+  };
+  const isA = (x, of) => ancestors(x).some((a) => a.name === of);
+  const links = (x, y) => ancestors(x).some((d) => [...(d.requires?.types ?? []), ...(d.brings ?? []), ...(d.imprintsOn ?? [])].some((z) => isA(y, z) || isA(z, y)));
+  const attachedRoomEnd = (via, name) => {
+    const found = new Set();
+    let refused = null;
+    for (const d of types) {
+      if (!d.name.startsWith(`${m.name}:`) || d.name === via) continue;
+      if (via !== "*" && (isA(via, d.name) || !(isA(d.name, via) || links(via, d.name) || links(d.name, via)))) continue;
+      const e = shapeOf(types, references, d.name).ends.get(name);
+      const why = roomEnd(d.name, name);
+      if (why === null) found.add(e.ref.name);
+      else if (why !== "unknown end") refused ??= why;
+    }
+    if (found.size === 1) return null;
+    if (found.size > 1) return "path.ambiguous: several attachable types have an end with this name";
+    return refused ?? (via === "*" ? "the first end reaches no type" : "unknown end");
   };
   const names = new Set();
   for (const d of m.placements ?? [])
@@ -1329,8 +1617,18 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
       fail("freeze.conflict", "@autoFreeze and @noFreeze on the same type or in one line of inheritance", { type: t.name }, at(t.name));
     if (t.autoFreeze && c.some((x) => structural.has(x.name)))
       fail("freeze.conflict", "@autoFreeze on a structural type of the base or a subtype of one", { type: t.name }, at(t.name));
+    if (t.keepOnClone && !c.some(attachable))
+      fail("keepOnClone.not_facet", "@keepOnClone on a type without @requires, @requiresAll or @imprintsOn: only a facet is left out of a clone by default", { type: t.name }, at(t.name));
+    if (c.some((x) => x.keepOnClone) && c.some((x) => x.noClone || x.notClonable))
+      fail("clone.conflict", "@keepOnClone and @noClone or @notClonable on the same type or in one line of inheritance", { type: t.name }, at(t.name));
+    if (c.some((x) => x.keepOnClone) && c.some((x) => x.noFreeze))
+      fail("clone.conflict", "@keepOnClone on a facet marked @noFreeze: work still to do never comes along with a clone", { type: t.name }, at(t.name));
     if (t.movesWithHost && !attachable(t))
       fail("movesWithHost.not_facet", "@movesWithHost on a type without @requires, @requiresAll or @imprintsOn: only a facet has a host to move with", { type: t.name }, at(t.name));
+    if (t.movesWithHost && attachable(t) && issues)
+      issues.push({ severity: "warning", source: "typecat", error_id: "movesWithHost.no_effect",
+        description: "@movesWithHost has no effect any more: moving an object needs the right on * or on one original type, and every other type, facets included, goes along",
+        params: { type: t.name }, ...(at(t.name) ?? {}) });
   }
   // `@noFreeze` on a facet or a part is allowed: while it hangs at an object (or a part of it),
   // the object is not frozen, so work still to do keeps it open. A module that attaches such a
@@ -1345,6 +1643,18 @@ function checkProtection(types, references, textTypes, moduleOf, derivedOf, posi
         issues.push({ severity: "warning", source: "typecat", error_id: "nofreeze.on_autofreeze",
           description: "a facet marked @noFreeze can be attached to an @autoFreeze type of its module: creating such an object with the facet is refused, and the facet keeps it from being frozen later",
           params: { type: t.name, hosts: [...new Set(hit)].sort().join(", ") }, ...(at(t.name) ?? {}) });
+    }
+  }
+  // a part is cloned with its whole, but values unique per attribute are never taken over and
+  // `types` of a clone names values of the object it clones only: a required one makes every
+  // clone of a whole with such a part fail with value.required, unless a create hook sets it
+  if (issues) {
+    const holders = new Set(references.filter((r) => r.partOf && !r.noClone).map((r) => r.holder.type));
+    for (const t of types.filter((t) => chain(t.name).some((x) => holders.has(x.name)) && !chain(t.name).some((x) => x.notClonable))) {
+      for (const a of t.attributes.filter((a) => a.required && (a.unique || a.uniqueIn) && !a.noClone))
+        issues.push({ severity: "warning", source: "typecat", error_id: "unique.required_part",
+          description: "a required @unique or @uniqueIn attribute on a part: a clone of its whole leaves the value empty and fails with value.required unless a create hook sets it",
+          params: { type: t.name, attribute: a.name }, ...(at(t.name) ?? {}) });
     }
   }
   // chains of parts: rights reach four levels; a longer declared chain is refused (a type that
@@ -1468,6 +1778,7 @@ function checkDefaultViews(types, modules, moduleOf, positions, issues) {
 // Names at a type: attributes, own reference ends and opposite ends of references pointing to it,
 // including those of its supertypes. Two equal names conflict when they come from the same module
 // or one of them from the base; names from unrelated modules are told apart by qualification.
+const RESERVED_ENDS = ["clonedFrom", "clones"];
 function checkNames(types, references, moduleOf) {
   const own = new Map(types.map((t) => [t.name, []]));
   const add = (type, entry) => { if (own.has(type)) own.get(type).push(entry); };
@@ -1475,8 +1786,13 @@ function checkNames(types, references, moduleOf) {
     for (const a of t.attributes) add(t.name, { name: a.name, what: `attribute ${t.name}.${a.name}`, module: moduleOf.get(t.name) });
   for (const r of references) {
     const m = moduleOf.get(r.name);
-    if (r.target.end.startsWith("_"))
+    // the kernel's own ends at every object (`base:Folder.items`, `base:Folder.of`) start with _
+    if (r.target.end.startsWith("_") && m !== "base")
       throw new CatError("typecat.reserved_name", "names starting with _ are reserved", { reference: r.name, end: r.target.end });
+    // the ends of the kernel's link of a clone to its source, at every object
+    for (const end of [r.holder.end, r.target.end])
+      if (RESERVED_ENDS.includes(end))
+        throw new CatError("reference.reserved_end", "clonedFrom and clones are the ends of the kernel's reference base:clonedFrom at every object", { reference: r.name, end });
     add(r.holder.type, { name: r.holder.end, what: `reference ${r.name}`, module: m });
     const back = { name: r.target.end, what: `opposite end of ${r.name}`, module: m };
     if (r.target.type === "*") for (const t of types) add(t.name, back);

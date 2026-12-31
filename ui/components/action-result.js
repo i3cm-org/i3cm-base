@@ -1,7 +1,7 @@
 import { el } from "../lib/dom.js";
 import { readResult, fileName, bytesOf } from "../lib/action-result.js";
-
-const T0 = (s) => s;
+import { frameTexts } from "../lib/frame-texts.js";
+const T0 = frameTexts;
 
 /**
  * <base-action-result>: what an operation answered, under its <base-action> button: the message,

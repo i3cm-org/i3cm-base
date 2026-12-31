@@ -1576,6 +1576,20 @@ mod tests {
                 let mut r = std::io::BufReader::new(c.try_clone().unwrap());
                 let mut line = String::new();
                 std::io::BufRead::read_line(&mut r, &mut line).unwrap();
+                // read the whole request first: closing with unread bytes resets the connection,
+                // and the client could lose the answer to the upload token
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if std::io::BufRead::read_line(&mut r, &mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = std::io::Read::read_exact(&mut r, &mut body);
                 if line.starts_with("POST /v1/upload-tokens") {
                     let b = format!(r#"{{"url":"{}/upload/t1","token":"utok_1"}}"#, "http://x");
                     let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());

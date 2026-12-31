@@ -4,7 +4,7 @@
 //! Names are resolved statically against the catalog; the result is a chain of steps that
 //! the store translates into joins over the reference tables.
 
-use crate::catalog::{ANY, Model};
+use crate::catalog::{ANY, CLONED_FROM, FOLDER_PARENT, Model, ROOM_PARENT};
 use crate::error::{BaseError, Result};
 use crate::fhirpath::{self, Expr};
 use std::collections::BTreeSet;
@@ -44,14 +44,27 @@ impl Step {
 
 /// A step of a rights path or filter: `_room`, or a reference end as in [`step`].
 pub fn path_step(m: &Model, cur: &str, name: &str) -> Result<Step> {
+    path_step_for(m, cur, name, None)
+}
+
+/// [`path_step`] as written in module `prefer` (see [`step_for`]).
+pub fn path_step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Result<Step> {
     if name == ROOM_STEP {
         return Ok(Step { reference: ROOM_STEP.to_string(), from_holder: true, to: "base:Room".to_string() });
     }
-    step(m, cur, name)
+    step_for(m, cur, name, prefer)
 }
 
 /// Resolve the reference end `name` seen from an object of type `cur`.
 pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
+    step_for(m, cur, name, None)
+}
+
+/// Resolve the reference end `name` seen from an object of type `cur`, as written in module
+/// `prefer` (a filter of its catalog, its code): when several types `cur` can share an object
+/// with have an end of this name, the module's own win, then the base's
+/// ([`Model::prefer_module`]); only if several are left, `path.ambiguous`.
+pub fn step_for(m: &Model, cur: &str, name: &str, prefer: Option<&str>) -> Result<Step> {
     let mut all = vec![];
     for r in &m.catalog.references {
         if r.holder.end == name {
@@ -61,7 +74,27 @@ pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
             all.push((Step { reference: r.name.clone(), from_holder: false, to: r.holder.type_name.clone() }, r.target.type_name.clone()));
         }
     }
-    let pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    let mut pick: Vec<&(Step, String)> = all.iter().filter(|(_, at)| can_share(m, cur, at)).collect();
+    // an end of a module named like an end of `base:clonedFrom` (packages built before the names
+    // were reserved) hides the kernel's end at its type and its subtypes; at other types (one
+    // that only shares objects with it as well) the name stays the kernel's
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference == CLONED_FROM) {
+        let at_cur = |at: &str| cur == ANY || m.is_a(cur, at);
+        if pick.iter().any(|(s, at)| s.reference != CLONED_FROM && at_cur(at)) {
+            pick.retain(|(s, _)| s.reference != CLONED_FROM);
+        } else {
+            pick.retain(|(s, _)| s.reference == CLONED_FROM);
+        }
+    }
+    // a room that is a folder too: `parent` and `children` are the room's ends
+    if pick.len() > 1 && pick.iter().any(|(s, _)| s.reference == ROOM_PARENT) {
+        pick.retain(|(s, _)| s.reference != FOLDER_PARENT);
+    }
+    if pick.len() > 1
+        && let Some(ns) = prefer
+    {
+        pick = m.prefer_module(ns, pick, |(s, at)| (at.as_str(), Some(s.reference.as_str())));
+    }
     match pick.len() {
         1 => Ok(pick[0].0.clone()),
         0 => Err(BaseError::invalid("path.unknown_step", "no reference end with this name").with("type", cur).with("name", name)),
@@ -72,7 +105,7 @@ pub fn step(m: &Model, cur: &str, name: &str) -> Result<Step> {
 /// Can one object carry both types? Yes if one is a subtype of the other, or one requires,
 /// brings or imprints on the other (or on one of its supertypes). Names are only resolved
 /// against such types, never against unrelated ones.
-fn can_share(m: &Model, a: &str, b: &str) -> bool {
+pub(crate) fn can_share(m: &Model, a: &str, b: &str) -> bool {
     if a == ANY || b == ANY || m.is_a(a, b) || m.is_a(b, a) {
         return true;
     }
@@ -111,6 +144,12 @@ pub struct RightsPath {
 /// steps over any references. The references a path uses become rights-relevant (see
 /// `Model::is_rights_relevant`).
 pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
+    rights_path_in(m, t, src, None)
+}
+
+/// [`rights_path`] as written in module `prefer`: an end several types name is the module's own,
+/// else the base's (see [`step_for`]).
+pub fn rights_path_in(m: &Model, t: &str, src: &str, prefer: Option<&str>) -> Result<RightsPath> {
     let e = fhirpath::parse(src)?;
     let path = match &e {
         Expr::Bin("=", a, b) if is_me(b) => chain(a),
@@ -128,7 +167,7 @@ pub fn rights_path(m: &Model, t: &str, src: &str) -> Result<RightsPath> {
     let mut cur = t.to_string();
     let mut steps = vec![];
     for n in &path {
-        let s = path_step(m, &cur, n).map_err(|e| e.with("expr", src))?;
+        let s = path_step_for(m, &cur, n, prefer).map_err(|e| e.with("expr", src))?;
         cur = s.to.clone();
         steps.push(s);
     }
@@ -413,9 +452,17 @@ pub fn filter(m: &Model, t: &str, src: &str, origin: Origin) -> Result<Filter> {
 
 /// Parse and check a filter for entry type `t`, written in module `ns` (where `@name` without
 /// namespace refers to); types and named filters of `inactive` modules do not exist for it.
+/// A bare attribute or end name that several types at an object declare means the one of `ns`
+/// (its own types, then the base's: [`Model::prefer_module`]).
 pub fn filter_in(m: &Model, t: &str, src: &str, origin: Origin, ns: &str, inactive: &BTreeSet<String>) -> Result<Filter> {
+    filter_for(m, t, src, origin, ns, ns, inactive)
+}
+
+/// [`filter_in`] with bare names resolved for module `prefer` instead of `ns` (module code
+/// querying a type of another module: its names are the ones of the calling module).
+pub fn filter_for(m: &Model, t: &str, src: &str, origin: Origin, ns: &str, prefer: &str, inactive: &BTreeSet<String>) -> Result<Filter> {
     let e = fhirpath::parse(src)?;
-    let f = Lower { m, src, origin, ns: ns.to_string(), inactive, depth: 0 }.lower(t, &e)?;
+    let f = Lower { m, src, origin, ns: ns.to_string(), prefer: prefer.to_string(), inactive, depth: 0 }.lower(t, &e)?;
     if f.terms() > MAX_FILTER_TERMS || f.joins() > MAX_FILTER_JOINS {
         return Err(bad("filter.too_complex", "the filter has too many terms or path joins", src)
             .with("terms", f.terms().to_string())
@@ -448,7 +495,7 @@ pub fn rights_cond(m: &Model, t: &str, src: &str) -> Result<RightsCond> {
 
 /// Parse and check the condition `when` of a right on type `t`, written in module `ns`.
 pub fn rights_cond_in(m: &Model, t: &str, src: &str, ns: &str, inactive: &BTreeSet<String>) -> Result<RightsCond> {
-    if let Ok(rp) = rights_path(m, t, src) {
+    if let Ok(rp) = rights_path_in(m, t, src, Some(ns)) {
         return Ok(RightsCond::Path(rp));
     }
     Ok(RightsCond::Filter(filter_in(m, t, src, Origin::Catalog, ns, inactive)?))
@@ -505,6 +552,8 @@ struct Lower<'a> {
     origin: Origin,
     /// Module whose named filters `@name` refers to without namespace.
     ns: String,
+    /// Module whose types win a bare name that several types at an object declare.
+    prefer: String,
     /// Modules not active in the tenant: their types and named filters do not exist here.
     inactive: &'a BTreeSet<String>,
     depth: usize,
@@ -525,7 +574,7 @@ impl Lower<'_> {
         let mut cur = t.to_string();
         let mut steps = vec![];
         for n in names {
-            let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+            let s = path_step_for(self.m, &cur, n, Some(&self.prefer)).map_err(|e| e.with("expr", self.src))?;
             cur = s.to.clone();
             steps.push(s);
         }
@@ -546,6 +595,9 @@ impl Lower<'_> {
             return Ok(Some(d.name.clone()));
         }
         let att: Vec<_> = self.attachable(t).into_iter().filter(|d| scalar(d)).collect();
+        // several: the filter's module means its own (a type of another module loaded later
+        // must not change the filter or stop the module from loading), then the base's
+        let att = self.m.prefer_module(&self.prefer, att, |d| (d.name.as_str(), None));
         match att.len() {
             0 => Ok(None),
             1 => Ok(Some(att[0].name.clone())),
@@ -703,6 +755,7 @@ impl Lower<'_> {
             src: &def.filter,
             origin: self.origin,
             ns: Model::module_of(&def.name).to_string(),
+            prefer: Model::module_of(&def.name).to_string(),
             inactive: self.inactive,
             depth: self.depth + 1,
         };
@@ -770,7 +823,8 @@ impl Lower<'_> {
                     WindowKey::Attr(a)
                 }
                 None => {
-                    let s = step(self.m, t, name).map_err(|_| bad("no attribute or reference end with this name"))?;
+                    let s =
+                        step_for(self.m, t, name, Some(&self.prefer)).map_err(|_| bad("no attribute or reference end with this name"))?;
                     // ids have no meaningful order
                     if ordered {
                         return Err(bad("an order key is an attribute or `_createdAt`, not a reference end"));
@@ -853,7 +907,7 @@ impl Lower<'_> {
                 let mut cur = t.to_string();
                 let mut steps = vec![];
                 for n in &names {
-                    let s = path_step(self.m, &cur, n).map_err(|e| e.with("expr", self.src))?;
+                    let s = path_step_for(self.m, &cur, n, Some(&self.prefer)).map_err(|e| e.with("expr", self.src))?;
                     cur = s.to.clone();
                     steps.push(s);
                 }
@@ -1109,5 +1163,142 @@ mod host_type_tests {
             "the host sees the attributes of an attachable type (absent when not attached)"
         );
         assert_eq!(m.path_defining_type("m:Deadline", "due").map(|d| d.name.as_str()), Some("m:Task"));
+    }
+}
+
+#[cfg(test)]
+mod reserved_end_tests {
+    use crate::Model;
+    use crate::catalog::CLONED_FROM;
+    use serde_json::json;
+
+    /// An end `clones` of a package built before the name was reserved, at `old:X`; `old:Y` can
+    /// share an object with `old:X` (it requires it), `old:Sub` is a subtype.
+    fn model() -> Model {
+        let t = |name: &str, extends: Option<&str>, req: &[&str]| {
+            let (ns, local) = name.split_once(':').unwrap();
+            json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": extends, "attributes": [],
+                "requires": {"mode": "any", "types": req}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+        };
+        let module = |n: &str| json!({"name": n, "requires": [], "rooms": [], "profiles": [], "i18n": {}});
+        let r = json!({"name": "old:X.clones", "holder": {"type": "old:X", "end": "clones", "min": 0, "max": null},
+            "target": {"type": "old:T", "end": "copiesOf", "min": 0, "max": null}, "partOf": false, "ordered": false});
+        let cat = json!({"format": 1, "modules": [module("base"), module("old")],
+            "types": [t("base:Room", None, &[]), t("old:X", None, &[]), t("old:Sub", Some("old:X"), &[]), t("old:Y", None, &["old:X"]),
+                      t("old:T", None, &[])],
+            "references": [r], "textTypes": []});
+        Model::from_json(&cat.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_module_end_named_like_a_reserved_end_hides_it_only_at_its_type() {
+        let m = model();
+        for t in ["old:X", "old:Sub"] {
+            assert_eq!(super::step(&m, t, "clones").unwrap().reference, "old:X.clones", "{t}");
+        }
+        for t in ["old:Y", "old:T"] {
+            let s = super::step(&m, t, "clones").unwrap();
+            assert_eq!((s.reference.as_str(), s.from_holder), (CLONED_FROM, false), "{t}");
+        }
+        assert_eq!(super::step(&m, "old:Y", "clonedFrom").unwrap().reference, CLONED_FROM);
+    }
+
+    /// The end of an object by name: the module's end only where the object carries its type.
+    #[test]
+    fn an_object_finds_the_module_end_only_at_its_type() {
+        let m = model();
+        let set = |ts: &[&str]| ts.iter().map(|t| t.to_string()).collect::<std::collections::BTreeSet<String>>();
+        for ts in [&["old:X"][..], &["old:Sub"], &["old:Y", "old:X"], &["old:T", "old:X"]] {
+            assert_eq!(m.end_by_name(&set(ts), "clones").unwrap().0.name, "old:X.clones", "{ts:?}");
+        }
+        for ts in [&["old:T"][..], &["old:Y"]] {
+            let (r, side) = m.end_by_name(&set(ts), "clones").unwrap();
+            assert_eq!((r.name.as_str(), side), (CLONED_FROM, crate::catalog::Side::Target), "{ts:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod name_preference_tests {
+    use crate::catalog::Model;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    /// `mail` and `dms` each attach a type to `base:Thing` with an attribute `outcome` and an end
+    /// `account`; `mail` has a named filter on `outcome`, `dms` (loaded later) brings the clash.
+    fn model(with_dms: bool) -> Model {
+        let a = |n: &str| json!({"name": n, "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false});
+        let t = |name: &str, req: &[&str], attrs: Vec<serde_json::Value>| {
+            let (ns, local) = name.split_once(':').unwrap();
+            json!({"name": name, "ns": ns, "local": local, "abstract": false, "extends": null, "attributes": attrs,
+                "requires": {"mode": "any", "types": req}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []})
+        };
+        let r = |name: &str, holder: &str, target_end: &str| {
+            json!({"name": name, "holder": {"type": holder, "end": "account", "min": 0, "max": 1},
+                "target": {"type": "base:Account", "end": target_end, "min": 0, "max": null}, "partOf": false, "ordered": false})
+        };
+        let mut modules = vec![
+            json!({"name": "base", "requires": [], "rooms": [], "profiles": [], "i18n": {}}),
+            json!({"name": "mail", "requires": [], "rooms": [], "profiles": [], "i18n": {},
+                "filters": [{"name": "mail:failed", "type": "base:Thing", "where": "outcome = 'failed'"},
+                            {"name": "mail:withAccount", "type": "base:Thing", "where": "account.exists()"}]}),
+        ];
+        let mut types = vec![
+            t("base:Room", &[], vec![]),
+            t("base:Account", &[], vec![]),
+            t("base:Thing", &[], vec![]),
+            t("mail:Agent", &["base:Thing"], vec![a("outcome")]),
+        ];
+        let mut refs = vec![r("mail:Agent.account", "mail:Agent", "mailAgents")];
+        if with_dms {
+            modules.push(json!({"name": "dms", "requires": [], "rooms": [], "profiles": [], "i18n": {}}));
+            types.push(t("dms:EInvoiceLog", &["base:Thing"], vec![a("outcome")]));
+            refs.push(r("dms:EInvoiceLog.account", "dms:EInvoiceLog", "dmsLogs"));
+        }
+        let cat = json!({"format": 1, "modules": modules, "types": types, "references": refs, "textTypes": []});
+        Model::from_json(&cat.to_string()).unwrap()
+    }
+
+    fn owner(m: &Model, ns: &str, src: &str) -> crate::error::Result<String> {
+        let f = super::filter_in(m, "base:Thing", src, super::Origin::Catalog, ns, &BTreeSet::new())?;
+        Ok(format!("{f:?}"))
+    }
+
+    /// A module's filter keeps meaning its own attribute when another module attaches a type with
+    /// an attribute of the same name; the module still loads.
+    #[test]
+    fn an_untyped_attribute_means_the_filter_modules_own() {
+        let before = model(false);
+        let m = model(true);
+        assert!(m.not_loaded.is_empty(), "{:?}", m.not_loaded.iter().map(|n| &n.name).collect::<Vec<_>>());
+        for (ns, owner_type) in [("mail", "mail:Agent"), ("dms", "dms:EInvoiceLog")] {
+            let f = owner(&m, ns, "outcome = 'failed'").unwrap();
+            assert!(f.contains(&format!("owner: \"{owner_type}\"")), "{ns}: {f}");
+        }
+        assert_eq!(owner(&before, "mail", "outcome = 'failed'").unwrap(), owner(&m, "mail", "outcome = 'failed'").unwrap());
+        // a third module (or a query on a base type) has no own type there: still ambiguous
+        assert_eq!(owner(&m, "other", "outcome = 'failed'").unwrap_err().error_id, "path.ambiguous");
+        assert_eq!(owner(&m, "base", "outcome = 'failed'").unwrap_err().error_id, "path.ambiguous");
+        // so are steps: the module's own end, elsewhere ambiguous
+        assert_eq!(super::step_for(&m, "base:Thing", "account", Some("mail")).unwrap().reference, "mail:Agent.account");
+        assert_eq!(super::step_for(&m, "base:Thing", "account", Some("dms")).unwrap().reference, "dms:EInvoiceLog.account");
+        assert_eq!(super::step(&m, "base:Thing", "account").unwrap_err().error_id, "path.ambiguous");
+        assert!(owner(&m, "mail", "account.exists()").is_ok());
+    }
+
+    /// An object carrying both types: a bare end name is the reading module's own end, and
+    /// ambiguous without a module (HTTP).
+    #[test]
+    fn a_bare_end_at_an_object_is_the_reading_modules_own() {
+        let m = model(true);
+        let set: BTreeSet<String> = ["base:Thing", "mail:Agent", "dms:EInvoiceLog"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(m.read_end(&set, "account", Some("mail")).unwrap().unwrap().0.name, "mail:Agent.account");
+        assert_eq!(m.read_end(&set, "account", Some("dms")).unwrap().unwrap().0.name, "dms:EInvoiceLog.account");
+        let e = m.read_end(&set, "account", None).unwrap_err();
+        assert_eq!(e.error_id, "path.ambiguous");
+        assert_eq!(m.read_end(&set, "account", Some("other")).unwrap_err().error_id, "path.ambiguous");
+        assert!(m.read_end(&set, "nope", None).unwrap().is_none());
+        let one: BTreeSet<String> = ["base:Thing", "mail:Agent"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(m.read_end(&one, "account", None).unwrap().unwrap().0.name, "mail:Agent.account");
     }
 }

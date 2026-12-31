@@ -562,7 +562,7 @@ impl Store {
 
     /// The datum end of the frozen object `f` that object `x` hangs at now (nothing at a datum
     /// end of a frozen object changes), if any.
-    async fn datum_end_to(&self, ctx: &Ctx, f: Uuid, x: Uuid) -> Result<Option<String>> {
+    async fn datum_end_to(&self, ctx: &Ctx, f: Uuid, frozen_version: i64, x: Uuid) -> Result<Option<String>> {
         let c = self.client().await?;
         let set: BTreeSet<String> = crate::read::types_of(&**c, ctx.tenant, f, None).await?.into_keys().collect();
         let ends: Vec<(String, String)> = self
@@ -578,7 +578,8 @@ impl Store {
                 (
                     end,
                     format!(
-                        "SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 AND valid_to IS NULL",
+                        "SELECT 1 FROM {} WHERE tenant_id=$1 AND {this}=$2 AND {other}=$3 \
+                         AND valid_from <= $4 AND (valid_to IS NULL OR valid_to > $4)",
                         crate::schema::ref_table(r)
                     ),
                 )
@@ -586,7 +587,7 @@ impl Store {
             .filter(|(end, _)| !end.is_empty())
             .collect();
         for (end, sql) in ends {
-            if c.query_opt(&format!("{sql} LIMIT 1"), &[&ctx.tenant, &f, &x]).await.map_err(db)?.is_some() {
+            if c.query_opt(&format!("{sql} LIMIT 1"), &[&ctx.tenant, &f, &x, &frozen_version]).await.map_err(db)?.is_some() {
                 return Ok(Some(end));
             }
         }
@@ -607,7 +608,7 @@ impl Store {
         x: Uuid,
         lang: &str,
     ) -> Result<Option<Option<NodeOut>>> {
-        let Some(end) = self.datum_end_to(ctx, f, x).await? else { return Ok(None) };
+        let Some(end) = self.datum_end_to(ctx, f, frozen_version, x).await? else { return Ok(None) };
         let c = self.client().await?;
         let v = match self.read_at(&**c, ctx, x, Some(frozen_version), Some((f, &end)), lang).await {
             Ok((v, _)) => v,
@@ -1046,8 +1047,10 @@ impl Store {
 
     /// Is a column numeric by its catalog type? Walks a plain dotted path from `start` over
     /// reference ends; the last step must be an integer or decimal attribute. Computed steps
-    /// (`count()` and the like) and system attributes are not: their JSON type decides.
-    fn column_numeric(&self, start: &str, path: &str) -> bool {
+    /// (`count()` and the like) and system attributes are not: their JSON type decides. An end
+    /// several references have is the one of the aspect's module `ns`, else the base's
+    /// ([`i3cm_core::Model::read_end`]); still ambiguous, the column is not numeric.
+    fn column_numeric(&self, ns: &str, start: &str, path: &str) -> bool {
         let steps: Vec<&str> = path.split('.').collect();
         if steps.is_empty() || steps.iter().any(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')) {
             return false;
@@ -1055,10 +1058,10 @@ impl Store {
         let mut cur = start.to_string();
         for s in &steps[..steps.len() - 1] {
             let set: BTreeSet<String> = [cur.clone()].into_iter().collect();
-            match self.model.end_by_name(&set, s) {
-                Some((r, i3cm_core::catalog::Side::Holder)) => cur = r.target.type_name.clone(),
-                Some((r, i3cm_core::catalog::Side::Target)) => cur = r.holder.type_name.clone(),
-                None => return false,
+            match self.model.read_end(&set, s, Some(ns)) {
+                Ok(Some((r, i3cm_core::catalog::Side::Holder))) => cur = r.target.type_name.clone(),
+                Ok(Some((r, i3cm_core::catalog::Side::Target))) => cur = r.holder.type_name.clone(),
+                _ => return false,
             }
         }
         let last = steps[steps.len() - 1];
@@ -1692,7 +1695,7 @@ impl Store {
             if col >= t.columns.len() {
                 return Err(BaseError::invalid("aspect.bad_sort", "sort names a column index of the tab").with("sort", col.to_string()));
             }
-            let numeric = self.column_numeric(&nt, &format!("{}.{}", t.path, t.columns[col].path));
+            let numeric = self.column_numeric(i3cm_core::Model::module_of(&a.name), &nt, &format!("{}.{}", t.path, t.columns[col].path));
             let mut keyed: Vec<(Option<SortKey>, TabRow)> = rows.into_iter().map(|r| (sort_key(&r.cells[col], numeric), r)).collect();
             keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0, desc));
             rows = keyed.into_iter().map(|(_, r)| r).collect();
@@ -1874,7 +1877,7 @@ impl Store {
                 // only the sort column for every row, a few objects at a time
                 let e = expr(&t.columns[col].path)?;
                 let e = &e;
-                let numeric = self.column_numeric(&a.entry.type_name, &t.columns[col].path);
+                let numeric = self.column_numeric(i3cm_core::Model::module_of(&a.name), &a.entry.type_name, &t.columns[col].path);
                 let mut keyed: Vec<(Option<SortKey>, Uuid)> = stream::iter(all)
                     .map(|id| async move {
                         let vals = eval(nav, e, &[Item::Obj(id)]).await?;
@@ -2232,7 +2235,9 @@ impl Store {
     /// that relative links in an index start from).
     async fn decorate(&self, ctx: &Ctx, nav: &StoreNav<'_>, aspect: &str, lang: &str, out: &mut [NodeOut]) -> Result<()> {
         for n in out.iter_mut() {
-            if let Some(id) = n.id {
+            // a pinned entry shows a state of the past: its last change now is left out (the
+            // object may be deleted since)
+            if let Some(id) = n.id.filter(|_| !n.pinned) {
                 n.changed_at = nav.changed(id).await?.map(|c| c.0);
             }
             if n.file {

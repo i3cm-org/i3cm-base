@@ -25,14 +25,27 @@ pub const MAX_LOCK_ID: usize = 1024;
 /// How long an autosave buffer stays after its last write (it stays at least while its lock runs).
 pub const BUFFER_DAYS: f64 = 7.0;
 
+/// How long after its end an expired pass still keeps a regular save apart as a save conflict
+/// (then the kernel forgets it and its token is unknown).
+pub const EXPIRED_PASS_DAYS: i64 = 1;
+
 /// A session pass as resolved from its token.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Pass {
     pub tenant: Uuid,
     pub account: Uuid,
     pub object: Uuid,
     /// `view` or `edit`.
     pub mode: String,
+    /// The pass's public id (a save conflict names it as its session; the token stays secret).
+    pub id: Uuid,
+    /// The object's version when the pass was issued, moved by each save of the pass; empty for
+    /// passes issued before it was recorded.
+    pub version_at_open: Option<i64>,
+    /// Display name, file name and media type of the object when the pass was issued.
+    pub name: Option<String>,
+    pub filename: Option<String>,
+    pub media_type: Option<String>,
 }
 
 /// What a lock call found.
@@ -119,16 +132,61 @@ impl Store {
         self.may_obj(c, ctx, Art::Write, &t, &path, id).await
     }
 
+    /// Only a person's own account opens an office session: an agent (one a person invited
+    /// included), a drone and a module's carrier get `wopi.person_only` (403).
+    pub async fn wopi_check_person(&self, ctx: &Ctx) -> Result<()> {
+        let c = self.client().await?;
+        self.wopi_person_in(&**c, ctx).await
+    }
+
+    async fn wopi_person_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx) -> Result<()> {
+        if self.wopi_person(c, ctx.tenant, ctx.me()).await? && ctx.delegated.is_none() {
+            return Ok(());
+        }
+        Err(person_only())
+    }
+
+    /// Whether `account` may hold an office session: a person's account, not a module's carrier.
+    async fn wopi_person<C: tokio_postgres::GenericClient>(&self, c: &C, tenant: Uuid, account: Uuid) -> Result<bool> {
+        Ok(!account.is_nil() && self.is_person_on(c, tenant, account).await? && !crate::credentials::is_carrier(c, tenant, account).await?)
+    }
+
+    /// End the office sessions of accounts that are not persons (agents, drones, modules'
+    /// carriers, accounts of other types): at every start, as such an account never holds one.
+    /// Returns how many it ended.
+    pub async fn end_wopi_sessions_of_non_persons(&self) -> Result<u64> {
+        let c = self.client().await?;
+        self.end_wopi_sessions_of_non_persons_on(&**c).await
+    }
+
+    pub(crate) async fn end_wopi_sessions_of_non_persons_on<C: tokio_postgres::GenericClient>(&self, c: &C) -> Result<u64> {
+        let persons = self.model.subtypes_closure("base:PersonAccount");
+        let agents = self.model.subtypes_closure("base:AgentAccount");
+        // an account without live types (deleted) is left to the sign-in, which refuses it
+        c.execute(
+            "DELETE FROM wopi_session w WHERE EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL) \
+             AND (NOT EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL AND y.type_name = ANY($1)) \
+                  OR EXISTS (SELECT 1 FROM object_type y WHERE y.tenant_id=w.tenant_id AND y.object_id=w.account AND y.valid_to IS NULL AND y.deleted_at IS NULL AND y.type_name = ANY($2)) \
+                  OR EXISTS (SELECT 1 FROM module_carrier m WHERE m.tenant_id=w.tenant_id AND m.account=w.account))",
+            &[&persons, &agents],
+        )
+        .await
+        .map_err(db)
+    }
+
     /// Open a session pass for an object: `view` needs the right to read its content, `edit`
     /// the right to write it. A frozen object, or a caller who may read the content but not
     /// write it, only gets a `view` pass, also when `edit` was asked for. Answers the token, its
     /// end (milliseconds since 1970, WOPI's `access_token_ttl`) and the mode of the pass.
-    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str) -> Result<(String, i64, &'static str)> {
+    /// `name` is the object's display name as the caller sees it (kept with the pass, with the
+    /// version, file name and media type of now, for a save conflict of the pass).
+    pub async fn wopi_open(&self, ctx: &Ctx, id: Uuid, mode: &str, name: Option<&str>) -> Result<(String, i64, &'static str)> {
         if mode != "view" && mode != "edit" {
             return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`")
                 .hint("pass {\"mode\": \"view\"} or {\"mode\": \"edit\"}"));
         }
         let c = self.client().await?;
+        self.wopi_person_in(&**c, ctx).await?;
         // read first: an object the caller cannot read is unknown, before its parts or rights
         let (t, path, _) = self.type_seen(&**c, ctx, id, has_content(self)).await?;
         let mode: &'static str = if mode == "edit" && self.wopi_editable_in(&**c, ctx, id).await? { "edit" } else { "view" };
@@ -140,46 +198,84 @@ impl Store {
         let token = hex::encode(raw);
         let row = c
             .query_one(
-                "INSERT INTO wopi_session (tenant_id, hash, account, object_id, mode, expires_at) VALUES ($1,$2,$3,$4,$5, now() + make_interval(secs => $6)) \
+                "INSERT INTO wopi_session (tenant_id, hash, account, object_id, mode, expires_at, version_at_open, name, filename, media_type) \
+                 SELECT $1,$2,$3,$4,$5, now() + make_interval(secs => $6), coalesce(o.last_txn, o.created_txn), $7, c.filename, c.media_type \
+                 FROM object o LEFT JOIN content c ON c.tenant_id=o.tenant_id AND c.object_id=o.id AND c.valid_to IS NULL WHERE o.tenant_id=$1 AND o.id=$4 \
                  RETURNING (extract(epoch FROM expires_at) * 1000)::bigint",
-                &[&ctx.tenant, &token_hash(&token), &ctx.me(), &id, &mode, &(PASS_TTL_SECS as f64)],
+                &[&ctx.tenant, &token_hash(&token), &ctx.me(), &id, &mode, &(PASS_TTL_SECS as f64), &name],
             )
             .await
             .map_err(db)?;
-        // passes long expired are of no use to anybody
-        let _ = c.execute("DELETE FROM wopi_session WHERE expires_at < now() - interval '1 day'", &[]).await;
+        // passes expired for longer than a save conflict may still name them are of no use
+        let _ = c
+            .execute("DELETE FROM wopi_session WHERE expires_at < now() - make_interval(days => $1)", &[&(EXPIRED_PASS_DAYS as i32)])
+            .await;
         Ok((token, row.get(0), mode))
     }
 
     /// Resolve a session pass for object `id`: unknown, or for another object → unauthenticated
     /// (WOPI: 401); expired → `wopi.session_expired` (401).
     pub async fn wopi_pass(&self, token: &str, id: Uuid) -> Result<(Pass, Ctx)> {
+        Ok(self.wopi_pass_or_expired(token, id, false).await?.0)
+    }
+
+    /// [`Store::wopi_pass`]; with `allow_expired` a pass that ended less than
+    /// [`EXPIRED_PASS_DAYS`] ago is resolved too (its account must be active as for any call), and
+    /// the answer says it expired: only to keep a regular save apart as a save conflict.
+    pub async fn wopi_pass_or_expired(&self, token: &str, id: Uuid, allow_expired: bool) -> Result<((Pass, Ctx), bool)> {
+        let mut expired = false;
         let c = self.client().await?;
         let unknown = || {
             BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.bad_token", "unknown WOPI access token or a token for another file")
         };
         let r = c
             .query_opt(
-                "SELECT tenant_id, account, object_id, mode, expires_at > now() FROM wopi_session WHERE hash=$1",
-                &[&token_hash(token)],
+                "SELECT tenant_id, account, object_id, mode, expires_at > now(), id, version_at_open, name, filename, media_type, \
+                 expires_at > now() - make_interval(days => $2) FROM wopi_session WHERE hash=$1",
+                &[&token_hash(token), &(EXPIRED_PASS_DAYS as i32)],
             )
             .await
             .map_err(db)?
             .ok_or_else(unknown)?;
-        let pass = Pass { tenant: r.get(0), account: r.get(1), object: r.get(2), mode: r.get(3) };
-        if pass.object != id {
+        let pass = Pass {
+            tenant: r.get(0),
+            account: r.get(1),
+            object: r.get(2),
+            mode: r.get(3),
+            id: r.get(5),
+            version_at_open: r.get(6),
+            name: r.get(7),
+            filename: r.get(8),
+            media_type: r.get(9),
+        };
+        if pass.object != id || !r.get::<_, bool>(10) {
             return Err(unknown());
         }
         if !r.get::<_, bool>(4) {
-            return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired")
-                .hint("open the document again (POST /v1/objects/{id}/wopi-session)"));
+            if !allow_expired {
+                return Err(session_expired());
+            }
+            expired = true;
         }
         // the account as it is now: deactivated accounts and withdrawn rights count at once
         if !self.account_active(&**c, pass.tenant, pass.account).await? {
             return Err(BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "auth.account_inactive", "the account is deactivated"));
         }
+        // only a person holds a pass (one of another account that the start missed is unknown)
+        if !self.wopi_person(&**c, pass.tenant, pass.account).await? {
+            return Err(unknown());
+        }
         let ctx = self.ctx_on(&**c, pass.tenant, pass.account).await?;
-        Ok((pass, ctx))
+        Ok(((pass, ctx), expired))
+    }
+
+    /// A save of the pass reached the object: the version the editor stands on moves with it.
+    pub async fn wopi_pass_saved(&self, pass: &Pass, version: i64) -> Result<()> {
+        let c = self.client().await?;
+        c.execute("UPDATE wopi_session SET version_at_open=$3 WHERE tenant_id=$1 AND id=$2", &[&pass.tenant, &pass.id, &version])
+            .await
+            .map_err(db)?;
+        Ok(())
     }
 
     /// Whether the caller may `art` the content of object `id`; `object.not_found` for an object
@@ -250,7 +346,9 @@ impl Store {
             .hint("open the document again; a frozen document opens for viewing"));
         }
         if !self.may_content(c, ctx, pass.object, Art::Write).await? {
-            return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write"));
+            // a protected room takes the right to write: told as `room.protected`
+            let e = BaseError::not_found("rights.denied", "not allowed or not found").with("art", "write");
+            return Err(crate::order::protected_refusal(e, ctx.subject.take_protect_hit()));
         }
         Ok(())
     }
@@ -506,7 +604,7 @@ impl Store {
             let (Some(lid), Some(l)) = (lease, lock) else {
                 return Err(BaseError::conflict("wopi.not_locked", "an autosave needs a WOPI lock"));
             };
-            return match self.wopi_buffer_put(ctx, id, &lid, l, data, &media).await? {
+            return match self.wopi_buffer_put(ctx, pass, &lid, l, data, &media).await? {
                 Some(cur) => Ok(PutResult::Conflict(cur)),
                 None => Ok(PutResult::Saved(self.object_version(ctx, id).await?)),
             };
@@ -611,7 +709,8 @@ impl Store {
     /// held for the file store), then, under the object's row lock, the lease is checked again
     /// with the presented lock id. In the file store the blob is in place before the row
     /// commits. Answers the current lock id when the lock no longer matches.
-    async fn wopi_buffer_put(&self, ctx: &Ctx, id: Uuid, lease: &str, lock: &str, data: &[u8], media: &str) -> Result<Option<String>> {
+    async fn wopi_buffer_put(&self, ctx: &Ctx, pass: &Pass, lease: &str, lock: &str, data: &[u8], media: &str) -> Result<Option<String>> {
+        let id = pass.object;
         let (sha, staged) = match self.files_opt() {
             Some(fs) => {
                 let (st, sha) = fs.stage_bytes(data).await?;
@@ -654,9 +753,9 @@ impl Store {
         }
         // the row counts in the tenant's blob and holds it; the file follows under that lock
         tx.execute(
-            "INSERT INTO wopi_buffer (tenant_id, object_id, sha256, size, media_type, lease_id, account, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7, now()) \
-             ON CONFLICT (tenant_id, object_id) DO UPDATE SET sha256=EXCLUDED.sha256, size=EXCLUDED.size, media_type=EXCLUDED.media_type, lease_id=EXCLUDED.lease_id, account=EXCLUDED.account, updated_at=now()",
-            &[&ctx.tenant, &id, &sha, &(data.len() as i64), &media, &lease, &ctx.me()],
+            "INSERT INTO wopi_buffer (tenant_id, object_id, sha256, size, media_type, lease_id, account, updated_at, session) VALUES ($1,$2,$3,$4,$5,$6,$7, now(), $8) \
+             ON CONFLICT (tenant_id, object_id) DO UPDATE SET sha256=EXCLUDED.sha256, size=EXCLUDED.size, media_type=EXCLUDED.media_type, lease_id=EXCLUDED.lease_id, account=EXCLUDED.account, updated_at=now(), session=EXCLUDED.session",
+            &[&ctx.tenant, &id, &sha, &(data.len() as i64), &media, &lease, &ctx.me(), &pass.id],
         )
         .await
         .map_err(db)?;
@@ -899,6 +998,21 @@ pub(crate) fn live_buffer(b: &str) -> String {
         "(EXISTS (SELECT 1 FROM lease l WHERE l.tenant_id={b}.tenant_id AND l.id={b}.lease_id AND l.expires_at > now()) OR {b}.updated_at > now() - make_interval(days => {}))",
         BUFFER_DAYS as i64
     )
+}
+
+/// An office session for an account that is not a person's own (403).
+pub fn person_only() -> BaseError {
+    BaseError::new(
+        i3cm_core::ErrorKind::Forbidden,
+        "wopi.person_only",
+        "only a person's own account opens an online office session; agents, drones and modules' carriers read and write content through the API",
+    )
+}
+
+/// The answer for an expired pass (WOPI: 401).
+pub fn session_expired() -> BaseError {
+    BaseError::new(i3cm_core::ErrorKind::Unauthenticated, "wopi.session_expired", "the WOPI session has expired")
+        .hint("open the document again (POST /v1/objects/{id}/wopi-session)")
 }
 
 pub fn file_too_large() -> BaseError {

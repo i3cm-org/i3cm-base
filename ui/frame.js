@@ -13,26 +13,38 @@ import "./components/module-console.js";
 import "./components/version-history.js";
 import "./components/object-form.js";
 import "./components/action-result.js";
+import { seatSections, sectionFor } from "./components/room-seats.js";
+import "./components/my-seats.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
+// the building block <base-folder> (folders of the kernel) for the templates of pages
+import "./components/folder.js";
 import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/search.js";
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
-import { el, ApiError, wire, translator, inviteFromHash, fileActions } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE } from "./lib/texts-de.js";
+import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE } from "./lib/texts-de.js";
+import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
-import { placePages, ADMIN_LEVELS } from "./lib/pages.js";
-import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE } from "./lib/pagenav.js";
+import { placePages, ADMIN_LEVELS, settingsTabs } from "./lib/pages.js";
+import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, startError, moduleLoads as keptLoads, ADMIN_PAGE, SETTINGS_PAGE } from "./lib/pagenav.js";
 import { apiCaller } from "./lib/api-call.js";
-import { treeActivation } from "./lib/tree-activation.js";
+import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
-import { offersDelete, deleteSummary, deleteLines } from "./lib/deleting.js";
+import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
+import { referencedRefusal } from "./lib/blockers.js";
+import { leaveRefused as leaveQuestion } from "./lib/folders.js";
+import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
-import { listSearch, slotParams, aborted } from "./lib/search-slot.js";
+import { listSearch, slotParams, aborted, loadedFilter, forgetListSearch } from "./lib/search-slot.js";
+import { serverFeatures, forgetFeatures } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
+import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
+import { seatGroupIcon } from "./lib/seats.js";
+import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
 
 const PAGE = 50;
 const $ = (s) => document.querySelector(s);
@@ -44,13 +56,17 @@ const uiLang = (navigator.language || "en").toLowerCase().startsWith("de") ? "de
 const UI_DE = {
   ...CONSOLE_DE,
   ...SEARCH_DE,
+  ...BLOCKS_DE,
+  ...FOLDER_DE,
+  ...SEATS_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
-  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.",
+  "Select an entry in the tree.": "Wähle einen Eintrag im Baum.", "View": "Sicht",
   "People sign in by opening the invitation link they were sent. A token": "Personen melden sich an, indem sie den Einladungslink öffnen, den sie bekommen haben. Ein Token",
   "can be pasted here instead; it is kept for this page only.": "kann stattdessen hier eingefügt werden; es gilt nur für diese Seite.",
   "The token was not accepted.": "Das Token wurde nicht angenommen.",
+  "{n} shown": "{n} angezeigt", "{n} of {m} shown": "{n} von {m} angezeigt", "No match among the loaded rows.": "Kein Treffer unter den geladenen Zeilen.", "{from}–{to} of {total}": "{from}–{to} von {total}", "0 rows": "0 Zeilen", "(empty)": "(leer)", "Exporting {format}…": "{format} wird exportiert…",
   "Load more": "Mehr laden", "Load more ({n} shown)…": "Mehr laden ({n} angezeigt)…", "Error: {e}": "Fehler: {e}", "List": "Liste", "No entries.": "Keine Einträge.", "Download as XLSX": "Als XLSX herunterladen",
   "Download as CSV": "Als CSV herunterladen", "Previous": "Zurück", "Next": "Weiter", "Preview": "Vorschau", "Details": "Details",
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
@@ -76,6 +92,13 @@ const UI_DE = {
   "1 reference ends.": "1 Verweis endet.", "{n} references end.": "{n} Verweise enden.",
   "{n} further changes concern objects you cannot read.": "{n} weitere Änderungen betreffen Objekte, die du nicht lesen kannst.",
   "The server lists only the first of them.": "Der Server nennt nur die ersten davon.",
+  "1 reference stands in the way:": "1 Verweis steht im Weg:", "{n} references stand in the way:": "{n} Verweise stehen im Weg:",
+  "At least {n} references stand in the way:": "Mindestens {n} Verweise stehen im Weg:",
+  "References you cannot see stand in the way.": "Verweise, die du nicht sehen kannst, stehen im Weg.",
+  "Further references you cannot see stand in the way as well.": "Weitere Verweise, die du nicht sehen kannst, stehen ebenfalls im Weg.",
+  "People who chose this object in their settings have to choose something else first.": "Wer dieses Objekt in den eigenen Einstellungen gewählt hat, muss zuerst etwas anderes wählen.",
+  "References in the way": "Verweise im Weg", "Show all": "Alle zeigen", "object": "Objekt",
+  "field {field}": "Feld {field}", "points at {target}": "zeigt auf {target}", "pending in open transaction {tx}": "ausstehend in offener Transaktion {tx}",
   "Locked for you until {time}.": "Für dich gesperrt bis {time}.",
   "Being edited in an online office until {time} (attributes stay writable).": "Wird bis {time} in einem Online-Office bearbeitet (Attribute bleiben schreibbar).",
   "Locked by someone else until {time}.": "Von jemand anderem gesperrt bis {time}.",
@@ -110,10 +133,10 @@ const UI_DE = {
   "This page is not available.": "Diese Seite ist nicht verfügbar.", "This page is not available in this version of the frame.": "Diese Seite gibt es in dieser Version des Rahmens nicht.",
   "This page of the module is missing:": "Diese Seite des Moduls fehlt:", "Person menu": "Personenmenü",
   "More": "Mehr", "User administration": "Benutzerverwaltung", "Module administration": "Modulverwaltung", "Tenant administration": "Mandantenverwaltung",
-  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht Ihnen nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
-  "This object is not available to you.": "Dieses Objekt steht Ihnen nicht zur Verfügung.",
+  "This page is no longer available to you. Changes may be refused.": "Diese Seite steht dir nicht mehr zur Verfügung. Änderungen können abgelehnt werden.",
+  "This object is not available to you.": "Dieses Objekt steht dir nicht zur Verfügung.",
   "The list of pages could not be checked:": "Die Liste der Seiten konnte nicht geprüft werden:",
-  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Laden Sie die Seite neu, um die neue Version zu verwenden.",
+  "{module} was updated. Reload the page to use the new version.": "{module} wurde aktualisiert. Lade die Seite neu, um die neue Version zu verwenden.",
   "The new modules could not be loaded:": "Die neuen Module konnten nicht geladen werden:",
   "The file of module {module} could not be loaded:": "Die Datei des Moduls {module} konnte nicht geladen werden:",
   "Profiles of {module}": "Profile von {module}", "{module} in this tenant": "{module} in diesem Mandanten",
@@ -131,9 +154,43 @@ const UI_DE = {
   "Search results for “{q}” in all types": "Suchergebnisse für „{q}“ in allen Typen", "Only types that have a default view are searched.": "Durchsucht werden nur Typen mit einer Standardansicht.",
   "Search all types": "Alle Typen durchsuchen", "The search is not available right now. Try again later.": "Die Suche ist gerade nicht verfügbar. Versuche es später erneut.",
   "Sign in again to search.": "Melde dich erneut an, um zu suchen.", "You may not search here.": "Du darfst hier nicht suchen.", "The search failed.": "Die Suche ist fehlgeschlagen.",
+  "No open conflicts.": "Keine offenen Konflikte.", "Conflict: {name}": "Konflikt: {name}",
+  "Open conflict: {name}": "Konflikt öffnen: {name}", "{n} bytes": "{n} Bytes", "1 byte": "1 Byte", "Actions": "Handlungen", "Open conflicts": "Offene Konflikte", "Keep": "Behalten",
+  "A token for a tool of your own": "Ein Token für ein eigenes Werkzeug", "Issued for": "Ausgestellt für",
+  "Empty: the server names it “personal tool”.": "Leer: Der Server nennt es „personal tool“.", "Valid for (days, at most {n})": "Gültig für (Tage, höchstens {n})",
+  "This token acts with your rights. Paste it only into a program of your own.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein.",
+  "This token acts with your rights. Paste it only into a program of your own; never send it to anyone.": "Dieses Token handelt mit deinen Rechten. Füge es nur in ein eigenes Programm ein und schicke es nie an jemanden.",
+  "This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.": "Diese Seite wurde über einen Link geöffnet, die Bezeichnung kam mit ihm. Stelle ein Token nur aus, wenn du selbst eines wolltest.",
+  "The server sent no token.": "Der Server hat kein Token geschickt.",
+  "A token issued after you left the page could not be revoked:": "Ein Token, das nach dem Verlassen der Seite ausgestellt wurde, konnte nicht widerrufen werden:",
+  "Issue": "Ausstellen", "Copy": "Kopieren", "Copied.": "Kopiert.", "Your token": "Dein Token",
+  "Enter whole days from 1 to {n}.": "Gib ganze Tage von 1 bis {n} ein.",
+  "Copy the token now: it is not shown again.": "Kopiere das Token jetzt: Es wird nicht wieder angezeigt.",
+  "Valid until {date}.": "Gültig bis {date}.", "The server named no end.": "Der Server hat kein Ende genannt.",
+  "That is earlier than the {n} days asked: a token issued here ends no later than your current sign-in.": "Das ist früher als die gewünschten {n} Tage: Ein hier ausgestelltes Token endet spätestens mit deiner aktuellen Anmeldung.",
+  "This kernel cannot do that yet.": "Dieser Kern kann das noch nicht.",
+  "The features of the server could not be read:": "Die Merkmale des Servers konnten nicht gelesen werden:",
+  "This address asks for a kind of token this page does not issue.": "Diese Adresse verlangt eine Art Token, die diese Seite nicht ausstellt.",
+  "Copying failed; select the token and copy it yourself.": "Kopieren fehlgeschlagen; markiere das Token und kopiere es selbst.",
+  "Document": "Dokument", "Why": "Grund", "Saved": "Gespeichert", "Size": "Größe", "Back": "Zurück",
+  "the document is gone or you may no longer read it": "das Dokument ist weg oder du darfst es nicht mehr lesen",
+  "you may no longer write the document": "du darfst das Dokument nicht mehr schreiben",
+  "the document was frozen": "das Dokument wurde eingefroren",
+  "someone else held the document, or your session had ended": "jemand anderes hatte das Dokument in Arbeit, oder deine Sitzung war abgelaufen",
+  "someone else saved the document in between": "jemand anderes hat das Dokument zwischendurch gespeichert",
+  "a module refused the content": "ein Modul hat den Inhalt abgelehnt",
+  "Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.":
+    "Deine Änderungen sind nicht im Dokument angekommen: Das ist ein Konflikt. Dein gespeicherter Stand wird hier aufbewahrt; bearbeiten lässt er sich nicht. Übernimm ihn als nächste Fassung des Dokuments (der aktuelle Inhalt wird dabei ersetzt) oder verwirf ihn. Willst du beides zusammenführen, lade ihn herunter, arbeite deine Änderungen in das Dokument ein und verwirf dann den Konflikt. Du kannst ihn auch als neues Dokument behalten; ist das Dokument nicht mehr lesbar, bewahrst du so deine Arbeit.",
+  "Accept": "Übernehmen", "Keep as a new document": "Als neues Dokument behalten", "Discard": "Verwerfen",
+  "Room (id)": "Raum (ID)", "Types (comma-separated)": "Typen (durch Komma getrennt)",
+  "Accept this conflict as the document's next version? It replaces the current content.": "Diesen Konflikt als nächste Fassung übernehmen? Er ersetzt den aktuellen Inhalt.",
+  "Discard this conflict for good?": "Diesen Konflikt endgültig verwerfen?",
+  "Version of the document now:": "Fassung des Dokuments jetzt:", "The document cannot be read.": "Das Dokument ist nicht lesbar.",
 };
 /** A text of the frame in its language (English is the key). */
 const T = (en) => (uiLang === "de" && UI_DE[en]) || en;
+// building blocks without a `t` of their own (also where module code places them) use these texts
+setFrameTexts(T);
 // static texts of the page (elements marked data-t)
 for (const e of document.querySelectorAll("[data-t]")) e.textContent = T(e.dataset.t || e.textContent.trim());
 for (const e of document.querySelectorAll("[data-t-title]")) e.title = T(e.title);
@@ -176,6 +233,8 @@ document.title = config.appName;
 // People sign in through an invitation: the device token is an HTTP-only cookie the frame never
 // sees. A pasted token (operators, tests) is kept in memory only, for this page.
 let token = null;
+/** The aspects the person may read (GET /v1/aspects, the source of the frame's tree). */
+let aspectList = [];
 const authHeaders = () => ({ "X-I3cm-Request": "1", ...(token ? { Authorization: `Bearer ${token}` } : {}) });
 // A tenant still brought to the installed module versions after a deploy answers 503 with
 // Retry-After: the call is repeated after that time, for at most a minute (lib/api-call.js).
@@ -227,11 +286,11 @@ async function signOut() {
  */
 function clearSession() {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear();
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api);
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
-  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
-  $("#tree").replaceChildren(); $("#user").textContent = "";
+  current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
+  $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
   $("#view").hidden = true; $("#hint").hidden = false; delete $("#view").dataset.module;
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
   closeMenu(); hidePage();
@@ -263,6 +322,8 @@ document.addEventListener("click", (e) => { for (const m of MENUS.map($)) if (!m
 /** Close the menus of the header (each a <details>). */
 function closeMenu() { for (const m of MENUS.map($)) m.open = false; }
 // Light/Dark is an entry of the person menu
+// a person menu opened after a failed read of the tabs of My settings asks again
+$("#person").addEventListener("toggle", () => { if ($("#person").open && !$("#app").hidden && !mySettings.length) readSettings().catch(() => {}); });
 $("#theme-toggle").addEventListener("click", () => { dark = !dark; store("dark", dark ? "1" : "0"); applyTheme(); closeMenu(); $("#user").focus(); });
 
 // ---- tree --------------------------------------------------------------------------------
@@ -274,7 +335,7 @@ function treeItem(aspect, entry, parentName, key) {
   const item = el("fluent-tree-item", {}, entry.displayName, entry.count != null ? el("span", { slot: "aside", class: "count" }, entry.count) : null);
   info.set(item, { aspect, entry, parentName, key });
   if (!entry.file) {
-    item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, "Loading…"));
+    item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, T("Loading…")));
     item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
   }
   return item;
@@ -305,7 +366,7 @@ const busyMark = (item, i) => { if (i.busy) item.setAttribute("aria-busy", "true
 /** "(empty)" under a tree item that shows no entries and whose list has ended. */
 function emptyMark(item, i) {
   item.querySelectorAll(":scope > .placeholder").forEach((x) => x.remove());
-  if (i.next == null && !entriesOf(item).length) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, "(empty)"));
+  if (i.next == null && !entriesOf(item).length) item.append(el("fluent-tree-item", { slot: "item", class: "placeholder empty" }, T("(empty)")));
 }
 /**
  * Read the children of a tree item again, as many pages as were loaded, and match them with the
@@ -395,6 +456,12 @@ async function expand(item, more = false) {
   const i = info.get(item);
   if (i.loaded && !more) return null;
   i.loaded = true;
+  // the read running, so that one who needs its entries can wait for it (`<base-aspect-tree>`)
+  const run = expandRead(item, i, more);
+  i.reading = run;
+  try { return await run; } finally { if (i.reading === run) i.reading = null; }
+}
+async function expandRead(item, i, more) {
   i.busy = (i.busy ?? 0) + 1; busyMark(item, i);
   let first = null;
   try {
@@ -444,30 +511,41 @@ const activation = treeActivation($("#tree"), {
   pageOf: (item) => info.get(item)?.page ?? null, open: (page) => openPageSafe(page, { push: true }),
   entry: (item) => {
     const i = info.get(item);
-    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { treeShown = item; select(i.aspect, i.entry, i.parentName); }
+    if (item.selected && !$("#page").hidden && i?.entry && !i.page && !i.more) { if (leaveRefused()) { treeBack(); return; } treeShown = item; select(i.aspect, i.entry, i.parentName); }
   },
   acting: (item) => frameSet.delete(item),
 });
 $("#tree").addEventListener("change", (ev) => {
   const item = ev.target?.closest?.("fluent-tree-item") ?? null;
   if (!item) return;
-  if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return; }
+  if (!personSelected(item)) return;
   if (!item.selected) return;
   const i = info.get(item);
   if (i?.page) { if (!activation.activated(item)) selectInTree(treeShown?.isConnected ? treeShown : null); return; }
   if (!i || i.more || !i.entry) return;
+  // uploads still running on the page shown: declined, the tree goes back to what is shown
+  if (leaveRefused()) { treeBack(); return; }
   treeShown = item;
   select(i.aspect, i.entry, i.parentName);
 });
 /** Select one tree entry (or none) as the frame, with the groups above it expanded; this opens nothing. */
 function selectInTree(target) {
   treeShown = target;
+  markSelected($("#tree"), target);
+}
+/** Select one entry of `tree` (or none) without the person: the `change` it causes is ignored (frameSet). */
+function markSelected(tree, target) {
   const set = (item, value) => { if (item.selected !== value) { frameSet.set(item, value); item.selected = value; } };
   // the property, not the attribute: the component reflects it later
-  for (const item of $("#tree").querySelectorAll("fluent-tree-item")) if (item !== target && item.selected) set(item, false);
+  for (const item of tree.querySelectorAll("fluent-tree-item")) if (item !== target && item.selected) set(item, false);
   if (!target) return;
   for (let p = target.parentElement; p?.localName === "fluent-tree-item"; p = p.parentElement) p.expanded = true;
   set(target, true);
+}
+/** Whether a selection in `tree` is the person's: not one the frame set itself (that mark is taken). */
+function personSelected(item) {
+  if (frameSet.has(item) && frameSet.get(item) === item.selected) { frameSet.delete(item); return false; }
+  return true;
 }
 /** The tree entry selected (null: none). */
 const selectedInTree = () => [...$("#tree").querySelectorAll("fluent-tree-item")].find((item) => item.selected) ?? null;
@@ -477,6 +555,8 @@ const ICONS = {
   node: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5.5A1.5 1.5 0 0 1 3.5 4h4l1.5 1.5h7.5A1.5 1.5 0 0 1 18 7v7.5a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14.5z"/></svg>',
   object: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M4 3.5A1.5 1.5 0 0 1 5.5 2h9A1.5 1.5 0 0 1 16 3.5v13a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 16.5zM7 6h6v1H7zm0 3h6v1H7zm0 3h4v1H7z"/></svg>',
   file: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M5 2h6l4 4v10.5A1.5 1.5 0 0 1 13.5 18h-8A1.5 1.5 0 0 1 4 16.5v-13A1.5 1.5 0 0 1 5.5 2zm6 1v3h3z"/></svg>',
+  // a seat of a room (a seat group in a list): a chair
+  seat: '<svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M6 2.5A1.5 1.5 0 0 1 7.5 1h5A1.5 1.5 0 0 1 14 2.5V10h1a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1h-.5V18h-1.5v-4.5h-7V18H5.5v-4.5H5a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1h1z"/></svg>',
 };
 
 /**
@@ -489,9 +569,34 @@ const ICONS = {
  * (lib/paging.js, listPager). `ready` is the promise of the first page of the current source:
  * `{ items, more }`, `{ error }`, or null when another source came meanwhile (the search slot
  * above a list waits for it, see searchableList).
+ * `filter` (a predicate over the loaded items, null: all) hides the rows it rejects without asking
+ * the server, also those "Load more" adds; `loaded` is every item loaded. A page added under a
+ * filter fires `filtered` (detail: { n, loaded }), so that a slot can count anew.
  */
 class BaseListView extends HTMLElement {
   pageSize = 50;
+  _filter = null;
+  get loaded() { return this.items ?? []; }
+  get filter() { return this._filter; }
+  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; this.applyFilter(); }
+  /** Hide the rows the filter rejects; the row that takes the focus (tabindex 0) is a shown one,
+   *  and the line below the list counts the rows shown. */
+  applyFilter() {
+    if (!this.ul) return;
+    const lis = [...this.ul.children];
+    for (const li of lis) { li.hidden = !!this._filter && !this._filter(li._item); if (li.hidden) li.tabIndex = -1; }
+    const shown = lis.filter((li) => !li.hidden);
+    if (shown.length && !shown.some((li) => li.tabIndex === 0)) shown[0].tabIndex = 0;
+    // while a page loads the line is a spinner, after an error the error: the next page counts
+    this.foot?.querySelector(".lv-count")?.replaceWith(this.countLine());
+  }
+  /** The line below the list: "{n} shown", under a filter "{n} of {m} shown", or "No entries.". */
+  countLine() {
+    const m = this.items?.length ?? 0;
+    if (!m) return el("span", { class: "lv-count empty" }, T("No entries."));
+    if (!this._filter) return el("span", { class: "lv-count gv-info" }, T("{n} shown").replace("{n}", m));
+    return el("span", { class: "lv-count gv-info" }, fill(T("{n} of {m} shown"), { n: this.items.filter(this._filter).length, m }));
+  }
   set source(fn) {
     // the old source's answers still on their way are dropped
     this.pager?.reset();
@@ -525,19 +630,26 @@ class BaseListView extends HTMLElement {
       const li = el("li", { role: "option", tabindex: this.items.length ? "-1" : "0", "aria-selected": "false" },
         el("span", { class: "icon" }), el("span", { class: "primary" }, it.displayName),
         it.badge != null ? el("span", { class: "badge" }, it.badge) : null, el("span", { class: "secondary" }, it.secondary || ""));
-      li.querySelector(".icon").innerHTML = ICONS[it.icon] || ICONS.object;
+      li.querySelector(".icon").innerHTML = ICONS[seatGroupIcon(it)] || ICONS.object;
       li.addEventListener("click", () => this.choose(li, it, true));
       li._item = it;
       this.items.push(it); this.ul.append(li);
     }
-    this.foot.replaceChildren(
-      this.items.length ? el("span", { class: "gv-info" }, `${this.items.length} shown`) : el("span", { class: "empty" }, T("No entries.")),
+    if (this._filter) {
+      this.applyFilter();
+      this.dispatchEvent(new CustomEvent("filtered", { detail: { n: this.items.filter(this._filter).length, loaded: this.items.length } }));
+    }
+    this.foot.replaceChildren(this.countLine(),
       r.more ? el("fluent-button", { size: "small", onclick: () => this.more() }, T("Load more")) : "");
-    // after "Load more" the focus goes to the first row added, else to the new "Load more"
+    // after "Load more" the focus goes to the first row added that is shown, else to the new
+    // "Load more", else (the last page, all its rows filtered out) to the last row shown, else
+    // to the list itself: never to nothing
     if (focused && focusFree(this.foot)) {
-      const li = this.ul.children[before];
-      if (li) { for (const x of this.ul.children) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
-      else this.foot.querySelector("fluent-button")?.focus();
+      const lis = [...this.ul.children], btn = this.foot.querySelector("fluent-button");
+      const li = lis.slice(before).find((x) => !x.hidden) ?? (btn ? null : lis.filter((x) => !x.hidden).pop());
+      if (li) { for (const x of lis) x.tabIndex = -1; li.tabIndex = 0; li.focus(); }
+      else if (btn) btn.focus();
+      else { this.ul.tabIndex = -1; this.ul.focus(); }
     }
     return r;
   }
@@ -547,7 +659,7 @@ class BaseListView extends HTMLElement {
     if (open) this.dispatchEvent(new CustomEvent("open", { detail: it }));
   }
   key(ev) {
-    const lis = [...this.ul.children], i = lis.indexOf(document.activeElement);
+    const lis = [...this.ul.children].filter((li) => !li.hidden), i = lis.indexOf(document.activeElement);
     const go = (j) => { ev.preventDefault(); if (lis[j]) this.choose(lis[j], lis[j]._item, false); };
     if (ev.key === "ArrowDown") go(i + 1); else if (ev.key === "ArrowUp") go(i - 1);
     else if (ev.key === "Home") go(0); else if (ev.key === "End") go(lis.length - 1);
@@ -561,13 +673,22 @@ customElements.define("base-list-view", BaseListView);
  * Always offers "Download as XLSX / CSV" for all rows (exported by the server, not the client).
  * Set `columns`, then `source = async ({offset, limit, sort, desc}) => ({rows, total})` and
  * `exporter = async (format) => void`.
+ * `filter` (a predicate over the rows of the page shown, null: all) shows only the rows it keeps,
+ * without asking the server; paging and the download still cover every row. `loaded` is the rows
+ * of the page (none after a page failed); `loading`: a page is on its way (a filter set meanwhile
+ * applies when it arrives). A page shown under a filter fires `filtered` (detail: { n, loaded }),
+ * a page that failed under a filter `filtered` with { error } (setting `filter` fires nothing).
  */
 class BaseGridView extends HTMLElement {
-  pageSize = 25; offset = 0; sort = null; desc = false;
-  set source(fn) { this._source = fn; this.offset = 0; this.ready = this.load(); }
+  pageSize = 25; offset = 0; sort = null; desc = false; _filter = null; last = null; loading = false;
+  get loaded() { return this.last?.rows ?? []; }
+  get filter() { return this._filter; }
+  /** The old page is not drawn anew while the next one loads: that one comes with the filter. */
+  set filter(fn) { this._filter = typeof fn === "function" ? fn : null; if (this.last && !this.loading) this.render(this.last); }
+  set source(fn) { this._source = fn; this.offset = 0; this.last = null; this.ready = this.load(); }
   async load() {
     const bar = el("div", { class: "gv-bar" },
-      this.info = el("span", { class: "gv-info" }, "Loading…"), el("span", { class: "spacer" }),
+      this.info = el("span", { class: "gv-info" }, T("Loading…")), el("span", { class: "spacer" }),
       el("fluent-button", { size: "small", onclick: () => this.export("xlsx") }, T("Download as XLSX")),
       el("fluent-button", { size: "small", onclick: () => this.export("csv") }, T("Download as CSV")));
     const page = el("div", { class: "lv-foot" },
@@ -581,24 +702,39 @@ class BaseGridView extends HTMLElement {
   async fill() {
     let r;
     const src = this._source, seq = this.seq = (this.seq ?? 0) + 1;
+    this.loading = true;
     try { r = await src({ offset: this.offset, limit: this.pageSize, sort: this.sort, desc: this.desc }); }
     catch (e) {
+      if (seq === this.seq) this.loading = false;
       if (aborted(e) || seq !== this.seq) return null;
-      this.tableBox.replaceChildren(errorView(e)); return { error: e };
+      this.last = null; this.tableBox.replaceChildren(errorView(e));
+      if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { error: e } }));
+      return { error: e };
     }
     if (seq !== this.seq) return null;
+    this.loading = false;
+    this.last = r;
+    this.render(r);
+    if (this._filter) this.dispatchEvent(new CustomEvent("filtered", { detail: { n: r.rows.filter(this._filter).length, loaded: r.rows.length } }));
+    return r;
+  }
+  /** The table of the answer `r`, only the rows the filter keeps; the line and paging count all.
+   *  A filter that keeps none leaves the header (sorting stays) and says so. */
+  render(r) {
+    const rows = this._filter ? r.rows.filter(this._filter) : r.rows;
     const head = el("tr", {}, this.columns.map((c, i) => el("th", { onclick: () => this.sortBy(i), "aria-sort": this.sort === i ? (this.desc ? "descending" : "ascending") : "none" },
       c, this.sort === i ? el("span", { class: "dir" }, this.desc ? "▼" : "▲") : null)));
-    const body = r.rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
+    const body = rows.map((row) => el("tr", { onclick: () => this.dispatchEvent(new CustomEvent("open", { detail: row })) },
       (row.cells.length ? row.cells : [row.displayName]).map((c) => el("td", {}, fmt(c)))));
-    this.tableBox.replaceChildren(r.rows.length ? el("table", {}, el("thead", {}, head), el("tbody", {}, body)) : el("p", { class: "empty" }, T("No entries.")));
-    this.info.textContent = r.total ? `${this.offset + 1}–${this.offset + r.rows.length} of ${r.total}` : "0 rows";
+    if (!r.rows.length) this.tableBox.replaceChildren(el("p", { class: "empty" }, T("No entries.")));
+    else this.tableBox.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, body)),
+      rows.length ? "" : el("p", { class: "empty" }, T("No match among the loaded rows.")));
+    this.info.textContent = r.total ? fill(T("{from}–{to} of {total}"), { from: this.offset + 1, to: this.offset + r.rows.length, total: r.total }) : T("0 rows");
     this.prev.disabled = this.offset === 0; this.next.disabled = this.offset + r.rows.length >= r.total;
-    return r;
   }
   sortBy(i) { if (this.sort === i) this.desc = !this.desc; else { this.sort = i; this.desc = false; } this.offset = 0; this.fill(); }
   async export(format) {
-    this.info.textContent = `Exporting ${format.toUpperCase()}…`;
+    this.info.textContent = T("Exporting {format}…").replace("{format}", format.toUpperCase());
     try { await this.exporter(format); } catch (e) { alert(e.message); }
     this.fill();
   }
@@ -760,19 +896,40 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
+  // a seat left in My seats can take pages away: the list is checked again
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
   // an open form keeps its edits and its lock: only its own save shows the object again
   const form = formOpen();
   if (form && !form.contains(ev.target) && ev.target !== form) return;
   if (!current) return;
   const { aspect, entry, parentName } = current;
-  // the tree too: names and counts of the entries that show the node, and what lies below it;
-  // writes in quick succession (a component that saves as one types) read the tree once
+  treeAfterWrite(aspect, entry);
+  // a block of seats a module put into its template reads its seats again itself: showing the
+  // node anew would take its focus and its announcement
+  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-room-seats") return;
+  select(aspect, entry, parentName);
+});
+/** After a write on the node shown: the tree too, names and counts of the entries that show the
+ *  node, and what lies below it; writes in quick succession (a component that saves as one types)
+ *  read the tree once. */
+function treeAfterWrite(aspect, entry) {
   const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
-  select(aspect, entry, parentName);
+}
+// a block of seats a module put into its template or page: the room is gone for the caller after
+// a write (the sections of the Details tab handle this themselves); the focus goes to the heading
+// of the node, or to the first heading of the page
+document.addEventListener("seats-gone", () => {
+  // on a page: its first heading that is shown (not inside something hidden), else the page itself
+  const shown = (e) => { for (let x = e; x; x = x.parentElement) if (x.hidden) return false; return true; };
+  const page = $("#page-content");
+  const h = !$("#page").hidden ? [...page.querySelectorAll("h1, h2, h3")].find(shown) ?? page.firstElementChild ?? page : current ? $("#title") : null;
+  if (!h) return;
+  if (!h.hasAttribute("tabindex")) h.setAttribute("tabindex", "-1");
+  h.focus();
 });
 /** Tree items to read again after components wrote, collected over a short pause. */
 const treeAfterChange = new Set();
@@ -823,6 +980,7 @@ function warnDropped(dropped) {
 /** The frame's own pages for the whole tenant (the overview of the administration aside). */
 const FRAME_PAGES = {
   devices: () => showDevices(),
+  "save-conflicts": () => showSaveConflicts(),
   "invite-agent": () => showAgents().catch((e) => barMessage("open", errText(e))),
   drones: () => showDrones(),
   modules: () => showModules(),
@@ -832,7 +990,10 @@ const nav = pageNav({
   history, location, loadModule, templates: pageTemplates, framePages: Object.keys(FRAME_PAGES),
   changed: () => { if (!$("#app").hidden) pagesChanged(); },
   failed: (e) => barMessage("pages", e ? `${T("The list of pages could not be checked:")} ${describeFailure(e, T)}` : null),
-  warn: warnDropped, unauthorized: () => resetSession(),
+  warn: warnDropped, unauthorized: () => resetSession(), readable: () => aspectList,
+  settings: () => mySettings.length > 0,
+  // while it waits, the page area says so
+  readSettings: () => { pageArea().replaceChildren(el("p", { class: "gv-info", "aria-busy": "true" }, T("Loading…"))); return readSettings(); },
 });
 /** The list changed: navigation and menus anew, the bar of a page that dropped out, a shown overview anew. */
 function pagesChanged() {
@@ -871,11 +1032,47 @@ function pageLink(p, attrs = {}) {
 }
 /** The buttons of the `work` pages in the answer's order; those that do not fit go into "More". */
 let workButtons = [];
+/** The tabs of "My settings" (lib/pages.js settingsTabs), read at the start; none: no "My settings". */
+let mySettings = [];
+let settingsRead = null;
+/**
+ * Read the tabs of "My settings" from the features of GET /v1/version (lib/features.js, shared with
+ * every caller; nothing waits for it but an address of My settings). Resolves to whether there is a
+ * tab; rejects when the version could not be read (or drawing the tabs failed). Only a failed read
+ * is asked again (when the person menu opens and before the address of My settings is refused); an
+ * answer is kept for the session.
+ */
+function readSettings() {
+  const session = nav.session;
+  if (settingsRead) return settingsRead;
+  const read = settingsRead = serverFeatures(api).then((f) => {
+    if (session !== nav.session) return false;
+    const tabs = settingsTabs([...f]), had = mySettings.length;
+    mySettings = tabs;
+    if (tabs.length !== had && !$("#app").hidden) {
+      // a header button or menu entry that has the focus keeps it (a button may move into "More")
+      const boxes = ["#self-pages", "#pages", "#more-pages"], a = document.activeElement;
+      const box = boxes.find((b) => $(b).contains(a)), key = box ? a.closest?.("[data-key]")?.dataset.key : null;
+      renderPages();
+      if (key) {
+        const at = (b) => $(b).querySelector(`[data-key="${CSS.escape(key)}"]`);
+        (at(box) ?? boxes.map(at).find(Boolean))?.focus();
+      }
+    }
+    return tabs.length > 0;
+  }).catch((e) => {
+    if (settingsRead === read) settingsRead = null;
+    throw e;
+  });
+  return read;
+}
 function renderPages() {
   const { work, self, admin } = placePages(nav.pages, uiLang);
   workButtons = work.map((p) => ({ page: p, button: el("fluent-button", { appearance: "transparent", "data-key": p.key, onclick: () => openPageSafe(p.key, { push: true }) }, pageIcon(p, { slot: "start" }), pageTitle(p)) }));
   fitHeader();
-  $("#self-pages").replaceChildren(...self.map((p) => pageLink(p, { class: "menu-item" })));
+  // "My settings" first in the person menu, when the frame has a tab for it
+  const own = mySettings.length && !self.some((p) => p.key === SETTINGS_PAGE.key) ? [{ ...SETTINGS_PAGE, label: T("My settings") }] : [];
+  $("#self-pages").replaceChildren(...[...own, ...self].map((p) => pageLink(p, { class: "menu-item" })));
   adminNode(admin);
   markCurrent();
 }
@@ -975,7 +1172,9 @@ function markShownPage() {
  * new entry in the history (a click), else an address given stays as it is. `a` and `n`: the node
  * the page is opened for (its components get it as `context`).
  */
-async function openPage(key, { push = false, a = null, n = null } = {}) {
+async function openPage(key, { push = false, a = null, n = null, navigated = false } = {}) {
+  // uploads still running on the page shown: asked first (an address change asked already)
+  if (push && leaveRefused()) { treeBack(); markCurrent(); return; }
   current = null;
   barMessage("open", null);
   const view = await nav.resolve({ p: key, a, n }, { push });
@@ -984,11 +1183,12 @@ async function openPage(key, { push = false, a = null, n = null } = {}) {
   pageBar = view.bar ? adminBar(view.bar) : null;
   if (view.show === "not-available") pageArea().replaceChildren(el("p", { class: "empty" }, T("This page is not available.")));
   else if (view.show === "admin") showAdmin();
+  else if (view.show === "settings") showSettings();
   else if (view.show === "frame") FRAME_PAGES[p.name]();
   else if (view.show === "frame-missing") pageArea(scopeOf({ page: p })).replaceChildren(el("p", { class: "empty" }, T("This page is not available in this version of the frame.")), ...(view.about ? [el("p", {}, aboutPage(p, view.about))] : []));
   else if (view.show === "missing") pageArea(p.module).replaceChildren(el("p", { class: "empty" }, `${T("This page of the module is missing:")} ${p.module}/${p.name}`));
   else {
-    showPage(p.module, view.template.el, view.context);
+    showPage(p.module, view.template.el, view.context, { navigated });
     if (view.notice) pageNotice("#page-notice", T("This object is not available to you."));
     if (view.failure) barMessage("open", describeFailure(view.failure, T));
   }
@@ -1022,13 +1222,17 @@ function adminBar({ group, title }) {
     el("a", { href: pageAddress({ p: ADMIN_PAGE.key }) }, T("Administration")), ...(group ? [" › ", group] : []), " › ", title);
 }
 /** Show the template of a module page; every element of it with an `api` property gets the authenticated fetch. */
-function showPage(ns, t, context = null) {
+function showPage(ns, t, context = null, { navigated = false } = {}) {
   const page = pageArea(ns);
+  // the context of the node of the address, for a building block of the page (<base-aspect-tree>)
+  page.i3cmContext = context;
+  // built by a navigation (a typed address, Back or Forward): the building block takes the focus
+  page.i3cmNavigated = navigated;
   page.replaceChildren(t.content.cloneNode(true));
   // data-label="<key>": a text of the module's .ftl files in the user's language (else the element's own text)
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
-  for (const e of page.querySelectorAll("*")) if ("api" in e) e.api = api;
+  for (const e of page.querySelectorAll("*")) { if (e.localName === "base-folder") e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1050,6 +1254,214 @@ function hidePage() {
   pageBar = null;
   $("#detail").hidden = false;
   markCurrent();
+}
+
+// ---- building block <base-aspect-tree> for the templates of pages ------------------------------
+/** The building block of the page shown that drives the address (the first on the page), or null. */
+const pageTree = () => ($("#page").hidden ? null : $("#page-content").querySelector("base-aspect-tree"));
+let treeSeq = 0;
+/**
+ * <base-aspect-tree aspect="<ns>:<aspect> …|*" detail="pane|page|none">: the trees of aspects in a
+ * page, made of the frame's tree code (entries, paging, "Load more", busy marks). The decisions
+ * (aspects, address, context) are in lib/aspect-tree.js. A selection sets `context` on the page's
+ * components and dispatches `select`; `select(aspect, node)` selects from code.
+ */
+class BaseAspectTree extends HTMLElement {
+  constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
+  connectedCallback() {
+    window.addEventListener("popstate", this.onPop);
+    if (!this.nav) this.build();
+  }
+  disconnectedCallback() { window.removeEventListener("popstate", this.onPop); }
+  /** The context last given to the page's components (undefined before the first selection). */
+  get context() { return this.nav?.context; }
+  /** Select a node from code (in the tree, as context); no address, no `select` event. Resolves to whether the tree shows it. */
+  select(aspect, node) { return this.nav ? this.nav.select(aspect, node) : Promise.resolve(false); }
+  /** Whether this block owns the history entry shown (Back or Forward between its nodes: it selects the node itself). */
+  owns() { return !!this.nav?.owns(); }
+  build() {
+    const aspects = treeAspects(this.getAttribute("aspect"), aspectList);
+    const detail = treeDetail(this.getAttribute("detail"));
+    if (this.hasAttribute("room")) console.warn("i3cm: <base-aspect-tree room> is not supported yet; the tree shows every room the person may read");
+    this.dataset.detail = detail;
+    const trees = new Map();
+    const box = el("div", { class: "at-tree" });
+    const id = `at-${++treeSeq}`;
+    const chooser = aspects.length > 1 ? el("select", { id, class: "of-input" }, aspects.map((a) => el("option", { value: a.name }, a.displayName || a.name))) : null;
+    // a section with a name is a region of the page
+    this.pane = detail === "pane" ? el("section", { class: "at-pane", "aria-label": T("Details") }, el("p", { class: "empty" }, T("Select an entry in the tree."))) : null;
+    this.replaceChildren(el("div", { class: "at-nav" }, chooser ? el("div", { class: "at-choose" }, el("label", { for: id }, T("View")), chooser) : null, box), this.pane ?? "");
+    if (!aspects.length) { box.replaceChildren(el("p", { class: "empty" }, T("No entries."))); return; }
+    const treeOf = (name) => {
+      if (trees.has(name)) return trees.get(name);
+      const a = aspects.find((x) => x.name === name);
+      const root = aspectItem(a);
+      const tree = el("fluent-tree", { size: "small", "aria-label": a.displayName || a.name }, root);
+      tree.addEventListener("change", (ev) => {
+        const item = ev.target?.closest?.("fluent-tree-item") ?? null;
+        if (!item || !personSelected(item) || !item.selected) return;
+        const i = info.get(item);
+        if (!i || i.more || !i.entry) return;
+        this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
+      });
+      // a gesture of the person: a selection the frame set on this entry earlier is forgotten; a
+      // click or Enter on the entry selected already (no `change`) selects it again; a click on
+      // its expander only expands or collapses it (the search, `q`, stays)
+      treeActivation(tree, {
+        pageOf: () => null, open: () => {}, acting: (item) => frameSet.delete(item), ignore: fromExpander,
+        entry: (item) => {
+          const i = info.get(item);
+          if (!item.selected || !i || i.more || !i.entry) return;
+          this.nav.choose(i.aspect, i.entry).catch((e) => console.error("i3cm: <base-aspect-tree> selection failed", e));
+        },
+      });
+      const t = { tree, root };
+      trees.set(name, t);
+      return t;
+    };
+    // the tree being opened to a node is busy (as an entry is while it loads)
+    const busy = (tree, d) => {
+      tree.marking = (tree.marking ?? 0) + d;
+      if (tree.marking > 0) tree.setAttribute("aria-busy", "true"); else tree.removeAttribute("aria-busy");
+    };
+    // only the first building block of the page drives its address; another is shown on its own
+    const drives = () => pageTree() === this;
+    if (!drives()) console.warn("i3cm: a further <base-aspect-tree> on this page writes and reads no address and sets no context of the page");
+    const page = () => this.closest(".page-body");
+    this.nav = aspectTreeNav({
+      api, history, location, key: () => nav.shown, aspects, detail,
+      tree: {
+        show: (name) => {
+          box.replaceChildren(treeOf(name).tree);
+          if (chooser && chooser.value !== name) chooser.value = name;
+        },
+        clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
+        mark: async (target, live) => {
+          const t = treeOf(target.aspect);
+          busy(t.tree, 1);
+          try { return await this.mark(t, target, trees, live); }
+          finally { busy(t.tree, -1); }
+        },
+      },
+      apply: (r) => {
+        if (r.setContext) {
+          setPageContext(this, page(), r.context);
+          if (page()) {
+            pageNotice("#page-notice", r.notice ? T("This object is not available to you.") : null);
+            barMessage("open", r.failure ? describeFailure(r.failure, T) : null);
+          }
+        }
+        if (this.pane) this.drawPane(r, aspects);
+      },
+      selected: (context) => this.dispatchEvent(new CustomEvent("select", { detail: context })),
+      open: (oid) => { location.hash = objectHref(oid); },
+      drives, given: () => page()?.i3cmContext ?? null,
+    });
+    const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
+    if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));
+    // a component in the pane wrote: the node is read again (an operation's answer stays shown)
+    this.pane?.addEventListener("i3cm-changed", () => this.nav.again().catch(failed("reading the node")));
+    // the address is read after the page's components were connected, so one of them may preset
+    // `a` (replaceState) in its connectedCallback
+    const navigated = drives() && !!page()?.i3cmNavigated;
+    // taken once: a block connected later on the same page does not take the focus
+    if (navigated) page().i3cmNavigated = false;
+    queueMicrotask(() => {
+      if (!this.isConnected) return;
+      this.nav.start().then(() => { if (navigated && this.isConnected) this.focusTree(box); }, failed("start"));
+    });
+  }
+  /**
+   * After a page built by a navigation, the focus would be on the body: it goes to the entry
+   * selected, else to the tree. A focus elsewhere (an input) stays.
+   */
+  focusTree(box, frames = 5) {
+    // the entry expanded just now is drawn a frame later; focus() on an entry not drawn does nothing
+    const raf = globalThis.requestAnimationFrame ?? ((f) => setTimeout(f, 16));
+    raf(() => {
+      if (!this.isConnected) return;
+      const item = [...(box.querySelector("fluent-tree")?.querySelectorAll("fluent-tree-item") ?? [])].find((x) => x.selected);
+      if (item && !item.getClientRects().length && frames > 1) return this.focusTree(box, frames - 1);
+      this.focusNow(box);
+    });
+  }
+  focusNow(box) {
+    const tree = box.querySelector("fluent-tree");
+    if (!tree) return;
+    const item = [...tree.querySelectorAll("fluent-tree-item")].find((x) => x.selected) ?? null;
+    const a = document.activeElement;
+    const to = buildFocus({ navigated: true, idle: !a || a === document.body, selected: !!item });
+    if (to === "entry") item.focus();
+    else if (to === "tree") {
+      tree.focus();
+      // a tree that takes no focus itself: its first entry (the root)
+      if (!tree.contains(document.activeElement)) tree.querySelector("fluent-tree-item")?.focus();
+    }
+  }
+  /**
+   * Select `target` in its tree: the chain of nodes above it (GET /v1/aspects/{a}/path) is expanded
+   * entry by entry, reading on with "Load more" (at most 20 pages per level) where an entry is
+   * not on the pages read; true when the tree shows the node, else nothing is selected.
+   */
+  async mark({ tree, root }, { aspect, node, file }, trees, live) {
+    const done = (item) => {
+      if (!live()) return false;
+      for (const t of trees.values()) if (t.tree !== tree) markSelected(t.tree, null);
+      markSelected(tree, item);
+      item?.scrollIntoView?.({ block: "nearest" });
+      return !!item;
+    };
+    let steps = [];
+    if (node !== "") {
+      try { steps = (await (await api(`/v1/aspects/${encodeURIComponent(aspect)}/path?${q({ node })}`)).json()).map((c) => c?.node); }
+      catch { return done(null); }
+      if (!live()) return false;
+      if (steps.at(-1) !== node) steps.push(node);
+    }
+    let item = root;
+    for (const step of steps) {
+      item = await childEntry(item, (e) => !e.file && e.node === step);
+      if (!live()) return false;
+      if (!item) return done(null);
+    }
+    if (file != null) {
+      item = await childEntry(item, (e) => !!e.file && (e.name || e.displayName) === file);
+      if (!live()) return false;
+    }
+    return done(item);
+  }
+  /** The detail in the pane: the title and the module's template of the node (data-aspect, data-type). */
+  drawPane(r, aspects) {
+    const { target, detail } = r;
+    if (!target) { this.pane.replaceChildren(el("p", { class: "empty" }, T("Select an entry in the tree."))); return; }
+    const a = aspects.find((x) => x.name === target.aspect);
+    const title = detail?.node?.displayName || target.entry?.displayName || target.file || (target.node === "" ? a?.displayName || target.aspect : target.node);
+    const summary = detail ? moduleSummary(target.aspect, detail.node?.type ?? target.entry?.type, detail) : null;
+    setScope(this.pane, scopeOf({ aspect: target.aspect }));
+    this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
+    if (summary) wireModules(this.pane, summary.i3cmContext);
+    // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
+  }
+}
+customElements.define("base-aspect-tree", BaseAspectTree);
+/** The entry below a tree item that `hit` takes, its children read (and read on, page by page) as needed. */
+async function childEntry(item, hit, maxMore = 20) {
+  const i = info.get(item);
+  if (!i || i.more) return null;
+  await (i.reading ?? expand(item));
+  for (let k = 0; ; k++) {
+    const kid = entriesOf(item).find((c) => hit(info.get(c).entry));
+    if (kid) return kid;
+    if (!i.loaded || i.next == null || k >= maxMore) return null;
+    await (i.reading ?? expand(item, true));
+  }
+}
+/** Give the components of a page `context` anew (not those in the building block's own pane). */
+function setPageContext(block, scope, context) {
+  if (!scope) return;
+  wire(scope, (e) => (block.contains(e) ? {} : { context }));
+  for (const e of scope.querySelectorAll("base-action")) if (!block.contains(e)) e.context = context ? { id: context.id, attrs: context.attrs } : { id: null, attrs: {} };
 }
 
 // ---- detail pane with tabs -----------------------------------------------------------------
@@ -1090,6 +1502,8 @@ let current = null;
 /** The answer of the last operation run from a node's template: { key: node|op|params, answer }. */
 let lastAction = null;
 async function select(aspect, entry, parentName) {
+  // uploads still running on the page shown: asked first; declined, nothing changes
+  if (leaveRefused()) return;
   // the note after a delete belongs to this entry only, and is taken at once (any later return drops it)
   const note = deletedNote?.entry === entry ? deletedNote.text : null;
   deletedNote = null;
@@ -1121,6 +1535,8 @@ async function select(aspect, entry, parentName) {
   // the entry shown after deleting an object below it says so once
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
+  // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1174,17 +1590,24 @@ function detailsView(detail, id) {
   const del = el("fluent-button", { size: "small", hidden: true, onclick: () => askDelete(id, here, ask, del, editBtn) }, T("Delete…"));
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
-  api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
+  const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
+  object.then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, editBtn, del),
     ask,
     table([T("Attribute"), T("Value")], detail.attributes, (r, c) => (c === T("Attribute") ? r.label : shownValues(r))));
+  // the seats of the room the object is served by, or of the room itself (only on a server with
+  // seats); after a write there the attributes are read again (derived fields), unless a form is
+  // open or another node is shown by the time the answer comes
+  const stale = () => !!formOpen() || current !== here;
+  const seats = objectSeats(id, here, object, () => (stale() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { if (stale()) return; detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
     ask.replaceChildren(); del.disabled = false;
     const f = el("base-object-form");
-    Object.assign(f, { api, t: T, lang: navigator.language || "en" });
+    Object.assign(f, { api, t: T, lang: navigator.language || "en", seatTitles: seats.titles });
+    f.addEventListener("seats-show", (ev) => seats.focus(ev.detail?.kind));
     // cancelled: the object as it is now (someone may have changed it meanwhile)
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
@@ -1192,7 +1615,31 @@ function detailsView(detail, id) {
     f.edit(id).then(() => f.focusFirst());
   };
   show();
-  return box;
+  return el("div", {}, box, seats.box);
+}
+/**
+ * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
+ * `box`, the seat titles of its rooms for derived fields (`titles`, "kind/seat" → title, filled as
+ * the sections load) and `focus(kind)`, which moves to the section of that room kind (else the
+ * first). `object` is the object's answer as the Details tab read it (one read for both). Writes in
+ * a section read the attributes again (`reread`) instead of showing the whole node anew, so the
+ * focus and the announcement of the section stay.
+ */
+function objectSeats(id, here, object, reread) {
+  const box = el("div", { class: "seat-sections" }), titles = new Map();
+  box.addEventListener("i3cm-changed", (ev) => { ev.stopPropagation(); if (current === here) { treeAfterWrite(here.aspect, here.entry); reread(); } });
+  // handled here (onGone), not by the frame's listener for blocks of modules
+  box.addEventListener("seats-gone", (ev) => ev.stopPropagation());
+  seatSections(box, { api, catalog: catalogOnce, id, object, t: T,
+    onLoaded: (m) => { for (const [k, v] of m) titles.set(k, v); formOpen()?.render?.(); },
+    // the room is gone for the caller after a write: the attributes are read again and the focus
+    // goes to the heading of the object, if it is still the one shown
+    onGone: () => {
+      if (current !== here) return;
+      reread();
+      const h = $("#title"); h.setAttribute("tabindex", "-1"); h.focus();
+    } }).catch(() => {});
+  return { box, titles, focus: (kind) => sectionFor(box, kind)?.focusHeading() };
 }
 /**
  * "Delete…" on an object page: a dry run first, then what it would do and a confirmation in `slot`;
@@ -1202,14 +1649,29 @@ function detailsView(detail, id) {
 async function askDelete(id, here, slot, button, editButton = null) {
   const path = `/v1/objects/${encodeURIComponent(id)}`;
   // the button takes the focus once it is enabled again (Fluent updates `disabled` after a frame)
-  const close = () => { slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
+  // `paging`: the reading of all blockers, aborted when the refusal closes or is replaced
+  let paging = null;
+  const stopPaging = () => { paging?.abort(); paging = null; };
+  const close = () => { stopPaging(); slot.replaceChildren(); button.disabled = false; requestAnimationFrame(() => button.focus()); };
   const cancel = el("fluent-button", { size: "small", onclick: close }, T("Cancel"));
   // `ran`: the delete itself was sent (a refusal of the mere check is dropped once the view is gone)
   const refused = (e, ran = false) => {
     cancel.disabled = false; if (editButton) editButton.disabled = false;
     // the view was shown again meanwhile: the refusal of a delete that was sent is not lost
     if (!slot.isConnected) { if (ran) barMessage("open", describeFailure(e, T)); return; }
-    slot.replaceChildren(el("div", { class: "of-note", role: "alert" }, el("div", { class: "error" }, describeFailure(e, T)), el("div", { class: "of-bar" }, cancel)));
+    stopPaging();
+    // references in the way of the delete: which objects, as links (all of them on request)
+    const view = referencedRefusal(e);
+    if (view) paging = new AbortController();
+    // only the refusal is read out at once; the list of references is read when the person goes to it
+    // the folders the object lies in (a server with folders names them; they never stand in the way)
+    const inFolders = folderLine(folderCount(e), T);
+    const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
+      inFolders ? el("div", {}, inFolders) : "",
+      view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
+    // Escape closes the refusal as it closes the confirmation
+    box.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !cancel.disabled) { ev.preventDefault(); ev.stopPropagation(); close(); } });
+    slot.replaceChildren(box);
     cancel.focus();
   };
   button.disabled = true;
@@ -1249,16 +1711,10 @@ async function askDelete(id, here, slot, button, editButton = null) {
   cancel.focus();
 }
 let deleteSeq = 0;
-/** The JSON body of an answer, or undefined when there is none or it is not JSON. */
-async function readAnswer(r) {
-  const v = await r.json().catch(() => undefined);
-  return v && typeof v === "object" && !Array.isArray(v) ? v : undefined;
-}
-/** Whether an object is gone: not found, or read as deleted. Any other failure counts as not gone. */
-async function objectGone(path) {
-  try { return (await (await api(path)).json())?.deleted === true; }
-  catch (e) { return e?.status === 404; }
-}
+/** The references in the way of deleting `id` (lib/delete-dialog.js), read with the frame's api. */
+const blockersList = (id, view, signal, cancel = null) => sharedBlockersList({ api, T, id, view, signal, cancel });
+/** Whether an object is gone (lib/delete-dialog.js). */
+const objectGone = (path) => objectGoneAt(api, path);
 /** The object is gone: read the tree again and show the entry above it, with a note. */
 function deleted(id, here, answer) {
   if (!here) return;
@@ -1346,30 +1802,46 @@ function contentsView(aspect, entry) {
 /**
  * A list of the frame with the search slot above it. `show(text, signal)` gives the list the
  * source for `text` ("" for the whole list; `signal` aborts its first request); it is called with
- * "" at once. The slot is added only when the server's lists take `q` (listSearch): an older
- * server ignores it, and a list it did not filter must not look searched. The count line says how
- * many rows the first page has (a tab: how many there are), or why the search failed; clearing
- * the slot shows the whole list again.
+ * "" at once. Where the server's lists take `q` (listSearch) the slot searches on the server: the
+ * count line says how many rows the first page has (a tab: how many there are), or why the search
+ * failed; clearing the slot shows the whole list again. An older server ignores `q`, and a list it
+ * did not filter must not look searched: there the slot (attribute `loaded`) sets the list's
+ * `filter` to the rows already loaded, says so, and asks the server nothing.
  */
 function searchableList(list, name, show) {
   const box = el("div", { class: "searchable" }, list);
   let shown = "";
   show("", null);
   listSearch(api).then((ok) => {
-    if (!ok) return;
-    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name) });
+    const slot = el("base-search-slot", { label: T("Search in {list}").replace("{list}", name), loaded: !ok });
     slot.t = T;
-    slot.search = async (text, signal) => {
-      shown = text;
-      show(text, signal);
-      const r = await list.ready;
-      // a failed search is told once, in the slot's line, not also under the list
-      if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
-      if (!r) return null;
-      // a tab knows its total, a list only whether there is a further page
-      return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
-    };
-    slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    if (ok) {
+      slot.search = async (text, signal) => {
+        shown = text;
+        show(text, signal);
+        const r = await list.ready;
+        // a failed search is told once, in the slot's line, not also under the list
+        if (r?.error) { (list.foot ?? list.tableBox)?.replaceChildren(); throw r.error; }
+        if (!r) return null;
+        // a tab knows its total, a list only whether there is a further page
+        return r.total != null ? { items: r.rows ?? [], total: r.total } : { items: list.items ?? r.items, more: !!r.more };
+      };
+      slot.addEventListener("clear", () => { if (shown !== "") { shown = ""; show("", null); } });
+    } else {
+      slot.search = async (text) => {
+        const f = list.filter = loadedFilter(text);
+        const r = await list.ready;
+        // nothing loaded (the first page failed, its error stands below), or a page of a grid on
+        // its way (it counts when it arrives, `filtered`): no count
+        if (!r || r.error || list.loading || (list.localName === "base-grid-view" && !list.last)) return null;
+        const all = list.loaded;
+        return { items: f ? all.filter(f) : all, loaded: all.length };
+      };
+      // "Load more" or another page of a grid: the line counts the rows loaded now (none after
+      // a page failed: its error stands in the grid)
+      list.addEventListener("filtered", (ev) => { if (ev.detail?.error) slot.say(""); else slot.report(ev.detail); });
+      slot.addEventListener("clear", () => { list.filter = null; });
+    }
     box.prepend(slot);
   });
   return box;
@@ -1524,26 +1996,52 @@ async function start() {
   const r = await nav.start({ modules: async (mods, aspects) => { applyModules(mods); await Promise.all([...moduleNames(aspects)].map(loadModule)); } });
   if (!r) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
+  aspectList = r.aspects;
   $("#tree").replaceChildren(...r.aspects.map(aspectItem));
   renderPages();
   $("#new").hidden = false;
   show("#app");
   fitHeader();
+  // the tabs of "My settings" follow the server's features: read beside the start, not before it
+  readSettings().catch(() => {});
   const h = readAddress(location.hash);
-  if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
+  const tool = toolTokenRequest(location.hash);
+  if (tool) showToolToken(tool);
+  else if (h.p) openPageSafe(h.p, { a: h.a, n: h.n });
   else if (searchFromHash(location.hash)) { const sh = searchFromHash(location.hash); showSearch(sh.query, { keep: true, all: sh.all }); }
   else if (h.a) select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
 const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
-window.addEventListener("hashchange", () => {
+/**
+ * Leaving the page shown while a <base-folder> on it uploads files (lib/folders.js leaveRefused):
+ * asked first; confirmed, the uploads are cancelled; declined, the page stays, and after Back or
+ * Forward (`oldURL`) its address is written again as the block's entry. Whether it was declined.
+ * Every way to another page asks: the address (hashchange), openPage with push, select.
+ */
+function leaveRefused(oldURL = null) {
+  if ($("#page").hidden) return false;
+  return leaveQuestion($("#page-content").querySelectorAll("base-folder"), { ask: () => confirm(T("Uploads are still running. Leaving cancels them.")), url: oldURL });
+}
+/** The tree back to the entry of what is shown (after a declined leaving). */
+const treeBack = () => selectInTree(treeShown?.isConnected ? treeShown : null);
+window.addEventListener("hashchange", (ev) => {
   // an invitation link opened in a tab that is already open
   const inv = inviteFromHash(location.hash);
-  if (inv) return redeemInvite(inv);
+  // a tool's address open when the invitation came: opened again after the sign-in
+  if (inv) { const back = ev.oldURL ? new URL(ev.oldURL).hash : ""; return redeemInvite(inv, toolTokenRequest(back) ? back : null); }
   // before the app runs the start opens the address
   if ($("#app").hidden) return;
+  // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
+  if (pageTree()?.owns()) return;
+  // Back or Forward between the folders of a <base-folder>: it selects the folder itself (popstate)
+  if (!$("#page").hidden && [...$("#page-content").querySelectorAll("base-folder")].some((f) => f.owns?.())) return;
+  // uploads still running on the page: leaving asks first (links, the tree, Back and Forward alike)
+  if (leaveRefused(ev.oldURL)) return;
+  const tool = toolTokenRequest(location.hash);
+  if (tool) return showToolToken(tool);
   const h = readAddress(location.hash);
-  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n });
+  if (h.p) return openPageSafe(h.p, { a: h.a, n: h.n, navigated: true });
   const sh = searchFromHash(location.hash);
   if (sh) return showSearch(sh.query, { keep: true, all: sh.all });
   // the page gives way: an entry of a page selected in the tree is no longer what is shown (the
@@ -1573,6 +2071,7 @@ async function refreshModules() {
     applyModules(mods);
     const aspects = await (await api("/v1/aspects")).json();
     if (gone()) return;
+    aspectList = aspects;
     const tree = $("#tree"), admin = tree.querySelector(":scope > .admin-node");
     const shown = new Set([...tree.children].map((c) => info.get(c)).filter((i) => i && !i.page && i.entry?.node === "").map((i) => i.aspect));
     for (const a of aspects) if (!shown.has(a.name)) tree.insertBefore(aspectItem(a), admin);
@@ -1598,17 +2097,51 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * a running app stays as it is. Confirmed, the session is cleared and the loading screen shown
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
  */
-function redeemInvite(secret) {
-  const refused = (e) => { show("#login"); $("#login-error").textContent = describeFailure(e, T); };
+function redeemInvite(secret, back = null) {
+  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
+  const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
+  const refused = (e) => { restore(); show("#login"); $("#login-error").textContent = describeFailure(e, T); };
   return nav.invite(secret, {
     confirm: () => confirm(T("This browser is signed in already. Switch it to the invited account?")),
     running: () => !$("#app").hidden,
     clear: () => clearSession(),
     loading: () => show("#loading"),
-    start: runStart,
+    start: () => { restore(); return runStart(); },
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
-  }).catch(refused);
+  }).then((r) => { if (r?.declined) restore(); return r; }, refused);
+}
+/**
+ * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
+ * filled when it is first chosen. Today: "My seats" (<base-my-seats>), with the feature `seats`.
+ */
+function showSettings() {
+  current = null;
+  const page = pageArea();
+  // the tab names the block: its heading is there for a screen reader and as a focus target only
+  const make = { seats: () => el("base-my-seats", { level: "3", "hide-heading": true }) };
+  const tl = el("fluent-tablist", { class: "settings-tabs", "aria-label": T("My settings") });
+  const panels = el("div", { class: "settings-panels" });
+  for (const tab of mySettings) {
+    const id = `settings-tab-${tab.name}`;
+    tl.append(el("fluent-tab", { id }, T(tab.title)));
+    panels.append(el("div", { class: "panel", id: `${id}-panel`, role: "tabpanel", "aria-labelledby": id, "data-tab": tab.name, hidden: true }));
+  }
+  const activate = (id) => {
+    for (const p of panels.children) {
+      p.hidden = p.id !== `${id}-panel`;
+      if (p.hidden || p.firstElementChild) continue;
+      const block = make[p.dataset.tab]?.();
+      if (!block) continue;
+      block.t = T;
+      p.append(block);
+      block.api = api;
+    }
+  };
+  tl.addEventListener("change", () => activate(tl.activeid));
+  page.replaceChildren(el("h2", {}, T("My settings")), tl, panels);
+  activate(tl.firstElementChild?.id);
+  requestAnimationFrame(() => (tl.activeid = tl.firstElementChild?.id));
 }
 const fmtTime = (t) => (t ? new Date(t).toLocaleString(navigator.language) : "—");
 /** Devices of this account, an invitation for another device, open invitations. */
@@ -1648,12 +2181,107 @@ async function showDevices() {
   try { await render(); } catch (e) { page.replaceChildren(errorView(e)); }
 }
 
+/** Why the kernel refused a save, as the person reads it. */
+const SAVE_REASONS = {
+  unreadable: "the document is gone or you may no longer read it",
+  denied: "you may no longer write the document",
+  frozen: "the document was frozen",
+  lock_lost: "someone else held the document, or your session had ended",
+  outdated: "someone else saved the document in between",
+  hook: "a module refused the content",
+};
+/** The person's open conflicts (refused saves the kernel kept), and one of them with
+ *  accept, keep and discard. A conflict cannot be edited: the page says so. */
+async function showSaveConflicts(caseId) {
+  current = null;
+  const page = pageArea();
+  const msg = el("div", { class: "error", role: "status" });
+  const json = (body) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}) });
+  const run = (f) => async () => {
+    try { await f(); } catch (e) { msg.textContent = errText(e); }
+  };
+  const title = (c) => c.originalName || c.filename || c.original;
+  const size = (n) => (n == null ? "" : Number(n) === 1 ? T("1 byte") : fill(T("{n} bytes"), { n: Number(n ?? 0).toLocaleString(uiLang) }));
+  // after a change of view the focus goes to the new heading (the pressed button is gone)
+  const focusHeading = () => page.querySelector("h2")?.focus?.();
+  const list = async () => {
+    const cases = (await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? [];
+    page.replaceChildren(
+      el("h2", { tabindex: "-1", class: "sc-heading" }, T("Conflicts")),
+      cases.length
+        ? el("table", {}, el("caption", { class: "sr-only" }, T("Open conflicts")),
+          el("thead", {}, el("tr", {}, ...[T("Document"), T("Why"), T("Saved"), T("Size"), T("Actions")].map((h) => el("th", { scope: "col" }, h)))),
+          el("tbody", {}, ...cases.map((c) => el("tr", {},
+            el("td", {}, title(c)), el("td", {}, T(SAVE_REASONS[c.reason] ?? c.reason)), el("td", {}, fmtTime(c.savedAt)), el("td", { class: "sc-size" }, size(c.size)),
+            el("td", {}, el("fluent-button", { size: "small", "aria-label": fill(T("Open conflict: {name}"), { name: title(c) }), onclick: () => one(c.id) }, T("Open")))))))
+        : el("p", { class: "empty" }, T("No open conflicts.")),
+      msg,
+    );
+    focusHeading();
+  };
+  const one = async (id, typed = null) => {
+    msg.textContent = "";
+    const c = ((await (await api("/v1/save-conflicts?limit=500")).json()).cases ?? []).find((x) => x.id === id);
+    if (!c) return list();
+    // the original as the person may read it now: its version (for accept), rooms and types
+    let orig = null;
+    try { orig = await (await api(`/v1/objects/${encodeURIComponent(c.original)}`)).json(); } catch { orig = null; }
+    // plain inputs with a visible label (the frame registers no text-field element)
+    const field = (label, value) => { const input = el("input", { type: "text", class: "of-input", autocomplete: "off", value }); return [input, el("label", { class: "sc-field" }, label, " ", input)]; };
+    // shown anew after a refusal, the fields keep what was typed
+    const [room, roomField] = field(T("Room (id)"), typed?.room ?? orig?.room ?? "");
+    const [types, typesField] = field(T("Types (comma-separated)"), typed?.types ?? (orig?.types ?? []).filter((x) => !x.implied).map((x) => x.type).join(", "));
+    const [name, nameField] = field(T("Name"), typed?.name ?? c.originalName ?? "");
+    const done = () => { msg.textContent = ""; list(); };
+    page.replaceChildren(
+      el("h2", { tabindex: "-1", class: "sc-heading" }, fill(T("Conflict: {name}"), { name: title(c) })),
+      el("p", {}, T("Your changes did not reach the document: this is a conflict. What you saved is kept here; it cannot be edited. Accept it as the document's next version (it replaces the current content) or discard it. To merge the two, download it, work your changes into the document, then discard the conflict. You can also keep it as a new document; if the document can no longer be read, that is the way to keep your work.")),
+      el("p", {}, `${T("Why")}: ${T(SAVE_REASONS[c.reason] ?? c.reason)}${c.text && (uiLang !== "de" || c.reason === "hook") ? ` (${c.text})` : ""} · ${fmtTime(c.savedAt)} · ${size(c.size)} `,
+        el("fluent-button", { size: "small", onclick: run(async () => save(await (await api(`/v1/objects/${encodeURIComponent(c.id)}/content`)).blob(), c.filename || "content")) }, T("Download"))),
+      el("p", {}, orig ? `${T("Version of the document now:")} ${orig._version}` : T("The document cannot be read.")),
+      orig ? el("fluent-button", { appearance: "primary", onclick: async () => {
+        if (!confirm(T("Accept this conflict as the document's next version? It replaces the current content."))) return;
+        try { await api(`/v1/save-conflicts/${c.id}/accept`, json({ expectVersion: orig._version })); }
+        catch (e) {
+          // refused (for instance the document changed meanwhile): show the conflict anew with the
+          // document's version now, and the reason
+          const text = errText(e);
+          // a changed document, a newer save in the conflict or an ended conflict: read it anew
+          // (an ended one goes back to the list); otherwise the view and what was typed stay
+          if (["version.changed", "order.retry", "saveconflict.not_found"].includes(e?.error_id)) try { await one(c.id, { room: room.value, types: types.value, name: name.value }); } catch { /* the message below still says why */ }
+          msg.textContent = text;
+          return;
+        }
+        done();
+      } }, T("Accept")) : "", " ",
+      el("fluent-button", { onclick: run(async () => {
+        if (!confirm(T("Discard this conflict for good?"))) return;
+        await api(`/v1/save-conflicts/${c.id}/discard`, json());
+        done();
+      }) }, T("Discard")),
+      el("div", { role: "group", "aria-labelledby": "sc-keep" },
+        el("h3", { id: "sc-keep" }, T("Keep as a new document")),
+        roomField, " ", typesField, " ", nameField, " ",
+        el("fluent-button", { onclick: run(async () => {
+          const body = { room: room.value.trim(), types: types.value.split(",").map((s) => s.trim()).filter(Boolean) };
+          if (name.value.trim()) body.name = name.value.trim();
+          await api(`/v1/save-conflicts/${c.id}/keep`, json(body));
+          done();
+        }) }, T("Keep"))),
+      el("fluent-button", { onclick: () => list() }, T("Back")),
+      msg,
+    );
+    focusHeading();
+  };
+  try { await (caseId ? one(caseId) : list()); } catch (e) { page.replaceChildren(errorView(e)); }
+}
+
 /** Agents the person invited with a copy of their rights: list, renew, revoke, invite. */
 async function showAgents() {
   current = null;
   const page = pageArea();
   const msg = el("div", { class: "error", role: "status" });
-  const label = el("fluent-text-field", { placeholder: T("Label"), maxlength: "100" });
+  const label = el("input", { type: "text", class: "of-input", maxlength: "100" });
   const mode = el("select", {}, el("option", { value: "own" }, T("own rights")), el("option", { value: "read" }, T("read only")));
   const run = (f) => async () => {
     try { await f(); } catch (e) { msg.textContent = errText(e); }
@@ -1674,7 +2302,7 @@ async function showAgents() {
             el("fluent-button", { size: "small", onclick: run(async () => { await api(`/v1/agent-invitations/${i.id}`, { method: "DELETE" }); msg.textContent = ""; render(); }) }, T("Revoke")))))),
       el("h2", {}, T("Invite an agent")),
       el("p", {}, T("The agent gets a copy of your rights as they are now, never administration or the right to grant.")),
-      label, " ", mode, " ",
+      el("label", { class: "sc-field" }, T("Label"), " ", label), " ", mode, " ",
       el("fluent-button", { appearance: "primary", onclick: run(async () => {
         const i = await (await post("/v1/agent-invitations", { label: label.value, mode: mode.value })).json();
         // the secret is shown once and kept nowhere in the page
@@ -1685,6 +2313,88 @@ async function showAgents() {
     );
   };
   await render();
+}
+
+/**
+ * A token for a tool of the person's own (`#tokens/new?purpose=personal-tool&label=…`, also
+ * `#token=new&…`; the UI image sends `/_/tokens/new?…` here). The address comes from outside, so nothing is issued on opening:
+ * the page names who issues, takes label and days, and issues on "Issue" only
+ * (`POST /v1/tokens` with `purpose` `personal-tool`). The token is shown once, kept nowhere, with
+ * the end the server gave; the address goes, so a reload does not offer the form again.
+ */
+async function showToolToken(req) {
+  current = null;
+  // no page of the list is shown (menus unmarked, an open still running is overtaken), no tree entry
+  nav.hide(); pageBar = null; selectInTree(null); barMessage("open", null);
+  const page = pageArea();
+  markCurrent();
+  const heading = el("h2", { tabindex: "-1", class: "sc-heading" }, T("A token for a tool of your own"));
+  // a page left meanwhile (another address, the session ended) is not drawn again
+  const done = (...body) => { if (!page.isConnected) return; page.replaceChildren(heading, ...body); heading.focus?.(); };
+  if (req.purpose !== TOOL_PURPOSE) return done(el("p", { class: "error", role: "alert" }, T("This address asks for a kind of token this page does not issue.")));
+  let features;
+  try { features = await serverFeatures(api); }
+  catch (e) { return done(el("p", { class: "error", role: "alert" }, `${T("The features of the server could not be read:")} ${describeFailure(e, T)}`)); }
+  if (!features.has("personal-tool-tokens")) return done(el("p", { class: "error", role: "alert" }, T("This kernel cannot do that yet.")));
+  const msg = el("div", { class: "error", role: "alert", id: "tt-msg" });
+  const label = el("input", { type: "text", class: "of-input", autocomplete: "off", maxlength: String(TOOL_LABEL_MAX), value: req.label, "aria-describedby": "tt-label-note" });
+  const days = el("input", { type: "number", class: "of-input", min: "1", max: String(TOOL_TTL_MAX), step: "1", value: String(TOOL_TTL_MAX), autocomplete: "off", "aria-describedby": "tt-msg" });
+  const issue = el("fluent-button", { appearance: "primary" }, T("Issue"));
+  issue.addEventListener("click", async () => {
+    if (issue.disabled) return;
+    const ttl = toolTtl(days.value);
+    days.setAttribute("aria-invalid", String(ttl == null));
+    if (ttl == null) { msg.textContent = fill(T("Enter whole days from 1 to {n}."), { n: TOOL_TTL_MAX }); days.focus(); return; }
+    msg.textContent = "";
+    issue.disabled = true;
+    const asked = Date.now(), shownAt = location.hash, session = nav.session;
+    let t, served = asked;
+    try {
+      const r = await api("/v1/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose: TOOL_PURPOSE, label: label.value.trim(), ttl }) });
+      // the server's time of the answer, so a browser clock that is off does not move the note
+      const d = Date.parse(r.headers?.get?.("Date") ?? "");
+      if (Number.isFinite(d)) served = d;
+      t = await r.json();
+    } catch (e) { issue.disabled = false; if (e?.status !== 401) msg.textContent = errText(e); return; }
+    // the page was left while it was issued (another address, also one still opening, or the
+    // session ended): nobody saw the token and the frame lists none, so in the same session it is
+    // revoked at once; the address of what is shown stays
+    if (!page.isConnected || location.hash !== shownAt || nav.session !== session) {
+      if (t?.id && nav.session === session) api(`/v1/tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" })
+        .catch((e) => { if (e?.status !== 401) barMessage("tool-token", `${T("A token issued after you left the page could not be revoked:")} ${describeFailure(e, T)}`); });
+      return;
+    }
+    if (!t?.token) { issue.disabled = false; msg.textContent = T("The server sent no token."); return; }
+    // the token in a read-only field (selectable) and on "Copy"; nowhere else in the page
+    const secret = el("input", { type: "text", class: "of-input tt-secret", readonly: true, value: t.token ?? "", "aria-label": T("Your token"), "aria-describedby": "tt-once tt-end tt-early", autocomplete: "off", spellcheck: "false" });
+    const copied = el("span", { role: "status" });
+    const copy = el("fluent-button", {}, T("Copy"));
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(secret.value); copied.textContent = T("Copied."); }
+      catch { secret.select(); copied.textContent = T("Copying failed; select the token and copy it yourself."); }
+    });
+    const end = Date.parse(t.expiresAt ?? "");
+    history.replaceState(null, "", location.pathname + location.search);
+    done(
+      el("p", { class: "tt-warning", id: "tt-once" }, T("Copy the token now: it is not shown again.")),
+      el("div", { class: "tt-row" }, secret, " ", copy, " ", copied),
+      el("p", { id: "tt-end" }, Number.isFinite(end) ? fill(T("Valid until {date}."), { date: fmtTime(end) }) : T("The server named no end.")),
+      endsEarly(t.expiresAt, ttl, served) ? el("p", { class: "tt-note", id: "tt-early" }, fill(T("That is earlier than the {n} days asked: a token issued here ends no later than your current sign-in."), { n: ttl })) : "",
+      el("p", {}, T("This token acts with your rights. Paste it only into a program of your own; never send it to anyone.")),
+    );
+    // the field takes the focus: its description reads the warning and the end
+    secret.focus(); secret.select();
+  });
+  done(
+    el("p", {}, `${T("Issued for")}: `, el("strong", {}, $("#user").textContent || T("Account"))),
+    el("p", { class: "tt-warning" }, T("This token acts with your rights. Paste it only into a program of your own.")),
+    req.label ? el("p", {}, T("This page was opened by a link, and the label came with it. Issue a token only if you asked for one yourself.")) : "",
+    el("div", { class: "tt-row" },
+      el("div", { class: "tt-field" }, el("label", { class: "sc-field" }, T("Label"), " ", label), el("span", { id: "tt-label-note", class: "tt-note" }, T("Empty: the server names it “personal tool”."))),
+      el("label", { class: "sc-field" }, fill(T("Valid for (days, at most {n})"), { n: TOOL_TTL_MAX }), " ", days)),
+    issue,
+    msg,
+  );
 }
 
 // ---- control panel (tenant administrators) -----------------------------------------------
@@ -1769,7 +2479,8 @@ function showSearch(query, { keep = false, all = false } = {}) {
 $("#search").t = T;
 // suggestions while typing come from the same endpoint; one opens its object like a hit
 $("#search").api = api;
-$("#search").addEventListener("query", (ev) => showSearch(ev.detail));
+// uploads still running on the page shown: asked first, as for every way off the page
+$("#search").addEventListener("query", (ev) => { if (leaveRefused()) return; showSearch(ev.detail); });
 $("#search").addEventListener("open", (ev) => { location.hash = ev.detail.href; });
 // "/" moves to the search field when no field has the focus
 document.addEventListener("keydown", (ev) => {

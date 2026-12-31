@@ -94,6 +94,20 @@ fn test_cat() -> Catalog {
         serde_json::to_value(ty("t:Granting", json!([at("note", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
     granting["brings"] = json!(["base:Assignment"]);
     c.types.push(serde_json::from_value(granting).unwrap());
+    // deleting a whole: a case (its original type), a tag and a to-do (open work, `@noFreeze`)
+    // attached later, a facet on the case
+    c.types.push(ty("t:Case", json!([at("title", "string")]), &[]));
+    c.types.push(ty("t:Tag", json!([at("word", "string")]), &[]));
+    let mut todo: serde_json::Value =
+        serde_json::to_value(ty("t:Todo", json!([at("what", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
+    todo["noFreeze"] = json!(true);
+    c.types.push(serde_json::from_value(todo).unwrap());
+    c.types.push(ty("t:CaseMark", json!([at("mark", "string")]), &["t:Case"]));
+    // a kit that brings a case along (implied)
+    let mut kit: serde_json::Value =
+        serde_json::to_value(ty("t:CaseKit", json!([at("kit", "string")]), &[]) as i3cm_core::catalog::TypeDef).unwrap();
+    kit["brings"] = json!(["t:Case"]);
+    c.types.push(serde_json::from_value(kit).unwrap());
     // a project with a room of its own and members; deadlines with a due date (today())
     c.types.push(ty("t:Project", json!([at("name", "string")]), &[]));
     c.types.push(ty("t:Deadline", json!([at("label", "string"), at("due", "date"), at("at", "datetime")]), &[]));
@@ -223,10 +237,12 @@ fn test_cat() -> Catalog {
                 {"name": "t:room-place-only", "rights": [{"sign": "+", "art": ["read"], "types": ["base:Room"], "room": "root"},
                     {"sign": "+", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
                 {"name": "t:room-remover-only", "rights": [{"sign": "+", "art": ["read", "remove"], "types": ["base:Room"], "room": "root"}]},
-                {"name": "t:room-remove-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                {"name": "t:room-remove-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "create", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["remove"], "types": ["base:Room"], "room": "tsub"}]},
-                {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "remove", "place"], "types": ["base:Room"], "room": "root"},
+                {"name": "t:room-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "create", "remove", "place"], "types": ["base:Room"], "room": "root"},
                     {"sign": "block", "art": ["place"], "types": ["base:Room"], "room": "tsub"}]},
+                {"name": "t:page-place-blocked-tsub", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["t:Page", "t:Scan"], "room": "root"},
+                    {"sign": "block", "art": ["place"], "types": ["t:Page"], "room": "tsub"}]},
                 {"name": "t:project-deleter", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Project"], "room": "root"}]},
                 // granting: a person who assigns in `tsub`, a carrier that does, everything but grant
                 {"name": "t:tsub-granter", "rights": [{"sign": "+", "art": ["grant"], "types": ["base:Assignment"], "room": "tsub"},
@@ -245,6 +261,33 @@ fn test_cat() -> Catalog {
                 {"name": "t:park-keeper", "rights": [{"sign": "+", "art": ["read", "write", "create", "delete", "place", "remove"], "types": ["t:LeaveRequest", "base:Room", "base:Group", "base:GroupMembership"], "room": "park"},
                     {"sign": "+", "art": ["grant"], "types": ["base:Group", "base:GroupMembership"], "room": "park"}]},
                 {"name": "t:block-leave-root", "rights": [{"sign": "block", "art": ["read"], "types": ["t:LeaveRequest"], "room": "root"}]},
+                // deleting and freezing a whole through one of its types
+                {"name": "t:case-ender", "rights": [{"sign": "+", "art": ["read", "write", "delete", "freeze"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "t:Todo", "t:CaseMark"], "room": "root"}]},
+                {"name": "t:tag-ender", "rights": [{"sign": "+", "art": ["read", "delete", "freeze"], "types": ["t:Tag", "t:Todo"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
+                {"name": "t:mark-ender", "rights": [{"sign": "+", "art": ["read", "delete", "freeze"], "types": ["t:CaseMark"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case"], "room": "root"}]},
+                {"name": "t:case-ender-blind", "rights": [{"sign": "+", "art": ["delete"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // deletes scans, may not read their pages
+                {"name": "t:scan-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Scan"], "room": "root"},
+                    {"sign": "block", "art": ["read"], "types": ["t:Page"], "room": "root"}]},
+                // creates, deletes and freezes cases (not `*`)
+                {"name": "t:case-maker", "rights": [{"sign": "+", "art": ["create", "read", "write", "delete", "freeze"], "types": ["t:Case"], "room": "root"}]},
+                // creates cases with tags, reads only the tags
+                {"name": "t:case-maker-blind", "rights": [{"sign": "+", "art": ["create"], "types": ["t:Case", "t:Tag"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag"], "room": "root"}]},
+                // places, removes and moves cases (creates them), reads tags and rooms; tags only;
+                // cases without reading them (reads only tags and rooms)
+                {"name": "t:case-mover", "rights": [{"sign": "+", "art": ["create", "read", "place", "remove"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "base:Room"], "room": "root"}]},
+                {"name": "t:tag-mover", "rights": [{"sign": "+", "art": ["read", "place", "remove"], "types": ["t:Tag"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Case", "base:Room"], "room": "root"}]},
+                {"name": "t:case-mover-blind", "rights": [{"sign": "+", "art": ["place", "remove"], "types": ["t:Case"], "room": "root"},
+                    {"sign": "+", "art": ["read"], "types": ["t:Tag", "base:Room"], "room": "root"}]},
+                // deletes pages where it is assigned (a page may lie there only through its scan)
+                {"name": "t:page-ender", "rights": [{"sign": "+", "art": ["read", "delete"], "types": ["t:Page"]}]},
     ])).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:granter", "profiles": ["t:carrier-granter"]})).unwrap());
     t.carriers.push(serde_json::from_value(json!({"name": "t:parker", "profiles": ["t:park-keeper"]})).unwrap());
@@ -292,7 +335,7 @@ async fn env() -> Env {
 
 /// A fresh data directory for one test.
 fn data_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("i3cm-test-data-{}", Uuid::new_v4()))
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("test-data-{}", Uuid::new_v4()))
 }
 
 async fn env_with(store: Store) -> Env {
@@ -741,7 +784,11 @@ async fn ui_pages_follow_level_requires_and_language() {
     // asking for a profile it does not hold
     let (st, tag, v) = ui_pages(&env, &env.init.token, "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people", "t/setup", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/setup", "_/modules", "_/drones", "t/tenant"],
+        "{v}"
+    );
     assert!(!v.to_string().contains("health"), "never an operator page: {v}");
     let prefs = v.as_array().unwrap().iter().find(|p| p["name"] == "prefs").unwrap();
     assert_eq!(
@@ -767,17 +814,17 @@ async fn ui_pages_follow_level_requires_and_language() {
     let (_, nobody) = env.person("nobody", &[]).await;
     let (st, _, v) = ui_pages(&env, nobody.token(), "en", None).await;
     assert_eq!(st, 200);
-    assert_eq!(page_names(&v), ["_/devices"], "{v}");
+    assert_eq!(page_names(&v), ["_/devices", "_/save-conflicts"], "{v}");
     // a profile of the module shows its pages without requires and those asking for that profile
     let (rid, reader) = env.person("leavereader", &[]).await;
     env.admin.assign("t:read-leave", rid).await.unwrap();
     let (_, _, v) = ui_pages(&env, reader.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/people"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people"], "{v}");
     // a right at the root reaches the room the page names; tenant administration stays closed
     let (wid, writer) = env.person("teamwriter", &[]).await;
     env.admin.assign("t:team-writer", wid).await.unwrap();
     let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "_/devices", "t/prefs", "t/setup"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "_/devices", "_/save-conflicts", "t/prefs", "t/setup"], "{v}");
     // without sign-in: 401
     let r = reqwest::Client::new().get(format!("{}/v1/ui/pages", env.admin.base_url())).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
@@ -844,6 +891,7 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
             "t/main",
             "zzpages/main",
             "_/devices",
+            "_/save-conflicts",
             "t/prefs",
             "t/people",
             "t/both",
@@ -865,13 +913,13 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     // without any profile: the frame's page for everyone and the tool page (listed as before)
     let (_, nobody) = env.person("nobody", &[]).await;
     let (_, nobody_tag, v) = ui_pages(&env, nobody.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["zzpages/main", "_/devices"], "{v}");
+    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "_/save-conflicts"], "{v}");
 
     // a profile reached only through includes counts as held
     let (lid, lead) = env.person("lead", &[]).await;
     env.admin.assign("t:leave-lead", lid).await.unwrap();
     let (_, lead_tag, v) = ui_pages(&env, lead.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/sub"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/sub"], "{v}");
     // two callers with different lists: different tags, and the other's tag is no match
     assert_ne!(lead_tag, nobody_tag);
     let (st, _, _) = ui_pages(&env, lead.token(), "en", Some(&nobody_tag)).await;
@@ -881,7 +929,7 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     let (eid, elsewhere) = env.person("elsewhere", &[]).await;
     env.admin.assign_in("t:read-leave", eid, env.rooms["fibu"]).await.unwrap();
     let (_, _, v) = ui_pages(&env, elsewhere.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people"], "{v}");
+    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people"], "{v}");
 
     // profiles and may together: both must hold
     let (wid, writer) = env.person("writer", &[]).await;
@@ -890,7 +938,11 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     assert!(!page_names(&v).contains(&"t/both".to_string()), "the right alone: {v}");
     env.admin.assign("t:read-leave", wid).await.unwrap();
     let (_, _, v) = ui_pages(&env, writer.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["t/main", "zzpages/main", "_/devices", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["t/main", "zzpages/main", "_/devices", "_/save-conflicts", "t/prefs", "t/people", "t/both", "t/setup", "t/sub"],
+        "{v}"
+    );
 
     // a tenant administrator who is no guardian and does not use the module: the frame's and
     // the module's tenant administration pages and the page asking only for a profile it does not
@@ -899,7 +951,11 @@ async fn ui_pages_by_activity_room_includes_and_combined_requires() {
     let (aid, admin) = env.person("plainadmin", &[]).await;
     env.admin.assign("zzpages:tenant-granter", aid).await.unwrap();
     let (_, _, v) = ui_pages(&env, admin.token(), "en", None).await;
-    assert_eq!(page_names(&v), ["zzpages/main", "_/devices", "t/people", "t/admins", "_/modules", "_/drones", "t/tenant"], "{v}");
+    assert_eq!(
+        page_names(&v),
+        ["zzpages/main", "_/devices", "_/save-conflicts", "t/people", "t/admins", "_/modules", "_/drones", "t/tenant"],
+        "{v}"
+    );
 
     // a guardian who is a person of its own, without the module's profiles: the pages asking for a
     // profile; an agent it invites gets none of them (no guardian role, no administration)
@@ -1651,18 +1707,18 @@ async fn rights_relevant_links_need_only_write_at_the_datum_end() {
 }
 
 #[tokio::test]
-async fn deleting_ends_references_and_takes_parts_along() {
+async fn deleting_keeps_references_and_takes_parts_along() {
     let env = env().await;
     let acc = env.accounts().await;
     let mut o = Order::new();
     env.journal(&mut o, 7, "2026-02-03", acc);
     let r = env.admin.order(&o).await.unwrap();
     let (e, line) = (r.created["e7"], r.created["e7-debit"]);
-    // deleting an account that a line still needs (min 1) is refused
+    // deleting an account that a line still points at is refused
     let mut o = Order::new();
     o.delete(acc.0);
-    assert!(env.admin.order(&o).await.is_err());
-    // deleting the whole deletes its parts and ends their references at both ends
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.referenced"));
+    // deleting the whole deletes its parts; their references stay
     let mut o = Order::new();
     o.delete(e);
     env.admin.order(&o).await.unwrap();
@@ -1675,8 +1731,8 @@ async fn deleting_ends_references_and_takes_parts_along() {
             .unwrap()
             .get(0)
     };
-    assert_eq!(open, 0, "references of deleted objects end");
-    // now the account can go
+    assert_eq!(open, 1, "references of deleted objects stay");
+    // a reference held by a deleted object does not protect its target: the account can go
     let mut o = Order::new();
     o.delete(acc.0);
     env.admin.order(&o).await.unwrap();
@@ -2382,6 +2438,42 @@ async fn upload_assignment_needs_rights_and_a_commit() {
     assert_eq!(v["sha256"], sha_hex(b"a"));
 }
 
+/// A failed statement leaves the order's database transaction aborted. When the error was caught
+/// and the order went on (module code that catches it), the end does not report success, as the
+/// database's silent rollback on COMMIT would: it answers `order.aborted` (400) and nothing of the
+/// order stays, with or without a write before, and for a dry run too.
+#[tokio::test]
+async fn an_order_the_database_aborted_does_not_commit() {
+    let env = env().await;
+    let (id, _) = env.person("abby", &[]).await;
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let upd: i3cm_store::Op =
+        serde_json::from_value(json!({"op": "update", "id": id.to_string(), "types": {"base:Person": {"lastName": "aborted"}}})).unwrap();
+    for (write, commit) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut c = ctx.clone();
+        let mut s = env.store.begin(&c, &i3cm_store::session::Audit::default()).await.unwrap();
+        if write {
+            s.apply(&env.store, &mut c, &upd).await.unwrap();
+        }
+        assert!(s.client().batch_execute("SELECT 1/0").await.is_err());
+        let e = s.finish(&env.store, &mut c, commit).await.unwrap_err();
+        assert_eq!(
+            (e.error_id.as_str(), e.kind),
+            ("order.aborted", i3cm_core::ErrorKind::Invalid),
+            "write {write}, commit {commit}: {e:?}"
+        );
+    }
+    let cur = env.admin.get_object(id, None).await.unwrap();
+    assert_ne!(cur.attr("lastName"), Some(&json!("aborted")));
+    // an order without a failed statement commits as before
+    let mut c = ctx.clone();
+    let mut s = env.store.begin(&c, &i3cm_store::session::Audit::default()).await.unwrap();
+    s.apply(&env.store, &mut c, &upd).await.unwrap();
+    s.finish(&env.store, &mut c, true).await.unwrap();
+    let cur = env.admin.get_object(id, None).await.unwrap();
+    assert_eq!(cur.attr("lastName"), Some(&json!("aborted")));
+}
+
 /// Versions stay consistent when orders overlap: an order that began earlier but writes later must
 /// not close a version that a later order already committed (no row with `valid_to < valid_from`,
 /// exactly one open row per part); it is told to repeat instead (`order.retry`).
@@ -2635,9 +2727,12 @@ async fn subtype_rights_and_move_per_type() {
     let mut o = Order::new();
     o.move_to(r.created["p"], sub);
     assert!(cu.order(&o).await.is_err(), "no remove/place on base:Person");
+    // the right on one of two types the object has carried since its creation moves it (the
+    // transition rule of deleting a whole)
     let mut o = Order::new();
     o.move_to(r.created["tp"], sub);
-    assert!(cu.order(&o).await.is_err(), "rights on one of two types do not move the object");
+    cu.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(r.created["tp"], None).await.unwrap().room, Some(sub), "moved");
 }
 
 /// Linking a part to a whole in another room moves the part: it needs remove (existing part)
@@ -2751,6 +2846,54 @@ async fn perf_filter_rights_list() {
     let p95 = lat[(lat.len() as f64 * 0.95) as usize - 1];
     eprintln!("empty result p95 {:.1} ms", p95.as_secs_f64() * 1000.0);
     assert!(p95.as_millis() <= 30, "empty result p95 <= 30 ms, got {p95:?}");
+}
+
+/// A query with a room (the filter key `room` of module code) finds only the objects placed in
+/// that room: the assignments at a room, paged and filtered like any query; an unknown room or
+/// one the caller cannot read finds nothing.
+#[tokio::test]
+async fn a_query_by_room_finds_the_assignments_at_the_room() {
+    let env = env().await;
+    let mut rooms = vec![];
+    for name in ["here", "there"] {
+        let mut o = Order::new();
+        o.create("r", None, json!({"base:Room": {"name": name}}));
+        rooms.push(env.admin.order(&o).await.unwrap().created["r"]);
+    }
+    let (here, there) = (rooms[0], rooms[1]);
+    let (a, _) = env.person(&format!("qa-{}", Uuid::new_v4().simple()), &[]).await;
+    let (b, reader) = env.person(&format!("qb-{}", Uuid::new_v4().simple()), &[]).await;
+    let stamp = env.admin.assign_in("t:read-stamp", b, here).await.unwrap();
+    let mut at_here = vec![env.admin.assign_in("t:read-receipt", a, here).await.unwrap(), stamp];
+    at_here.sort();
+    env.admin.assign_in("t:read-receipt", a, there).await.unwrap();
+    let c = env.store.client().await.unwrap();
+    let admin_ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let q = |room: Uuid, w: &'static str, after: Option<Uuid>, limit: i64| {
+        let (c, store, ctx) = (&c, &env.store, admin_ctx.clone());
+        async move { store.query_in_room(c, &ctx, "base:Assignment", w, room, after, limit, "en").await.unwrap() }
+    };
+    let (items, next) = q(here, "", None, 50).await;
+    assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), at_here);
+    assert_eq!(next, None);
+    let holder = items[0].parts.iter().find(|p| p.type_name == "base:Assignment").map(|p| p.attributes["profile"].clone());
+    assert!(holder.is_some(), "the profile is read with the assignment");
+    // paged by key
+    let (first, next) = q(here, "", None, 1).await;
+    assert_eq!((first.len(), next), (1, Some(at_here[0])));
+    let (second, _) = q(here, "", next, 1).await;
+    assert_eq!(second.iter().map(|v| v.id).collect::<Vec<_>>(), vec![at_here[1]]);
+    // with a filter expression
+    let (items, _) = q(here, "profile = 't:read-stamp'", None, 50).await;
+    assert_eq!(items.iter().map(|v| v.id).collect::<Vec<_>>(), vec![stamp]);
+    // an unknown room finds nothing
+    let (items, _) = q(Uuid::new_v4(), "", None, 50).await;
+    assert!(items.is_empty());
+    // a caller who cannot read the room finds nothing there, as for an unknown room
+    let _ = reader;
+    let bctx = env.store.ctx(env.init.tenant, b).await.unwrap();
+    let (items, _) = env.store.query_in_room(&c, &bctx, "base:Assignment", "", there, None, 50, "en").await.unwrap();
+    assert!(items.is_empty());
 }
 
 /// Free queries see content metadata only where the type part carrying the content is readable;
@@ -3258,6 +3401,78 @@ async fn a_change_between_version_and_state_is_not_lost() {
     }
 }
 
+/// A lock on a whole covers its parts: writing a part without the lock names the whole (its id
+/// and `part`), every time, never the part's own lock row.
+#[tokio::test]
+async fn lock_held_names_the_whole() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create("d", None, json!({"t:Scan": {"label": "whole"}}));
+    for n in 0..8 {
+        o.create(&format!("p{n}"), None, json!({"t:Page": {"n": n}}));
+        o.link("t:Page.scan", format!("p{n}").as_str(), "d");
+    }
+    let made = env.admin.order(&o).await.unwrap().created;
+    let whole = made["d"];
+    let ctx = env.store.ctx(env.init.tenant, env.init.admin_account).await.unwrap();
+    let req: i3cm_store::leases::LockRequest = serde_json::from_value(json!({"objects": [whole], "ttl": 60})).unwrap();
+    env.store.lock_objects(&ctx, &req).await.unwrap();
+    for n in 0..8 {
+        let page = made[format!("p{n}").as_str()];
+        let upd: i3cm_store::Order =
+            serde_json::from_value(json!({"ops": [{"op": "update", "id": page.to_string(), "types": {"t:Page": {"n": 100 + n}}}]}))
+                .unwrap();
+        let mut c = ctx.clone();
+        let e = env.store.execute(&mut c, &upd).await.unwrap_err();
+        assert_eq!(e.error_id, "lock.held", "{e:?}");
+        assert_eq!(e.params.get("id"), Some(&json!(whole.to_string())), "{e:?}");
+        assert_eq!(e.params.get("part"), Some(&json!(page.to_string())), "{e:?}");
+    }
+}
+
+/// A lock by filter on a filter whose type the caller may read nowhere answers like an unknown
+/// filter: 404 `filter.unknown`, as its events do. Both routes name the filter `ns:name` (as
+/// `GET /v1/filters` lists it) and give the same hint; a name without its module is 400 with a
+/// hint on spelling on both.
+#[tokio::test]
+async fn lock_by_filter_without_read_is_unknown() {
+    let env = env().await;
+    let (_, nobody) = env.person("nora", &[]).await;
+    let base = env.admin.base_url().to_string();
+    let token = nobody.token().to_string();
+    let answer = |r: reqwest::RequestBuilder| {
+        let token = token.clone();
+        async move {
+            let r = r.bearer_auth(token).send().await.unwrap();
+            let code = r.status().as_u16();
+            (code, r.json::<Value>().await.unwrap())
+        }
+    };
+    let lock = |f: &str| answer(reqwest::Client::new().post(format!("{base}/v1/locks")).json(&json!({"filter": f})));
+    let events = |f: &str| answer(reqwest::Client::new().get(format!("{base}/v1/filters/{f}/events")));
+    let mut hints = vec![];
+    for (f, n) in [("@t:big", "t:big"), ("@t:nope", "t:nope"), ("t:nope", "t:nope")] {
+        for (code, v) in [lock(f).await, events(n).await] {
+            assert_eq!((code, v["error_id"].as_str()), (404, Some("filter.unknown")), "{f}: {v}");
+            assert_eq!(v["params"]["filter"], json!(n), "{f}: {v}");
+            hints.push(v["hint"].clone());
+        }
+    }
+    assert!(hints[0].as_str().is_some_and(|h| !h.is_empty()), "{hints:?}");
+    assert!(hints.iter().all(|h| *h == hints[0]), "unknown and unreadable read alike: {hints:?}");
+    // a name without its module: 400 on both routes, the same name and a hint on spelling
+    let (l, e) = (lock("@nope").await, events("nope").await);
+    for (code, v) in [&l, &e] {
+        assert_eq!((*code, v["error_id"].as_str()), (400, Some("filter.unknown")), "{v}");
+        assert_eq!(v["params"]["filter"], json!("nope"), "{v}");
+    }
+    assert_eq!(l.1["hint"], e.1["hint"], "{l:?} {e:?}");
+    assert_ne!(l.1["hint"], hints[0], "{l:?}");
+    // who may read the type locks by it
+    let v = env.admin.post_value("/locks", &json!({"filter": "@t:big"})).await.unwrap();
+    assert!(v.get("objects").is_some(), "{v}");
+}
+
 /// Locks: a write lock refuses every order that does not present it, also its holder's; presenting
 /// it writes; read locks share; a lock over a named filter takes objects nobody else holds; an
 /// expired lock no longer counts; breaking someone else's lock needs `grant`.
@@ -3420,6 +3635,344 @@ async fn delete_with_rights_on_each_type() {
     assert!(cl.order(&del).await.is_err());
     env.admin.assign("t:delete-leave", acc).await.unwrap();
     cl.order(&del).await.unwrap();
+}
+
+/// A case created as `t:Case` with a tag or a to-do attached later, as the admin makes them.
+async fn case_with(env: &Env, later: &[(&str, Value)]) -> Uuid {
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "case"}}));
+    let id = env.admin.order(&o).await.unwrap().created["c"];
+    for (t, v) in later {
+        let mut o = Order::new();
+        o.attach(id, t, v.clone());
+        env.admin.order(&o).await.unwrap();
+    }
+    id
+}
+
+async fn end_whole(cl: &Client, id: Uuid, op: &str) -> std::result::Result<(), Option<String>> {
+    let mut o = Order::new();
+    if op == "freeze" {
+        o.freeze(id);
+    } else {
+        o.delete(id);
+    }
+    cl.order(&o).await.map(|_| ()).map_err(|e| e.error_id().map(str::to_string))
+}
+
+/// Deleting or freezing a whole (transition rule): the right in one of its rooms on `*` or on
+/// a type the object has carried since its creation suffices; types attached later need no
+/// right and give none for the whole (only for detaching themselves). `_may` and the blockers
+/// of a delete follow the same rule.
+#[tokio::test]
+async fn delete_and_freeze_a_whole_by_its_original_type() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let (b, tag_ender) = env.person("tag-ender", &[]).await;
+    env.admin.assign("t:tag-ender", b).await.unwrap();
+    let may = |o: i3cm_client::ObjectView| o.may.unwrap();
+    // a) a foreign type attached later does not stop the delete or the freeze of the whole
+    let x = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    let m = may(case_ender.get_object(x, None).await.unwrap());
+    assert!(m.delete && m.freeze && !m.write, "{m:?}");
+    // g) per type: the case may be written, the tag not
+    assert_eq!(m.write_types, Some([("t:Case".to_string(), true), ("t:Tag".to_string(), false)].into()), "{m:?}");
+    // f) the blockers of a delete: asked with the right on the original type
+    case_ender.get_q_value(&format!("/objects/{x}/blockers"), &[]).await.unwrap();
+    // b) the right on the later type alone: neither, but it detaches that type
+    let m = may(tag_ender.get_object(x, None).await.unwrap());
+    assert!(!m.delete && !m.freeze, "{m:?}");
+    assert_eq!(m.write_types, Some([("t:Case".to_string(), false), ("t:Tag".to_string(), false)].into()), "{m:?}");
+    assert_eq!(end_whole(&tag_ender, x, "delete").await, Err(Some("rights.denied".into())));
+    assert_eq!(end_whole(&tag_ender, x, "freeze").await, Err(Some("rights.denied".into())));
+    let e = tag_ender.get_q_value(&format!("/objects/{x}/blockers"), &[]).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("rights.denied"), "{e:?}");
+    end_whole(&case_ender, x, "freeze").await.unwrap();
+    assert_eq!(
+        may(case_ender.get_object(x, None).await.unwrap()).write_types,
+        Some([("t:Case".to_string(), false), ("t:Tag".to_string(), false)].into())
+    );
+    end_whole(&case_ender, x, "delete").await.unwrap();
+    let y = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    let mut o = Order::new();
+    o.detach(y, "t:Tag");
+    tag_ender.order(&o).await.unwrap();
+    end_whole(&case_ender, y, "delete").await.unwrap();
+    // a type the object carries since its creation counts; detached and attached again, it is a
+    // later type
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "both"}, "t:Tag": {"word": "w"}}));
+    let z = env.admin.order(&o).await.unwrap().created["c"];
+    assert!(may(tag_ender.get_object(z, None).await.unwrap()).delete);
+    let mut o = Order::new();
+    o.detach(z, "t:Tag");
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.attach(z, "t:Tag", json!({"word": "again"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(!may(tag_ender.get_object(z, None).await.unwrap()).delete);
+    assert_eq!(end_whole(&tag_ender, z, "delete").await, Err(Some("rights.denied".into())));
+    end_whole(&case_ender, z, "delete").await.unwrap();
+    // e) open work attached later (a to-do of another module): the right on the case deletes the
+    // whole; d) `@noFreeze` wins over the right: no freeze
+    let w = case_with(&env, &[("t:Todo", json!({"what": "call back"}))]).await;
+    let m = may(case_ender.get_object(w, None).await.unwrap());
+    assert!(m.delete && !m.freeze, "{m:?}");
+    assert_eq!(end_whole(&case_ender, w, "freeze").await, Err(Some("object.no_freeze".into())));
+    end_whole(&case_ender, w, "delete").await.unwrap();
+    // a type the caller may not read does not count, even with the right to delete it
+    let (c, blind) = env.person("case-ender-blind", &[]).await;
+    env.admin.assign("t:case-ender-blind", c).await.unwrap();
+    let v = case_with(&env, &[("t:Tag", json!({"word": "w"}))]).await;
+    assert_eq!(end_whole(&blind, v, "delete").await, Err(Some("rights.denied".into())));
+    assert!(!may(blind.get_object(v, None).await.unwrap()).delete);
+    // the refusal names no type the caller cannot read: not the case, the tag it reads
+    let e = blind.post_value("/orders", &json!({"ops": [{"op": "delete", "id": v.to_string()}]})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+    // also for an object created in the same order
+    let (d, maker) = env.person("case-maker-blind", &[]).await;
+    env.admin.assign("t:case-maker-blind", d).await.unwrap();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "new"}, "t:Tag": {"word": "w"}}},
+        {"op": "delete", "id": "c"}]);
+    let e = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!(params["type"], json!("t:Tag"), "{e:?}");
+}
+
+/// Placing, removing and moving an object follow the transition rule of deleting a whole:
+/// `place` (`remove`) in the room on `*` or on one original type the caller reads suffices; a
+/// type another account attached later goes along without a right of its own, and attaching it
+/// gives nobody the right to move the object.
+#[tokio::test]
+async fn place_remove_and_move_by_the_original_type() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (a, owner) = env.person("case-mover", &[]).await;
+    env.admin.assign("t:case-mover", a).await.unwrap();
+    let (b, tag_mover) = env.person("tag-mover", &[]).await;
+    env.admin.assign("t:tag-mover", b).await.unwrap();
+    let (c, blind) = env.person("case-mover-blind", &[]).await;
+    env.admin.assign("t:case-mover-blind", c).await.unwrap();
+    let r = rooms_under(&env, root, &["one", "two"]).await;
+    // the owner creates the case, another account attaches a tag later
+    let mut o = Order::new();
+    o.create("c", Some(root), json!({"t:Case": {"title": "mine"}}));
+    let x = owner.order(&o).await.unwrap().created["c"];
+    let mut o = Order::new();
+    o.attach(x, "t:Tag", json!({"word": "w"}));
+    env.admin.order(&o).await.unwrap();
+    let op = |kind: &str, room: Uuid| json!({"ops": [{"op": kind, "id": x.to_string(), "room": room.to_string()}]});
+    let refusal = |e: i3cm_client::ClientError| {
+        let i3cm_client::ClientError::Api { ref params, .. } = e else { panic!("{e:?}") };
+        assert_eq!(e.error_id(), Some("rights.denied"), "{e:?}");
+        params["type"].clone()
+    };
+    // attaching the tag gave its account no right to move the case
+    let e = tag_mover.post_value("/orders", &op("place", r[0])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Case"));
+    // the owner, with `place` and `remove` on the case only: place, remove and move
+    owner.post_value("/orders", &op("place", r[0])).await.unwrap();
+    owner.post_value("/orders", &op("remove", root)).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().rooms, vec![r[0]]);
+    let e = tag_mover.post_value("/orders", &op("move", r[1])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Case"));
+    owner.post_value("/orders", &op("move", r[1])).await.unwrap();
+    assert_eq!(env.admin.get_object(x, None).await.unwrap().rooms, vec![r[1]]);
+    // the right on a type the caller may not read does not count; the refusal names only the
+    // type it reads
+    let e = blind.post_value("/orders", &op("place", r[0])).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Tag"));
+    let e = blind.post_value("/orders", &op("move", root)).await.unwrap_err();
+    assert_eq!(refusal(e), json!("t:Tag"));
+}
+
+/// An object created in an explicit transaction moves in a later request of the same
+/// transaction by the right on the type it was created with: every type it carries there counts
+/// as original. In the order that creates an object, `create` in the target room serves as
+/// `place`.
+#[tokio::test]
+async fn an_object_created_in_a_transaction_moves_by_its_type() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let (a, mover) = env.person("case-mover", &[]).await;
+    env.admin.assign("t:case-mover", a).await.unwrap();
+    let r = rooms_under(&env, root, &["one", "two"]).await;
+    let v = mover.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "in a transaction"}}}]);
+    let v = mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let x = v["created"]["c"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "place", "id": x, "room": r[0].to_string()}, {"op": "remove", "id": x, "room": root.to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let ops = json!([{"op": "move", "id": x, "room": r[1].to_string()}]);
+    mover.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    mover.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+    assert_eq!(env.admin.get_object(x.parse().unwrap(), None).await.unwrap().rooms, vec![r[1]]);
+    // created and moved in one order with `create` and no `place`
+    let (b, maker) = env.person("case-maker", &[]).await;
+    env.admin.assign("t:case-maker", b).await.unwrap();
+    let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": "moved at once"}}},
+        {"op": "move", "id": "c", "room": r[0].to_string()}]);
+    let v = maker.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let y: Uuid = v["created"]["c"].as_str().unwrap().parse().unwrap();
+    assert_eq!(env.admin.get_object(y, None).await.unwrap().rooms, vec![r[0]]);
+}
+
+/// An object created in an explicit transaction of several requests gets its first version at
+/// the end of the transaction: the types it is created with there are its original types, and
+/// the right on one of them deletes or freezes it (also `_may`).
+#[tokio::test]
+async fn a_whole_created_in_a_transaction_keeps_its_original_types() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let mut ids = vec![];
+    for title in ["deleted", "frozen"] {
+        let v = env.admin.post_value("/transactions", &json!({})).await.unwrap();
+        let t = v["id"].as_str().unwrap().to_string();
+        let ops = json!([{"op": "create", "ref": "c", "types": {"t:Case": {"title": title}}}]);
+        let v = env.admin.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+        let id: Uuid = v["created"]["c"].as_str().unwrap().parse().unwrap();
+        let ops = json!([{"op": "update", "id": id, "types": {"t:Case": {"title": format!("{title}!")}}}]);
+        env.admin.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+        env.admin.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+        let m = case_ender.get_object(id, None).await.unwrap().may.unwrap();
+        assert!(m.delete && m.freeze, "{m:?}");
+        ids.push(id);
+    }
+    end_whole(&case_ender, ids[0], "delete").await.unwrap();
+    end_whole(&case_ender, ids[1], "freeze").await.unwrap();
+    // in a later request of the same transaction, before its end
+    let (b, maker) = env.person("case-maker", &[]).await;
+    env.admin.assign("t:case-maker", b).await.unwrap();
+    let v = maker.post_value("/transactions", &json!({})).await.unwrap();
+    let t = v["id"].as_str().unwrap().to_string();
+    let ops = json!([{"op": "create", "ref": "a", "types": {"t:Case": {"title": "a"}}},
+        {"op": "create", "ref": "b", "types": {"t:Case": {"title": "b"}}}]);
+    let v = maker.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    let (x, y) = (v["created"]["a"].as_str().unwrap().to_string(), v["created"]["b"].as_str().unwrap().to_string());
+    let ops = json!([{"op": "delete", "id": x}, {"op": "freeze", "id": y}]);
+    maker.post_value("/orders", &json!({"ops": ops, "transaction": t})).await.unwrap();
+    maker.post_value(&format!("/transactions/{t}/end"), &json!({})).await.unwrap();
+}
+
+/// A type implied at creation (brought by another) is carried since the creation: attached
+/// explicitly later, without a break, it counts as an original type. Gone with the type that
+/// brought it and attached again, it is a later type; so is one whose rows have a gap.
+#[tokio::test]
+async fn an_implied_type_counts_only_while_carried_without_a_break() {
+    let env = env().await;
+    let (a, case_ender) = env.person("case-ender", &[]).await;
+    env.admin.assign("t:case-ender", a).await.unwrap();
+    let admin = &env.admin;
+    let may_delete = async |id: Uuid| case_ender.get_object(id, None).await.unwrap().may.unwrap().delete;
+    let create = async |types: Value| {
+        let mut o = Order::new();
+        o.create("s", None, types);
+        admin.order(&o).await.unwrap().created["s"]
+    };
+    let attach_case = async |id: Uuid| {
+        let mut o = Order::new();
+        o.attach(id, "t:Case", json!({"title": "c"}));
+        admin.order(&o).await.unwrap();
+    };
+    // implied at creation, explicit later: carried since the creation
+    let x = create(json!({"t:CaseKit": {"kit": "k"}})).await;
+    assert!(!may_delete(x).await, "the right on an implied type alone does not count");
+    attach_case(x).await;
+    assert!(may_delete(x).await);
+    end_whole(&case_ender, x, "delete").await.unwrap();
+    // gone with the kit, attached again: a later type
+    let y = create(json!({"t:CaseKit": {"kit": "k"}, "t:Tag": {"word": "w"}})).await;
+    let mut o = Order::new();
+    o.detach(y, "t:CaseKit");
+    admin.order(&o).await.unwrap();
+    attach_case(y).await;
+    assert!(!may_delete(y).await);
+    assert_eq!(end_whole(&case_ender, y, "delete").await, Err(Some("rights.denied".into())));
+    // rows with a gap (no detach recorded): a later type as well
+    let z = create(json!({"t:Case": {"title": "c"}})).await;
+    assert!(may_delete(z).await);
+    let c = env.store.client().await.unwrap();
+    c.batch_execute(&format!(
+        "UPDATE object_type SET valid_to = valid_from + 1 WHERE object_id = '{z}' AND type_name = 't:Case'; \
+         INSERT INTO object_type (tenant_id, object_id, type_name, implied, valid_from) SELECT tenant_id, object_id, type_name, false, \
+         valid_from + 2 FROM object_type WHERE object_id = '{z}' AND type_name = 't:Case'"
+    ))
+    .await
+    .unwrap();
+    assert!(!may_delete(z).await);
+}
+
+/// A part the caller cannot read, locked by someone else (an open transaction that wrote it, a
+/// lock), stops the delete of its whole with 409 `lock.held`, naming neither the part nor the
+/// holder; not with `rights.denied` as if the whole were unknown.
+#[tokio::test]
+async fn a_locked_part_the_caller_cannot_read_stops_the_delete_as_a_lock() {
+    let env = env().await;
+    let ops = json!([
+        {"op": "create", "ref": "s", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"}
+    ]);
+    let v = env.admin.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let (scan, page) = (v["created"]["s"].as_str().unwrap().to_string(), v["created"]["p"].as_str().unwrap().to_string());
+    env.admin.post_value("/locks", &json!({"objects": [page], "mode": "write", "ttl": 60})).await.unwrap();
+    let (a, ender) = env.person("scan-ender", &[]).await;
+    env.admin.assign("t:scan-ender", a).await.unwrap();
+    let e = ender.post_value("/orders", &json!({"ops": [{"op": "delete", "id": scan}]})).await.unwrap_err();
+    let i3cm_client::ClientError::Api { status, params, .. } = &e else { panic!("{e:?}") };
+    assert_eq!((*status, e.error_id()), (409, Some("lock.held")), "{e:?}");
+    assert!(params.get("id").is_none() && params.get("holder").is_none(), "{e:?}");
+}
+
+/// The rooms that count for deleting a whole are all of its live placements, as before the
+/// transition rule: a page that lies in a room only through its scan is deleted by who may delete
+/// pages there.
+#[tokio::test]
+async fn delete_a_whole_in_a_room_it_lies_in_through_its_whole() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let ops = json!([
+        {"op": "create", "ref": "a", "room": root, "types": {"base:Room": {"name": "ra"}}},
+        {"op": "create", "ref": "b", "room": root, "types": {"base:Room": {"name": "rb"}}},
+        {"op": "create", "ref": "s", "room": "a", "types": {"t:Scan": {"label": "whole"}}},
+        {"op": "create", "ref": "p", "room": "b", "types": {"t:Page": {"n": 1}}},
+        {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s"}
+    ]);
+    let v = env.admin.post_value("/orders", &json!({"ops": ops})).await.unwrap();
+    let uuid = |k: &str| -> Uuid { v["created"][k].as_str().unwrap().parse().unwrap() };
+    let (ra, page) = (uuid("a"), uuid("p"));
+    let view = env.admin.get_q_value(&format!("/objects/{page}"), &[]).await.unwrap();
+    assert!(view["placements"].as_array().unwrap().contains(&json!({"room": ra.to_string(), "origin": "whole"})), "{view}");
+    let (u, uc) = env.person("page-ender", &[]).await;
+    env.admin.assign_in("t:page-ender", u, ra).await.unwrap();
+    assert!(uc.get_object(page, None).await.unwrap().may.unwrap().delete);
+    end_whole(&uc, page, "delete").await.unwrap();
+}
+
+/// c) A facet never counts for the whole: the right on it, attached later or from the start,
+/// detaches it, and deletes or freezes nothing else.
+#[tokio::test]
+async fn a_facet_right_never_ends_the_whole() {
+    let env = env().await;
+    let (a, marker) = env.person("mark-ender", &[]).await;
+    env.admin.assign("t:mark-ender", a).await.unwrap();
+    let later = case_with(&env, &[("t:CaseMark", json!({"mark": "m"}))]).await;
+    let mut o = Order::new();
+    o.create("c", None, json!({"t:Case": {"title": "marked"}, "t:CaseMark": {"mark": "m"}}));
+    let born = env.admin.order(&o).await.unwrap().created["c"];
+    for x in [later, born] {
+        let m = marker.get_object(x, None).await.unwrap().may.unwrap();
+        assert!(!m.delete && !m.freeze, "{m:?}");
+        assert_eq!(end_whole(&marker, x, "delete").await, Err(Some("rights.denied".into())));
+        assert_eq!(end_whole(&marker, x, "freeze").await, Err(Some("rights.denied".into())));
+        let mut o = Order::new();
+        o.detach(x, "t:CaseMark");
+        marker.order(&o).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4063,6 +4616,756 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// Only a person's own account holds an office session: an agent and a module's carrier get
+/// 403 `wopi.person_only`, a pass of an agent that exists from before is refused as unknown and
+/// ended by the start, a person's pass stays.
+#[tokio::test]
+async fn wopi_is_for_persons_only() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let agent = env
+        .admin
+        .order(Order::new().create("a", None, json!({"base:AgentAccount": {"login": "wopi-bot", "purpose": "test"}})))
+        .await
+        .unwrap()
+        .created["a"];
+    let bot = env.admin.with_token(&env.admin.create_token(agent).await.unwrap());
+    for mode in ["view", "edit"] {
+        let (code, v) = session(&bot, doc, mode).await;
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("wopi.person_only")), "{v}");
+    }
+    // a module's carrier (a token only tests can make for it)
+    let keeper = env.store.module_carrier(env.init.tenant, "t", "t:keeper").await.unwrap();
+    let as_keeper = env.admin.with_token(&env.store.test_token_unguarded(env.init.tenant, keeper, Some(1)).await.unwrap().token);
+    let (code, v) = session(&as_keeper, doc, "view").await;
+    assert_eq!((code, v["error_id"].as_str()), (403, Some("wopi.person_only")), "{v}");
+    // a person still opens the office
+    let mine = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", &mine, &[], vec![], None).await.status().as_u16(), 200);
+    // a pass of the agent from before this rule: refused at once, ended by the start
+    let old = format!("{:064x}", Uuid::new_v4().as_u128());
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "INSERT INTO wopi_session (tenant_id, hash, account, object_id, mode, expires_at) VALUES ($1, $2, $3, $4, 'edit', now() + interval '1 hour')",
+        &[&env.init.tenant, &i3cm_store::wopi::token_hash(&old), &agent, &doc],
+    )
+    .await
+    .unwrap();
+    let r = office.call(reqwest::Method::GET, doc, "", &old, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.bad_token");
+    env.store.end_wopi_sessions_of_non_persons().await.unwrap();
+    let left = |account: Uuid| {
+        let c = &c;
+        let tenant = env.init.tenant;
+        async move {
+            c.query_one("SELECT count(*) FROM wopi_session WHERE tenant_id=$1 AND account=$2", &[&tenant, &account])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(left(agent).await, 0, "the agent's pass ended");
+    assert_eq!(left(env.init.admin_account).await, 1, "the person's pass stays");
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", &mine, &[], vec![], None).await.status().as_u16(), 200);
+}
+
+// ---- save conflicts (refused saves of the office kept apart) -------------------------------
+
+/// A request of `c` on the API with an optional JSON body and extra headers: status and body.
+async fn sc_call(c: &Client, method: reqwest::Method, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut r = reqwest::Client::new().request(method, format!("{}/v1{path}", c.base_url())).bearer_auth(c.token());
+    for (k, v) in headers {
+        r = r.header(*k, *v);
+    }
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let resp = r.send().await.unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap_or_default())
+}
+
+/// The caller's open save conflicts (`query`: `?original=…` and so on).
+async fn open_cases(c: &Client, query: &str) -> Vec<Value> {
+    let (code, v) = sc_call(c, reqwest::Method::GET, &format!("/save-conflicts{query}"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    v["cases"].as_array().cloned().unwrap_or_default()
+}
+
+/// The case the office's answer names (`X-I3cm-Save-Conflict`).
+fn case_of(r: &reqwest::Response) -> Option<Uuid> {
+    r.headers().get("x-i3cm-save-conflict").map(|v| Uuid::parse_str(v.to_str().unwrap()).unwrap())
+}
+
+/// The one open case of `c` with id `id`.
+async fn case_by_id(c: &Client, id: Uuid) -> Value {
+    open_cases(c, "").await.into_iter().find(|x| x["id"] == json!(id)).unwrap_or_else(|| panic!("case {id} is open"))
+}
+
+/// The person's own room, if the kernel made it.
+async fn own_room(env: &Env, account: Uuid) -> Option<Uuid> {
+    let c = env.store.client().await.unwrap();
+    c.query_opt("SELECT room_id FROM person_room WHERE tenant_id=$1 AND account=$2", &[&env.init.tenant, &account])
+        .await
+        .unwrap()
+        .map(|r| r.get(0))
+}
+
+/// A person who may read and write scans (and, with `reader`, read them through a second
+/// assignment): (id, client, the assignments).
+async fn scan_editor(env: &Env, login: &str, reader: bool) -> (Uuid, Client, Vec<Uuid>) {
+    let (pid, person) = env.person(login, &[]).await;
+    let mut asg = vec![env.admin.assign("t:scan-editor", pid).await.unwrap()];
+    if reader {
+        asg.push(env.admin.assign("t:scan-not-pages", pid).await.unwrap());
+    }
+    (pid, person, asg)
+}
+
+/// Decision 0049, tests 1 to 3: a regular save the kernel refuses becomes an open case in the
+/// person's own room (made for it), with the answer the office knows and `X-I3cm-Save-Conflict`:
+/// frozen, another lock id, an API lock, the right withdrawn (the body is read), outdated (with the
+/// version the pass's earlier saves moved to), deleted and unreadable (the name and file name the
+/// person saw, no version).
+#[tokio::test]
+async fn refused_office_saves_are_kept_as_save_conflicts() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, asg) = scan_editor(&env, "sc-keep", true).await;
+    // frozen: the pass was issued before the freeze; the person has no own room yet
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
+    assert_eq!(own_room(&env, pid).await, None);
+    let r = office.put(doc, &t, "", b"frozen edit", &[]).await;
+    assert_eq!(r.status().as_u16(), 401);
+    let frozen = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.view_only");
+    assert!(own_room(&env, pid).await.is_some(), "the kernel made the person's own room");
+    let c = case_by_id(&person, frozen).await;
+    assert_eq!(
+        (c["reason"].as_str(), c["original"].as_str(), c["source"].as_str()),
+        (Some("frozen"), Some(doc.to_string().as_str()), Some("wopi"))
+    );
+    assert_eq!(c["filename"], "brief.docx");
+    assert!(c["versionAtOpen"].is_i64() && c["versionAtSave"].is_i64(), "{c}");
+    assert_eq!(person.get_content(frozen).await.unwrap(), b"frozen edit");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // lock lost: another lock id answers 409 with the current lock
+    let doc2 = scan(&env, b"v1").await;
+    let t2 = token(&person, doc2, "edit").await;
+    assert_eq!(office.post(doc2, &t2, "LOCK", "L1", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc2, &t2, "L2", b"other lock", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "L1");
+    let lost = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, lost).await["reason"], "lock_lost");
+    // an API lock of someone else: lock lost too
+    let doc3 = scan(&env, b"v1").await;
+    let t3 = token(&person, doc3, "edit").await;
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::POST, "/locks", Some(json!({"objects": [doc3.to_string()], "ttl": 60})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    // an autosave is answered as before save conflicts and keeps nothing
+    let r = office.put(doc3, &t3, "", b"api lock", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    assert_eq!(r.headers()["x-wopi-lockfailurereason"], "the file is not locked");
+    let r = office.put(doc3, &t3, "", b"api lock", &[]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let api = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, api).await["reason"], "lock_lost");
+    // the right to write withdrawn (the person still reads): 404, the body is read and kept
+    let doc4 = scan(&env, b"v1").await;
+    let t4 = token(&person, doc4, "edit").await;
+    assert_eq!(office.post(doc4, &t4, "LOCK", "D", &[]).await.status().as_u16(), 200);
+    env.admin.unassign(asg[0]).await.unwrap();
+    let r = office.put(doc4, &t4, "D", b"no right", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let denied = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, denied).await["reason"], "denied");
+    assert_eq!(person.get_content(denied).await.unwrap(), b"no right");
+    assert_eq!(env.admin.get_content(doc4).await.unwrap(), b"v1");
+    let editor = env.admin.assign("t:scan-editor", pid).await.unwrap();
+    // outdated: the pass's earlier saves moved its version; then the office saw an old state
+    let doc5 = scan(&env, b"v1").await;
+    let t5 = token(&person, doc5, "edit").await;
+    assert_eq!(office.post(doc5, &t5, "LOCK", "O", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc5, &t5, "O", b"s1", &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    let saved: i64 = r.headers()["x-wopi-itemversion"].to_str().unwrap().parse().unwrap();
+    let r = office.put(doc5, &t5, "O", b"s2", &[("X-COOL-WOPI-Timestamp", "2001-01-01T00:00:00.000000Z")]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    let out = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["COOLStatusCode"], 1010);
+    let c = case_by_id(&person, out).await;
+    assert_eq!(
+        (c["reason"].as_str(), c["versionAtOpen"].as_i64(), c["versionAtSave"].as_i64()),
+        (Some("outdated"), Some(saved), Some(saved))
+    );
+    // deleted, after a rename and a save by someone else: 404, unreadable, the old file name, no
+    // version of the original
+    let doc6 = scan(&env, b"v1").await;
+    let t6 = token(&person, doc6, "edit").await;
+    let mut o = Order::new();
+    o.update(doc6, json!({"t:Scan": {"label": "renamed"}}));
+    o.content(doc6, b"theirs", "text/plain", Some("renamed.txt"));
+    env.admin.order(&o).await.unwrap();
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "delete", "id": doc6}]})).await.unwrap();
+    let r = office.put(doc6, &t6, "", b"mine", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let gone = case_of(&r).expect("kept apart");
+    let c = case_by_id(&person, gone).await;
+    assert_eq!((c["reason"].as_str(), c["filename"].as_str()), (Some("unreadable"), Some("brief.docx")));
+    assert!(c["versionAtSave"].is_null(), "{c}");
+    assert!(c["originalName"].as_str().is_some_and(|n| !n.is_empty() && !n.contains("renamed")), "the name the person saw: {c}");
+    assert_eq!(c["mediaType"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+    // the read right withdrawn: indistinguishable from deleted
+    let doc7 = scan(&env, b"v1").await;
+    let t7 = token(&person, doc7, "edit").await;
+    env.admin.unassign(editor).await.unwrap();
+    env.admin.unassign(asg[1]).await.unwrap();
+    let r = office.put(doc7, &t7, "", b"mine too", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let hidden = case_of(&r).expect("kept apart");
+    let c = case_by_id(&person, hidden).await;
+    assert_eq!(c["reason"], "unreadable");
+    assert!(c["versionAtSave"].is_null(), "{c}");
+    // the list: newest first, one original, paging
+    assert_eq!(open_cases(&person, "").await.len(), 7);
+    assert_eq!(open_cases(&person, &format!("?original={doc2}")).await.len(), 1);
+    let first = open_cases(&person, "?limit=2").await;
+    assert_eq!(first[0]["id"], json!(hidden), "newest first");
+    let (_, page) = sc_call(&person, reqwest::Method::GET, "/save-conflicts?limit=2", None, &[]).await;
+    let next = page["next"].as_str().unwrap().to_string();
+    let rest = open_cases(&person, &format!("?limit=10&after={next}")).await;
+    assert_eq!(rest.len(), 5);
+    let far = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(open_cases(&person, &format!("?since={far}")).await.is_empty());
+    // nobody else sees them, nor pages after one of them (as after an unknown id)
+    assert!(open_cases(&env.admin, "").await.is_empty());
+    let (oid, other) = env.person("sc-keep-other", &[]).await;
+    keep_case(&env, oid, doc, b"theirs").await;
+    for a in [hidden, Uuid::new_v4()] {
+        let (code, v) = sc_call(&other, reqwest::Method::GET, &format!("/save-conflicts?after={a}"), None, &[]).await;
+        assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.bad_after")), "{v}");
+    }
+}
+
+/// Decision 0049, tests 4 to 7: an expired pass still keeps a regular save apart (401, lock lost,
+/// nothing written); a pass long gone, an unknown token, a deactivated account, a bad proof, a
+/// refused autosave and a view pass keep nothing. The same save again is the same case without a
+/// new version (also twice at once); new bytes in the same pass are versions of it; a new pass
+/// makes a second case. A later save of the pass with exactly the case's bytes ends the case.
+#[tokio::test]
+async fn one_case_per_pass_and_what_keeps_nothing() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-pass", false).await;
+    let c = env.store.client().await.unwrap();
+    let expire = async |t: &str, ago: &str| {
+        let h = i3cm_store::wopi::token_hash(t);
+        c.execute(&format!("UPDATE wopi_session SET expires_at = now() - interval '{ago}' WHERE hash=$1"), &[&h]).await.unwrap();
+    };
+    // expired an hour ago: 401 as before, lock lost, the original untouched
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    expire(&t, "1 hour").await;
+    let r = office.put(doc, &t, "", b"late", &[]).await;
+    assert_eq!(r.status().as_u16(), 401);
+    let late = case_of(&r).expect("kept apart");
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
+    assert_eq!(case_by_id(&person, late).await["reason"], "lock_lost");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // ended more than a day ago, an unknown token: nothing
+    let t = token(&person, doc, "edit").await;
+    expire(&t, "2 days").await;
+    let r = office.put(doc, &t, "", b"too late", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    let r = office.put(doc, "0000", "", b"who", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    // a bad proof: nothing
+    let t = token(&person, doc, "edit").await;
+    let r = office
+        .call(
+            reqwest::Method::POST,
+            doc,
+            "/contents",
+            &t,
+            &[("X-WOPI-Override", "PUT")],
+            b"forged".to_vec(),
+            Some(("AAAA".into(), ticks_now(0))),
+        )
+        .await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (500, None));
+    // a refused autosave: nothing; a view pass: nothing
+    assert_eq!(office.post(doc, &t, "LOCK", "A", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc, &t, "B", b"auto", &[("X-COOL-WOPI-IsAutosave", "true")]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    let v = token(&person, doc, "view").await;
+    let r = office.put(doc, &v, "A", b"viewer", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    // the same refused save three times, and twice at once: one case, one version
+    let r = office.put(doc, &t, "B", b"same", &[]).await;
+    let one = case_of(&r).expect("kept apart");
+    let versions = async |id: Uuid| person.versions(id).await.unwrap().len();
+    let n = versions(one).await;
+    for _ in 0..2 {
+        assert_eq!(case_of(&office.put(doc, &t, "B", b"same", &[]).await), Some(one));
+    }
+    let (a, b) = tokio::join!(office.put(doc, &t, "B", b"same", &[]), office.put(doc, &t, "B", b"same", &[]));
+    assert_eq!((case_of(&a), case_of(&b)), (Some(one), Some(one)));
+    assert_eq!(versions(one).await, n, "the same bytes write nothing");
+    // new bytes in the same pass: versions of the case, the earlier ones in its history
+    assert_eq!(case_of(&office.put(doc, &t, "B", b"second", &[]).await), Some(one));
+    assert_eq!(case_of(&office.put(doc, &t, "B", b"third", &[]).await), Some(one));
+    assert_eq!(versions(one).await, n + 2);
+    assert_eq!(person.get_content(one).await.unwrap(), b"third");
+    let first_version = person.versions(one).await.unwrap()[0].version;
+    assert_eq!(person.get_content_at(one, first_version).await.unwrap(), b"same", "the person reads earlier versions");
+    // twice at once with new bytes: still one case
+    let (a, b) = tokio::join!(office.put(doc, &t, "B", b"fourth", &[]), office.put(doc, &t, "B", b"fifth", &[]));
+    assert_eq!((case_of(&a), case_of(&b)), (Some(one), Some(one)));
+    // a new pass: a second case
+    let t2 = token(&person, doc, "edit").await;
+    let two = case_of(&office.put(doc, &t2, "B", b"other pass", &[]).await).expect("kept apart");
+    assert_ne!(one, two);
+    // overwrite with earlier bytes of the case, or with other bytes: the case stays
+    let r = office.put(doc, &t, "A", b"second", &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(open_cases(&person, "").await.iter().filter(|x| x["id"] == json!(one)).count(), 1);
+    // overwrite with exactly the case's bytes: the case ends without a second write
+    let current = person.get_content(one).await.unwrap();
+    let before = env.admin.versions(doc).await.unwrap().len();
+    let r = office.put(doc, &t, "A", &current, &[]).await;
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(env.admin.versions(doc).await.unwrap().len(), before + 1);
+    let left: Vec<Value> = open_cases(&person, "").await;
+    assert!(left.iter().all(|x| x["id"] != json!(one)), "the case ended: {left:?}");
+    assert!(left.iter().any(|x| x["id"] == json!(two)), "the other pass's case stays");
+    let ended: Option<String> = c
+        .query_one(
+            "SELECT t.function FROM object o JOIN txn t ON t.tenant_id=o.tenant_id AND t.id=o.last_txn WHERE o.tenant_id=$1 AND o.id=$2",
+            &[&env.init.tenant, &one],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ended.as_deref(), Some("accept"));
+    // a deactivated account: nothing
+    let t3 = token(&person, doc, "edit").await;
+    let mut o = Order::new();
+    o.update(pid, json!({"base:PersonAccount": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    let r = office.put(doc, &t3, "A", b"inactive", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+}
+
+/// Decision 0049, tests 10 to 13: `accept` writes the case as the original's new version and
+/// ends it (refused while an office lock runs or with another version, `expectVersion` required);
+/// `keep` makes a new object with the case's bytes by their hash under the person's `create`
+/// right (refused into a personal room, without a content type, with a kernel type); `discard`
+/// ends it. The person reads the case and its versions and changes nothing of it; nobody else
+/// reads it. A redaction leaves the case alone; after the original is purged `accept` finds
+/// nothing, `keep` still works.
+#[tokio::test]
+async fn cases_end_by_accept_keep_or_discard_and_stay_read_only() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-end", false).await;
+    // a case by a lost lock
+    let make = async |bytes: &[u8]| {
+        let doc = scan(&env, b"v1").await;
+        let t = token(&person, doc, "edit").await;
+        assert_eq!(office.post(doc, &t, "LOCK", "K1", &[]).await.status().as_u16(), 200);
+        let r = office.put(doc, &t, "K2", bytes, &[]).await;
+        (doc, t, case_of(&r).expect("kept apart"))
+    };
+    let (doc, t, case) = make(b"accept me").await;
+    // accept: expectVersion is required; refused while the office lock runs; then it writes
+    let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.expect_version_required")), "{v}");
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver - 1})), &[])
+            .await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("version.changed")), "{v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1, "a refusal leaves the case open");
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"accept me");
+    let last = env.admin.versions(doc).await.unwrap().last().cloned().unwrap();
+    assert_eq!(last.account, Some(pid), "the person's version: {last:?}");
+    assert!(open_cases(&person, "").await.is_empty());
+    // keep: into a room with create; refused into the personal room, without content, with a kernel type
+    let (_, _, case) = make(b"keep me").await;
+    let keep = async |case: Uuid, body: Value| {
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/keep"), Some(body), &[]).await
+    };
+    let room = own_room(&env, pid).await.unwrap();
+    let (code, v) = keep(case, json!({"room": room, "types": ["t:Scan"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("personal.type_not_allowed")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": ["t:Page"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (400, Some("saveconflict.no_content_type")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": ["t:Scan", "base:SaveConflict"]})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("saveconflict.kernel_only")), "{v}");
+    let (_, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "kept"}}})).await;
+    assert_eq!(v["error_id"], "rights.denied", "no create: {v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    env.admin.assign("t:page-place-blocked-tsub", pid).await.unwrap();
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "kept"}}})).await;
+    assert_eq!(code, 200, "{v}");
+    let kept = Uuid::parse_str(v["created"].as_str().unwrap()).unwrap();
+    assert_eq!(person.get_content(kept).await.unwrap(), b"keep me");
+    assert!(open_cases(&person, "").await.is_empty());
+    // discard
+    let (_, _, case) = make(b"drop me").await;
+    let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(open_cases(&person, "").await.is_empty());
+    let (code, _) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!(code, 404);
+    // read-only: the person reads, writes nothing; a pass for edit is a view pass
+    let (_, t, case) = make(b"read only").await;
+    let _ = t;
+    assert_eq!(person.get_content(case).await.unwrap(), b"read only");
+    let mut o = Order::new();
+    o.update(case, json!({"base:SaveConflict": {"text": "mine"}}));
+    assert_eq!(person.order(&o).await.unwrap_err().error_id(), Some("rights.denied"));
+    let (code, v) = content_call(&person, reqwest::Method::PUT, &format!("/v1/objects/{case}/content"), None).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    assert_eq!(session(&person, case, "edit").await.1["mode"], "view");
+    let (code, v) = sc_call(&person, reqwest::Method::DELETE, &format!("/objects/{case}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("saveconflict.use_discard")), "{v}");
+    // nobody else reads it, the administrator neither
+    let (_, other) = env.person("sc-other", &[]).await;
+    assert_eq!(other.get_object(case, None).await.unwrap_err().status(), Some(404));
+    assert_eq!(env.admin.get_object(case, None).await.unwrap_err().status(), Some(404));
+    let (code, v) = sc_call(&env.admin, reqwest::Method::POST, &format!("/save-conflicts/{case}/discard"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("saveconflict.not_found")), "{v}");
+    // only the kernel attaches the types of a case, whatever a profile grants
+    let mut o = Order::new();
+    o.create("x", None, json!({"base:SavedDocument": {}}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("saveconflict.kernel_only"));
+    let plain = scan(&env, b"plain").await;
+    let mut o = Order::new();
+    o.attach(plain, "base:SaveConflict", json!({}));
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("saveconflict.kernel_only"));
+    // a redaction of the original (it freezes it) leaves the case as it is
+    let (doc, t, case) = make(b"after redaction").await;
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let r = i3cm_store::redact::Redaction::parse(&json!({"object": doc, "reason": "test", "attributes": {"t:Scan.label": "redacted"}}))
+        .unwrap();
+    env.store.redact(env.init.tenant, &r, false, "test").await.unwrap();
+    assert_eq!(person.get_content(case).await.unwrap(), b"after redaction");
+    assert_eq!(case_by_id(&person, case).await["reason"], "lock_lost");
+    // after a purge of the original accept finds nothing, keep still works
+    let (doc, t, case) = make(b"after purge").await;
+    assert_eq!(office.post(doc, &t, "UNLOCK", "K1", &[]).await.status().as_u16(), 200);
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, doc, Some(&name), "test").await.unwrap();
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": 1})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+    let (code, v) = keep(case, json!({"room": env.init.root_room, "types": {"t:Scan": {"label": "rescued"}}})).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// Decision 0049, tests 15 and 18: deleting an account with open cases is refused once and goes
+/// through confirmed (order and header); the limits of open cases and their bytes keep nothing
+/// more (the office gets its answer without the header, the body unread before the count).
+#[tokio::test]
+async fn account_delete_and_limits_of_save_conflicts() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (pid, person, _) = scan_editor(&env, "sc-limit", false).await;
+    let doc = scan(&env, b"v1").await;
+    let lost = async |t: &str, bytes: &[u8]| office.put(doc, t, "nolock", bytes, &[]).await;
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "Z", &[]).await.status().as_u16(), 200);
+    let first = case_of(&lost(&t, b"one").await).expect("kept apart");
+    // more bytes than allowed in all versions: nothing more kept
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "UPDATE content SET size = $2 WHERE tenant_id=$1 AND object_id=$3",
+        &[&env.init.tenant, &(i3cm_store::save_conflicts::MAX_SAVE_CONFLICT_BYTES - 2), &first],
+    )
+    .await
+    .unwrap();
+    let r = lost(&t, b"too big").await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    c.execute("UPDATE content SET size = 3 WHERE tenant_id=$1 AND object_id=$2", &[&env.init.tenant, &first]).await.unwrap();
+    // up to the number of open cases (each pass its own)
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    for i in 1..i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS {
+        let src = i3cm_store::save_conflicts::SaveSource {
+            source: "wopi",
+            session: Uuid::new_v4(),
+            original: doc,
+            version_at_open: None,
+            name: None,
+            filename: None,
+            media_type: None,
+        };
+        let refusal = i3cm_store::save_conflicts::Refusal {
+            reason: i3cm_store::save_conflicts::Reason::Denied,
+            text: "test".into(),
+            version_at_save: None,
+        };
+        let k = env.store.keep_refused_save(&ctx, &src, &refusal, format!("case {i}").as_bytes()).await.unwrap();
+        assert!(matches!(k, i3cm_store::save_conflicts::Kept::Case(_)), "{i}: {k:?}");
+    }
+    assert_eq!(open_cases(&person, "?limit=500").await.len() as i64, i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS);
+    // the 101st: the usual answer without the header (after the body, and before it when the
+    // save is refused before)
+    let t2 = token(&person, doc, "edit").await;
+    let r = lost(&t2, b"one more").await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (409, None));
+    let frozen = scan(&env, b"v1").await;
+    let tf = token(&person, frozen, "edit").await;
+    env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": frozen}]})).await.unwrap();
+    let r = office.put(frozen, &tf, "", b"frozen", &[]).await;
+    assert_eq!((r.status().as_u16(), case_of(&r)), (401, None));
+    // a new version of an existing case still goes
+    assert_eq!(case_of(&lost(&t, b"two").await), Some(first));
+    // account delete: refused once, listing the cases; a dry run says the same
+    let (code, v) = sc_call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("account.open_save_conflicts")), "{v}");
+    assert_eq!(v["params"]["total"], json!(i3cm_store::save_conflicts::MAX_SAVE_CONFLICTS));
+    assert_eq!(v["params"]["cases"].as_array().unwrap().len(), 100);
+    let one = &v["params"]["cases"][0];
+    assert_eq!(one["account"], json!(pid), "{one}");
+    assert!(one.get("text").is_none() && one.get("originalName").is_none(), "{one}");
+    // confirmed by the header
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[("I3cm-Confirm", "save-conflicts")]).await;
+    assert!(matches!(code, 200 | 204), "{code} {v}");
+    let n: i64 = c
+        .query_one(
+            &format!(
+                "SELECT count(*) FROM {} WHERE tenant_id=$1 AND valid_to IS NULL AND deleted_at IS NULL",
+                i3cm_store::schema::type_table(env.store.model.require_type(i3cm_core::catalog::SAVE_CONFLICT).unwrap())
+            ),
+            &[&env.init.tenant],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0, "the cases ended with the account");
+    // confirmed in the order, and purging the account removes them with its room
+    let (qid, q, _) = scan_editor(&env, "sc-limit-2", false).await;
+    let doc2 = scan(&env, b"v1").await;
+    let tq = token(&q, doc2, "edit").await;
+    assert_eq!(office.post(doc2, &tq, "LOCK", "Q", &[]).await.status().as_u16(), 200);
+    assert!(case_of(&office.put(doc2, &tq, "R", b"q", &[]).await).is_some());
+    let (code, v) = sc_call(
+        &env.admin,
+        reqwest::Method::POST,
+        "/orders",
+        Some(json!({"ops": [{"op": "delete", "id": qid}], "confirm": ["save-conflicts"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let (rid, r_person, _) = scan_editor(&env, "sc-limit-3", false).await;
+    let tr = token(&r_person, doc2, "edit").await;
+    let case = case_of(&office.put(doc2, &tr, "R", b"r", &[]).await).expect("kept apart");
+    let name = env.store.tenant_name(env.init.tenant).await.unwrap();
+    env.store.purge_object(&name, rid, Some(&name), "test").await.unwrap();
+    let left: i64 =
+        c.query_one("SELECT count(*) FROM object WHERE tenant_id=$1 AND id=$2", &[&env.init.tenant, &case]).await.unwrap().get(0);
+    assert_eq!(left, 0, "purged with the account's room");
+}
+
+/// Keep `bytes` as a save conflict of the person `pid` on `original` (the kernel's call the
+/// office makes), answering the case.
+async fn keep_case(env: &Env, pid: Uuid, original: Uuid, bytes: &[u8]) -> Uuid {
+    use i3cm_store::save_conflicts::{Kept, Reason, Refusal, SaveSource};
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let src = SaveSource {
+        source: "wopi",
+        session: Uuid::new_v4(),
+        original,
+        version_at_open: None,
+        name: None,
+        filename: None,
+        media_type: None,
+    };
+    let refusal = Refusal { reason: Reason::Denied, text: "test".into(), version_at_save: None };
+    match env.store.keep_refused_save(&ctx, &src, &refusal, bytes).await.unwrap() {
+        Kept::Case(id) => id,
+        k => panic!("not kept: {k:?}"),
+    }
+}
+
+/// A case kept from a pass made before the upgrade knows no media type and file name: accept
+/// writes its bytes and leaves the original's media type and file name.
+#[tokio::test]
+async fn accept_keeps_the_media_type_and_file_name_a_case_lacks() {
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-old-pass", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"from an old pass").await;
+    let c = env.store.client().await.unwrap();
+    let meta = async |id: Uuid| -> (String, Option<String>) {
+        let r = c
+            .query_one(
+                "SELECT media_type, filename FROM content WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL",
+                &[&env.init.tenant, &id],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    let before = meta(doc).await;
+    assert_eq!(before.1.as_deref(), Some("brief.docx"));
+    assert_eq!(meta(case).await, ("application/octet-stream".to_string(), None));
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let (code, v) =
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"from an old pass");
+    assert_eq!(meta(doc).await, before);
+}
+
+/// A person who holds their own lock on the original accepts with it (`I3cm-Lock`); without it
+/// the lock refuses the accept and the case stays open.
+#[tokio::test]
+async fn accept_under_the_persons_own_lock() {
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-own-lock", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"mine under my lock").await;
+    let (code, v) = sc_call(&person, reqwest::Method::POST, "/locks", Some(json!({"objects": [doc.to_string()], "ttl": 60})), &[]).await;
+    assert_eq!(code, 200, "{v}");
+    let lock = v["lock"].as_str().unwrap().to_string();
+    let ver = env.admin.get_object(doc, None).await.unwrap().version;
+    let accept = async |headers: &[(&str, &str)]| {
+        sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{case}/accept"), Some(json!({"expectVersion": ver})), headers)
+            .await
+    };
+    let (code, v) = accept(&[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("lock.held")), "{v}");
+    assert_eq!(open_cases(&person, "").await.len(), 1);
+    let (code, v) = accept(&[("I3cm-Lock", lock.as_str())]).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"mine under my lock");
+    assert!(open_cases(&person, "").await.is_empty());
+}
+
+/// The limits of a person hold for refused saves of several passes at once: with room for one
+/// more save, two at the same time keep one case and nothing of the other.
+#[tokio::test]
+async fn save_conflict_limits_hold_for_saves_at_once() {
+    use i3cm_store::save_conflicts::{Kept, MAX_SAVE_CONFLICT_BYTES, Reason, Refusal, SaveSource};
+    let env = env().await;
+    let (pid, person, _) = scan_editor(&env, "sc-race", false).await;
+    let doc = scan(&env, b"v1").await;
+    let first = keep_case(&env, pid, doc, b"first").await;
+    // room for 6 more bytes
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "UPDATE content SET size = $2 WHERE tenant_id=$1 AND object_id=$3",
+        &[&env.init.tenant, &(MAX_SAVE_CONFLICT_BYTES - 6), &first],
+    )
+    .await
+    .unwrap();
+    let ctx = env.store.ctx(env.init.tenant, pid).await.unwrap();
+    let refusal = Refusal { reason: Reason::Denied, text: "test".into(), version_at_save: None };
+    for round in 0..3 {
+        let src = || SaveSource {
+            source: "wopi",
+            session: Uuid::new_v4(),
+            original: doc,
+            version_at_open: None,
+            name: None,
+            filename: None,
+            media_type: None,
+        };
+        let (a, b) = (src(), src());
+        let (ka, kb) = tokio::join!(
+            env.store.keep_refused_save(&ctx, &a, &refusal, b"aaaaaa"),
+            env.store.keep_refused_save(&ctx, &b, &refusal, b"bbbbbb")
+        );
+        let kept: Vec<Kept> = vec![ka.unwrap(), kb.unwrap()];
+        let cases: Vec<Uuid> = kept.iter().filter_map(|k| if let Kept::Case(id) = k { Some(*id) } else { None }).collect();
+        assert_eq!(cases.len(), 1, "round {round}: {kept:?}");
+        assert!(kept.contains(&Kept::TooMany), "round {round}: {kept:?}");
+        // end the new case again for the next round
+        let (code, v) = sc_call(&person, reqwest::Method::POST, &format!("/save-conflicts/{}/discard", cases[0]), None, &[]).await;
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
+/// The refusal `account.open_save_conflicts` comes after every right and block of the delete: a
+/// caller who reads the account but may not delete it is refused for the right, and learns
+/// nothing of the cases, in the order, its dry run and the blockers.
+#[tokio::test]
+async fn open_save_conflicts_are_named_only_to_who_may_delete_the_account() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let (pid, _person, _) = scan_editor(&env, "sc-leak", false).await;
+    let doc = scan(&env, b"v1").await;
+    let case = keep_case(&env, pid, doc, b"mine").await;
+    let (rid, reader) = env.person("sc-leak-reader", &[]).await;
+    env.admin.assign("t:read-persons", rid).await.unwrap();
+    reader.get_object(pid, None).await.expect("the reader reads the account");
+    let quiet = |v: &Value| {
+        let s = v.to_string();
+        assert!(!s.contains(&case.to_string()) && v["params"].get("cases").is_none() && v["params"].get("total").is_none(), "{v}");
+    };
+    let (code, v) = sc_call(&reader, reqwest::Method::DELETE, &format!("/objects/{pid}"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    let (code, v) =
+        sc_call(&reader, reqwest::Method::POST, "/orders", Some(json!({"dry_run": true, "ops": [{"op": "delete", "id": pid}]})), &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    let (code, v) = sc_call(&reader, reqwest::Method::GET, &format!("/objects/{pid}/blockers"), None, &[]).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    quiet(&v);
+    // the administrator, who may delete the account, is told
+    let (code, v) =
+        sc_call(&env.admin, reqwest::Method::POST, "/orders", Some(json!({"dry_run": true, "ops": [{"op": "delete", "id": pid}]})), &[])
+            .await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("account.open_save_conflicts")), "{v}");
+    assert_eq!(v["params"]["cases"][0]["id"], json!(case), "{v}");
+    // the blockers of the account's delete are listed, not hidden by its open cases
+    let (code, v) = sc_call(&env.admin, reqwest::Method::GET, &format!("/objects/{pid}/blockers"), None, &[]).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(!v.to_string().contains(&case.to_string()), "{v}");
+}
+
+/// A save with an old timestamp whose lock is lost as well is kept as `lock_lost` (the first of
+/// the reasons), answered 409 with the current lock, not as `outdated`.
+#[tokio::test]
+async fn a_lost_lock_comes_before_an_outdated_state() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (_pid, person, _) = scan_editor(&env, "sc-order", false).await;
+    let doc = scan(&env, b"v1").await;
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "A", &[]).await.status().as_u16(), 200);
+    let r = office.put(doc, &t, "B", b"late", &[("X-COOL-WOPI-Timestamp", "2001-01-01T00:00:00.000000Z")]).await;
+    assert_eq!(r.status().as_u16(), 409);
+    assert_eq!(r.headers()["x-wopi-lock"], "A");
+    let case = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, case).await["reason"], "lock_lost");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+}
+
 /// A request on a content route of the API: status and error body.
 async fn content_call(c: &Client, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
     let mut r = reqwest::Client::new().request(method, format!("{}{path}", c.base_url())).bearer_auth(c.token());
@@ -4204,6 +5507,40 @@ async fn wopi_frozen_document_opens_read_only() {
     assert_eq!(session(&env.admin, other, "edit").await.1["mode"], "edit");
 }
 
+/// A save into a room protected after the office opened the document is refused as a withdrawn
+/// right to write is: 404 `rights.denied` to the office, the body kept as a save conflict with the
+/// reason `denied`; the document stays as it was, and lifting the protection lets saves through
+/// again.
+#[tokio::test]
+async fn wopi_save_in_a_protected_room_becomes_a_save_conflict() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let (_, person, _) = scan_editor(&env, "sc-protect", true).await;
+    let mut o = Order::new();
+    o.create("r", None, json!({"base:Room": {"name": "archive"}}));
+    let room = env.admin.order(&o).await.unwrap().created["r"];
+    let mut o = Order::new();
+    o.create("d", Some(room), json!({"t:Scan": {"label": "doc"}}));
+    o.content("d", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("brief.docx"));
+    let doc = env.admin.order(&o).await.unwrap().created["d"];
+    let t = token(&person, doc, "edit").await;
+    assert_eq!(office.post(doc, &t, "LOCK", "P", &[]).await.status().as_u16(), 200);
+    env.admin.post_value(&format!("/rooms/{room}/protect"), &json!({})).await.unwrap();
+    let r = office.put(doc, &t, "P", b"protected", &[]).await;
+    assert_eq!(r.status().as_u16(), 404);
+    let case = case_of(&r).expect("kept apart");
+    assert_eq!(case_by_id(&person, case).await["reason"], "denied");
+    assert_eq!(person.get_content(case).await.unwrap(), b"protected");
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v1");
+    // a new pass opens for viewing only
+    assert_eq!(session(&person, doc, "edit").await.1["mode"], "view");
+    // lifted: the office's next save under its lock goes through
+    env.admin.post_value(&format!("/rooms/{room}/unprotect"), &json!({})).await.unwrap();
+    assert_eq!(office.put(doc, &t, "P", b"v2", &[]).await.status().as_u16(), 200);
+    assert_eq!(env.admin.get_content(doc).await.unwrap(), b"v2");
+}
+
 /// A reader who may not write gets a view pass when asking for `edit` (not 404), a writer an
 /// edit pass; `_may` of the object tells each of them what they may do now, and a frozen object
 /// answers false for everything but `delete`, which follows the rights as for any whole.
@@ -4231,17 +5568,20 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     let (_, stranger) = env.person("wopi-nobody", &[]).await;
     assert_eq!(session(&stranger, doc, "edit").await.0, 404);
     // _may on an open object
-    let may = |w, d, f, k| i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k) };
-    assert_eq!(reader.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
-    assert_eq!(writer.get_object(doc, None).await.unwrap().may, Some(may(true, false, false, true)));
-    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(true, true, true, true)));
+    // `writeTypes` is looked at on its own below
+    let may =
+        |w, d, f, k| Some(i3cm_client::May { write: w, delete: d, freeze: f, content: Some(k), clone: Some(true), write_types: None });
+    let may_of = |o: i3cm_client::ObjectView| o.may.map(|m| i3cm_client::May { write_types: None, ..m });
+    assert_eq!(may_of(reader.get_object(doc, None).await.unwrap()), may(false, false, false, false));
+    assert_eq!(may_of(writer.get_object(doc, None).await.unwrap()), may(true, false, false, true));
+    assert_eq!(may_of(env.admin.get_object(doc, None).await.unwrap()), may(true, true, true, true));
     // a second explicit type the writer may not write: no `write` (as PATCH needs it), but the
     // content (as the office and a content write need it), and an edit pass
     let mut o = Order::new();
     o.create("s", None, json!({"t:Scan": {"label": "stamped"}, "t:Stamp": {"ink": "red"}}));
     o.content("s", b"v1", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Some("stamped.docx"));
     let stamped = env.admin.order(&o).await.unwrap().created["s"];
-    assert_eq!(writer.get_object(stamped, None).await.unwrap().may, Some(may(false, false, false, true)));
+    assert_eq!(may_of(writer.get_object(stamped, None).await.unwrap()), may(false, false, false, true));
     assert_eq!(session(&writer, stamped, "edit").await.1["mode"], "edit");
     // not on an earlier version
     let ver = env.admin.get_object(doc, None).await.unwrap().version;
@@ -4250,9 +5590,9 @@ async fn wopi_reader_gets_view_pass_and_may_tells() {
     // whole, so the admin keeps `delete`; the writer gets a view pass too
     env.admin.post_value("/orders", &json!({"ops": [{"op": "freeze", "id": doc}]})).await.unwrap();
     for c in [&reader, &writer] {
-        assert_eq!(c.get_object(doc, None).await.unwrap().may, Some(may(false, false, false, false)));
+        assert_eq!(may_of(c.get_object(doc, None).await.unwrap()), may(false, false, false, false));
     }
-    assert_eq!(env.admin.get_object(doc, None).await.unwrap().may, Some(may(false, true, false, false)));
+    assert_eq!(may_of(env.admin.get_object(doc, None).await.unwrap()), may(false, true, false, false));
     assert_eq!(session(&writer, doc, "edit").await.1["mode"], "view");
 }
 
@@ -5238,6 +6578,61 @@ async fn rooms_without_parent_and_the_root() {
     assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("room.root_fixed"));
 }
 
+/// Refused for a block: `rights.denied` for `art` on `type`.
+fn blocked(r: Result<i3cm_store::OrderResult, i3cm_core::BaseError>, art: &str, t: &str, what: &str) {
+    let e = r.err().unwrap_or_else(|| panic!("{what}: refused"));
+    assert_eq!(e.error_id, "rights.denied", "{what}: {e:?}");
+    assert_eq!(
+        (e.params.get("art").and_then(Value::as_str), e.params.get("type").and_then(Value::as_str)),
+        (Some(art), Some(t)),
+        "{what}: {e:?}"
+    );
+}
+
+/// A room of the same order needs no `remove` where it lies, and `create` on rooms in the new
+/// parent serves as `place`, but blocks on either still count: moving it out of a room where a
+/// block on `remove` covers rooms, or into one where a block on `place` does, is refused. A new
+/// object attached as a part follows its whole into its rooms without `place`, but not past a
+/// block on `place` on its type there.
+#[tokio::test]
+async fn blocks_stop_moving_what_the_same_order_created() {
+    let env = env().await;
+    let (root, tsub) = (env.rooms["root"], env.rooms["tsub"]);
+    let room = |o: &mut Order, at: Uuid| {
+        o.create("n", Some(at), json!({"base:Room": {"name": format!("n-{}", Uuid::new_v4().simple())}}));
+    };
+    let mv = |o: &mut Order, to: Uuid| o.ops.push(json!({"op": "move", "id": "n", "room": to}));
+    // a block on `remove` in tsub: created there, the room does not leave
+    let who = holder(&env, "t:room-remove-blocked-tsub").await;
+    let mut o = Order::new();
+    room(&mut o, tsub);
+    mv(&mut o, root);
+    blocked(order_as(&env, who, &o).await, "remove", "base:Room", "out of tsub");
+    let mut o = Order::new();
+    room(&mut o, root);
+    mv(&mut o, tsub);
+    order_as(&env, who, &o).await.expect("out of the root into tsub");
+    // a block on `place` in tsub: `create` there does not serve
+    let who = holder(&env, "t:room-place-blocked-tsub").await;
+    let mut o = Order::new();
+    room(&mut o, root);
+    mv(&mut o, tsub);
+    blocked(order_as(&env, who, &o).await, "place", "base:Room", "into tsub");
+    let mut o = Order::new();
+    room(&mut o, tsub);
+    mv(&mut o, root);
+    order_as(&env, who, &o).await.expect("out of tsub into the root");
+    // a new page attached to a scan in tsub, where a block on `place` covers pages
+    let mut o = Order::new();
+    o.create("s", Some(tsub), json!({"t:Scan": {"label": "scan"}}));
+    let scan = env.admin.order(&o).await.unwrap().created["s"];
+    let who = holder(&env, "t:page-place-blocked-tsub").await;
+    let mut o = Order::new();
+    o.create("p", None, json!({"t:Page": {"n": 1}}));
+    o.link("t:Page.scan", "p", scan);
+    blocked(order_as(&env, who, &o).await, "place", "t:Page", "a new part into tsub");
+}
+
 /// The parent link names rooms at both ends: linking it from or to anything else is refused (it
 /// would move the object); an object becomes or stops being a room only by create and delete.
 #[tokio::test]
@@ -6003,6 +7398,17 @@ async fn first_n_per_group() {
     let e = env.store.event_filter("t:window").unwrap_err();
     assert_eq!((e.error_id.as_str(), e.params["reason"].as_str()), ("filter.not_bindable", Some("first")));
     assert!(env.store.event_filter("t:pending").is_ok(), "its base condition carries events");
+    // the events of the window: who may read its type learns that it carries none, who may
+    // not learns nothing of the filter, as of one that does not exist
+    use i3cm_core::error::ErrorKind;
+    let e = env.store.event_filter_for(&uctx, "t:window").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str()), (ErrorKind::Invalid, "filter.not_bindable"));
+    let (blind, _) = env.person("windowblind", &[]).await;
+    let bctx = env.store.ctx(env.init.tenant, blind).await.unwrap();
+    let e = env.store.event_filter_for(&bctx, "t:window").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str(), e.params.get("reason")), (ErrorKind::NotFound, "filter.unknown", None));
+    let e = env.store.event_filter_for(&bctx, "t:nope").unwrap_err();
+    assert_eq!((e.kind, e.error_id.as_str()), (ErrorKind::NotFound, "filter.unknown"));
     let listed = env.store.named_filters_for(&ctx);
     let w = listed.iter().find(|f| f["name"] == "t:window").unwrap();
     assert_eq!((w["events"].clone(), w["first"]["n"].clone()), (json!(false), json!(2)), "{w}");
@@ -6288,6 +7694,239 @@ async fn create_like_a_model_object() {
     assert!(both(&actx, &lone, i3cm_store::CreateOn::Places).await, "create@A+B as before");
 }
 
+/// An end that takes one link at most is checked at the link itself: a second link to it is
+/// refused at once, even when a later operation of the order would end the first; ending the
+/// first link before making the new one replaces it.
+#[tokio::test]
+async fn a_full_end_refuses_a_second_link_at_once() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "b", "room": root, "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "s1", "room": root, "types": {"t:Sheet": {"n": 1}}},
+        {"op": "create", "ref": "s2", "room": root, "types": {"t:Sheet": {"n": 2}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s1", "to": "b"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (b, s1, s2) = (id("b"), id("s1"), id("s2"));
+    // link first, unlink after: refused at the link, though the end state would hold
+    let (code, e) = post(json!([
+        {"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b},
+        {"op": "unlink", "reference": "t:Sheet.binder", "id": s1, "end": "binder"}
+    ]))
+    .await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("integrity.violated")), "{e}");
+    let viol = &e["params"]["violations"][0];
+    assert_eq!(viol["error_id"], json!("cardinality.violated"), "{e}");
+    assert_eq!((viol["object"].as_str(), viol["end"].as_str(), viol["count"].as_i64()), (Some(b.as_str()), Some("sheets"), Some(2)), "{e}");
+    // the sheet side too: a sheet already in a binder takes no second binder
+    let (code, v) = post(json!([{"op": "create", "ref": "b2", "room": root, "types": {"t:Binder": {"label": "two"}}}])).await;
+    assert_eq!(code, 200, "{v}");
+    let b2 = v["created"]["b2"].as_str().unwrap().to_string();
+    let (code, e) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s1, "to": b2}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["end"].as_str()), (409, Some("binder")), "{e}");
+    // unlink first, then link: the replacement goes through
+    let (code, v) = post(json!([
+        {"op": "unlink", "reference": "t:Sheet.binder", "id": s1, "end": "binder"},
+        {"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// `link` with `replace: true` at a full end of the target side: the link there ends (as an
+/// `unlink` would end it) and the new one is made, in one step; where no end is full it is a
+/// plain link.
+#[tokio::test]
+async fn a_replacing_link_ends_the_link_at_a_full_end() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let tok = env.init.token.clone();
+    let post = |ops: Value| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let ends = |x: String, end: &'static str| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move {
+            let v: Value =
+                http.get(format!("{base}/v1/objects/{x}/ends/{end}")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+            v.as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    let (code, v) = post(json!([
+        {"op": "create", "ref": "b", "room": root, "types": {"t:Binder": {"label": "one"}}},
+        {"op": "create", "ref": "b2", "room": root, "types": {"t:Binder": {"label": "two"}}},
+        {"op": "create", "ref": "s1", "room": root, "types": {"t:Sheet": {"n": 1}}},
+        {"op": "create", "ref": "s2", "room": root, "types": {"t:Sheet": {"n": 2}}},
+        {"op": "link", "reference": "t:Sheet.binder", "from": "s1", "to": "b"}
+    ]))
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (b, b2, s1, s2) = (id("b"), id("b2"), id("s1"), id("s2"));
+    // the binder takes one sheet: the plain link is refused at once
+    let (code, e) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["error_id"].as_str()), (409, Some("cardinality.violated")), "{e}");
+    // with `replace` the sheet in it lets go and the new one goes in
+    let (code, v) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s2, "to": b, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["_written"]["linked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(ends(b.clone(), "sheets").await, vec![s2.clone()]);
+    assert!(ends(s1.clone(), "binder").await.is_empty());
+    // no end full: a plain link
+    let (code, v) = post(json!([{"op": "link", "reference": "t:Sheet.binder", "from": s1, "to": b2, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len).unwrap_or(0), 0, "{v}");
+    assert_eq!(ends(b2.clone(), "sheets").await, vec![s1.clone()]);
+    // both ends full: s2 leaves b and s1 leaves b2, over the route as well
+    let r = http
+        .post(format!("{base}/v1/references"))
+        .bearer_auth(&tok)
+        .json(&json!({"reference": "t:Sheet.binder", "from": s2, "to": b2, "replace": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(ends(b2.clone(), "sheets").await, vec![s2.clone()]);
+    assert!(ends(b.clone(), "sheets").await.is_empty());
+    assert!(ends(s1.clone(), "binder").await.is_empty());
+}
+
+/// A part that lies only through its whole (no room of its own) moves to another whole with one
+/// `link` `replace: true`: the plain link is refused at the full end, and ending the old link
+/// first leaves the part in no room. A caller who may make the new link but not end the old one
+/// is refused.
+#[tokio::test]
+async fn a_replacing_link_moves_a_part_that_lies_only_through_its_whole() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let order = |tok: String, ops: Value| {
+        let (http, base) = (http.clone(), base.clone());
+        async move {
+            let r = http.post(format!("{base}/v1/orders")).bearer_auth(&tok).json(&json!({"ops": ops})).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let tok = env.init.token.clone();
+    let view = |x: String| {
+        let (http, base, tok) = (http.clone(), base.clone(), tok.clone());
+        async move { http.get(format!("{base}/v1/objects/{x}")).bearer_auth(&tok).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let (code, v) = order(
+        tok.clone(),
+        json!([
+            {"op": "create", "ref": "ra", "room": root, "types": {"base:Room": {"name": "replace-a"}}},
+            {"op": "create", "ref": "rb", "room": root, "types": {"base:Room": {"name": "replace-b"}}},
+            {"op": "create", "ref": "s1", "room": "ra", "types": {"t:Scan": {"label": "first"}}},
+            {"op": "create", "ref": "s2", "room": "rb", "types": {"t:Scan": {"label": "second"}}},
+            {"op": "create", "ref": "p", "room": root, "types": {"t:Page": {"n": 1}}},
+            {"op": "link", "reference": "t:Page.scan", "from": "p", "to": "s1"},
+            {"op": "remove", "id": "p", "room": root}
+        ]),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+    let (ra, rb, s1, s2, p) = (id("ra"), id("rb"), id("s1"), id("s2"), id("p"));
+    assert_eq!(view(p.clone()).await["placements"], json!([{"room": ra, "origin": "whole"}]));
+    // the page has one scan: a second is refused at once
+    let (code, e) = order(tok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s2}])).await;
+    assert_eq!((code, e["params"]["violations"][0]["error_id"].as_str()), (409, Some("cardinality.violated")), "{e}");
+    // ending the link first leaves the page in no room
+    let (code, e) = order(
+        tok.clone(),
+        json!([
+            {"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"},
+            {"op": "link", "reference": "t:Page.scan", "from": p, "to": s2}
+        ]),
+    )
+    .await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("object.last_room")), "{e}");
+    // with `replace` the page moves to the other scan and lies where it lies, not in the old room
+    let (code, v) = order(tok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s2, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["_written"]["unlinked"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(view(p.clone()).await["placements"], json!([{"room": rb, "origin": "whole"}]));
+    let pages: Value = http.get(format!("{base}/v1/objects/{s1}/ends/pages")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pages, json!([]), "{pages}");
+    // a maker of pages and scans in rb only: may link the page to a scan in rb, but may not end
+    // its link to the scan in ra (the scan's end is a datum: write on it)
+    let (code, v) = order(tok.clone(), json!([{"op": "create", "ref": "s3", "room": rb, "types": {"t:Scan": {"label": "third"}}}])).await;
+    assert_eq!(code, 200, "{v}");
+    let s3 = v["created"]["s3"].as_str().unwrap().to_string();
+    // back to the first scan, and a room of its own in rb, where the maker writes the page
+    let (code, v) = order(
+        tok.clone(),
+        json!([
+            {"op": "link", "reference": "t:Page.scan", "from": p, "to": s1, "replace": true},
+            {"op": "place", "id": p, "room": rb}
+        ]),
+    )
+    .await;
+    assert_eq!(code, 200, "{v}");
+    let s1_link = v["links"][0].as_str().unwrap().to_string();
+    let (u, _) = env.person(&format!("replacer{}", Uuid::new_v4().simple()), &[]).await;
+    env.admin.assign_in("t:page-maker", u, rb.parse().unwrap()).await.unwrap();
+    let utok = env.admin.create_token(u).await.unwrap();
+    // the old scan is one it cannot read: the refusal is generic and names nothing of it
+    let (code, e) = order(utok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s3, "replace": true}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("link.replace_refused")), "{e}");
+    assert!(!e.to_string().contains(&s1) && !e.to_string().contains(&ra), "the old scan is not named: {e}");
+    let pl = view(p.clone()).await["placements"].clone();
+    assert!(pl.as_array().unwrap().contains(&json!({"room": ra, "origin": "whole"})), "{pl}");
+    // nor may it end that link at the page's end, and that refusal names nothing of it either
+    let (code, e) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (409, Some("unlink.refused")), "{e}");
+    assert!(!e.to_string().contains(&s1), "the old scan is not named: {e}");
+    // naming the unreadable scan as the target: answered as a target not linked, whether the link
+    // exists (s1) or not (the room ra, unreadable as well), and as for a readable scan not linked
+    let unlink_target =
+        |t: String| order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan", "target": t}]));
+    let linked = unlink_target(s1.clone()).await;
+    let unlinked = unlink_target(ra.clone()).await;
+    let readable = unlink_target(s3.clone()).await;
+    assert_eq!((linked.0, linked.1["error_id"].as_str()), (404, Some("reference.not_found")), "{linked:?}");
+    assert_eq!((linked.0, &linked.1["error_id"], &linked.1["params"]), (unlinked.0, &unlinked.1["error_id"], &unlinked.1["params"]));
+    assert_eq!((linked.0, &linked.1["error_id"], &linked.1["params"]), (readable.0, &readable.1["error_id"], &readable.1["params"]));
+    assert!(!linked.1.to_string().contains(&s1), "the scan is not named: {linked:?}");
+    // by link id: a refusal at the unreadable scan answers as an unknown link id
+    let (code, e) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": s1_link}])).await;
+    let unknown = Uuid::new_v4().to_string();
+    let (code2, e2) = order(utok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": unknown}])).await;
+    assert_eq!((code, e["error_id"].as_str()), (404, Some("reference.not_found")), "{e}");
+    assert_eq!((code, &e["error_id"]), (code2, &e2["error_id"]), "{e} {e2}");
+    assert_eq!(e["params"]["id"].as_str(), Some(s1_link.as_str()), "{e}");
+    assert!(!e.to_string().contains(&s1), "the scan is not named: {e}");
+    let pages: Value = http.get(format!("{base}/v1/objects/{s1}/ends/pages")).bearer_auth(&tok).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pages.as_array().map(Vec::len), Some(1), "the link stays: {pages}");
+    // the new link alone it may make (no end full once the old link is gone)
+    let (code, v) = order(tok.clone(), json!([{"op": "unlink", "reference": "t:Page.scan", "id": p, "end": "scan"}])).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = order(utok.clone(), json!([{"op": "link", "reference": "t:Page.scan", "from": p, "to": s3, "replace": true}])).await;
+    assert_eq!(code, 200, "{v}");
+}
+
 /// `sameWholeAs` alone creates where a create without `room` does; a violation the whole takes
 /// at the end of the order is reported without naming it.
 #[tokio::test]
@@ -6425,7 +8064,7 @@ async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
     assert_eq!(code(granter.assign_in("t:roomless-reader", target, root).await.unwrap_err()), "rights.denied");
     // the module's carrier: the reserved profile in the module's room, never beyond its own
     let carrier = env.store.module_carrier(env.init.tenant, "t", "t:granter").await.unwrap();
-    let tok = env.store.create_token_unchecked(env.init.tenant, carrier, Some(1)).await.unwrap().token;
+    let tok = env.store.test_token_unguarded(env.init.tenant, carrier, Some(1)).await.unwrap().token;
     let as_carrier = env.admin.with_token(&tok);
     let mut o = Order::new();
     o.create("a", Some(tsub), json!({"base:Assignment": {"profile": "t:leave-mover"}}));
@@ -6664,7 +8303,7 @@ async fn park_rooms_are_the_modules_own() {
         let env = &env;
         async move {
             let id = env.store.module_carrier(env.init.tenant, module, name).await.unwrap();
-            env.admin.with_token(&env.store.create_token_unchecked(env.init.tenant, id, Some(1)).await.unwrap().token)
+            env.admin.with_token(&env.store.test_token_unguarded(env.init.tenant, id, Some(1)).await.unwrap().token)
         }
     };
     let parker = as_carrier("t:parker", "t").await;
@@ -7324,4 +8963,268 @@ async fn parts_of_one_whole_change_in_overlapping_orders() {
     let rb = b.finish(&env.store, &mut ctx, true).await.unwrap();
     assert_eq!(env.admin.get_object(w, None).await.unwrap().version, rb.txn, "the whole takes the order's version");
     assert_eq!(env.admin.get_object(p2, None).await.unwrap().attr("n"), Some(&json!(20)));
+}
+
+/// The params of an API error (`{}` for others).
+fn err_params(e: &i3cm_client::ClientError) -> Value {
+    match e {
+        i3cm_client::ClientError::Api { params, .. } => params.clone(),
+        _ => json!({}),
+    }
+}
+
+/// Deleting keeps links; a live reference from outside the deleted set protects its target
+/// (`object.referenced`, also in a dry run), deleting referrer and target together or unlinking
+/// first in the same order goes through, a frozen referrer does not count, and nothing new links
+/// to a deleted object (`object.deleted`).
+#[tokio::test]
+async fn references_protect_their_target() {
+    let env = env().await;
+    let person = |name: &'static str| {
+        let a = env.admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create("p", None, json!({"base:Person": {"lastName": name}}));
+            a.order(&o).await.unwrap().created["p"]
+        }
+    };
+    let team = |name: &'static str, leader: Uuid| {
+        let a = env.admin.clone();
+        async move {
+            let mut o = Order::new();
+            o.create("t", None, json!({"t:Team": {"name": name}}));
+            o.link("t:Team.leader", "t", leader);
+            a.order(&o).await.unwrap().created["t"]
+        }
+    };
+    let p = person("lead").await;
+    let t = team("a", p).await;
+    // refused, with the reference named; the dry run answers the same
+    for dry in [true, false] {
+        let mut o = if dry { Order::new().dry_run() } else { Order::new() };
+        o.delete(p);
+        let e = env.admin.order(&o).await.unwrap_err();
+        assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
+        assert_eq!(e.status(), Some(409));
+        let v = err_params(&e);
+        assert_eq!(v["total"], 1, "{v}");
+        assert_eq!(v["blockers"], json!([{"object": t, "type": "t:Team", "field": "leader", "target": p}]), "{v}");
+        assert_eq!(v["more_hidden"], false, "{v}");
+    }
+    assert!(env.admin.get_object(p, None).await.is_ok(), "nothing was deleted");
+    // unlinking first in the same order lets it go
+    let p2 = person("second").await;
+    let t2 = team("b", p2).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t2.to_string(), "end": "leader"}));
+    o.delete(p2);
+    env.admin.order(&o).await.unwrap();
+    // the target deleted first, then the live holder lets go of it in the same order
+    let p8 = person("released").await;
+    let t8 = team("f", p8).await;
+    let mut o = Order::new();
+    o.delete(p8);
+    o.ops.push(json!({"op": "unlink", "id": t8.to_string(), "end": "leader"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t8, None).await.is_ok());
+    // the same at a datum end of the target (`@mutual`): the deleted person gets no version
+    let p9 = person("mascot").await;
+    let t9 = team("g", p9).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t9.to_string(), "to": p9.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p9);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"][0]["field"], "mascot", "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": t9.to_string(), "end": "mascot"}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t9, None).await.is_ok());
+    // and the other way round: the holder deleted, the live target of a `@mutual` reference
+    // points back at it and lets go of it, naming the end and the deleted holder
+    let p10 = person("keeper").await;
+    let t10 = team("h", p10).await;
+    let mut o = Order::new();
+    o.ops.push(json!({"op": "unlink", "id": t10.to_string(), "end": "leader"}));
+    o.ops.push(json!({"op": "link", "reference": "t:Team.mascot", "from": t10.to_string(), "to": p10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(t10);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"], json!([{"object": p10, "type": "base:Person", "field": "mascotOf", "target": t10}]), "{e:?}");
+    o.ops.push(json!({"op": "unlink", "id": p10.to_string(), "end": "mascotOf", "target": t10.to_string()}));
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(p10, None).await.is_ok());
+    // referrer and target together
+    let mut o = Order::new();
+    o.delete(t).delete(p);
+    env.admin.order(&o).await.unwrap();
+    assert_eq!(env.admin.get_object(p, None).await.unwrap_err().status(), Some(404));
+    // the unlinked team stays, without its leader
+    assert!(env.admin.ends(t2, "leader", 10, 0).await.unwrap().is_empty());
+    // a frozen referrer does not protect its target; its frozen version keeps the link
+    let p3 = person("frozen").await;
+    let t3 = team("c", p3).await;
+    let mut o = Order::new();
+    o.freeze(t3);
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p3);
+    env.admin.order(&o).await.unwrap();
+    assert!(env.admin.get_object(t3, None).await.is_ok());
+    // nothing new links to a deleted object
+    let t4 = {
+        let mut o = Order::new();
+        o.create("t", None, json!({"t:Team": {"name": "d"}}));
+        env.admin.order(&o).await.unwrap().created["t"]
+    };
+    let mut o = Order::new();
+    o.link("t:Team.leader", t4, p3);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.deleted"), "{e}");
+    // nor within the order that deletes it
+    let p5 = person("same order").await;
+    let mut o = Order::new();
+    o.delete(p5).link("t:Team.leader", t4, p5);
+    assert_eq!(env.admin.order(&o).await.unwrap_err().error_id(), Some("object.deleted"));
+    // a reference held by a hidden object counts; a caller who cannot read it learns only that
+    // there is more
+    let p6 = person("hidden").await;
+    let t6 = team("e", p6).await;
+    let mut o = Order::new();
+    o.hide(t6, None);
+    env.admin.order(&o).await.unwrap();
+    let (did, deleter) = env.person("deleter", &[]).await;
+    env.admin.assign("t:all-but-grant", did).await.unwrap();
+    let mut o = Order::new();
+    o.delete(p6);
+    let e = deleter.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.referenced"), "{e}");
+    let v = err_params(&e);
+    assert_eq!((v["total"].clone(), v["blockers"].clone(), v["more_hidden"].clone()), (json!(0), json!([]), json!(true)), "{v}");
+    // the administrator sees it
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(err_params(&e)["blockers"][0]["object"], json!(t6), "{e}");
+    // a caller without the right `history` who could read the object before its delete learns
+    // that it is deleted
+    let p7 = person("gone").await;
+    let mut o = Order::new();
+    o.delete(p7);
+    deleter.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.link("t:Team.leader", t4, p7);
+    let e = deleter.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("object.deleted"), "{e}");
+}
+
+/// `GET /v1/objects/{id}/blockers`: every reference in the way, paged with `after` and
+/// `I3cm-Next`, for a caller who may delete the object; nothing changes.
+#[tokio::test]
+async fn blockers_route_pages_and_needs_delete() {
+    let env = env().await;
+    let base = env.admin.base_url().to_string();
+    let http = reqwest::Client::new();
+    let mut o = Order::new();
+    o.create("p", None, json!({"base:Person": {"lastName": "lead"}}));
+    for n in 0..3 {
+        let t = format!("t{n}");
+        o.create(&t, None, json!({"t:Team": {"name": format!("team {n}")}}));
+        o.link("t:Team.leader", t.as_str(), "p");
+    }
+    let r = env.admin.order(&o).await.unwrap();
+    let p = r.created["p"];
+    let mut teams: Vec<Uuid> = (0..3).map(|n| r.created[&format!("t{n}")]).collect();
+    teams.sort();
+    let get = |q: String, tok: String| http.get(format!("{base}/v1/objects/{p}/blockers{q}")).bearer_auth(tok).send();
+    let tok = env.init.token.clone();
+    let r = get("?limit=2".into(), tok.clone()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let next = r.headers().get("i3cm-next").and_then(|h| h.to_str().ok()).map(str::to_string).expect("a next page");
+    // the anchor names the holder, never the target (a caller may not read it)
+    {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&next).expect("an anchor");
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(!raw.contains(&p.to_string()), "{raw}");
+        assert!(raw.contains(&teams[1].to_string()), "{raw}");
+    }
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["total"], 3, "{v}");
+    assert_eq!(v["more_hidden"], false, "{v}");
+    let first: Vec<Value> = v["blockers"].as_array().unwrap().iter().map(|e| e["object"].clone()).collect();
+    assert_eq!(first, vec![json!(teams[0]), json!(teams[1])], "sorted by field and object: {v}");
+    let r = get(format!("?limit=2&after={next}"), tok.clone()).await.unwrap();
+    assert!(r.headers().get("i3cm-next").is_none(), "the end");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(v["blockers"][0]["object"], json!(teams[2]), "{v}");
+    assert_eq!(get("?after=nonsense".into(), tok.clone()).await.unwrap().status().as_u16(), 400);
+    // the object is still there
+    assert!(env.admin.get_object(p, None).await.is_ok());
+    // a reader without delete gets the refusal of the delete, no list
+    let (rid, reader) = env.person("reader", &[]).await;
+    env.admin.assign("t:read-persons", rid).await.unwrap();
+    let r = get(String::new(), reader.token().to_string()).await.unwrap();
+    assert_ne!(r.status().as_u16(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error_id"], "rights.denied", "{v}");
+    // nothing in the way: an empty list
+    let mut o = Order::new();
+    for t in &teams {
+        o.delete(*t);
+    }
+    env.admin.order(&o).await.unwrap();
+    let v: Value = get(String::new(), tok).await.unwrap().json().await.unwrap();
+    assert_eq!(v["total"], 0, "{v}");
+}
+
+/// The cost of the reference check at the end of an order, measured: a whole with many parts,
+/// deleted as one. Prints the times with `--nocapture`; `I3CM_TEST_PARTS` sets the number of
+/// parts (default 500). The statements of the check run once more on their own over the same
+/// set (with their plans for the reference of the parts).
+#[tokio::test]
+async fn reference_check_cost_of_a_large_delete() {
+    let env = env().await;
+    let root = env.rooms["root"];
+    let n: usize = std::env::var("I3CM_TEST_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(500);
+    let mut o = Order::new();
+    o.create("s", Some(root), json!({"t:Scan": {"label": "big"}}));
+    let s = env.admin.order(&o).await.unwrap().created["s"];
+    let mut parts: Vec<Uuid> = vec![s];
+    for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+        let mut o = Order::new();
+        for i in chunk {
+            o.ops.push(json!({"op": "create", "ref": format!("p{i}"), "room": root, "types": {"t:Page": {"n": i}}}));
+            o.ops.push(json!({"op": "link", "reference": "t:Page.scan", "from": format!("p{i}"), "to": s}));
+        }
+        parts.extend(env.admin.order(&o).await.unwrap().created.values().copied());
+    }
+    // the check's statements alone, as the end of an order runs them over the whole set, with
+    // their plans
+    let t0 = std::time::Instant::now();
+    let (found, plans) = env.store.reference_check_probe(env.init.tenant, &parts).await.unwrap();
+    let check = t0.elapsed();
+    assert_eq!(found, 0);
+    for (name, plan) in &plans {
+        if name == "t:Page.scan" {
+            // the lists of ids cut off
+            let short: Vec<String> = plan.lines().map(|l| l.chars().take(140).collect()).collect();
+            eprintln!("plan of the check for {name}:\n{}", short.join("\n"));
+        }
+    }
+    let mut o = Order::new().dry_run();
+    o.delete(s);
+    let t0 = std::time::Instant::now();
+    env.admin.order(&o).await.unwrap();
+    let dry = t0.elapsed();
+    let mut o = Order::new();
+    o.delete(s);
+    let t0 = std::time::Instant::now();
+    env.admin.order(&o).await.unwrap();
+    eprintln!(
+        "delete of a whole with {n} parts ({} references in the catalog): the check's statements {check:?}, dry run {dry:?}, delete {:?}",
+        env.store.model.catalog.references.len(),
+        t0.elapsed()
+    );
 }
