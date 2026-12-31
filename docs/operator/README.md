@@ -596,6 +596,15 @@ Checks that became stricter (a module that passed before may be refused on insta
   `I3CM_OFFICE_OFFER`; `i3cm-server offers check` reports `FAIL` until then. An `image:` line in
   `offers/office.local.yaml` still wins over the new `I3CM_OFFICE_IMAGE`; the check reports it as
   `warn`. Start ONLYOFFICE with `up -d --wait` ([office.md](office.md#upgrading-to-0113)).
+- **0.13.0-beta.6:** a module that declares `@partOf` on a list of references no longer loads
+  (`reference.part_of_list`): an object is a part of at most one whole. The server starts with the
+  other modules: the log says `module not loaded`, and `GET /v1/modules` lists the module with
+  `"loaded": false` and `loadError` `reference.part_of_list` (see below); installing such a package
+  is refused. A mandatory module of the image, or the base, with such a reference stops the start.
+  Before upgrading, run the module's types through `typecat` of the new version: it refuses such a
+  reference with the same id. The module's data stays as it is; objects that are parts of more than
+  one whole are counted at every start (the warning `objects that are parts of more than one
+  whole`, described further down).
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
@@ -938,6 +947,27 @@ and the type, logged at every start until it is resolved): the tenant holds two 
 a module from before the server kept one per tenant. Delete all but one of them; the next start
 makes the index, and from then on the server refuses a second one (`config.exists`). Until then a
 second configuration can be created in every tenant for that type.
+
+A warning `objects that are parts of more than one whole` at the start (with the tenant, the
+number in `objects` and in `examples` the ids of at most five of them, the lowest ids, so the
+same ones until they are fixed; logged at every start while any is left): these objects are linked to
+two or more wholes over `@partOf` references, from before the server kept an object to one whole,
+or from a module update that made an existing reference a part reference (objects that already
+hang at a whole over another part reference and are linked over this one). They stay as they
+are, and leaving them is valid: writes to them pass, and so do orders that only end links to
+their wholes. An order that links one of them to a whole (a further one, one it already has, or
+with `replace`) is refused (`object.second_whole`) while the object ends it with more than one
+whole. To clear the warning, end the links to all but one whole: `GET /v1/objects/{id}/ends/{end}`
+lists the objects at an end of an object (for a part, `{end}` is the name of a `@partOf` reference
+of its types, as the module's catalog names it; call it once per part reference; see the
+[API reference](../developer/api.md#parts)), and an order
+`{"op": "unlink", "id": "<object>", "end": "<end>", "target": "<whole>"}` ends one such link. Both
+are API calls of an account that may read the object and end the link, not operator commands.
+Fix the five named, restart, and the next start names the next five. The count runs in the
+background and does not hold up the start. After 60 seconds it gives up with the warning
+`objects with more than one whole were not counted: the count gave up`; when it fails otherwise
+the warning is `objects with more than one whole could not be counted` (with the error). Either
+way nothing else is affected, and the next start counts again.
 
 ## Removing data for good
 

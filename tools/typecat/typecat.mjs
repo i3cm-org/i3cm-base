@@ -422,6 +422,9 @@ export function buildCatalog(typesDir, opts = {}) {
                   throw new CatError("typecat.unknown_decorator", "decorator not allowed on reference", { type: full, attribute: name, decorator: d.name });
               }
               // a part is cloned with its whole or not at all: its link to the whole always comes along
+              // an object is a part of at most one whole: a part reference names one whole
+              if (list && has("partOf"))
+                throw new CatError("reference.part_of_list", "@partOf on a list of references: an object is a part of one whole", { type: full, attribute: name });
               if (has("noClone") && has("partOf"))
                 throw new CatError("noClone.part_of", "@noClone on a @partOf reference: a cloned part always hangs at the clone of its whole", { type: full, attribute: name });
               if (has("rightsRelevant") && issues) {

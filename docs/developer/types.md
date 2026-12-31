@@ -153,6 +153,12 @@ export class JournalLine {
   to the same depth: a link that would put a part of the same type as its whole more than four
   levels below the topmost whole of that type is refused with `partOf.too_deep` (409); chains that
   are already deeper stay, only new links are checked.
+* An object is a part of at most one whole. `@partOf` goes on a single reference
+  (`Ref<T, End>`), never on a list (`Ref<T, End>[]`): `typecat` and the server refuse it with
+  `reference.part_of_list`. A type may declare several part references (a note that is a part of
+  a document or of a box), and a facet may add one, but each object has at most one live whole
+  over all of them at the end of an order (409 `object.second_whole`, see
+  [Parts](api.md#parts) in the API reference).
 
 ## Value types
 

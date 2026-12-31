@@ -1598,14 +1598,30 @@ async fn deleting_frozen_wholes_and_their_parts() {
     );
 
     // a part shared with a frozen whole stays: deleting its other whole (not frozen) is refused,
-    // naming the frozen one
+    // naming the frozen one. An order no longer makes a part of two wholes (`object.second_whole`):
+    // the second link is written as an earlier version left it
     let open = env.mail(None, "open").await;
     let topic = env.make("p:Topic", None, "t").await;
     let mut o = Order::new();
     o.create("s", None, json!({"p:Att": {"title": "shared"}}));
     o.link("p:Att.mail", "s", open);
     o.link("p:Att.topic", "s", topic);
-    let shared = env.admin.order(&o).await.unwrap().created["s"];
+    assert_eq!(fails(&env.admin, &o).await, "object.second_whole");
+    let mut o = Order::new();
+    o.create("s", None, json!({"p:Att": {"title": "shared"}}));
+    o.link("p:Att.mail", "s", open);
+    let r = env.admin.order(&o).await.unwrap();
+    let shared = r.created["s"];
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO r_p_att_topic (tenant_id, id, a_id, b_id, valid_from) VALUES ($1,$2,$3,$4,$5)",
+            &[&env.tenant, &Uuid::new_v4(), &shared, &topic, &r.txn],
+        )
+        .await
+        .unwrap();
     env.freeze(&env.admin, topic).await.unwrap();
     let e = env
         .admin

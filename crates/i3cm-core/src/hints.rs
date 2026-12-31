@@ -561,6 +561,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("link.replace_changed", "the links at the full end changed while module code ran: send the order again"),
     ("unlink.refused", "a link at this end cannot be ended: ask whoever may read its other end to end it"),
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
+    (
+        "object.second_whole",
+        "an object is a part of one whole only: end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many it would have",
+    ),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
     ("path.ambiguous", "name the type of the step explicitly"),
     ("path.arguments", "pass the number of arguments the function takes"),
@@ -716,6 +720,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("reference.bad_id", "pass the link's id (a UUID)"),
     ("reference.inherits_any", "inherit rights only from a named type: give the reference a target type instead of *"),
     ("reference.inherits_without_part", "mark the reference as part of (@partOf) or drop @inheritsRights"),
+    (
+        "reference.part_of_list",
+        "declare the @partOf reference as a single reference (Ref<T, End>, not Ref<T, End>[]): an object is a part of at most one whole",
+    ),
     (
         "reference.weak_not_allowed",
         "drop @weak, or make the reference no part-of and its ends optional (`reason`: `partOf` or `required`): a weak link ends when its target is deleted",

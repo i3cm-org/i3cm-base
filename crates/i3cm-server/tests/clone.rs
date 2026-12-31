@@ -205,6 +205,32 @@ async fn env() -> Env {
 }
 
 impl Env {
+    /// A document `d` with its note `n` and an object of type `t` that is a part of both, as data
+    /// from before an object was kept to one whole: the order links `t` to the document over
+    /// `whole`, the link to the note is written into the table `note_table` directly. (d, n, part).
+    async fn part_of_two(&self, (t, whole, note_table): (&str, &str, &str)) -> (Uuid, Uuid, Uuid) {
+        let mut o = Order::new();
+        o.create("d", None, json!({"c:Doc": {"title": "d"}}));
+        o.create("n", None, json!({"c:Note": {"title": "n"}}));
+        o.link("c:Note.doc", "n", "d");
+        o.create("p", None, json!({t: {"title": "p"}}));
+        o.link(whole, "p", "d");
+        let r = self.admin.order(&o).await.unwrap();
+        let (d, n, p) = (r.created["d"], r.created["n"], r.created["p"]);
+        let (c, conn) = tokio_postgres::connect(&db_url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let row =
+            c.query_one("SELECT tenant_id, valid_from FROM object_state WHERE object_id=$1 AND valid_to IS NULL", &[&p]).await.unwrap();
+        let (tenant, from): (Uuid, i64) = (row.get(0), row.get(1));
+        c.execute(
+            &format!("INSERT INTO {note_table} (tenant_id, id, a_id, b_id, valid_from) VALUES ($1,$2,$3,$4,$5)"),
+            &[&tenant, &Uuid::new_v4(), &p, &n, &from],
+        )
+        .await
+        .unwrap();
+        (d, n, p)
+    }
+
     /// A person with a login and profiles at the root: its client.
     async fn user(&self, profiles: &[&str]) -> Client {
         let mut o = Order::new();
@@ -857,10 +883,11 @@ async fn a_module_subtype_of_a_structural_type_cannot_be_cloned() {
     assert_eq!(t["clonable"], json!(false), "{t}");
 }
 
-/// A part that hangs at two objects of the source (a page of the document and of its note) is
-/// cloned once and hangs at both their clones.
+/// A part that hangs at two objects of the source (a page of the document and of its note) has two
+/// wholes: an order no longer makes one (`object.second_whole`). Such a part from before that rule
+/// stays, but a clone of its whole would hang its clone at two wholes again and is refused alike.
 #[tokio::test]
-async fn a_part_reached_twice_is_cloned_once() {
+async fn a_part_of_two_wholes_is_not_made_nor_cloned() {
     let env = env().await;
     let mut o = Order::new();
     o.create("d", None, json!({"c:Doc": {"title": "d"}}));
@@ -869,56 +896,22 @@ async fn a_part_reached_twice_is_cloned_once() {
     o.create("p", None, json!({"c:Page": {"title": "p"}}));
     o.link("c:Page.doc", "p", "d");
     o.link("c:Page.note", "p", "n");
-    let r = env.admin.order(&o).await.unwrap();
-    let (d, n, p) = (r.created["d"], r.created["n"], r.created["p"]);
-    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
-    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
-    assert_eq!(v["_written"]["created"].as_array().map(Vec::len), Some(3), "{v}");
-    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
-    let ends = |id: Uuid, end: &'static str| {
-        let admin = &env.admin;
-        async move { admin.ends(id, end, 10, 0).await.unwrap().into_iter().map(|s| s.id).collect::<Vec<Uuid>>() }
-    };
-    let pages = ends(c, "pages").await;
-    let notes = ends(c, "notes").await;
-    assert_eq!((pages.len(), notes.len()), (1, 1));
-    assert_eq!(ends(notes[0], "notePages").await, pages, "the same clone hangs at the clone of the note");
-    assert_eq!(ends(pages[0], "note").await, notes);
-    assert!(![d, n, p].contains(&pages[0]) && !notes.contains(&n));
-    // the source keeps its own
-    assert_eq!(ends(n, "notePages").await, vec![p]);
+    assert_eq!(err_id(&env.admin.order(&o).await.unwrap_err()), "object.second_whole");
+    let (d, _, p) = env.part_of_two(("c:Page", "c:Page.doc", "r_c_page_note")).await;
+    let e = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e:?}");
+    assert_eq!(params(&e)["count"], json!(2), "{e:?}");
+    assert_ne!(params(&e)["id"], json!(p), "the clone of the page is named");
 }
 
-/// The same where the part's later whole is cloned before the part: a twig of the document and of
-/// its note is queued after the note (its reference comes later), so the note's clone exists
-/// when the twig's is made, and the twig's clone hangs at it directly.
+/// The same where the part's later whole is cloned before the part (a twig of the document and of
+/// its note is queued after the note): refused alike.
 #[tokio::test]
-async fn a_part_reached_twice_hangs_at_a_whole_cloned_before_it() {
+async fn a_part_of_two_wholes_is_not_cloned_when_its_later_whole_comes_first() {
     let env = env().await;
-    let mut o = Order::new();
-    o.create("d", None, json!({"c:Doc": {"title": "d"}}));
-    o.create("n", None, json!({"c:Note": {"title": "n"}}));
-    o.link("c:Note.doc", "n", "d");
-    o.create("t", None, json!({"c:Twig": {"title": "t"}}));
-    o.link("c:Twig.doc", "t", "d");
-    o.link("c:Twig.note", "t", "n");
-    let r = env.admin.order(&o).await.unwrap();
-    let (d, n, t) = (r.created["d"], r.created["n"], r.created["t"]);
-    let v = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap();
-    assert_eq!(v["cloned"]["c"]["parts"], json!(2), "{v}");
-    assert_eq!(v["_written"]["created"].as_array().map(Vec::len), Some(3), "{v}");
-    let c = Uuid::parse_str(v["created"]["c"].as_str().unwrap()).unwrap();
-    let ends = |id: Uuid, end: &'static str| {
-        let admin = &env.admin;
-        async move { admin.ends(id, end, 10, 0).await.unwrap().into_iter().map(|s| s.id).collect::<Vec<Uuid>>() }
-    };
-    let twigs = ends(c, "twigs").await;
-    let notes = ends(c, "notes").await;
-    assert_eq!((twigs.len(), notes.len()), (1, 1));
-    assert_eq!(ends(notes[0], "noteTwigs").await, twigs, "the same clone hangs at the clone of the note");
-    assert_eq!(ends(twigs[0], "note").await, notes);
-    assert!(![d, n, t].contains(&twigs[0]) && !notes.contains(&n));
-    assert_eq!(ends(n, "noteTwigs").await, vec![t]);
+    let (d, _, _) = env.part_of_two(("c:Twig", "c:Twig.doc", "r_c_twig_note")).await;
+    let e = env.admin.post_value("/orders", &json!({"ops": [clone_op(d, "c", None)]})).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e:?}");
 }
 
 /// A clone takes at most so many parts and so many links (bounds made small for the test): 409
