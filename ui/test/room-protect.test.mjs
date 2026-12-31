@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  PROTECT_FEATURE, PROTECT_STAYS, protectionOf, protectActions, protectRequest, statusKey, splitAt, timeText, roomTitle, isRoomEntry, ProtectionCache,
+  PROTECT_FEATURE, PROTECT_STAYS, LIFT_TEXTS, protectionOf, protectActions, protectRequest, statusKey, splitAt, timeText, roomTitle, isRoomEntry, ProtectionCache,
   RoomMarks, roomTypes, entryTypes, ROOM_ONLY,
 } from "../lib/room-protect.js";
 import { PROTECT_DE } from "../lib/texts-de.js";
@@ -30,24 +30,33 @@ test("protectionOf: none, own, inherited; the right only by an explicit true", (
   assert.equal(protectionOf({ protected: true }), null);
 });
 
-test("protectActions: protect, lift here, lift at the protecting room with a confirmation, protect under a protection from above", () => {
+test("protectActions: protect, remove here, remove at the protecting room with a confirmation, protect under a protection from above", () => {
   const v = (o) => protectionOf({ id: R, protected: false, ...o });
-  const protect = { op: "protect", room: R, label: "Protect room", confirm: false, note: null };
+  const base = { confirm: false, note: null, question: null, describe: null, focus: "act" };
+  const protect = { ...base, op: "protect", room: R, label: "Protect room" };
   assert.deepEqual(protectActions(v({ _may: { protect: true } })), [protect]);
   assert.deepEqual(protectActions(v({})), [], "without the right: nothing");
-  assert.deepEqual(protectActions(v({ protected: true, protectedBy: R, _may: { protect: true } })), [{ op: "unprotect", room: R, label: "Remove protection", confirm: false, note: null }]);
+  assert.deepEqual(protectActions(v({ protected: true, protectedBy: R, _may: { protect: true } })), [{ ...base, op: "unprotect", room: R, label: "Remove protection" }]);
   assert.deepEqual(protectActions(v({ protected: true, protectedBy: R })), []);
   const inherited = v({ protected: true, protectedBy: TOP, _may: { protect: true } });
-  assert.deepEqual(protectActions(inherited), [{ ...protect, note: PROTECT_STAYS }],
-    "the room's own protection may be added (it stays when the room above lifts its own); lifting here would change nothing");
+  const itself = { ...protect, label: "Protect this room itself", note: PROTECT_STAYS };
+  assert.deepEqual(protectActions(inherited), [itself],
+    "the room's own protection may be added (it stays when the protection above is removed); removing here would change nothing");
   const above = protectionOf({ id: TOP, protected: true, protectedBy: TOP, _may: { protect: true } });
-  const lift = { op: "unprotect", room: TOP, label: "Remove protection of {room}", confirm: true, note: null };
-  assert.deepEqual(protectActions(inherited, above), [{ ...protect, note: PROTECT_STAYS }, lift]);
+  const lift = { ...base, op: "unprotect", room: TOP, confirm: true, focus: "lift", label: "Remove protection of {room}",
+    question: "Remove the protection of {room}?",
+    describe: "This removes the write protection that {room} gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected." };
+  assert.deepEqual(protectActions(inherited, above), [itself, lift]);
   const noRightHere = v({ protected: true, protectedBy: TOP });
   assert.deepEqual(protectActions(noRightHere, above), [lift], "only the right at the protecting room");
+  assert.deepEqual(protectActions(noRightHere, above, { titled: false }), [{ ...lift, label: "Remove protection of the room above",
+    question: "Remove the protection of the room above?",
+    describe: "This removes the write protection that the room above gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected." }],
+    "a protecting room without a title: named as the room above, never by its id");
   assert.deepEqual(protectActions(noRightHere, { ...above, canProtect: false }), [], "no right at the protecting room");
   assert.deepEqual(protectActions(noRightHere, { ...above, room: R }), [], "an answer of another room does not count");
   assert.deepEqual(protectActions(null), []);
+  for (const a of protectActions(inherited, above)) for (const k of ["label", "note", "question", "describe"]) assert.doesNotMatch(String(a[k]), /\blift/, "one verb: remove");
 });
 
 test("protectRequest: POST to protect or unprotect; anything else is refused", () => {
@@ -63,11 +72,13 @@ test("the status line: own, inherited, a protecting room one cannot read, withou
   assert.equal(statusKey(protectionOf({ id: R, protected: false })), null);
   assert.equal(statusKey(own), "This room has been write-protected since {time}.");
   assert.equal(statusKey({ ...own, at: null }), "This room is write-protected.");
-  assert.equal(statusKey(inh), "Write-protected by the room above, {room}, since {time}.");
-  assert.equal(statusKey({ ...inh, at: null }), "Write-protected by the room above, {room}.");
+  assert.equal(statusKey(inh), "Write-protected by a room above, {room}, since {time}.");
+  assert.equal(statusKey({ ...inh, at: null }), "Write-protected by a room above, {room}.");
+  assert.equal(statusKey(inh, { readable: true, titled: false }), "Write-protected by a room above since {time}.", "readable without a title: not called unreadable");
+  assert.equal(statusKey({ ...inh, at: null }, { titled: false }), "Write-protected by a room above.");
   assert.equal(statusKey(inh, { readable: false }), "Write-protected by a room above that you cannot read, since {time}.");
   assert.equal(statusKey({ ...inh, at: null }, { readable: false }), "Write-protected by a room above that you cannot read.");
-  assert.deepEqual(splitAt("Write-protected by the room above, {room}, since 1.", "room"), ["Write-protected by the room above, ", ", since 1."]);
+  assert.deepEqual(splitAt("Write-protected by a room above, {room}, since 1.", "room"), ["Write-protected by a room above, ", ", since 1."]);
   assert.deepEqual(splitAt("Dieser Raum ist seit 1 schreibgeschützt.", "room"), ["Dieser Raum ist seit 1 schreibgeschützt.", null]);
   assert.equal(timeText(AT, "en"), new Date(AT).toLocaleString("en"));
   assert.equal(timeText(null, "en"), "");
@@ -250,6 +261,16 @@ test("RoomMarks: a remark passes over items under a collapsed entry and marks th
   assert.equal(marks.pending(below), false);
   await marks.reveal([below]);
   assert.equal(t.puts.length, 2, "marked once");
+  // a lock under a collapsed entry whose room changed: deferred, marked anew once shown
+  top.expanded = false;
+  marks.drop(R);
+  marks.defer(below);
+  assert.equal(marks.pending(below), true);
+  const asked = api.calls.length;
+  top.expanded = true;
+  await marks.reveal([below]);
+  assert.equal(api.calls.length, asked + 1, "read again once shown");
+  assert.equal(marks.pending(below), false);
 });
 
 test("every text of the protection has a German entry in the frame", () => {
@@ -258,14 +279,15 @@ test("every text of the protection has a German entry in the frame", () => {
   for (const m of src.matchAll(/(?:\bT|#T)\("((?:[^"\\]|\\.)+)"\)/g)) keys.add(m[1]);
   for (const m of src.matchAll(/\blabel: "([^"]+)"/g)) keys.add(m[1]);
   keys.add(PROTECT_STAYS);
+  for (const k of LIFT_TEXTS) keys.add(k);
   const v = protectionOf({ id: R, protected: true, protectedBy: TOP, protectedAt: AT });
-  for (const view of [v, { ...v, at: null }, { ...v, state: "own" }, { ...v, state: "own", at: null }]) for (const readable of [true, false]) keys.add(statusKey(view, { readable }));
+  for (const view of [v, { ...v, at: null }, { ...v, state: "own" }, { ...v, state: "own", at: null }]) for (const readable of [true, false]) for (const titled of [true, false]) keys.add(statusKey(view, { readable, titled }));
   const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
   for (const m of frame.matchAll(/\bT\("(write-protected)"\)/g)) keys.add(m[1]);
   const folder = readFileSync(new URL("../components/folder.js", import.meta.url), "utf8");
   for (const m of folder.matchAll(/\bT\("((?:W|w)rite-protected)"\)/g)) keys.add(m[1]);
   assert.ok(keys.has("Write-protected") && keys.has("write-protected"), "the badge capitalised, the tree title lower case");
-  assert.ok(keys.size >= 18, `${keys.size} texts`);
+  assert.ok(keys.size >= 24, `${keys.size} texts`);
   for (const k of keys) assert.ok(PROTECT_DE[k], `German for: ${k}`);
   assert.match(frame, /\.\.\.PROTECT_DE,/, "the frame merges the table");
   assert.equal(de("Remove protection of {room}"), "Schutz von {room} aufheben");
@@ -385,7 +407,7 @@ test("<base-room-protect>: inherited: the protecting room as a link; lifting the
     [`POST /v1/rooms/${TOP}/unprotect`]: () => { lifted = true; return { body: {} }; },
   });
   await b.load();
-  assert.match(text(b), /Write-protected by the room above, Top room, since /);
+  assert.match(text(b), /Write-protected by a room above, Top room, since /);
   const a = find(b, (e) => e.localName === "a")[0];
   assert.equal(a.getAttribute("href"), `#a=_id&n=o:${TOP}`);
   assert.equal(button(b, "Protect room"), undefined, "no right here: no own protection offered");
@@ -396,7 +418,7 @@ test("<base-room-protect>: inherited: the protecting room as a link; lifting the
   assert.equal(document.activeElement, q, "the question takes the focus");
   assert.equal(q.getAttribute("role"), "group");
   const said = find(q, (e) => e.getAttribute("id") === q.getAttribute("aria-describedby"))[0];
-  assert.equal(text(said), "This lifts the write protection that Top room gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected.", "the sentence describes the question");
+  assert.equal(text(said), "This removes the write protection that Top room gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected.", "the sentence describes the question");
   assert.ok(find(q, (e) => e.getAttribute("id") === q.getAttribute("aria-labelledby"))[0]);
   // Escape closes it, the focus back on the button
   q.dispatchEvent({ type: "keydown", key: "Escape" });
@@ -411,11 +433,11 @@ test("<base-room-protect>: inherited: the protecting room as a link; lifting the
   assert.equal(text(line), "The room is no longer write-protected.");
   assert.equal(line.getAttribute("tabindex"), "-1");
   assert.equal(document.activeElement, line, "no button left: the focus on the line");
-  assert.equal(text(live(b)), "The room is no longer write-protected.");
+  assert.equal(text(live(b)), "", "the focused line says it itself: not said twice");
   assert.deepEqual(events, ["i3cm-changed", "none"]);
 });
 
-test("<base-room-protect>: inherited with the right here: Protect room, with a note that the protection then stays", async () => {
+test("<base-room-protect>: inherited with the right here: Protect this room itself, with a note right after it that the protection then stays", async () => {
   resetFocus();
   let mine = false;
   const { b } = block({
@@ -425,11 +447,13 @@ test("<base-room-protect>: inherited with the right here: Protect room, with a n
     [`POST /v1/rooms/${R}/protect`]: () => { mine = true; return { body: {} }; },
   });
   await b.load();
-  const protect = button(b, "Protect room");
+  const protect = button(b, "Protect this room itself");
   assert.ok(protect, "the room's own protection may be added");
   assert.equal(button(b, "Remove protection of Top room"), undefined, "no right at the protecting room");
   const note = find(b, (e) => e.getAttribute("id") === protect.getAttribute("aria-describedby"))[0];
-  assert.equal(text(note), "The protection then stays even after the room above lifts its own.");
+  assert.equal(text(note), "This room then stays write-protected even when the protection above it is removed.");
+  const bar = protect.parentNode, row = bar.parentNode.children;
+  assert.equal(row[row.indexOf(bar) + 1], note, "the note right after its button");
   click(protect);
   await settled();
   assert.ok(b.api.calls.some((c) => c.method === "POST" && c.path === `/v1/rooms/${R}/protect`), "protected here, not above");
@@ -451,9 +475,9 @@ test("<base-room-protect>: own protection under a protected room above: after li
   click(button(b, "Remove protection"));
   await settled();
   assert.equal(b.view.state, "inherited");
-  assert.match(text(byFocus(b, "line")), /Write-protected by the room above, Top room, since /);
-  assert.match(text(live(b)), /^Write-protected by the room above, Top room, since /);
-  assert.equal(document.activeElement, button(b, "Protect room"), "the focus on the button now offered");
+  assert.match(text(byFocus(b, "line")), /Write-protected by a room above, Top room, since /);
+  assert.match(text(live(b)), /^Write-protected by a room above, Top room, since /);
+  assert.equal(document.activeElement, button(b, "Protect this room itself"), "the focus on the button now offered");
 });
 
 test("<base-room-protect>: inherited from a room one cannot read: its own text, no link, no id; no button", async () => {
@@ -469,12 +493,12 @@ test("<base-room-protect>: inherited from a room one cannot read: its own text, 
   assert.equal(find(b, (e) => e.localName === "fluent-button").length, 0, "lifting here changes nothing: no button");
 });
 
-test("<base-room-protect>: a re-read that fails after the change: an error, no claimed state", async () => {
+test("<base-room-protect>: a re-read that fails after the change: an error, no claimed state; Try again reads once more", async () => {
   resetFocus();
-  let sent = false;
+  let sent = false, broken = false;
   const { b, events } = block({
-    [`GET /v1/rooms/${R}`]: () => (sent ? { status: 500, body: { error_id: "internal" } } : own()),
-    [`POST /v1/rooms/${R}/unprotect`]: () => { sent = true; return { body: {} }; },
+    [`GET /v1/rooms/${R}`]: () => (broken ? { status: 500, body: { error_id: "internal" } } : sent ? none() : own()),
+    [`POST /v1/rooms/${R}/unprotect`]: () => { sent = true; broken = true; return { body: {} }; },
   });
   await b.load();
   click(button(b, "Remove protection"));
@@ -484,9 +508,142 @@ test("<base-room-protect>: a re-read that fails after the change: an error, no c
   assert.equal(text(err), "The change was made, but the room could not be read again.");
   assert.equal(document.activeElement, err);
   assert.doesNotMatch(text(b), /no longer write-protected|since/);
-  assert.equal(find(b, (e) => e.localName === "fluent-button").length, 0);
+  assert.deepEqual(find(b, (e) => e.localName === "fluent-button").map(text), ["Try again"], "only reading again is offered");
   assert.equal(text(live(b)), "", "nothing wrong said");
   assert.deepEqual(events, ["i3cm-changed", null]);
+  // read again while it still fails: the error stays (the same node), with the focus
+  click(button(b, "Try again"));
+  await settled();
+  assert.equal(find(b, (e) => e.getAttribute("role") === "alert")[0], err);
+  assert.equal(document.activeElement, err);
+  // now it works: the new state is shown and said, the focus on the button now offered
+  broken = false;
+  click(button(b, "Try again"));
+  await settled();
+  assert.equal(find(b, (e) => e.getAttribute("role") === "alert").length, 0);
+  assert.equal(text(byFocus(b, "line")), "The room is no longer write-protected.");
+  assert.equal(document.activeElement, button(b, "Protect room"));
+  assert.equal(text(live(b)), "The room is no longer write-protected.");
+  assert.deepEqual(events, ["i3cm-changed", null], "no further change claimed");
+});
+
+test("<base-room-protect>: a load from outside overtaking the re-read: said and focused only after a read that worked", async () => {
+  resetFocus();
+  let sent = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: async () => { if (sent) await gate; return sent ? { status: 400, body: { error_id: "room.unknown" } } : own(); },
+    [`POST /v1/rooms/${R}/unprotect`]: () => { sent = true; return { body: {} }; },
+  });
+  await b.load();
+  click(button(b, "Remove protection"));
+  await settle(); await settle();
+  const outside = b.load();
+  release();
+  await outside; await settled();
+  assert.equal(b.hidden, true, "the room cannot be asked about any more: nothing shown");
+  assert.equal(text(live(b)), "", "nothing said");
+  assert.notEqual(document.activeElement?.getAttribute?.("data-focus"), "line");
+});
+
+test("<base-room-protect>: a load from outside overtaking the re-read with the room still protected: no claim it is not", async () => {
+  resetFocus();
+  let sent = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    // the change was undone meanwhile (another block protected the room again)
+    [`GET /v1/rooms/${R}`]: async () => { if (sent) await gate; return own(); },
+    [`POST /v1/rooms/${R}/unprotect`]: () => { sent = true; return { body: {} }; },
+  });
+  await b.load();
+  click(button(b, "Remove protection"));
+  await settle(); await settle();
+  const outside = b.load();
+  release();
+  await outside; await settled();
+  assert.doesNotMatch(text(b), /no longer/);
+  assert.doesNotMatch(text(live(b)), /no longer/);
+  assert.match(text(live(b)), /^This room has been write-protected since /);
+  assert.equal(document.activeElement, button(b, "Remove protection"));
+});
+
+test("<base-room-protect>: inherited from a readable room without a title: no id anywhere, not called unreadable", async () => {
+  resetFocus();
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: inherited(false),
+    [`GET /v1/rooms/${TOP}`]: TOP_ROOM,
+    [`GET /v1/objects/${TOP}`]: { body: { id: TOP, types: [{ type: "base:Room", implied: false }] } },
+  });
+  await b.load();
+  assert.equal(text(byFocus(b, "line")), `🔒 Write-protected by a room above since ${when()}.`);
+  click(button(b, "Remove protection of the room above"));
+  const q = byFocus(b, "question");
+  assert.equal(text(find(q, (e) => e.getAttribute("id") === q.getAttribute("aria-labelledby"))[0]), "Remove the protection of the room above?");
+  assert.match(text(find(q, (e) => e.getAttribute("id") === q.getAttribute("aria-describedby"))[0]), /^This removes the write protection that the room above gives/);
+  assert.doesNotMatch(text(b), re(TOP), "no id");
+  assert.doesNotMatch(text(b), /cannot read/);
+});
+
+test("<base-room-protect>: a protecting room that cannot be read but may be unprotected: no id in the button or the question", async () => {
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: inherited(false),
+    [`GET /v1/rooms/${TOP}`]: TOP_ROOM,
+    [`GET /v1/objects/${TOP}`]: { status: 404, body: { error_id: "object.not_found" } },
+  });
+  await b.load();
+  assert.match(text(byFocus(b, "line")), /^🔒 Write-protected by a room above that you cannot read, since /);
+  click(button(b, "Remove protection of the room above"));
+  assert.ok(byFocus(b, "question"));
+  assert.doesNotMatch(text(b), re(TOP));
+});
+
+test("<base-room-protect>: Cancel and Escape give the focus back to the button that asked, also with Protect this room itself before it", async () => {
+  resetFocus();
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: inherited(true),
+    [`GET /v1/rooms/${TOP}`]: TOP_ROOM,
+    [`GET /v1/objects/${TOP}`]: TOP_OBJECT,
+  });
+  await b.load();
+  assert.ok(button(b, "Protect this room itself"));
+  const lift = () => button(b, "Remove protection of Top room");
+  click(lift());
+  click(byFocus(b, "cancel"));
+  assert.equal(document.activeElement, lift(), "Cancel: back on the button that asked");
+  click(lift());
+  byFocus(b, "question").dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(document.activeElement, lift(), "Escape: likewise");
+});
+
+test("<base-room-protect>: two blocks of the same room have ids of their own", async () => {
+  const routes = { [`GET /v1/rooms/${R}`]: inherited(true), [`GET /v1/rooms/${TOP}`]: TOP_ROOM, [`GET /v1/objects/${TOP}`]: TOP_OBJECT };
+  const { b: one } = block(routes), { b: two } = block(routes);
+  await one.load(); await two.load();
+  click(button(one, "Remove protection of Top room"));
+  click(button(two, "Remove protection of Top room"));
+  const ids = (x) => find(x, (e) => e.getAttribute("id")).map((e) => e.getAttribute("id"));
+  assert.equal(ids(one).length, 3, "the note, the question, its sentence");
+  for (const id of ids(one)) assert.ok(!ids(two).includes(id), `${id} only once`);
+  for (const x of [one, two]) for (const e of find(x, (e) => e.getAttribute("aria-describedby") || e.getAttribute("aria-labelledby"))) {
+    for (const ref of [e.getAttribute("aria-describedby"), e.getAttribute("aria-labelledby")].filter(Boolean)) assert.ok(ids(x).includes(ref), "refers inside its own block");
+  }
+});
+
+test("<base-room-protect>: after a refusal the room is read again; the refusal stays and the state shown is the new one", async () => {
+  resetFocus();
+  let reads = 0;
+  const { b } = block({
+    // someone else protected the room meanwhile: the refusal is why, the new state shows it
+    [`GET /v1/rooms/${R}`]: () => (++reads === 1 ? none() : own()),
+    [`POST /v1/rooms/${R}/protect`]: { status: 403, body: { error_id: "rights.denied", description: "not allowed" } },
+  });
+  await b.load();
+  click(button(b, "Protect room"));
+  await settled();
+  assert.equal(reads, 2, "read again after the refusal");
+  assert.match(text(find(b, (e) => e.getAttribute("role") === "alert")[0]), /rights\.denied/);
+  assert.match(text(byFocus(b, "line")), /^🔒 This room has been write-protected since /);
+  assert.equal(document.activeElement, button(b, "Remove protection"), "the focus on the button in the place of the one pressed");
 });
 
 test("<base-room-protect>: a refusal is shown with the server's text, role alert; the button stays and keeps the focus", async () => {
@@ -562,12 +719,18 @@ test("the frame: the block in the Details of a room, the marks in the trees, no 
   assert.match(frame, /protection\.disabled\(true\)/, "no change of the protection while a form is open");
   // the frame's listener: the protection is handled before the early returns, and the tree is not read again
   const h = frame.slice(frame.indexOf('document.addEventListener("i3cm-changed"'));
-  const branch = h.indexOf('"base-room-protect") { remarkRooms(); return; }');
+  const branch = h.indexOf('source?.localName === "base-room-protect"');
   assert.ok(branch > 0 && branch < h.indexOf('if (!$("#page").hidden) return;') && branch < h.indexOf("treeAfterWrite(aspect, entry)"));
   assert.match(frame, /if \(from === "base-room-protect" \|\| from === "base-room-seats"\) return;/, "the pane of <base-aspect-tree> leaves both alone");
   assert.match(frame, /function remarkRooms\(\) \{ roomMarks\.remark\(document\.querySelectorAll\("fluent-tree-item"\)\); \}/, "every tree, also those of pages");
-  assert.match(frame, /items\.forEach\(refreshItem\); remarkRooms\(\);/, "after the pause of treeAfterWrite");
-  assert.match(frame, /refreshItem\(item\);\n\s+remarkRooms\(\);/, "after an operation's done");
+  assert.match(frame, /Promise\.all\(items\.map\(refreshItem\)\)\.then\(remarkRooms\)/, "after the pause of treeAfterWrite, once the entries are matched");
+  assert.match(frame, /Promise\.all\(plan\.reload\.map\(refreshItem\)\)\.then\(remarkRooms\)/, "after an operation's done, once the entries are matched");
+  assert.match(frame, /if \(moved && e\.id\) \{ roomMarks\.drop\(e\.id\); roomMarks\.mark\(c\); \}/, "an entry matched again is read again only when it changed");
+  assert.match(frame, /if \(underCollapsed\(item\)\) roomMarks\.defer\(item\); else roomMarks\.mark\(item\);/, "a stale lock under a collapsed entry is marked once shown");
+  assert.match(frame, /for \(const b of document\.querySelectorAll\("base-room-protect"\)\) if \(b !== source\)/, "the other blocks read themselves again");
+  assert.match(frame, /detailsChanged\?\.\(\);/, "the Details tab reads Edit and Delete again");
+  assert.match(frame, /editBtn\.hidden = !offersEdit\(o\)/);
+  assert.match(frame, /for \(const b of \$\("#summary"\)\.querySelectorAll\("base-room-protect"\)\) b\.disabled = true;/, "a template block is off while a form is open");
   assert.match(frame, /if \(entry\.id\) remarkRoom\(entry\.id\);/, "the room chosen is read again");
   assert.match(frame, /roomMarks\.reveal\(item\.querySelectorAll\("fluent-tree-item"\)\)/, "marked on expand");
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
@@ -575,5 +738,5 @@ test("the frame: the block in the Details of a room, the marks in the trees, no 
   assert.doesNotMatch(frame, /class: "protect-mark", title/, "no tooltip where the lock takes no clicks");
   const folder = readFileSync(new URL("../components/folder.js", import.meta.url), "utf8");
   assert.match(folder, /features\.has\(PROTECT_FEATURE\)/);
-  assert.match(folder, /class: "bf-lock", title: T\("write-protected"\)/, "the folder tree keeps the tooltip (its entry takes clicks that bubble)");
+  assert.match(folder, /class: "bf-lock" \}, el\("span", \{ "aria-hidden": "true", title: T\("write-protected"\) \}/, "the folder tree keeps the tooltip on the glyph, which is not read (the text is said once)");
 });

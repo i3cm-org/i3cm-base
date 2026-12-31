@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { offersDelete, deleteSummary, deleteLines } from "../lib/deleting.js";
+import { offersEdit, offersDelete, deleteSummary, deleteLines } from "../lib/deleting.js";
 
 const ID = "6223b40d-800c-42c8-9f05-e42eae097b28";
 const PART = "7a1f0c2e-0000-4000-8000-000000000001";
@@ -72,4 +72,15 @@ test("folders: the count from a dry run or a refusal, the line with its singular
   assert.equal(folderLine(0), null);
   const de = { "Lies in {n} folders. Frozen folders keep it as a deleted entry.": "Liegt in {n} Mappen. Aus eingefrorenen Mappen verschwindet es nicht, dort bleibt es als gelöschter Eintrag." };
   assert.equal(folderLine(4, (x) => de[x] ?? x), "Liegt in 4 Mappen. Aus eingefrorenen Mappen verschwindet es nicht, dort bleibt es als gelöschter Eintrag.");
+});
+
+test("offersEdit: hidden only when write is false and no type part may be written", () => {
+  assert.equal(offersEdit({ _may: { write: false, writeTypes: { "base:Room": false, "tasks:Task": true } } }), true, "an own part may still be written");
+  assert.equal(offersEdit({ _may: { write: false, writeTypes: { "base:Room": false, "tasks:Task": false } } }), false, "no part: hidden");
+  assert.equal(offersEdit({ _may: { write: false, writeTypes: {} } }), false, "no part named: hidden");
+  assert.equal(offersEdit({ _may: { write: false } }), true, "no writeTypes: unknown, offered");
+  assert.equal(offersEdit({ _may: { write: true, writeTypes: { "base:Room": false } } }), true);
+  assert.equal(offersEdit({}), true, "no _may: offered");
+  assert.equal(offersEdit(null), true, "an object that could not be read: the order decides");
+  assert.equal(offersEdit({ _may: { write: false, writeTypes: ["x"] } }), true, "an odd value is unknown");
 });

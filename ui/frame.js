@@ -34,7 +34,7 @@ import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, sta
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
-import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
+import { offersEdit, offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
 import { referencedRefusal } from "./lib/blockers.js";
 import { leaveRefused as leaveQuestion } from "./lib/folders.js";
 import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
@@ -379,7 +379,10 @@ function remarkRoom(id) {
   if (!id) return;
   roomMarks.drop(id);
   const key = String(id).toLowerCase();
-  for (const item of document.querySelectorAll("fluent-tree-item")) if (String(info.get(item)?.entry?.id ?? "").toLowerCase() === key && !underCollapsed(item)) roomMarks.mark(item);
+  // shown: marked now; under a collapsed entry: marked once shown (a lock there may be stale)
+  for (const item of document.querySelectorAll("fluent-tree-item")) if (String(info.get(item)?.entry?.id ?? "").toLowerCase() === key) {
+    if (underCollapsed(item)) roomMarks.defer(item); else roomMarks.mark(item);
+  }
 }
 
 /** The tree items whose children are loaded (and not being loaded): what an operation may have changed below them. */
@@ -444,9 +447,13 @@ async function refreshItem(item) {
       const e = fresh.get(k);
       let c = byKey.get(k);
       if (c) {
-        Object.assign(info.get(c).entry, e);
-        // its protection is read again (the entry may have become a room, or its room changed)
-        if (e.id) { roomMarks.drop(e.id); roomMarks.mark(c); }
+        const was = info.get(c).entry;
+        const kind = (x) => JSON.stringify([x.id ?? null, x.type ?? null, x.types ?? null, x.coincident ?? null]);
+        const moved = kind(was) !== kind({ ...was, ...e });
+        Object.assign(was, e);
+        // its protection is read again only when the entry is another room or of other types now
+        // (else the remark that follows a change reads the marks anew)
+        if (moved && e.id) { roomMarks.drop(e.id); roomMarks.mark(c); }
         const text = [...c.childNodes].find((n) => n.nodeType === 3);
         if (text && text.data !== e.displayName) text.data = e.displayName;
         const count = c.querySelector(":scope > .count");
@@ -939,9 +946,18 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
-  // the protection of a room changed: it writes no version and reads itself again; only the marks
-  // of the rooms in the trees are read anew (also while a page or a form is shown)
-  if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-room-protect") { remarkRooms(); return; }
+  // the protection of a room changed: it writes no version and reads itself again; the node is not
+  // shown anew, only the marks in the trees, the other blocks of protection and what the Details
+  // tab offers are read again (also while a page or a form is shown)
+  const source = ev.composedPath?.()[0] ?? ev.target;
+  if (source?.localName === "base-room-protect") {
+    remarkRooms();
+    // the other blocks of protection shown (the Details and a template may show the same room, or
+    // one below it) read themselves again; the Details tab what the caller may do with its object
+    for (const b of document.querySelectorAll("base-room-protect")) if (b !== source) Promise.resolve(b.load()).catch(() => {});
+    detailsChanged?.();
+    return;
+  }
   // a seat left in My seats can take pages away: the list is checked again
   if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
@@ -964,7 +980,7 @@ function treeAfterWrite(aspect, entry) {
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
   // the marks of protected rooms too: a write may have moved a room under a protected one
-  treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); remarkRooms(); }, 300);
+  treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); Promise.all(items.map(refreshItem)).then(remarkRooms); }, 300);
 }
 // a block of seats a module put into its template or page: the room is gone for the caller after
 // a write (the sections of the Details tab handle this themselves); the focus goes to the heading
@@ -1615,8 +1631,8 @@ async function select(aspect, entry, parentName) {
       // the tree is matched also when another node is shown by now; the node only if it still is
       const shown = current?.entry === entry;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems(aspect, entry));
-      for (const item of plan.reload) refreshItem(item);
-      remarkRooms();
+      // the marks once the entries are matched (one read per room, not one before and one after)
+      Promise.all(plan.reload.map(refreshItem)).then(remarkRooms);
       if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail, op: b.getAttribute("op") }; select(aspect, entry, parentName); }
     });
   });
@@ -1647,7 +1663,7 @@ function detailsView(detail, id) {
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
   const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
   // what the caller may do now (`_may`): Edit unless the server says no write, Delete likewise
-  const offers = (o) => { editBtn.hidden = o?._may?.write === false; del.hidden = !offersDelete(o); };
+  const offers = (o) => { editBtn.hidden = !offersEdit(o); del.hidden = !offersDelete(o); };
   object.then(offers, () => { del.hidden = false; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
@@ -1669,30 +1685,36 @@ function detailsView(detail, id) {
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
     box.replaceChildren(f);
-    // the protection cannot be changed while the form is open (the form is written against the state it read)
+    // the protection cannot be changed while the form is open (the form is written against the state
+    // it read): neither here nor in a block the template shows
     protection.disabled(true);
+    for (const b of $("#summary").querySelectorAll("base-room-protect")) b.disabled = true;
     f.edit(id).then(() => f.focusFirst());
   };
-  // the protection of the room changed: what the caller may do with the object is read again (a
-  // protected room takes away writing and deleting); with a form open, the form stays as it is
-  const protection = roomProtection(id, object, () => {
+  // a protection changed (here, in a template block, or of a room above): what the caller may do
+  // with the object is read again (a protected room takes away writing and deleting); with a form
+  // open, or another node shown, nothing (the frame's listener calls it)
+  detailsChanged = () => {
     if (stale()) return;
     api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!stale()) offers(o); }, () => {});
-  });
+  };
+  const protection = roomProtection(id, object);
   show();
   return el("div", {}, box, protection.box, seats.box);
 }
+/** The Details tab shown last: what the caller may do with its object is read again (a protection changed). */
+let detailsChanged = null;
 /**
  * The write protection of a room shown in its Details (components/room-protect.js), above its
  * seats: only for an object that is a room (base:Room or a module type that is one, from the
  * catalog), only on a server with `room-protect` (the block asks nothing else then). `object` is
- * the object's answer as the Details tab read it; `changed()` runs after the protection changed.
- * Returns `{ box, disabled(on) }`: `disabled` keeps the block's buttons from working (an open form).
+ * the object's answer as the Details tab read it; after a change the frame's listener for
+ * `i3cm-changed` reads the rest again. Returns `{ box, disabled(on) }`: `disabled` keeps the
+ * block's buttons from working (an open form).
  */
-function roomProtection(id, object, changed) {
+function roomProtection(id, object) {
   const box = el("div", { class: "room-protect" });
   let block = null, off = false;
-  box.addEventListener("room-protect-changed", () => changed());
   Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => {
     if (!typesOfObject(o).some((t) => rooms.has(t))) return;
     const b = document.createElement("base-room-protect");

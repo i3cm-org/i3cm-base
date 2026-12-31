@@ -1,7 +1,7 @@
 // Rooms protected against writing (feature `room-protect`): what does not need a DOM (pure,
 // testable with node --test). <base-room-protect> and the marks in the trees use it.
 //   protectionOf(answer)              the answer of GET /v1/rooms/{id}: { room, state, by, at, canProtect }
-//   protectActions(view, above)       the buttons a caller with the right gets
+//   protectActions(view, above, o)    the buttons a caller with the right gets
 //   protectRequest(action)            the request of an action: { path, init }
 //   statusKey(view, {readable})       the text of the status line (English key), or null
 //   splitAt(text, name)               a text cut at a placeholder (to put a link in its place)
@@ -42,25 +42,42 @@ export function protectionOf(answer, room = null) {
 /**
  * The buttons for `view` (protectionOf): "Protect room" for a room not protected, "Remove
  * protection" for a room protected itself, both only with `canProtect`; for an inherited
- * protection "Protect room" too (with the right here: the room's own protection, which stays when
- * the room above lifts its own; its `note` says so) and "Remove protection of {room}" (with a
- * confirmation) when `above`, the protection read at the protecting room (`view.by`), says the
- * caller may protect there. Each action: `{ op: "protect"|"unprotect", room, label (English key),
- * confirm, note (English key or null) }`.
+ * protection "Protect this room itself" (with the right here: the room's own protection, which
+ * stays when the protection above is removed; its `note` says so) and "Remove protection of
+ * {room}" (with a confirmation) when `above`, the protection read at the protecting room
+ * (`view.by`), says the caller may protect there. `titled`: the protecting room has a title to
+ * name; without one the texts say "the room above" (never its id). Each action: `{ op:
+ * "protect"|"unprotect", room, label, confirm, note, question, describe (English keys or null),
+ * focus }`, `focus` the key of its button ("lift" for the one asked first, else "act").
  */
-/** The note of "Protect room" under a protection of a room above. */
-export const PROTECT_STAYS = "The protection then stays even after the room above lifts its own.";
-export function protectActions(view, above = null) {
+export function protectActions(view, above = null, { titled = true } = {}) {
   if (!view) return [];
-  const protect = { op: "protect", room: view.room, label: "Protect room", confirm: false, note: null };
+  const base = { confirm: false, note: null, question: null, describe: null, focus: "act" };
+  const protect = { ...base, op: "protect", room: view.room, label: "Protect room" };
   if (view.state === "none") return view.canProtect ? [protect] : [];
-  if (view.state === "own") return view.canProtect ? [{ op: "unprotect", room: view.room, label: "Remove protection", confirm: false, note: null }] : [];
-  // inherited: the room's own protection may be added (it stays when the room above lifts its own)
-  const out = view.canProtect ? [{ ...protect, note: PROTECT_STAYS }] : [];
+  if (view.state === "own") return view.canProtect ? [{ ...base, op: "unprotect", room: view.room, label: "Remove protection" }] : [];
+  // inherited: the room's own protection may be added (it stays when the protection above is removed)
+  const out = view.canProtect ? [{ ...protect, label: "Protect this room itself", note: PROTECT_STAYS }] : [];
   const at = above && str(above.room) && view.by && above.room.toLowerCase() === view.by.toLowerCase() ? above : null;
-  if (at?.canProtect) out.push({ op: "unprotect", room: view.by, label: "Remove protection of {room}", confirm: true, note: null });
+  if (at?.canProtect) {
+    out.push({ ...base, op: "unprotect", room: view.by, confirm: true, focus: "lift",
+      ...(titled ? LIFT_TITLED : LIFT_UNTITLED) });
+  }
   return out;
 }
+/** The note of "Protect this room itself" under a protection of a room above. */
+export const PROTECT_STAYS = "This room then stays write-protected even when the protection above it is removed.";
+const STAY = "Rooms that are protected themselves, or through a room further up, stay protected.";
+const LIFT_TITLED = {
+  label: "Remove protection of {room}", question: "Remove the protection of {room}?",
+  describe: `This removes the write protection that {room} gives to everything below it. ${STAY}`,
+};
+const LIFT_UNTITLED = {
+  label: "Remove protection of the room above", question: "Remove the protection of the room above?",
+  describe: `This removes the write protection that the room above gives to everything below it. ${STAY}`,
+};
+/** The texts of removing an inherited protection (to check they all have a German entry). */
+export const LIFT_TEXTS = [LIFT_TITLED, LIFT_UNTITLED].flatMap((x) => Object.values(x));
 
 /** The request of an action: `POST /v1/rooms/{room}/protect` or `/unprotect`. */
 export function protectRequest(action) {
@@ -72,14 +89,17 @@ export function protectRequest(action) {
 
 /**
  * The status line (English key with `{time}`, and `{room}` when inherited and the protecting room
- * is `readable`), or null when not protected. Without `at` the line names no time.
+ * is `readable` and `titled`), or null when not protected. Without `at` the line names no time.
+ * A protecting room the caller cannot read (`readable` false) is said to be so; one that is
+ * readable but has no title (`titled` false) is "a room above", without its id.
  */
-export function statusKey(view, { readable = true } = {}) {
+export function statusKey(view, { readable = true, titled = readable } = {}) {
   if (!view || view.state === "none") return null;
   const t = !!str(view.at);
   if (view.state === "own") return t ? "This room has been write-protected since {time}." : "This room is write-protected.";
   if (!readable) return t ? "Write-protected by a room above that you cannot read, since {time}." : "Write-protected by a room above that you cannot read.";
-  return t ? "Write-protected by the room above, {room}, since {time}." : "Write-protected by the room above, {room}.";
+  if (!titled) return t ? "Write-protected by a room above since {time}." : "Write-protected by a room above.";
+  return t ? "Write-protected by a room above, {room}, since {time}." : "Write-protected by a room above, {room}.";
 }
 
 /** A text cut at `{name}`: `[before, after]`, or `[text, null]` when it holds no such placeholder. */
@@ -270,6 +290,8 @@ export class RoomMarks {
     for (const item of items ?? []) if (this.#pending.has(item) && !this.#hidden(item)) out.push(this.mark(item));
     return Promise.all(out);
   }
+  /** An item not shown now whose protection may have changed: it is marked once shown (reveal). */
+  defer(item) { if (item) this.#pending.add(item); }
   /** Whether a remark passed over this item (it is marked when shown). */
   pending(item) { return this.#pending.has(item); }
   /** Forget the protection of one room (it is read again at its next mark). */

@@ -1496,7 +1496,7 @@ export class BaseFolder extends HTMLElement {
         ondrop: (ev) => this.#drop(ev, v.id) },
       el("span", { class: "bf-expander", "aria-hidden": "true", onclick: (ev) => { ev.stopPropagation?.(); if (exp) this.#toggle(v.id); } }, exp ? (open ? "⌄" : "›") : ""),
       el("span", { class: "bf-node-title" }, n.title || "…"), n.of?.title ? el("span", { class: "bf-of" }, ` · ${n.of.title}`) : null,
-      this.#locked(v.id, n.coincident || this.#folders.get(v.id)?.coincident) ? el("span", { class: "bf-lock", title: T("write-protected") }, el("span", { "aria-hidden": "true" }, "🔒"), el("span", { class: "sr-only" }, ` ${T("write-protected")}`)) : null,
+      this.#locked(v.id, n.coincident || this.#folders.get(v.id)?.coincident) ? el("span", { class: "bf-lock" }, el("span", { "aria-hidden": "true", title: T("write-protected") }, "🔒"), el("span", { class: "sr-only" }, ` ${T("write-protected")}`)) : null,
       this.#fail.has(v.id) && v.id !== this.#sel && open ? el("span", { class: "error" }, ` ${this.#describe(this.#fail.get(v.id))}`) : null);
       tree.append(li);
     }

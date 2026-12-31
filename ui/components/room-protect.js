@@ -9,25 +9,30 @@ const enc = encodeURIComponent;
 const LOCK = "🔒";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STALE = Symbol("stale");
+/** Numbers the blocks, for the ids of their parts (two blocks may show the same room). */
+let blocks = 0;
 
 /**
  * <base-room-protect>: the write protection of a room (GET /v1/rooms/{id}, feature `room-protect`):
  * a line with a lock when the room is protected, by itself ("This room has been write-protected
- * since …") or through a room above ("Write-protected by the room above, <room>, since …", the room
- * as a link when the caller reads it), and the buttons the caller's right `protect` allows:
- * "Protect room" (also under a protection from above: the room's own protection, which stays when
- * the room above lifts its own), "Remove protection", and for an inherited protection "Remove
- * protection of <room>" (asked first: it lifts what that room gives to everything below it), when
- * the caller may protect at the protecting room.
+ * since …") or through a room above ("Write-protected by a room above, <room>, since …", the room
+ * as a link when the caller reads it; "a room above" without a title, never its id), and the
+ * buttons the caller's right `protect` allows: "Protect room", "Remove protection", under a
+ * protection from above "Protect this room itself" (the room's own protection, which stays when
+ * the protection above is removed; a note after the button says so), and "Remove protection of
+ * <room>" (asked first: it removes what that room gives to everything below it), when the caller
+ * may protect at the protecting room.
  * Attribute: `room` (the room's id, required). Properties: `api`, `t` (texts; default the frame's),
  * `lang` (for the time; default the browser's), `disabled` (no button works, e.g. while a form is open).
  * A server without the feature is asked nothing but its version; a room not protected without a
  * button for the caller, or one the caller cannot ask about, shows nothing (`hidden`, `absent`,
  * event `protect-absent`). After a change it reads the room again and shows the new state in its
- * line (focusable, also "no longer write-protected") until it is loaded anew from outside, says it
- * through its live region, and dispatches `i3cm-changed` and `room-protect-changed` (detail: the
- * new state, null when the room could not be read again: then an error says so). A refusal is
- * shown under the buttons, or in the question, (role alert) with the server's text.
+ * line (focusable, also "no longer write-protected") until it is loaded anew from outside; the
+ * focus goes to the button now offered (and the live region says the new state) or else to the
+ * line; it dispatches `i3cm-changed` and `room-protect-changed` (detail: the new state, null when
+ * the room could not be read again: then an error says so, with "Try again"). A refusal is shown
+ * under the buttons, or in the question, (role alert) with the server's text, and the room is
+ * read again behind it.
  */
 export class BaseRoomProtect extends HTMLElement {
   #t = frameTexts;
@@ -35,7 +40,9 @@ export class BaseRoomProtect extends HTMLElement {
   #lang = null;
   #view = null;          // protectionOf the room's answer
   #above = null;         // protectionOf the protecting room (inherited only), or null
-  #byTitle = null;       // the title of the protecting room (inherited only; null when it cannot be read)
+  #byTitle = null;       // the title of the protecting room (inherited only; null when it has none or cannot be read)
+  #byReadable = false;   // the object of the protecting room could be read (inherited only)
+  #uid = ++blocks;
   #absent = false;
   #busy = false;
   #disabled = false;
@@ -61,7 +68,7 @@ export class BaseRoomProtect extends HTMLElement {
   /** Nothing to show: the server lacks the feature, the room cannot be asked about, or there is nothing to say. */
   get absent() { return this.#absent; }
   /** The actions offered now (lib/room-protect.js). */
-  get actions() { return protectActions(this.#view, this.#above); }
+  get actions() { return protectActions(this.#view, this.#above, { titled: !!this.#byTitle }); }
 
   connectedCallback() {
     if (!this.#body) {
@@ -106,16 +113,17 @@ export class BaseRoomProtect extends HTMLElement {
     catch { view = null; }
     if (gen !== this.#gen) return STALE;
     if (!view) return after ? "failed" : absent();
-    let above = null, byTitle = null;
+    let above = null, byObject = null;
     if (view.state === "inherited") {
       const by = view.by;
-      [above, byTitle] = await Promise.all([
+      [above, byObject] = await Promise.all([
         api(`/v1/rooms/${enc(by)}`).then((r) => r.json()).then((a) => protectionOf(a, by), () => null),
-        api(`/v1/objects/${enc(by)}`).then((r) => r.json()).then(roomTitle, () => null),
+        // read, or not readable (a title is not claimed then, and no id is shown either way)
+        api(`/v1/objects/${enc(by)}`).then((r) => r.json()).then((o) => ({ title: roomTitle(o) }), () => null),
       ]);
       if (gen !== this.#gen) return STALE;
     }
-    this.#view = view; this.#above = above; this.#byTitle = byTitle;
+    this.#view = view; this.#above = above; this.#byTitle = byObject?.title ?? null; this.#byReadable = !!byObject;
     this.#absent = false;
     this.render();
     return "ok";
@@ -123,10 +131,13 @@ export class BaseRoomProtect extends HTMLElement {
 
   /** The status line as text (what a screen reader is told after a change), or null when not protected. */
   statusText() {
-    const v = this.#view, key = statusKey(v, { readable: !!this.#byTitle });
+    const v = this.#view, key = statusKey(v, this.#byKind());
     if (!key) return null;
     return fill(this.#T(key), { time: timeText(v.at, this.lang), room: this.#byTitle ?? "" });
   }
+
+  /** How the protecting room is named: readable or not, with a title or without. */
+  #byKind() { return { readable: this.#byReadable, titled: !!this.#byTitle }; }
 
   /** Press an action: one with a confirmation asks first; `confirmed` sends it. */
   async act(action, confirmed = false) {
@@ -142,30 +153,54 @@ export class BaseRoomProtect extends HTMLElement {
     try {
       await this.#api(path, init);
     } catch (e) {
+      this.#error = { e, node: el("div", { class: "error", role: "alert", tabindex: "-1", "data-focus": "error" }, describeFailure(e, this.#T)) };
+      // the room is read again behind the refusal (the state may have changed meanwhile); a read
+      // that fails keeps what is shown; the refusal stays (the same node: it is not said twice)
+      await this.#reading({ after: true });
       this.#busy = false;
-      this.#error = { e, node: el("div", { class: "error", role: "alert" }, describeFailure(e, this.#T)) };
+      const q = this.#confirm;
+      if (q && !this.actions.some((x) => x.op === q.op && x.room === q.room)) this.#confirm = null;
       this.render();
-      this.#focusKey(this.#confirm ? "confirm" : "act");
+      if (!this.#focusKey(this.#confirm ? "confirm" : action.focus ?? "act")) this.#focusKey("error");
       return;
     }
     this.#busy = false; this.#confirm = null; this.#error = null;
     // the line of the new state stays shown (also "no longer write-protected") until the next load()
     this.#after = { ok: true };
-    const read = await this.#reading({ after: true });
-    if (read === "failed") {
-      // the change was made, but what it left is not known: no state is claimed
-      this.#view = null; this.#above = null; this.#byTitle = null;
-      this.#after = { failed: el("div", { class: "error", role: "alert", tabindex: "-1", "data-focus": "line" }, this.#T("The change was made, but the room could not be read again.")) };
-      this.render();
-      this.#focusKey("line");
-    } else {
-      this.render();
-      if (this.#live) this.#live.textContent = this.statusText() ?? this.#T("The room is no longer write-protected.");
-      if (!this.#focusKey("act")) this.#focusKey("line");
-    }
+    this.#settle(await this.#reading({ after: true }));
     const detail = this.#view;
     this.dispatchEvent(new CustomEvent("i3cm-changed", { bubbles: true, composed: true }));
     this.dispatchEvent(new CustomEvent("room-protect-changed", { bubbles: true, composed: true, detail }));
+  }
+
+  /** After a change was made: the state read again (`read`, what #reading gave) is shown and said. */
+  #settle(read) {
+    if (read === "failed") {
+      // the change was made, but what it left is not known: no state is claimed
+      this.#view = null; this.#above = null; this.#byTitle = null; this.#byReadable = false;
+      if (!this.#after?.failed) this.#after = { failed: el("div", { class: "error", role: "alert", tabindex: "-1", "data-focus": "line" }, this.#T("The change was made, but the room could not be read again.")) };
+      this.render();
+      this.#focusKey("line");
+      return;
+    }
+    // overtaken by a read from outside that found nothing to show: nothing is said
+    if (read !== "ok") return;
+    this.render();
+    const v = this.#view;
+    const said = v?.state === "none" ? this.#T("The room is no longer write-protected.") : this.statusText();
+    // the focus on the button now offered, and the new state said there; else on the line, which says it itself
+    if (this.#focusKey("act") || this.#focusKey("lift")) { if (this.#live) this.#live.textContent = said ?? ""; }
+    else { if (this.#live) this.#live.textContent = ""; this.#focusKey("line"); }
+  }
+
+  /** The room could not be read again after a change: read it once more. */
+  async retry() {
+    if (this.#busy || !this.#after?.failed) return;
+    this.#busy = true; this.render();
+    const read = await this.#reading({ after: true });
+    this.#busy = false;
+    if (read === "ok" && this.#after?.failed) this.#after = { ok: true };
+    this.#settle(read);
   }
 
   /** Close the question without changing anything; the focus goes back to the button. */
@@ -173,7 +208,8 @@ export class BaseRoomProtect extends HTMLElement {
     if (this.#busy) return;
     this.#confirm = null; this.#error = null;
     this.render();
-    this.#focusKey("act");
+    // back on the button that asked
+    if (!this.#focusKey("lift")) this.#focusKey("act");
   }
 
   #focusKey(key) {
@@ -183,7 +219,7 @@ export class BaseRoomProtect extends HTMLElement {
     return true;
   }
 
-  #label(a) { return fill(this.#T(a.label), { room: this.#byTitle ?? a.room }); }
+  #label(a) { return fill(this.#T(a.label), { room: this.#byTitle ?? "" }); }
 
   render() {
     if (!this.#body) return;
@@ -191,7 +227,8 @@ export class BaseRoomProtect extends HTMLElement {
     const section = (...kids) => el("section", { class: "rp", "aria-label": T("Write protection") }, ...kids);
     if (after?.failed) {
       this.hidden = false; this.#absent = false;
-      this.#body.replaceChildren(section(after.failed));
+      this.#body.replaceChildren(section(after.failed,
+        el("div", { class: "of-bar" }, el("fluent-button", { size: "small", "data-focus": "retry", disabled: this.#busy, onclick: () => this.retry() }, T("Try again")))));
       return;
     }
     if (!v) { this.#body.replaceChildren(); return; }
@@ -202,9 +239,8 @@ export class BaseRoomProtect extends HTMLElement {
     }
     this.hidden = false; this.#absent = false;
     const kids = [];
-    const ids = String(this.room ?? "").replace(/[^\w-]/g, "_");
-    const readable = !!this.#byTitle;
-    const key = statusKey(v, { readable });
+    const ids = `rp${this.#uid}`;
+    const key = statusKey(v, this.#byKind());
     if (key) {
       const time = timeText(v.at, this.lang);
       const [before, rest] = splitAt(fill(T(key), { time }), "room");
@@ -216,22 +252,23 @@ export class BaseRoomProtect extends HTMLElement {
     }
     if (actions.length) {
       const off = this.#busy || !!this.#confirm || this.#disabled;
-      const notes = [];
-      const buttons = actions.map((a, i) => {
-        const nid = a.note ? `rp-n-${ids}-${i}` : null;
-        if (nid) notes.push(el("p", { class: "rp-note", id: nid }, T(a.note)));
-        return el("fluent-button", { size: "small", "data-focus": i === 0 ? "act" : `act${i}`, "aria-describedby": nid,
-          disabled: off, onclick: () => this.act(a) }, this.#label(a));
-      });
-      kids.push(el("div", { class: "of-bar" }, ...buttons), ...notes);
+      const button = (a, nid) => el("fluent-button", { size: "small", "data-focus": a.focus, "aria-describedby": nid,
+        disabled: off, onclick: () => this.act(a) }, this.#label(a));
+      if (actions.some((a) => a.note)) {
+        // a button with a note: the note right after it
+        for (const a of actions) {
+          const nid = a.note ? `${ids}-n-${a.focus}` : null;
+          kids.push(el("div", { class: "of-bar" }, button(a, nid)), nid ? el("p", { class: "rp-note", id: nid }, T(a.note)) : null);
+        }
+      } else kids.push(el("div", { class: "of-bar" }, ...actions.map((a) => button(a, null))));
     }
     if (this.#confirm) {
-      const a = this.#confirm, room = this.#byTitle ?? a.room;
+      const a = this.#confirm, room = this.#byTitle ?? "";
       const escape = (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); this.cancel(); } };
-      const qid = `rp-q-${ids}`, did = `rp-d-${ids}`;
+      const qid = `${ids}-q`, did = `${ids}-d`;
       kids.push(el("div", { class: "rp-panel", role: "group", tabindex: "-1", "data-focus": "question", "aria-labelledby": qid, "aria-describedby": did, onkeydown: escape },
-        el("strong", { id: qid }, fill(T("Remove the protection of {room}?"), { room })),
-        el("div", { id: did }, fill(T("This lifts the write protection that {room} gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected."), { room })),
+        el("strong", { id: qid }, fill(T(a.question), { room })),
+        el("div", { id: did }, fill(T(a.describe), { room })),
         el("div", { class: "of-bar" },
           el("fluent-button", { size: "small", appearance: "primary", disabled: this.#busy || this.#disabled, "data-focus": "confirm", onclick: () => this.act(a, true) }, this.#label(a)),
           el("fluent-button", { size: "small", disabled: this.#busy, "data-focus": "cancel", onclick: () => this.cancel() }, T("Cancel"))),
