@@ -23,7 +23,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the order is refused with `grant.beyond_own` as before; a refused move names its `reason`
   (`partner`, `widening`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within
   the carrier's own rights needs no partner. Only module code gets this: not a request made
-  directly as the carrier's account, not persons, not explicit transactions. The new assignment
+  directly as the carrier's account, not persons, not explicit transactions. An assignment of an
+  agent a person invited is never moved (`rights.denied`, `reason: delegated`). The new assignment
   records the room of the ended one in the new attribute `movedFrom` of `base:Assignment`, which
   only the kernel sets (`base.managed`); `GET /v1/assignments` lists it. See
   [moving assignments](docs/developer/modules.md#moving-assignments).
@@ -33,9 +34,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   but an order that leaves an object it linked to a whole with two or more live wholes, over any
   part references of any modules, is refused at its end with 409 `object.second_whole`
   (`params.id`, `references`, `count`; a dry run answers the same). `count` counts only the
-  wholes the caller may read, and the object is named only when the caller may read it. The same whole over two part
-  references is one whole; an explicit transaction is checked at its end with the links of all its
-  requests. Only the end state of the order counts, so moving a part from one whole to another in
+  wholes the caller may read, and the object is named only when the caller may read it. The
+  same whole over two part references is one whole; an explicit transaction is checked at its end
+  with the links of all its requests. Only the end state of the order counts, so moving a part from one whole to another in
   one order passes, and a link to a deleted whole does not count. Existing data is not changed:
   objects that already have several wholes keep them, but any order that links one of them to a
   whole is refused while it keeps more than one, and so are a clone of such a part or of one of

@@ -1420,6 +1420,12 @@ export const filters: Record<string, FilterDef> = {
   * a group as holder gains no member in the same order, neither directly nor through a group
     below it.
 
+  An assignment of an agent a person invited (a delegated account) is never moved: ending it, or
+  creating one for that agent, refuses the whole order with 404 `rights.denied` (`reason:
+  delegated`), as for any caller but the agent's person or a tenant administrator. Such
+  assignments follow the person's own; when the module's rooms change, the person invites the
+  agent again or a tenant administrator re-grants them.
+
   The order of the steps in the order does not matter: the kernel pairs new and ended assignments
   at the end of the order, a new one without a mask first, and an assignment left without a
   partner refuses the whole order with `grant.beyond_own`. A refusal without `reason` means the
