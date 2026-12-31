@@ -1446,6 +1446,10 @@ impl Session {
                 other => other,
             };
             let res = match admin {
+                // moves are not kept in an explicit transaction (see `Exec::check_new_grant`)
+                Ok(()) if tx_step && !ex.pending_moves.is_empty() => {
+                    Err(i3cm_core::BaseError::internal("an assignment kept as a move in a request of an explicit transaction"))
+                }
                 Ok(()) if tx_step => Ok(()),
                 Ok(()) => ex.check_end_state().await,
                 Err(e) => Err(e),

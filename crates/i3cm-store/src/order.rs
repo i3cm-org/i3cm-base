@@ -682,7 +682,7 @@ pub(crate) struct Exec<'a> {
     pub(crate) released: Vec<Uuid>,
     /// Assignments a carrier of the profile's module created beyond its own rights as a move
     /// (see [`Exec::check_new_grant`]), each with the refusal it gets unless the end of the order
-    /// pairs it with an assignment of the same profile and holder the order ended.
+    /// pairs it with an assignment the order ended (see [`Exec::settle_moves`]).
     pub(crate) pending_moves: Vec<(Uuid, BaseError)>,
 }
 

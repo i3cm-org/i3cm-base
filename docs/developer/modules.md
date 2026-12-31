@@ -1385,21 +1385,36 @@ export const filters: Record<string, FilterDef> = {
   the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
-* <a id="moving-assignments"></a>**Moving assignments.** When a new version renames or
-  reorganizes its rooms, the module has to give the same people the same profiles in the new
-  rooms. Its carrier usually lacks the rights of those profiles, so creating them would fail with
-  `grant.beyond_own`. In one order, module code acting as the module's carrier (`impersonate`, a
-  hook or lifecycle hook as the carrier) may therefore create an assignment of one of the module's
-  own profiles without that limit, if the same order ends a live assignment of the same profile
-  for the same holder (one ended assignment for one new one) and the new room lies in the
-  module's own rooms (its declared rooms under the root, and below them). The order of the two
-  steps in the order does not matter: the kernel pairs them at the end of the order, and an
-  assignment left without a partner refuses the order with `grant.beyond_own` as before. Everything
-  else still applies: `grant` on `base:Assignment` at both rooms, the reserved profiles and
-  `profileRooms` (`grant.reserved`), park rooms, protected rooms. An order with a token of the
-  carrier's account, a carrier of another module and an explicit transaction get no such
-  exception. The new assignment names the room of the ended one in `movedFrom` (the kernel sets
-  it; an order that sets it gets `base.managed`), and `GET /v1/assignments` shows it:
+* <a id="moving-assignments"></a>**Moving assignments** (kernel feature `assignment-move`). When a
+  new version renames or reorganizes its rooms, the module has to give the same holders the same
+  profiles in the new rooms. Its carrier usually lacks the rights of those profiles, so creating
+  them would fail with `grant.beyond_own`. A new assignment within the carrier's own rights needs
+  nothing more; one beyond them is allowed as a move, when all of this holds:
+  * it is written by module code acting as the module's carrier (`impersonate`, or a hook or
+    lifecycle hook as the carrier), not with a token of the carrier's account, not by a carrier
+    of another module, and not in an explicit transaction;
+  * the profile is one of the module's own, without `profileRooms`;
+  * the same order ends an assignment of the same profile for the same holder that existed before
+    the order, without `profileRooms`; each ended assignment allows one new one (one for one);
+  * the old room and the new room both lie in the module's own rooms (its declared rooms under
+    the root and the rooms below them) as the order leaves the tree. Within those rooms the new
+    room may be a broader one: the module owns those rooms and its profiles, so the holder may
+    then hold the profile over more of them than before, and blocks and minus rights that limited
+    the holder at the old room do not reach the new one;
+  * the new mask is no wider than the old one: an old assignment with mask `read` allows only a
+    new one with `read`, one without a mask allows either;
+  * the new assignment keeps one holder throughout the order and still lives at its end (one the
+    order ends again refuses the order, its rights acted in between);
+  * a group as holder gains no member in the same order, neither directly nor through a group
+    below it.
+
+  The order of the steps in the order does not matter: the kernel pairs new and ended assignments
+  at the end of the order, a new one without a mask first, and an assignment left without a
+  partner refuses the whole order with `grant.beyond_own` (its `reason`: `partner`, `ended`,
+  `holder`, `room` or `groupMembers`). Everything else still applies: `grant` on
+  `base:Assignment` at both rooms, the reserved profiles (`grant.reserved`), park rooms, protected
+  rooms. The new assignment names the room of the ended one in `movedFrom` (the kernel sets it;
+  an order that sets it gets `base.managed`), and `GET /v1/assignments` shows it:
 
   ```json
   [{"op": "delete", "id": "<old assignment>"},

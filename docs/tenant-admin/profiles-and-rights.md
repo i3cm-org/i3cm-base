@@ -91,9 +91,14 @@ carrier does the same in an ordinary order with `impersonate`:
 - Creating or deleting it needs `grant` on `base:Assignment` at its room.
 - Nobody hands on more than they hold: each plus right of the profile must be one the actor holds
   at that room (`grant.beyond_own`, also for a carrier). One exception: a module's code, acting as
-  the module's carrier, may move an assignment of one of the module's own profiles to another of
-  the module's rooms, for the same holder, by ending the old one in the same order. The new one
-  names the old room in `movedFrom`. Nobody gets a right they did not have before.
+  the module's carrier, may move an assignment of one of the module's own profiles beyond its own
+  rights: in one order it ends an assignment of that profile and creates one for the same holder,
+  with no wider mask, both rooms in the module's own rooms (its declared rooms under the root and
+  the rooms below them). The new room may be a broader one of those: the holder then holds the
+  profile over more of the module's rooms than before, and blocks and minus rights that limited
+  the holder at the old room do not reach the new one. The new assignment names the old room in
+  `movedFrom`. The exact conditions are in
+  [moving assignments](../developer/modules.md#moving-assignments).
 - Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
   right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,
   `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
