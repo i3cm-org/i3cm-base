@@ -356,13 +356,14 @@ object id or the `ref` of an object created earlier in the order. The new object
 the model object lies in of its own (not those it has through a whole or by a placement rule), and
 needs `create` in each of them; the copies are ordinary placements of the new object (a placement
 rule that holds for it places it again on its own). A model object with no room of its own gives the `fallback` room, without one 409
-`create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole (or each whole)
-of the model object (`@partOf`), over the same reference, or over the one part reference that fits
-the new object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary
-`link`; a model object without a whole gives a new object without one. These links fire the link
-hooks of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding the whole may
-refuse the `create`. When the caller cannot read that whole, such a refusal is 409
-`create.link_refused`, naming nothing of the whole or of the hook's error. `sameWholeAs` goes with
+`create.no_rooms`. `"sameWholeAs": "<id>"` makes the new object a part of the whole of the model
+object (`@partOf`), over the same reference, or over the one part reference that fits the new
+object and the whole (else 400 `create.no_part_reference`), with the rights of an ordinary `link`;
+a model object without a whole gives a new object without one. A model object with several wholes
+(older data, see [Parts](#parts)) refuses the `create` with 409 `object.second_whole`. These
+links fire the link hooks of module code like an explicit `link` ([modules](modules.md#hooks)): a
+hook guarding the whole may refuse the `create`. When the caller cannot read that whole, such a
+refusal is 409 `create.link_refused`, naming nothing of the whole or of the hook's error. `sameWholeAs` goes with
 `sameRoomsAs`, with `room`, or alone: then the object is created where a `create` without `room` is
 (the root room), and lies in its whole's rooms as every part does. Both need read on the model
 object (otherwise `object.not_found`). `room` and `sameRoomsAs` together are 400
@@ -1686,6 +1687,33 @@ They keep their own placements in addition.
   with 409 `partOf.too_deep` (`params.reference`, `max`). Parts of other types below them do not
   count. The check counts links, whoever may read them. Existing chains that are already deeper
   stay; only new links are checked.
+* An object is a part of at most one whole. A `@partOf` reference names one whole: a list of
+  references with `@partOf` is refused when the catalog or a module is loaded (400
+  `reference.part_of_list`, `params.reference`; `typecat` refuses it with the same id). An object
+  may still carry several part references (over several types or facets, inherited ones too),
+  but at the end of an order an object that the order linked to a whole has at most one live
+  whole over all part references, whichever modules declare them. Otherwise the order is refused
+  with 409 `object.second_whole`: `params.id` the object, `references` the part references over
+  which it hangs (one comma-separated string), `count` the number of its live wholes; the wholes
+  are not named. An object the order created or cloned is named by the id it would have had,
+  which does not exist after the refusal (for a clone, the id of the clone). `params.id` is left
+  out when the object is one the order took from a model object without naming it (a whole of
+  `sameWholeAs`, a room of `sameRoomsAs`). A dry run answers the same. The same whole over two
+  part references is one whole. An explicit transaction is checked at its end (and its dry run),
+  with the links of all its requests. Only the end state counts: to move a part to another
+  whole, end its link to the old whole and link the new one in the same order, in either
+  sequence, or link with `"replace": true` over the same reference. A link to a deleted whole
+  does not count.
+* Objects that are parts of several wholes stay so: data from before the server kept an object to
+  one whole, or from a module update that made an existing reference a part reference. Writes to
+  them pass, and so does an order that only ends links to their wholes. Any order that links such
+  an object to a whole (a further one, one it already has, or with `"replace": true`) is refused
+  with 409 `object.second_whole` while the object ends the order with more than one whole: end
+  its links to all but one whole first, or in the same order. A clone that would give a clone of
+  such a part two wholes is refused alike (see [Cloning](#cloning)), and so is a `create` with
+  `sameWholeAs` such an object. The server counts them at every start and logs one warning per
+  tenant (`objects that are parts of more than one whole`, with `objects` and up to five ids in
+  `examples`); see the [operator guide](../operator/README.md#upgrades).
 
 ### Rights
 
@@ -2087,9 +2115,12 @@ attribute values, the content (by its hash, without a copy), the texts as they a
 the source holds itself (open, to the current state of their targets; links only the other side
 holds are not; of a `@mutual` reference too, only the links the object holds), and the parts
 (`@partOf`), cloned along and hanging at the clone. A part that hangs at two objects of the source
-(over two part references) is cloned once and hangs at both their clones. A link between two objects
-of the source that are both cloned (the whole and a part, or two parts) links their clones: a page
-that points to the next page points to the clone of that page in the clone. Each of these links (a
+(over two part references; only older data has such a part, see [Parts](#parts)) would hang at
+both their clones: such a clone is refused with 409 `object.second_whole`, `params.id` the id the
+clone of the part would have had. End all but one of the part's links to its wholes in the source
+first, then clone. A link between two objects of the source that are both cloned (the whole and
+a part, or two parts) links their clones: a page that points to the next page points to the clone
+of that page in the clone. Each of these links (a
 clone hanging at its wholes, the links taken over, the links between clones) fires the link hooks
 of module code like an explicit `link` ([modules](modules.md#hooks)): a hook guarding a whole may refuse
 the clone (409 `clone.link_refused`, naming nothing of the whole, when the caller cannot read it). A link to an object
@@ -2186,7 +2217,9 @@ whole is 409 `object.frozen`. When the clone leaves out the type that holds the 
 read), the clone stands on its own: it hangs at no whole and lies in the rooms of the source's
 whole with placements of its own. `room` and `sameRoomsAs` are refused all the same. The type is
 reported in `omitted.noClone` or `omitted.prerequisite`, or counted in `omitted.unreadable`. A
-source with several wholes loses only the links whose type went.
+source with several wholes loses only the links whose type went; cloning such a part (or one of its
+wholes) is refused with 409 `object.second_whole` (`params.id` names the clone) unless all but one
+of those links drop out. End all but one of the part's links to its wholes in the source first.
 
 **Checks, in this order.** First everything the kernel checks while it reads the source, before
 any hook runs:

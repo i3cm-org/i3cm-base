@@ -286,6 +286,10 @@ pub fn check(m: &Model) -> Result<()> {
                     .with("reason", if r.part_of { "partOf" } else { "required" }));
             }
         }
+        // an object is a part of at most one whole: a part reference names one whole, never a list
+        if r.part_of && r.holder.max.is_none_or(|mx| mx > 1) {
+            return Err(err("reference.part_of_list", "a part-of reference names one whole, not a list").with("reference", r.name.clone()));
+        }
         // inherited rights come from the whole of a part: only on a "part of" reference to a named type
         if r.inherit_rights && !r.part_of {
             return Err(err("reference.inherits_without_part", "inheritRights needs a part-of reference").with("reference", r.name.clone()));
