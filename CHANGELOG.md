@@ -11,6 +11,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   It now keeps 403 like the same refusal of an order sent directly.
 - **Fixed: `object.second_whole` stayed English.** Its hint differed from the hint table, so it was
   never translated, and it had no German description; both now follow `Accept-Language`.
+- **Fixed: names of objects of a module without the caller's language.** A module that brings
+  only English texts showed the type name (`ns:Type`) as `displayName` to a caller asking for
+  another language. Names and descriptions of types now come in English then, as the other texts
+  of modules already did.
 
 ## 0.13.0-beta.6 (2026-12-31)
 

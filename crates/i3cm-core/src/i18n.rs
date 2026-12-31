@@ -285,11 +285,13 @@ impl I18n {
         None
     }
 
-    /// (display name, description) of a type part.
+    /// (display name, description) of a type part: in `lang`, else in the default language (a
+    /// module may name its types in one language only), else the type's name and no description.
     pub fn names(&self, lang: &str, type_name: &str, attrs: &Map<String, Value>) -> (String, String) {
         let base = type_name.replace(':', "-");
-        let name = self.render(lang, &format!("{base}-name"), attrs).unwrap_or_else(|| type_name.to_string());
-        let desc = self.render(lang, &format!("{base}-description"), attrs).unwrap_or_default();
+        let text = |id: String| self.render(lang, &id, attrs).or_else(|| self.render(DEFAULT_LANG, &id, attrs));
+        let name = text(format!("{base}-name")).unwrap_or_else(|| type_name.to_string());
+        let desc = text(format!("{base}-description")).unwrap_or_default();
         (name, desc)
     }
 }
