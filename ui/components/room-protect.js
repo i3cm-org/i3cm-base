@@ -26,14 +26,16 @@ let blocks = 0;
  * `lang` (for the time; default the browser's), `disabled` (the protect and remove buttons do not
  * work, e.g. while a form is open). A server without the feature is asked nothing but its version;
  * a room the caller cannot ask about shows nothing (`hidden`, `absent`, event `protect-absent`); a
- * room not protected without a button for the caller is hidden too (`absent`), without the event. After a change it reads the room again and shows the new state in its
- * line (focusable, also "no longer write-protected") until it is loaded anew from outside; the
+ * room not protected without a button for the caller is hidden too (`absent`), without the event.
+ * After a change it reads the room again and shows the new state in its line (focusable, also
+ * "no longer write-protected") until it is loaded anew from outside; the
  * focus goes to the button now offered (and the live region says the new state) or else to the
  * line; it dispatches `i3cm-changed` and `room-protect-changed` (detail: the new state, null when
  * the room could not be read again: then an error says so, with "Try again"). A refusal is shown
  * at once under the buttons, or in the question, (role alert) with the server's text, and the room
  * is read again behind it; the focus then goes back to the button (or the confirmation) only when
- * the same action is still offered, else to the refusal.
+ * the same action is still offered, else to the refusal (or, when a load from outside cleared it
+ * meanwhile, to the line).
  */
 export class BaseRoomProtect extends HTMLElement {
   #t = frameTexts;
@@ -171,8 +173,11 @@ export class BaseRoomProtect extends HTMLElement {
       const again = this.actions.find(same);
       this.render();
       const key = !again ? null : this.#confirm ? "confirm" : again.focus ?? "act";
-      // an outside load() may have cleared the refusal meanwhile: then the line takes the focus
-      if (!key || !this.#focusKey(key)) this.#focusKey("error") || this.#focusKey("line");
+      // an outside load() may have cleared the refusal meanwhile: then the line takes the focus; a
+      // room no longer protected shows its line for that ("no longer write-protected")
+      if (!key || !this.#focusKey(key)) {
+        if (!this.#focusKey("error") && !this.#focusKey("line")) { this.#after = { ok: true }; this.render(); this.#focusKey("line"); }
+      }
       return;
     }
     this.#busy = false; this.#confirm = null; this.#error = null;

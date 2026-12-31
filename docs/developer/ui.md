@@ -1415,7 +1415,7 @@ block keeps its own reads and forgets them when it reads its folders again.
 
 Properties: `api`, `t` (default: the frame's texts), `lang` (for the time; default the
 browser's), `disabled` (the protect and remove buttons do not work), `view` (the state last
-read), `actions` and `absent` (read only; `absent` is true whenever the block shows nothing).
+read), `actions` and `absent` (read only; `absent` is true whenever a read found nothing to show).
 Methods: `load()` (resolves to `"absent"` without the feature or for a room the caller cannot ask
 about, else to `"ok"`, also for a room not protected without a button; a read overtaken by a newer
 one resolves to the newer one's result), `retry()`, `cancel()` (closes the confirmation). Events:
