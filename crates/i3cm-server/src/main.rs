@@ -946,6 +946,8 @@ async fn run(cli: Cli) -> Result<()> {
             // a serving instance: its generation orders its sync records against other instances'
             // (the live instance started last decides); the command line does not register
             store.register_instance().await.map_err(be)?;
+            // objects with more than one whole from before: counted in the background
+            store.log_several_wholes();
             // modules left out because their package was not kept yet (installed before 0.11.1):
             // fetched from the registry in the background; the start does not wait
             if let Some(dir) = cli.modules_dir.clone() {
@@ -1500,6 +1502,8 @@ async fn run(cli: Cli) -> Result<()> {
             let dir = cli.data_dir.clone().unwrap_or_else(|| std::fs::canonicalize(".").unwrap_or_default().join(".data"));
             let store = with_data(connect(&url, &catalog, 32).await?, &dir)?;
             store.register_instance().await.map_err(be)?;
+            // objects with more than one whole from before: counted in the background
+            store.log_several_wholes();
             spawn_sweep(store.clone(), blob_gc_at()?);
             spawn_search_builds(&store).await;
             match store.tenant_by_name("dev").await {
