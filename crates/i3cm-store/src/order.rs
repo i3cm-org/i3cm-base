@@ -6008,7 +6008,7 @@ fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     }
     e.with("references", via.join(", "))
         .with("count", count)
-        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of its wholes you may read")
+        .hint("an object is a part of one whole only: end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of its wholes you may read")
 }
 
 /// The live part links (rows: part reference index, part, whole) of the live objects that hold a
@@ -6333,6 +6333,18 @@ mod seen_tests {
         let update = op(json!({"op": "update", "id": x.to_string(), "types": {"m:A": {}}}));
         assert!(!forget_seen(&m, &update, &mut seen));
         assert!(seen.contains(&(me, x)));
+    }
+}
+
+#[cfg(test)]
+mod hint_tests {
+    /// The hint of `object.second_whole` is the table's, so that it is given in the caller's
+    /// language (only a hint equal to the table's is translated).
+    #[test]
+    fn the_second_whole_hint_is_the_tables() {
+        let e = super::second_whole(None, &["x:A.b"], 1);
+        assert_eq!(e.hint.as_deref(), i3cm_core::hints::hint_for("object.second_whole"));
+        assert!(i3cm_core::hints::description_in("object.second_whole", "de").is_some());
     }
 }
 

@@ -9,6 +9,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
   an operation of a module made, and that the module passed on, answered 400 instead of 403.
   It now keeps 403 like the same refusal of an order sent directly.
+- **Fixed: `object.second_whole` stayed English.** Its hint differed from the hint table, so it was
+  never translated, and it had no German description; both now follow `Accept-Language`.
 
 ## 0.13.0-beta.6 (2026-12-31)
 
