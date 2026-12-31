@@ -78,6 +78,8 @@ struct State {
     seat_changes: Vec<crate::order::SeatChange>,
     /// Rooms whose protection the order lifted, for the objects rules passed over there.
     released: Vec<Uuid>,
+    /// Assignments a carrier created as moves, paired at the end of the order.
+    pending_moves: Vec<(Uuid, i3cm_core::BaseError)>,
 }
 
 /// Work on the order's state outside a single operation.
@@ -771,6 +773,7 @@ impl Session {
             seat_changes: st.seat_changes,
             reserved,
             released: st.released,
+            pending_moves: st.pending_moves,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
         let mut res = Box::pin(ex.apply(op)).await;
@@ -825,6 +828,7 @@ impl Session {
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
             released: ex.released,
+            pending_moves: ex.pending_moves,
         };
         res?;
         // hiding and showing again write no version, but they change what callers may read: the
@@ -1269,6 +1273,7 @@ impl Session {
             seat_changes: st.seat_changes,
             reserved: None,
             released: st.released,
+            pending_moves: st.pending_moves,
         };
         let res = match task {
             ExecTask::Settle(lifecycle) => ex.settle_rules(lifecycle).await,
@@ -1327,6 +1332,7 @@ impl Session {
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
             released: ex.released,
+            pending_moves: ex.pending_moves,
         };
         res
     }
@@ -1412,6 +1418,7 @@ impl Session {
                 seat_changes: st.seat_changes,
                 reserved: None,
                 released: st.released,
+                pending_moves: st.pending_moves,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
             // message says more than an integrity violation that removing them may also cause

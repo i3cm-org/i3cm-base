@@ -24,6 +24,8 @@ pub(crate) const ASSIGNMENT_HOLDER: &str = "base:Assignment.holder";
 pub(crate) const GROUP: &str = "base:Group";
 pub(crate) const MEMBERSHIP_GROUP: &str = "base:GroupMembership.group";
 pub(crate) const MEMBERSHIP_MEMBER: &str = "base:GroupMembership.member";
+/// The attribute of a moved assignment that names the room of the assignment it replaces.
+pub(crate) const MOVED_FROM: &str = "movedFrom";
 /// Marks a person's own room among the zones outside the tree (module names never start so).
 const PERSONAL_ZONE: &str = "~self:";
 
@@ -199,6 +201,108 @@ impl Exec<'_> {
         }
         self.check_park_grant(g.room).await?;
         self.check_limits(g, &info, &path).await
+    }
+
+    /// The checks for creating assignment `id` (see [`Self::check_grant`]), with one exception for
+    /// moves: a carrier of the profile's module, acting through the module's code, may create an
+    /// assignment of the module's own profile in the module's rooms beyond its own rights when the
+    /// same order ends a live assignment of the same profile for the same holder. Whether it does
+    /// is known only at the end of the order (the holder is linked later, the old assignment may
+    /// end after the new one is made): the assignment is kept with its refusal until
+    /// [`Self::settle_moves`] pairs it. Not in an explicit transaction, whose requests do not
+    /// check the end state.
+    pub(super) async fn check_new_grant(&mut self, id: Uuid, g: &Grant) -> Result<()> {
+        let Err(e) = self.check_grant(g).await else { return Ok(()) };
+        if e.error_id != "grant.beyond_own" || g.profile_rooms || self.ctx.order.transaction.is_some() {
+            return Err(e);
+        }
+        let module = Model::module_of(&g.profile);
+        if !self.carrier_of(module).await? || !self.in_module_tree(module, g.room).await? {
+            return Err(e);
+        }
+        self.pending_moves.push((id, e));
+        Ok(())
+    }
+
+    /// At the end of the order: each assignment kept as a move (see [`Self::check_new_grant`])
+    /// that still lives takes one assignment of the same profile and holder that existed before
+    /// the order and ended in it, each ended one at most once; it records that assignment's room
+    /// in `movedFrom`. One without a partner gets the refusal it was kept with
+    /// (`grant.beyond_own`).
+    pub(crate) async fn settle_moves(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_moves);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tenant = self.tenant();
+        let at = type_table(self.m.require_type(ASSIGNMENT)?);
+        let hr = ref_table(self.m.ref_def(ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?);
+        let mut ids: Vec<Uuid> = pending.iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        ids.dedup();
+        // the new ones as the order leaves them: live, with profile and holder
+        let new: std::collections::BTreeMap<Uuid, (String, Uuid)> = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT a.object_id, a.\"profile\", h.b_id FROM {at} a \
+                     JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     JOIN {hr} h ON h.tenant_id=a.tenant_id AND h.a_id=a.object_id AND h.valid_to IS NULL \
+                     WHERE a.tenant_id=$1 AND a.object_id = ANY($2) AND a.valid_to IS NULL"
+                ),
+                &[&tenant, &ids],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), (r.get(1), r.get(2))))
+            .collect();
+        // the assignments that lived before the order and ended in it (deleted now, in a state
+        // row of this order), with their last holder and room, by id
+        let profiles: Vec<String> = new.values().map(|(p, _)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let mut ended: Vec<(Uuid, String, Uuid, Uuid)> = self
+            .tx
+            .query(
+                &format!(
+                    "SELECT a.object_id, a.\"profile\", h.b_id, p.room_id FROM {at} a \
+                     JOIN object_state s ON s.tenant_id=a.tenant_id AND s.object_id=a.object_id AND s.valid_to IS NULL AND s.deleted_at IS NOT NULL AND s.valid_from=$3 \
+                     JOIN object o ON o.tenant_id=a.tenant_id AND o.id=a.object_id AND o.created_txn <> $3 \
+                     JOIN LATERAL (SELECT x.b_id FROM {hr} x WHERE x.tenant_id=a.tenant_id AND x.a_id=a.object_id ORDER BY x.valid_from DESC LIMIT 1) h ON true \
+                     JOIN LATERAL (SELECT y.room_id FROM object_room y WHERE y.tenant_id=a.tenant_id AND y.object_id=a.object_id AND y.origin='' ORDER BY y.valid_from DESC LIMIT 1) p ON true \
+                     WHERE a.tenant_id=$1 AND a.valid_to IS NULL AND a.\"profile\" = ANY($2) ORDER BY a.object_id"
+                ),
+                &[&tenant, &profiles, &self.txn],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        let mut pending = pending;
+        pending.sort_by_key(|(id, _)| *id);
+        for (id, refusal) in pending {
+            let found = match new.get(&id) {
+                Some((profile, holder)) => ended.iter().position(|(_, p, h, _)| p == profile && h == holder),
+                // ended again in the order, or undone with a refused step: nothing to pair; one
+                // still live without a holder gets the refusal
+                None if crate::read::state_of(self.tx, tenant, id, None).await?.is_some_and(|st| st.deleted.is_none()) => None,
+                None => continue,
+            };
+            let Some(i) = found else {
+                return Err(refusal.with("id", id.to_string()).hint(
+                    "a module's carrier hands on rights it lacks only to move an assignment: end one of the same profile for the same holder in the same order",
+                ));
+            };
+            let (_, _, _, from) = ended.remove(i);
+            self.tx
+                .execute(
+                    &format!("UPDATE {at} SET \"{MOVED_FROM}\"=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                    &[&tenant, &id, &from.to_string()],
+                )
+                .await
+                .map_err(db)?;
+        }
+        Ok(())
     }
 
     /// The two limits of granting for assignment `g` of a profile `info` at a room with the

@@ -910,7 +910,8 @@ export const filters: Record<string, FilterDef> = {
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the
-  link `base:Assignment.holder`) like a tenant administrator, within its own rights and, for
+  link `base:Assignment.holder`) like a tenant administrator, within its own rights (except when it
+  [moves an assignment](#moving-assignments) of its module's profile) and, for
   profiles with `place`, `remove`, `grant` or a block, only in the module's own rooms; see
   [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects).
   `impersonate` is allowed only for operations listing the carrier. What the carrier writes inside
@@ -1384,6 +1385,27 @@ export const filters: Record<string, FilterDef> = {
   the operator's `i3cm-server upgrade-012` shows them. A profile whose earlier rows had a condition, a minus right or a block the new
   version drops shows there as `dropped` and holds `upgrade-012 --finish` until the operator
   accepts it; the module's `upgrade` hook is the place to build replacement assignments.
+* <a id="moving-assignments"></a>**Moving assignments.** When a new version renames or
+  reorganizes its rooms, the module has to give the same people the same profiles in the new
+  rooms. Its carrier usually lacks the rights of those profiles, so creating them would fail with
+  `grant.beyond_own`. In one order, module code acting as the module's carrier (`impersonate`, a
+  hook or lifecycle hook as the carrier) may therefore create an assignment of one of the module's
+  own profiles without that limit, if the same order ends a live assignment of the same profile
+  for the same holder (one ended assignment for one new one) and the new room lies in the
+  module's own rooms (its declared rooms under the root, and below them). The order of the two
+  steps in the order does not matter: the kernel pairs them at the end of the order, and an
+  assignment left without a partner refuses the order with `grant.beyond_own` as before. Everything
+  else still applies: `grant` on `base:Assignment` at both rooms, the reserved profiles and
+  `profileRooms` (`grant.reserved`), park rooms, protected rooms. An order with a token of the
+  carrier's account, a carrier of another module and an explicit transaction get no such
+  exception. The new assignment names the room of the ended one in `movedFrom` (the kernel sets
+  it; an order that sets it gets `base.managed`), and `GET /v1/assignments` shows it:
+
+  ```json
+  [{"op": "delete", "id": "<old assignment>"},
+   {"op": "create", "ref": "a", "room": "<new room>", "types": {"base:Assignment": {"profile": "dms:clerk"}}},
+   {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": "<same holder>"}]
+  ```
 * <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
   room has its kind (set in the `upgrade` hook), the module turns a group that stands for a seat
   into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The

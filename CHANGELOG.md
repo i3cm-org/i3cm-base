@@ -6,6 +6,17 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **A module's carrier can move assignments of the module's own profiles.** When a new version of
+  a module renames or reorganizes its rooms, its code, acting as the module's carrier, may now
+  give the same holder the same profile in another of the module's rooms, also when the carrier
+  does not hold the profile's rights itself. The condition is that the same order ends a live
+  assignment of that profile for that holder (one for one, in either order of the steps). Without
+  such an ended assignment, outside the module's own rooms, for a profile of another module or
+  another holder, the order is refused with `grant.beyond_own` as before; persons, tokens of a
+  carrier's account and explicit transactions are not affected. The new assignment records the
+  room of the ended one in the new attribute `movedFrom` of `base:Assignment`, which only the
+  kernel sets (`base.managed`); `GET /v1/assignments` lists it. See
+  [moving assignments](docs/developer/modules.md#moving-assignments).
 - **The online office is for persons only.** `POST /v1/objects/{id}/wopi-session` for an agent
   (one a person invited included), a drone or a module's carrier answers 403 `wopi.person_only`
   in either mode, before the object is looked at; such accounts read and write content through

@@ -972,7 +972,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/catalog`, `GET /v1/profiles` | catalog and profiles; each profile carries `assign` (`person`, `account` or `data`: who it is meant for, see [types](types.md#profiles)) |
 | `GET /v1/settings`, `GET`/`PUT /v1/settings/{module}` | the caller's own settings per module, see [Settings of a person](#settings-of-a-person) |
 | `POST /v1/assignments` | `{"profile": "fibu:accountant", "carrier": "<group or account>", "room"?: "<room>", "mask"?: "read"}`: a shorthand for an order creating a `base:Assignment` (see [Assignments](#assignments)); with `mask` `read` only the profile's `read` acts, required for an agent invited read only (`agent.read_only`) |
-| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null) and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) (`?carrier=` filters), end one (an order deleting it) |
+| `GET /v1/assignments`, `DELETE /v1/assignments/{id}` | current assignments with `room`, `profileRooms`, `mask` (`read` or null), `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) and `movedFrom` (the room of the assignment a module's carrier moved it from, or null) (`?carrier=` filters), end one (an order deleting it) |
 | `POST /v1/tokens` | `{"account": "<id>", "label": "...", "ttl": 90, "purpose": "personal-tool"}` issues a token (`label` at most 200 characters, no control characters: `token.bad_label`; `purpose` optional, see [personal tool tokens](#tokens)); see Tokens |
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets; `current` marks the token of the request, `purpose` a personal tool's), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
@@ -1463,12 +1463,13 @@ The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints 
 ## Assignments
 
 An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`,
-`mask`, `origin`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
+`mask`, `origin`, `movedFrom`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
 the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
 never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
 link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
 needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
-(`grant.beyond_own`), and for reserved profiles more (`grant.reserved`, see
+(`grant.beyond_own`; a module's carrier that moves an assignment of its module's profile is
+spared this, see [moving assignments](modules.md#moving-assignments)), and for reserved profiles more (`grant.reserved`, see
 [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects)). Creating,
 changing and deleting groups and memberships needs `grant` too; adding or taking out a member
 also needs the two limits above for every assignment of the group and of the groups above it.
@@ -1490,7 +1491,10 @@ read).
 `mask` is `read` or empty (`assignment.bad_mask`): with `read` only the `read` of the profile's plus
 rights acts. `origin` says where an assignment comes from: empty (made by a person),
 `agentCopy` (the copy of an invited agent), `module:<m>` (made in an order of module code; the
-kernel sets it) or `rule:<m>:<r>`; only the kernel sets it (`base.managed`). `base:Delegation` is
+kernel sets it) or `rule:<m>:<r>`; only the kernel sets it (`base.managed`). `movedFrom` is set
+only by the kernel too (`base.managed`): on an assignment a module's carrier made to replace one it
+ended in the same order, the room of the ended one ([moving
+assignments](modules.md#moving-assignments)); empty otherwise. `base:Delegation` is
 written by the kernel only, like the module records; see [agents a person
 invites](#agents-a-person-invites).
 

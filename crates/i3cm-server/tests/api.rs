@@ -8126,6 +8126,110 @@ async fn granting_is_limited_to_own_rights_and_reserved_profiles() {
     grants_consistent(&env, "limits").await;
 }
 
+/// An order as code of module `t` running as its carrier `t:granter`.
+async fn as_t_carrier(env: &Env, o: &Order) -> Result<i3cm_store::order::OrderResult, String> {
+    let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": o.ops})).unwrap();
+    env.store.execute_as_carrier(env.init.tenant, "t", "t:granter", &order).await.map_err(|e| e.error_id)
+}
+
+/// A module's carrier moves an assignment of its module's own profile beyond its own rights: in
+/// the module's rooms, for the same holder, when the same order ends one of the same profile (one
+/// for one, either way round); the new one names the old room in `movedFrom`. Without that, in a
+/// room outside the module's, for another module's profile, another holder, a second new one,
+/// for a person and for a carrier's token: `grant.beyond_own` as before.
+#[tokio::test]
+async fn a_carrier_moves_assignments_of_its_modules_profiles() {
+    let env = env().await;
+    let tsub = env.rooms["tsub"];
+    let root = env.init.root_room;
+    let (anna, _) = env.person("anna-moved", &[]).await;
+    let (bert, _) = env.person("bert-moved", &[]).await;
+    let mut rooms = vec![];
+    for (name, parent) in [("move-old", tsub), ("move-new", tsub), ("move-third", tsub), ("move-out", root)] {
+        let mut o = Order::new();
+        o.create("r", Some(parent), json!({"base:Room": {"name": name}}));
+        rooms.push(env.admin.order(&o).await.unwrap().created["r"]);
+    }
+    let (r1, r2, r3, out) = (rooms[0], rooms[1], rooms[2], rooms[3]);
+    let live = |list: &[Value], id: Uuid| list.iter().find(|x| x["id"] == json!(id)).cloned();
+    let create = |o: &mut Order, local: &str, room: Uuid, profile: &str, holder: Uuid| {
+        o.create(local, Some(room), json!({"base:Assignment": {"profile": profile}}));
+        o.link("base:Assignment.holder", local, holder);
+    };
+    // the carrier lacks the profile's rights: on its own it does not assign it
+    let old = env.admin.assign_in("t:read-persons", anna, r1).await.unwrap();
+    let mut o = Order::new();
+    create(&mut o, "a", r2, "t:read-persons", anna);
+    assert_eq!(as_t_carrier(&env, &o).await.unwrap_err(), "grant.beyond_own", "nothing ends");
+    // end the old one and create the new one: moved
+    let mut o = Order::new();
+    o.delete(old);
+    create(&mut o, "a", r2, "t:read-persons", anna);
+    let moved = as_t_carrier(&env, &o).await.unwrap().created["a"];
+    let list = env.admin.assignments(Some(anna)).await.unwrap();
+    assert!(live(&list, old).is_none(), "the old one ended: {list:?}");
+    let e = live(&list, moved).unwrap_or_else(|| panic!("{list:?}"));
+    assert_eq!((e["room"].clone(), e["movedFrom"].clone()), (json!(r2), json!(r1.to_string())), "{e}");
+    assert_eq!(e["origin"], "module:t");
+    let v = env.admin.get_q_value(&format!("/objects/{moved}"), &[]).await.unwrap();
+    assert!(v.to_string().contains(&format!("\"movedFrom\":\"{r1}\"")), "{v}");
+    grants_consistent(&env, "moved").await;
+    // the other way round: create first, end afterwards
+    let mut o = Order::new();
+    create(&mut o, "a", r3, "t:read-persons", anna);
+    o.delete(moved);
+    let again = as_t_carrier(&env, &o).await.unwrap().created["a"];
+    let list = env.admin.assignments(Some(anna)).await.unwrap();
+    assert!(live(&list, moved).is_none(), "{list:?}");
+    assert_eq!(live(&list, again).map(|e| e["movedFrom"].clone()), Some(json!(r2.to_string())));
+    // one ended allows one new one
+    let mut o = Order::new();
+    o.delete(again);
+    create(&mut o, "a", r1, "t:read-persons", anna);
+    create(&mut o, "b", r2, "t:read-persons", anna);
+    assert_eq!(as_t_carrier(&env, &o).await.unwrap_err(), "grant.beyond_own", "two for one");
+    // for another holder
+    let mut o = Order::new();
+    o.delete(again);
+    create(&mut o, "a", r1, "t:read-persons", bert);
+    assert_eq!(as_t_carrier(&env, &o).await.unwrap_err(), "grant.beyond_own", "another holder");
+    // outside the module's rooms, even where the carrier may grant
+    let carrier = env.store.module_carrier(env.init.tenant, "t", "t:granter").await.unwrap();
+    env.admin.assign_in("t:carrier-granter", carrier, out).await.unwrap();
+    let mut o = Order::new();
+    o.delete(again);
+    create(&mut o, "a", out, "t:read-persons", anna);
+    assert_eq!(as_t_carrier(&env, &o).await.unwrap_err(), "grant.beyond_own", "outside the module's rooms");
+    // nothing of it stayed
+    let list = env.admin.assignments(Some(anna)).await.unwrap();
+    assert!(live(&list, again).is_some(), "{list:?}");
+    assert_eq!(list.iter().filter(|x| x["profile"] == "t:read-persons").count(), 1, "{list:?}");
+    assert!(env.admin.assignments(Some(bert)).await.unwrap().is_empty());
+    // a profile of another module
+    let other = env.admin.assign_in("base:reader", anna, r1).await.unwrap();
+    let mut o = Order::new();
+    o.delete(other);
+    create(&mut o, "a", r2, "base:reader", anna);
+    assert_eq!(as_t_carrier(&env, &o).await.unwrap_err(), "grant.beyond_own", "another module's profile");
+    // the carrier's account with a token, outside the module's code
+    let tok = env.store.test_token_unguarded(env.init.tenant, carrier, Some(1)).await.unwrap().token;
+    let mut o = Order::new();
+    o.delete(again);
+    create(&mut o, "a", r1, "t:read-persons", anna);
+    let code = |e: i3cm_client::ClientError| e.error_id().unwrap_or_default().to_string();
+    assert_eq!(code(env.admin.with_token(&tok).order(&o).await.unwrap_err()), "grant.beyond_own", "a carrier's token");
+    // a person who may grant there
+    let (gid, gina) = env.person("gina-mover", &[]).await;
+    env.admin.assign("t:tsub-granter", gid).await.unwrap();
+    assert_eq!(code(gina.order(&o).await.unwrap_err()), "grant.beyond_own", "a person");
+    // only the kernel sets `movedFrom`
+    let mut o = Order::new();
+    o.create("a", Some(r1), json!({"base:Assignment": {"profile": "t:read-persons", "movedFrom": r2.to_string()}}));
+    o.link("base:Assignment.holder", "a", bert);
+    assert_eq!(code(env.admin.order(&o).await.unwrap_err()), "base.managed");
+    grants_consistent(&env, "refused moves").await;
+}
+
 /// A membership gives its member what its group holds: adding one or taking one out is held to
 /// the limits of granting for every assignment of the group and of the groups above it, also when
 /// a deleted group ends it; group and member of a membership never change.

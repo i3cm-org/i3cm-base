@@ -90,7 +90,10 @@ carrier does the same in an ordinary order with `impersonate`:
   change it, delete it and create another (`assignment.fixed`).
 - Creating or deleting it needs `grant` on `base:Assignment` at its room.
 - Nobody hands on more than they hold: each plus right of the profile must be one the actor holds
-  at that room (`grant.beyond_own`, also for a carrier).
+  at that room (`grant.beyond_own`, also for a carrier). One exception: a module's code, acting as
+  the module's carrier, may move an assignment of one of the module's own profiles to another of
+  the module's rooms, for the same holder, by ending the old one in the same order. The new one
+  names the old room in `movedFrom`. Nobody gets a right they did not have before.
 - Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
   right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,
   `remove`, `grant` or a block only by a tenant administrator, or by the module's carrier in the
@@ -113,8 +116,9 @@ carrier does the same in an ordinary order with `impersonate`:
 - Deleting a room ends the groups, memberships and assignments in it; deleting a group or an
   account ends its memberships and assignments. Each of them is checked like a deletion of its own.
 
-`GET /v1/assignments` lists assignments with their `room`, `profileRooms`, `mask` (`read` or null)
-and `origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty).
+`GET /v1/assignments` lists assignments with their `room`, `profileRooms`, `mask` (`read` or null),
+`origin` (`agentCopy`, `module:<m>`, `rule:<m>:<r>` or empty) and `movedFrom` (the room a module's
+carrier moved the assignment from, or null).
 
 ### Agents people invite
 

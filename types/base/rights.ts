@@ -10,12 +10,15 @@ import { Carrier } from "./parties";
  * a person invited (copied at the invitation, or added by that person later), `module:<m>` and
  * `rule:<m>:<r>` for one module code or a placement rule made. Both are set when the assignment is
  * created and never change. `origin` is set only by the kernel (`base.managed`); `mask` is `read`
- * or empty (`assignment.bad_mask`). */
+ * or empty (`assignment.bad_mask`). `movedFrom`, set only by the kernel, names the room of the
+ * assignment this one replaced when a module's carrier moved an assignment of the module's own
+ * profile (it ended the old one in the same order). */
 @ns("base") @noFreeze
 export class Assignment {
   @indexed profile!: string;
   profileRooms?: boolean;
   mask?: string;
   origin?: string;
+  movedFrom?: string;
   holder!: Ref<Carrier, "assignments">;
 }
