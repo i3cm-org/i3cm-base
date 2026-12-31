@@ -1013,6 +1013,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("wopi.no_buffer", "nothing to recover: the office saved regularly or the buffer is older than seven days"),
     ("wopi.not_configured", "the operator sets I3CM_WOPI_DISCOVERY and I3CM_PUBLIC_URL"),
     ("wopi.not_locked", "lock the file (WOPI Lock) before saving; a lock that ended or was replaced must be taken again"),
+    (
+        "wopi.person_only",
+        "open the document in the office as a person; an agent, drone or module reads and writes the content through the API",
+    ),
     ("wopi.session_expired", "open the document again"),
     ("wopi.view_only", "open the document for editing (mode `edit`)"),
     ("write.unchanged", "nothing to write: the values are already set"),

@@ -4616,6 +4616,62 @@ async fn wopi_pass_carries_no_rights() {
     assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.session_expired");
 }
 
+/// Only a person's own account holds an office session: an agent and a module's carrier get
+/// 403 `wopi.person_only`, a pass of an agent that exists from before is refused as unknown and
+/// ended by the start, a person's pass stays.
+#[tokio::test]
+async fn wopi_is_for_persons_only() {
+    let _turn = WOPI_TURN.lock().await;
+    let env = env().await;
+    let office = wopi_on(env.admin.base_url());
+    let doc = scan(&env, b"v1").await;
+    let agent = env
+        .admin
+        .order(Order::new().create("a", None, json!({"base:AgentAccount": {"login": "wopi-bot", "purpose": "test"}})))
+        .await
+        .unwrap()
+        .created["a"];
+    let bot = env.admin.with_token(&env.admin.create_token(agent).await.unwrap());
+    for mode in ["view", "edit"] {
+        let (code, v) = session(&bot, doc, mode).await;
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("wopi.person_only")), "{v}");
+    }
+    // a module's carrier (a token only tests can make for it)
+    let keeper = env.store.module_carrier(env.init.tenant, "t", "t:keeper").await.unwrap();
+    let as_keeper = env.admin.with_token(&env.store.test_token_unguarded(env.init.tenant, keeper, Some(1)).await.unwrap().token);
+    let (code, v) = session(&as_keeper, doc, "view").await;
+    assert_eq!((code, v["error_id"].as_str()), (403, Some("wopi.person_only")), "{v}");
+    // a person still opens the office
+    let mine = token(&env.admin, doc, "edit").await;
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", &mine, &[], vec![], None).await.status().as_u16(), 200);
+    // a pass of the agent from before this rule: refused at once, ended by the start
+    let old = format!("{:064x}", Uuid::new_v4().as_u128());
+    let c = env.store.client().await.unwrap();
+    c.execute(
+        "INSERT INTO wopi_session (tenant_id, hash, account, object_id, mode, expires_at) VALUES ($1, $2, $3, $4, 'edit', now() + interval '1 hour')",
+        &[&env.init.tenant, &i3cm_store::wopi::token_hash(&old), &agent, &doc],
+    )
+    .await
+    .unwrap();
+    let r = office.call(reqwest::Method::GET, doc, "", &old, &[], vec![], None).await;
+    assert_eq!(r.status().as_u16(), 401);
+    assert_eq!(r.json::<Value>().await.unwrap()["error_id"], "wopi.bad_token");
+    env.store.end_wopi_sessions_of_non_persons().await.unwrap();
+    let left = |account: Uuid| {
+        let c = &c;
+        let tenant = env.init.tenant;
+        async move {
+            c.query_one("SELECT count(*) FROM wopi_session WHERE tenant_id=$1 AND account=$2", &[&tenant, &account])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(left(agent).await, 0, "the agent's pass ended");
+    assert_eq!(left(env.init.admin_account).await, 1, "the person's pass stays");
+    assert_eq!(office.call(reqwest::Method::GET, doc, "", &mine, &[], vec![], None).await.status().as_u16(), 200);
+}
+
 // ---- save conflicts (refused saves of the office kept apart) -------------------------------
 
 /// A request of `c` on the API with an optional JSON body and extra headers: status and body.
