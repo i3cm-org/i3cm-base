@@ -158,7 +158,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   invitations for it, the command line (`create-token`, `invite`) and every other way a token or
   invitation is made refuse it the same way. The sign-in refuses a carrier's token as an unknown
   token (`auth.invalid_token`), and tokens a carrier holds from before are revoked at every start
-  (logged with their number) and by a restore.
+  (logged with their number) and by a restore. An upload token issued to an account before it
+  became a carrier is refused at its next upload (`upload.bad_token`, 401).
 
   Upgrade: integrations that used a token of a module's carrier stop working at the first start
   of this version (the tokens are revoked, the sign-in answers 401); move them to the module's

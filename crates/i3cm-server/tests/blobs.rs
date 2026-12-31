@@ -156,6 +156,37 @@ async fn up(url: &str, token: &str, body: &[u8]) -> (u16, Value) {
     (st, r.json().await.unwrap_or(Value::Null))
 }
 
+/// An upload token of an account that became a module's carrier after it was issued is refused
+/// at the next upload: a carrier never holds a token.
+#[tokio::test]
+async fn an_upload_token_ends_when_its_account_becomes_a_carrier() {
+    let env = env().await;
+    let mut o = Order::new();
+    o.create(
+        "p",
+        None,
+        json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+    );
+    let id = env.admin.order(&o).await.unwrap().created["p"];
+    let u = Client::new(&env.base, &env.admin.create_token(id).await.unwrap());
+    let t = u.upload_token().await.unwrap();
+    let (url, tok) = (t["url"].as_str().unwrap().to_string(), t["token"].as_str().unwrap().to_string());
+    assert_eq!(up(&url, &tok, b"before").await.0, 200);
+
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO module_carrier (tenant_id, module, name, account) VALUES ($1, 'gone', 'gone:keeper', $2)",
+            &[&env.tenant, &id],
+        )
+        .await
+        .unwrap();
+    let (st, v) = up(&url, &tok, b"after").await;
+    assert_eq!((st, v["error_id"].as_str()), (401, Some("upload.bad_token")), "{v}");
+}
+
 /// 124: a token of another tenant, a too old and a forged one are refused before the database is
 /// asked (a server whose database pool is closed still answers 401); the answer for content that
 /// exists already looks like any other.
