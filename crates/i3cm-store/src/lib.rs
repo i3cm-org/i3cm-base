@@ -676,6 +676,10 @@ impl Store {
             // a module's carrier has no token: any made before this rule ends now
             let revoked = self.revoke_carrier_tokens_on(&**c, None).await?;
             tracing::info!(revoked, "tokens of modules' carriers revoked at start");
+            // an office session is a person's: one of another account (an agent, a drone, a
+            // module's carrier) made before this rule ends now
+            let ended = self.end_wopi_sessions_of_non_persons_on(&**c).await?;
+            tracing::info!(ended, "office sessions of accounts that are not persons ended at start");
             // generators with their templates and runs, and the settings of the tenants, of an
             // earlier version become objects; the settings columns are derived from the objects
             self.migrate_generators(&**c).await?;

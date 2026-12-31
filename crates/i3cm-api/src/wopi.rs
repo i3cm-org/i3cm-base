@@ -977,6 +977,8 @@ pub(crate) async fn open_session(
     Json(b): Json<SessionBody>,
 ) -> R<Json<serde_json::Value>> {
     let r = auth(&s, &h).await?;
+    // only a person's own account edits in the office (before the object is looked at)
+    s.wopi_check_person(&r.ctx).await?;
     if b.mode != "view" && b.mode != "edit" {
         return Err(BaseError::invalid("wopi.bad_mode", "the mode of a WOPI session is `view` or `edit`").into());
     }

@@ -1009,7 +1009,8 @@ caller's rights told: 400 `type.no_such_part` when the object has no type with c
 that carries the text type, 404 `rights.denied` when the caller may not read (`GET`) or write
 (the other routes, the buffer routes included) that part; `wopi.no_action` also comes only then.
 Answers that depend only on the request or the instance come before: an unknown text type
-(`text.unknown_type`), a bad session mode (`wopi.bad_mode`), an office that is not set up
+(`text.unknown_type`), a session asked for by an account that is not a person's
+(`wopi.person_only`), a bad session mode (`wopi.bad_mode`), an office that is not set up
 (`wopi.not_configured`), a malformed `If-Match` on a write (`precondition.bad_if_match`).
 
 ### Functions of a node
@@ -2661,7 +2662,9 @@ code. The sign-in refuses any token or session of a carrier as an unknown token
 (`auth.invalid_token`, 401), so one issued by an earlier version keeps no way in. Such tokens are
 also revoked whenever the server, or a command of `i3cm-server` that opens the database, starts
 (the log names how many, `tokens of modules' carriers revoked at start`; one transaction per
-tenant, `function` `carrierTokens`) and by a restore.
+tenant, `function` `carrierTokens`) and by a restore. A carrier gets no office session either
+(`wopi.person_only`, 403, see [Online office](#online-office-wopi)); one it holds from an earlier
+version is ended at the same start.
 
 **Personal tool tokens.** A person issues a token for a tool of their own (an editor plugin, a
 command line helper, an assistant on their machine) with `POST /v1/tokens`
@@ -2967,8 +2970,11 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   pass with `"mode": "view"` (before 0.13: 404 `rights.denied`). A caller who cannot read the object
   gets 404 `object.not_found` in either mode, exactly as for an unknown id; only for an object the
   caller reads does the answer tell more: 400 `type.no_such_part` when it has no content, 404
-  `rights.denied` when the caller may not read the content. The answer always names the `mode` of
-  the pass; a client offers editing only when it is `edit`. An edit pass issued before the object
+  `rights.denied` when the caller may not read the content. Only a person's own account opens a
+  session: an agent (one a person invited included), a drone or a module's carrier gets 403
+  `wopi.person_only` in either mode, before the object is looked at; it reads and writes the
+  content through the API. A person's personal tool token or browser session opens it as before.
+  The answer always names the `mode` of the pass; a client offers editing only when it is `edit`. An edit pass issued before the object
   was frozen can no longer lock or save (`wopi.view_only`). Freezing waits for the office: while an
   office lock runs or an autosave buffer waits, `freeze` is refused with 409 `object.office_session`
   (take the buffer over or drop it first).
@@ -2976,8 +2982,12 @@ operator switches it on with `I3CM_WOPI_DISCOVERY` and `I3CM_PUBLIC_URL`
   action: `{"configured": true, "origin": "https://office.example.com", "extensions": {"docx":
   ["edit", "view"], …}}` (`{"configured": false}` without one).
 - **The pass has no rights of its own.** Every WOPI call checks the current rights of the account the
-  pass was issued to; a withdrawn right or a deactivated account counts at once. A pass for another
-  file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
+  pass was issued to; a withdrawn right or a deactivated account counts at once. A pass of an
+  account that is not a person's (issued by an earlier version) answers 401 `wopi.bad_token`, and
+  every start ends such passes (the log names how many, `office sessions of accounts that are not
+  persons ended at start`, field `ended`). A lock such a pass held is not released; it runs out
+  (at most 30 minutes), and content writes may answer 409 `lock.held` until then. A pass for
+  another file answers 401, an expired one 401 `wopi.session_expired`. A `view` pass refuses every writing
   call (Lock, Unlock, RefreshLock, UnlockAndRelock, PutFile), also for someone who may write. The
   token is stored as a hash only and never logged (the shipped nginx configuration logs `/wopi/`
   without its query). The browser is outside that: Chromium writes the whole address of a refused
@@ -3032,8 +3042,8 @@ of the kernel types `base:SavedDocument` (the bytes as its content) and `base:Sa
 (why) in the person's own room, one per account, document and pass; a later refused save of
 the pass becomes a new version of it. The reason is the first that holds of `unreadable`,
 `denied`, `frozen`, `lock_lost`, `outdated` and `hook`. The office gets its usual answer with
-`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of agents and of a
-person at the limit keep nothing but get the new answers (a hook refusal: 500
+`X-I3cm-Save-Conflict: <id>`. Autosaves and view passes keep nothing. Saves of a person at the limit
+keep nothing but get the new answers (a hook refusal: 500
 `wopi.save_refused`). For every save a lost lock is now answered before an outdated state (409
 with `X-WOPI-Lock` instead of 1010). Only the kernel creates, changes or ends a case; the person reads it
 and its earlier versions and ends it with one of the routes below. No hook of module code runs

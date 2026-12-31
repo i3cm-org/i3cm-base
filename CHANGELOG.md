@@ -24,6 +24,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   clear it. An installed module that declares a list of `@partOf` references is left out at the
   start with `reference.part_of_list`, like any module part the catalog check refuses, until a
   version without it is installed.
+- **The online office is for persons only.** `POST /v1/objects/{id}/wopi-session` for an agent
+  (one a person invited included), a drone or a module's carrier answers 403 `wopi.person_only`
+  in either mode, before the object is looked at; such accounts read and write content through
+  the API; a person's personal tool token or browser session opens it as before. A pass such an
+  account holds from an earlier version is refused as unknown (401 `wopi.bad_token`) and ended
+  whenever the server, or a command that opens the database, starts (info: `office sessions of
+  accounts that are not persons ended at start`, `ended` = the count). A lock such a pass held
+  stays until it runs out (at most 30 minutes), so content writes may answer 409 `lock.held`
+  until then. Clients that opened office sessions with an agent's token switch to the content
+  routes (`GET …/content`, upload tokens and tickets).
 - **Requests of transactions module code makes end with its deadline too.** An `order` naming an
   explicit transaction, `begin-transaction`, `transaction-lock`, `transactions` and `fail` run in
   a database transaction of their own beside the order. Each statement in it may now take at most
