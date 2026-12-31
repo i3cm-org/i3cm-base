@@ -32,7 +32,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refuses it too). Several single part references on one type, or inherited ones, stay allowed,
   but an order that leaves an object it linked to a whole with two or more live wholes, over any
   part references of any modules, is refused at its end with 409 `object.second_whole`
-  (`params.id`, `references`, `count`; a dry run answers the same). The same whole over two part
+  (`params.id`, `references`, `count`; a dry run answers the same). `count` counts only the
+  wholes the caller may read, and the object is named only when the caller may read it. The same whole over two part
   references is one whole; an explicit transaction is checked at its end with the links of all its
   requests. Only the end state of the order counts, so moving a part from one whole to another in
   one order passes, and a link to a deleted whole does not count. Existing data is not changed:

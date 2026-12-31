@@ -1703,11 +1703,11 @@ They keep their own placements in addition.
   but at the end of an order an object that the order linked to a whole has at most one live
   whole over all part references, whichever modules declare them. Otherwise the order is refused
   with 409 `object.second_whole`: `params.id` the object, `references` the part references over
-  which it hangs (one comma-separated string), `count` the number of its live wholes; the wholes
-  are not named. An object the order created or cloned is named by the id it would have had,
+  which it hangs (one comma-separated string), `count` the number of its live wholes the caller may
+  read; the wholes are not named. An object the order created or cloned is named by the id it would have had,
   which does not exist after the refusal (for a clone, the id of the clone). `params.id` is left
   out when the object is one the order took from a model object without naming it (a whole of
-  `sameWholeAs`, a room of `sameRoomsAs`). A dry run answers the same. The same whole over two
+  `sameWholeAs`, a room of `sameRoomsAs`) or one the caller may not read (a hook's link, say). A dry run answers the same. The same whole over two
   part references is one whole. An explicit transaction is checked at its end (and its dry run),
   with the links of all its requests. Only the end state counts: to move a part to another
   whole, end its link to the old whole and link the new one in the same order, in either

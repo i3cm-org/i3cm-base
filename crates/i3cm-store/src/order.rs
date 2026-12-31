@@ -1790,10 +1790,23 @@ impl Exec<'_> {
         match wholes.into_iter().find(|(_, (w, _))| w.len() > 1) {
             Some((id, (w, via))) => {
                 let via: Vec<&str> = via.into_iter().collect();
-                Err(second_whole((!self.unnamed.contains(&id)).then_some(id), &via, w.len()))
+                // the object is named, and a whole counted, only when the caller may read it
+                let named = !self.unnamed.contains(&id) && self.readable_now(id).await?;
+                let mut seen = 0;
+                for x in w {
+                    if self.readable_now(x).await? {
+                        seen += 1;
+                    }
+                }
+                Err(second_whole(named.then_some(id), &via, seen))
             }
             None => Ok(()),
         }
+    }
+
+    /// Whether the caller may read live object `id` now; an object this order created always.
+    async fn readable_now(&self, id: Uuid) -> Result<bool> {
+        Ok(self.new_objects.contains(&id) || self.store.readable_on(self.tx, self.ctx, id).await?)
     }
 
     /// Lock existing objects this operation changes, in id order, before anything about them is
@@ -5984,8 +5997,9 @@ fn held_by_deleted(t: &str, attr: &str, id: Uuid) -> BaseError {
         .hint("the value lies in the deleted: choose another value; it becomes free when the deleted object is removed for good")
 }
 
-/// `object.second_whole`: object `id` ends the order as a part of `count` live wholes, over the
-/// part references `via`. The wholes are not named, nor the object when it was taken from a model object.
+/// `object.second_whole`: object `id` ends the order as a part of more than one live whole, over
+/// the part references `via`; `count` of them the caller may read. The wholes are not named, nor
+/// the object when it was taken from a model object or the caller may not read it.
 fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     let mut e = BaseError::conflict("object.second_whole", "an object is a part of one whole only");
     if let Some(id) = id {
@@ -5993,7 +6007,7 @@ fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     }
     e.with("references", via.join(", "))
         .with("count", count)
-        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many it would have")
+        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of them you may read")
 }
 
 /// The live part links (rows: part reference index, part, whole) of the live objects that hold a
