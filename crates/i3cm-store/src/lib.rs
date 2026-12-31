@@ -146,7 +146,7 @@ pub const POOL_WAIT_SECS: u64 = 30;
 pub const SEVERAL_WHOLES_TIMEOUT_MS: u64 = 60_000;
 
 /// The advisory lock of that count: one instance counts at a time.
-const SEVERAL_WHOLES_LOCK: i64 = 0x6933_636d_7768_6f6c;
+pub const SEVERAL_WHOLES_LOCK: i64 = 0x6933_636d_7768_6f6c;
 
 /// Seconds module code waits for a slot of side requests before `server.busy`.
 pub const SIDE_SLOT_WAIT_SECS: u64 = 2;
@@ -549,26 +549,9 @@ impl Store {
     /// counts leaves it to that one. Not part of [`Store::connect`]: commands and tests that open
     /// the store would each scan the whole database.
     pub fn log_several_wholes(&self) {
-        let (pool, model) = (self.pool.clone(), self.model.clone());
+        let store = self.clone();
         tokio::spawn(async move {
-            let res = async {
-                let c = pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))?;
-                c.batch_execute(&format!("BEGIN READ ONLY; SET LOCAL statement_timeout = {SEVERAL_WHOLES_TIMEOUT_MS}"))
-                    .await
-                    .map_err(db)?;
-                let res = async {
-                    let mine: bool = c.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&SEVERAL_WHOLES_LOCK]).await.map_err(db)?.get(0);
-                    if !mine {
-                        return Ok(None);
-                    }
-                    order::several_wholes(&**c, &model, 5).await.map(Some)
-                }
-                .await;
-                let _ = c.batch_execute("ROLLBACK").await;
-                res
-            }
-            .await;
-            match res {
+            match store.count_several_wholes().await {
                 Ok(None) => tracing::debug!("objects with more than one whole: another instance counts them"),
                 Ok(Some(rows)) => {
                     for (tenant, objects, examples) in rows {
@@ -588,6 +571,25 @@ impl Store {
                 }
             }
         });
+    }
+
+    /// The count of [`Store::log_several_wholes`]: per tenant the number of such objects and the
+    /// lowest five ids, or `None` when another instance counts (it holds [`SEVERAL_WHOLES_LOCK`]).
+    pub async fn count_several_wholes(&self) -> Result<Option<Vec<(uuid::Uuid, i64, Vec<uuid::Uuid>)>>> {
+        let c = self.pool.get().await.map_err(|e| BaseError::internal(format!("pool: {e}")).with("fault", "pool"))?;
+        let res = async {
+            c.batch_execute(&format!("BEGIN READ ONLY; SET LOCAL statement_timeout = {SEVERAL_WHOLES_TIMEOUT_MS}")).await.map_err(db)?;
+            let mine: bool = c.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&SEVERAL_WHOLES_LOCK]).await.map_err(db)?.get(0);
+            if !mine {
+                return Ok(None);
+            }
+            order::several_wholes(&**c, &self.model, 5).await.map(Some)
+        }
+        .await;
+        // also after a failed BEGIN batch: the connection goes back to the pool without a
+        // transaction (a ROLLBACK outside one only warns)
+        let _ = c.batch_execute("ROLLBACK").await;
+        res
     }
 
     /// A zone name the database knows as well (every IANA name is checked against
