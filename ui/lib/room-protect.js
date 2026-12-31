@@ -119,7 +119,8 @@ export function timeText(at, lang) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * The title of a room from its object (`GET /v1/objects/{id}`): its display name, else null. A
+ * The title of a room from its object (`GET /v1/objects/{id}`): the `name` of its part `base:Room`,
+ * else its display name, else null. A
  * name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
  * (the id is never shown as the room's name).
  */

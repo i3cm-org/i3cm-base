@@ -153,6 +153,8 @@ export class BaseRoomProtect extends HTMLElement {
       return;
     }
     const { path, init } = protectRequest(action);
+    // whether the room was protected before: only then can a refusal end in "no longer write-protected"
+    const was = !!this.#view && this.#view.state !== "none";
     if (this.#live) this.#live.textContent = "";
     this.#busy = true; this.#error = null; this.render();
     try {
@@ -176,7 +178,7 @@ export class BaseRoomProtect extends HTMLElement {
       // an outside load() may have cleared the refusal meanwhile: then the line takes the focus; a
       // room no longer protected shows its line for that ("no longer write-protected")
       if (!key || !this.#focusKey(key)) {
-        if (!this.#focusKey("error") && !this.#focusKey("line")) { this.#after = { ok: true }; this.render(); this.#focusKey("line"); }
+        if (!this.#focusKey("error") && !this.#focusKey("line") && was) { this.#after = { ok: true }; this.render(); this.#focusKey("line"); }
       }
       return;
     }

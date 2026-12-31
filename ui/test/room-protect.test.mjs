@@ -696,6 +696,24 @@ test("<base-room-protect>: a refused removal overtaken by a load from outside th
   assert.equal(document.activeElement, line, "the focus on the line, not lost");
 });
 
+test("<base-room-protect>: a refused protect overtaken by a load that finds the room unprotected and no right: no claim it is no longer protected", async () => {
+  resetFocus();
+  let sent = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    // the right was revoked meanwhile; another block's load clears the refusal
+    [`GET /v1/rooms/${R}`]: async () => { if (sent) { await gate; return none(false); } return none(); },
+    [`POST /v1/rooms/${R}/protect`]: () => { sent = true; return { status: 403, body: { error_id: "rights.denied", description: "not allowed" } }; },
+  });
+  await b.load();
+  click(button(b, "Protect room"));
+  await settled();
+  const outside = b.load();
+  release();
+  await outside; await settled();
+  assert.ok(!/no longer/.test(text(b)), "never protected: nothing claims it is no longer");
+});
+
 test("<base-room-protect>: a refusal is shown at once, before the room is read again", async () => {
   resetFocus();
   let sent = false, release;
