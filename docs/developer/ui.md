@@ -428,10 +428,11 @@ installation `install-dry-run`).
   answer is empty.
 
 What each caller does with a failure: the search slot then probes the lists (see there); the
-seats of a room, My seats and the write protection of rooms show nothing, as without the feature; My settings asks again when
-the person menu opens or its address is used (the address once more right away); `<base-folder>` shows the failure with "Try
-again"; the module console shows what it shows on a server without the features and reads them
-again at the next load or before an installation. Tested in `ui/test/features.test.mjs`.
+seats of a room, My seats and the write protection of rooms show nothing, as without the feature;
+My settings asks again when the person menu opens or its address is used (the address once more
+right away); `<base-folder>` shows the failure with "Try again"; the module console shows what it
+shows on a server without the features and reads them again at the next load or before an
+installation. Tested in `ui/test/features.test.mjs`.
 
 ### Module console
 
@@ -1326,15 +1327,17 @@ feature, or when the version cannot be read, they ask nothing more and show noth
 
 **Where it stands.** In the **Details** tab of a room, between the attributes and the
 [seats](#seats-of-a-room): at an object one of whose types is a room type (see Lock marks below).
-A module can put the block into a template of its own or into a page (`room="<id>"`); in a node's
-template, also in the detail pane of an aspect tree, the frame gives it `api` and its texts.
+A module can put the block into a template of its own or into a page (`room="<id>"`); the frame
+gives it `api` and its texts (a node's template, also in the detail pane of an aspect tree) or
+`api` (a page).
 
 **Source.** `GET /v1/rooms/{id}`: `{id, protected, protectedAt, protectedBy, _may: {protect}}`.
 `protectedBy` is the nearest protected room on the path: the room itself (its **own** protection)
 or a room above it (an **inherited** one). For an inherited protection the block also reads
 `GET /v1/rooms/{id}` of the protecting room (the caller's right there) and its object (its title).
-A room that is not protected and offers the caller no button, or one the caller cannot ask about,
-shows nothing: the block is `hidden` and dispatches `protect-absent`.
+A room the caller cannot ask about shows nothing, as without the feature: the block is `hidden`
+and `absent`, and dispatches `protect-absent`. A room that is not protected and offers the caller
+no button is hidden too (`absent`), without the event.
 
 **Status line.** A lock and one line; without `protectedAt` the same line without "since {time}"
 (the time in the person's language):
@@ -1361,8 +1364,9 @@ nothing.
 
 The confirmation asks "Remove the protection of {room}?" and says "This removes the write
 protection that {room} gives to everything below it. Rooms that are protected themselves, or
-through a room further up, stay protected."; its buttons are the action and "Cancel", Escape
-cancels, and the focus returns to the button that asked.
+through a room further up, stay protected."; its buttons are the action and "Cancel". The focus
+moves to the question when the confirmation opens; Escape cancels, and the focus returns to the
+button that asked.
 
 **After an action** the block reads the room again and shows the new state in its line, also "The
 room is no longer write-protected." (kept until the block is loaded anew). The focus goes to the
@@ -1383,8 +1387,8 @@ lock marks of the trees, every other `<base-room-protect>` in the document (the 
 template may show the same room, or one below it), and for the Details tab `_may` of its object,
 so "Edit" and "Delete…" follow (see [Object forms](#object-forms)); with a form open, or another
 node shown by then, the Details tab is left as it is. While an edit form is open the block in the
-Details tab and those of the node's template are `disabled`: the buttons are shown but do not
-work.
+Details tab and those of the node's template are `disabled`: the protect and remove buttons are
+shown but do not work.
 
 **Lock marks.** A lock (🔒, for screen readers "write-protected") marks protected rooms, own or
 inherited, where the frame lists rooms:
@@ -1401,19 +1405,21 @@ No list answer carries the protection yet, so each room shown is read with `GET 
 once per room, at most six reads at a time (the others wait their turn), and kept. A read that
 fails shows no mark. The trees forget what they read at a reload, at sign-out, after a change
 of protection and after a write or a delete that reads the tree again (a room may have moved
-under a protected one, or a protecting room is gone); selecting a room reads its mark again. Entries under a collapsed entry are passed
-over then and marked once it is expanded. The folder block keeps its own reads and forgets them
-when it reads its folders again.
+under a protected one, or a protecting room is gone); selecting a room reads its mark again.
+Entries under a collapsed entry are passed over then and marked once it is expanded. The folder
+block keeps its own reads and forgets them when it reads its folders again.
 
 | Attribute | Meaning |
 |---|---|
 | `room` (required) | the id of the room |
 
 Properties: `api`, `t` (default: the frame's texts), `lang` (for the time; default the
-browser's), `disabled` (no button works), `view` (the state last read), `actions` and `absent`
-(read only). Methods: `load()` (resolves to `"ok"` or `"absent"`; a read overtaken by a newer one
-resolves to the newer one's result), `retry()`, `cancel()` (closes the confirmation). Events:
-`protect-absent`, `room-protect-changed`, `i3cm-changed`.
+browser's), `disabled` (the protect and remove buttons do not work), `view` (the state last
+read), `actions` and `absent` (read only; `absent` is true whenever the block shows nothing).
+Methods: `load()` (resolves to `"absent"` without the feature or for a room the caller cannot ask
+about, else to `"ok"`, also for a room not protected without a button; a read overtaken by a newer
+one resolves to the newer one's result), `retry()`, `cancel()` (closes the confirmation). Events:
+`protect-absent` (only with `"absent"`), `room-protect-changed`, `i3cm-changed`.
 
 ### My settings and My seats
 
