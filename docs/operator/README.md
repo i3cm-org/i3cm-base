@@ -964,7 +964,8 @@ of its types, as the module's catalog names it; call it once per part reference;
 `{"op": "unlink", "id": "<object>", "end": "<end>", "target": "<whole>"}` ends one such link. Both
 are API calls of an account that may read the object and end the link, not operator commands.
 Fix the five named, restart, and the next start names the next five. The count runs in the
-background and does not hold up the start. After 60 seconds it gives up with the warning
+background when `serve` (or `dev`) starts and does not hold up the start; when several instances
+start on one database at once, one of them counts. After 60 seconds it gives up with the warning
 `objects with more than one whole were not counted: the count gave up`; when it fails otherwise
 the warning is `objects with more than one whole could not be counted` (with the error). Either
 way nothing else is affected, and the next start counts again.
