@@ -700,6 +700,7 @@ async fn version_names_the_features() {
         "blockers",
         "clone",
         "pane-typed",
+        "assignment-move",
     ] {
         assert!(f.contains(&want), "{v}");
     }

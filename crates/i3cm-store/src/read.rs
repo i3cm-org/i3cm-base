@@ -3340,11 +3340,12 @@ impl Store {
             return Err(BaseError::not_found("rights.denied", "not allowed or not found").with("art", "grant"));
         }
         let c = self.client().await?;
-        // with `mask` (`read`, or null) and `origin` (`""` for an ordinary assignment)
+        // with `mask` (`read`, or null), `origin` (`""` for an ordinary assignment) and
+        // `movedFrom` (the room of the assignment a carrier's move replaced, or null)
         let at = crate::schema::type_table(self.model.require_type(crate::order::ASSIGNMENT)?);
         Ok(c.query(
             &format!(
-                "SELECT g.assignment_id, g.profile, g.holder, g.room_id, g.profile_rooms, coalesce(a.\"mask\", ''), coalesce(a.\"origin\", '') FROM room_grant g \
+                "SELECT g.assignment_id, g.profile, g.holder, g.room_id, g.profile_rooms, coalesce(a.\"mask\", ''), coalesce(a.\"origin\", ''), a.\"movedFrom\" FROM room_grant g \
                  LEFT JOIN {at} a ON a.tenant_id=g.tenant_id AND a.object_id=g.assignment_id AND a.valid_to IS NULL \
                  WHERE g.tenant_id=$1 AND ($2::uuid IS NULL OR g.holder=$2) ORDER BY g.profile, g.holder, g.assignment_id"
             ),
@@ -3356,7 +3357,7 @@ impl Store {
         .map(|r| {
             let mask: String = r.get(5);
             serde_json::json!({"id": r.get::<_, Uuid>(0), "profile": r.get::<_, String>(1), "carrier": r.get::<_, Uuid>(2), "room": r.get::<_, Uuid>(3), "profileRooms": r.get::<_, bool>(4),
-                "mask": if mask.is_empty() { serde_json::Value::Null } else { serde_json::json!(mask) }, "origin": r.get::<_, String>(6)})
+                "mask": if mask.is_empty() { serde_json::Value::Null } else { serde_json::json!(mask) }, "origin": r.get::<_, String>(6), "movedFrom": r.get::<_, Option<String>>(7)})
         })
         .collect())
     }

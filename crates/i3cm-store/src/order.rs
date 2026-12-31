@@ -28,7 +28,7 @@ mod seats;
 pub use clone::{CloneStep, MAX_CLONE_LINKS, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, GROUP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
-pub(crate) use grants::{profile_info, rebuild_room_grant_on};
+pub(crate) use grants::{PendingMove, profile_info, rebuild_room_grant_on};
 pub use referenced::NAMED_MAX as REFERENCED_NAMED_MAX;
 pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
 pub use rules::{movements_total, rules_hash};
@@ -680,6 +680,10 @@ pub(crate) struct Exec<'a> {
     /// Rooms whose protection this order lifted: the objects placement rules passed over there
     /// get the rules again after the order's own rules, each in a savepoint of its own.
     pub(crate) released: Vec<Uuid>,
+    /// Assignments a carrier of the profile's module created beyond its own rights as a move
+    /// (see [`Exec::check_new_grant`]), each with the refusal it gets unless the end of the order
+    /// pairs it with an assignment the order ended (see [`Exec::settle_moves`]).
+    pub(crate) pending_moves: Vec<PendingMove>,
 }
 
 /// What the session laid out for an operation before its hooks ran.
@@ -1034,6 +1038,9 @@ pub(crate) fn check_delegated_op(m: &Model, ctx: &Ctx, op: &Op) -> Result<()> {
             for (t, v) in types.iter().filter(|(t, _)| m.is_a(t, ASSIGNMENT)) {
                 if !kernel && v.get("origin").is_some_and(|o| !o.is_null() && o.as_str() != Some("")) {
                     return Err(managed(t).with("attribute", "origin"));
+                }
+                if !kernel && v.get(grants::MOVED_FROM).is_some_and(|o| !o.is_null()) {
+                    return Err(managed(t).with("attribute", grants::MOVED_FROM));
                 }
                 match v.get("mask") {
                     None | Some(Value::Null) => {}
@@ -4070,7 +4077,7 @@ impl Exec<'_> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| BaseError::invalid("value.required", "an assignment names its profile").with("attribute", "profile"))?;
             let profile_rooms = v.get("profileRooms").and_then(Value::as_bool).unwrap_or(false);
-            self.check_grant(&grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
+            self.check_new_grant(id, &grants::Grant { profile: profile.to_string(), room, profile_rooms }).await?;
         }
         self.tx
             .execute(
@@ -5860,6 +5867,7 @@ impl Exec<'_> {
 
     pub(crate) async fn check_end_state(&mut self) -> Result<()> {
         self.restore_parent_links().await?;
+        self.settle_moves().await?;
         self.settle_room_grant().await?;
         self.freeze_marked().await?;
         self.check_unique_in_room().await?;
