@@ -3303,7 +3303,7 @@ async fn random_concurrent_writes_stay_consistent() {
                 ]}))
                 .unwrap();
                 let mut done = false;
-                for _ in 0..20 {
+                for attempt in 0..20u64 {
                     let mut c = ctx.clone();
                     match tokio::time::timeout(std::time::Duration::from_secs(20), store.execute(&mut c, &o))
                         .await
@@ -3313,7 +3313,12 @@ async fn random_concurrent_writes_stay_consistent() {
                             done = true;
                             break;
                         }
-                        Err(e) if e.error_id == "order.retry" => continue,
+                        // back off with jitter, so that crossing orders on a slow machine do
+                        // not meet again on every repeat
+                        Err(e) if e.error_id == "order.retry" => {
+                            let wait = 10 * (attempt + 1) + (next() % 40) as u64;
+                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                        }
                         Err(e) => panic!("unexpected error {e:?}"),
                     }
                 }
