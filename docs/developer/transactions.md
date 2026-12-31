@@ -121,10 +121,11 @@ meanwhile; the 24 hours run on while it is held). A held ticket does not count a
 `upload.staging_full` (account and tenant) or `ticket.too_many`; after a rollback or abort it
 counts again.
 
-A ticket module code gets with `content-ticket` belongs to the open order of that call until the
-order commits. A transaction request in the same call (`order` naming a transaction) runs on its
-own connection and does not see it yet: 409 `ticket.invalid`. Get the ticket in one call and use
-it in a later one.
+A ticket module code creates in a call (`content-ticket`, `put-upload`, a file of `run-worker`)
+belongs to the open order of that call until the order commits. A transaction request in the same
+call (`order` naming another transaction than the one the call runs in) runs on its own connection
+and does not see it yet: 409 `ticket.invalid`. Get the ticket in one call and use it in a later
+one.
 
 ### Expected versions
 
