@@ -79,14 +79,16 @@ fn catalog() -> Catalog {
     c.references.push(serde_json::from_value(part_ref("wh:Note.box", "wh:Note", "box", Some(1), "wh:Box", "notes")).unwrap());
     c.references.push(serde_json::from_value(part_ref("wh:Note.main", "wh:Note", "main", Some(1), "wh:Doc", "mainNotes")).unwrap());
     c.modules.push(
-        serde_json::from_value(json!({"name": "wh", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true, "profiles": []}))
-            .unwrap(),
+        serde_json::from_value(json!({"name": "wh", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
+            "profiles": [{"name": "wh:notes", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["wh:Note", "wh:Box"], "room": "root"}]}]}))
+        .unwrap(),
     );
     c
 }
 
 struct Env {
     admin: Client,
+    base: String,
     root: Uuid,
 }
 
@@ -98,9 +100,10 @@ async fn env() -> Env {
         .unwrap();
     let init = store.init_tenant(&format!("t-{}", Uuid::new_v4()), "admin").await.unwrap();
     let (addr, _task) = serve(store, "127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let admin = Client::new(&format!("http://{addr}"), &init.token);
+    let base = format!("http://{addr}");
+    let admin = Client::new(&base, &init.token);
     let root = admin.rooms().await.unwrap()["root"];
-    Env { admin, root }
+    Env { admin, base, root }
 }
 
 async fn sql() -> tokio_postgres::Client {
@@ -134,6 +137,20 @@ impl Env {
         o.link(reference, "n", whole);
         let r = self.admin.order(&o).await.unwrap();
         (r.created["n"], r.links[0])
+    }
+
+    /// A person with a login and `profile` assigned at the root.
+    async fn user(&self, profile: &str) -> Client {
+        let mut o = Order::new();
+        o.create(
+            "p",
+            None,
+            json!({"base:Person": {"lastName": profile}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+        );
+        let id = self.admin.order(&o).await.unwrap().created["p"];
+        self.admin.assign(profile, id).await.unwrap();
+        let tok = self.admin.create_token(id).await.unwrap();
+        Client::new(&self.base, &tok)
     }
 
     async fn begin(&self) -> Uuid {
@@ -224,6 +241,43 @@ async fn a_second_whole_is_refused() {
     o.link("wh:Note.doc", "n", doc);
     o.link("wh:Note.box", "n", bx);
     assert_eq!(err_id(&env.admin.order(&o).await.unwrap_err()), "object.second_whole");
+}
+
+/// The refusal names neither a whole the caller cannot read nor counts it. A note from before
+/// with two wholes, a box and a document; the caller reads notes and boxes but not documents:
+/// moving the note to another box is refused with one whole counted, and neither the document
+/// nor the reference to it is named.
+#[tokio::test]
+async fn a_second_whole_counts_only_wholes_the_caller_reads() {
+    let env = env().await;
+    let doc = env.make("wh:Doc").await;
+    let bx = env.make("wh:Box").await;
+    let bx2 = env.make("wh:Box").await;
+    let (n, _) = env.note_in("wh:Note.box", bx).await;
+    let c = sql().await;
+    let row = c.query_one("SELECT tenant_id, valid_from FROM r_wh_note_box WHERE a_id=$1 AND valid_to IS NULL", &[&n]).await.unwrap();
+    let (tenant, from): (Uuid, i64) = (row.get(0), row.get(1));
+    // the second whole as an earlier version left it
+    c.execute(
+        "INSERT INTO r_wh_note_doc (tenant_id, id, a_id, b_id, valid_from) VALUES ($1,$2,$3,$4,$5)",
+        &[&tenant, &Uuid::new_v4(), &n, &doc, &from],
+    )
+    .await
+    .unwrap();
+    let u = env.user("wh:notes").await;
+
+    let mut o = Order::new();
+    o.link_replace("wh:Note.box", n, bx2);
+    let e = u.order(&o).await.unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e}");
+    let p = params(&e);
+    assert_eq!(p["id"], n.to_string());
+    assert_eq!(p["count"], 1, "{p}");
+    assert_eq!(p["references"], "wh:Note.box", "the reference to the document is not named: {p}");
+    // the admin reads both
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(params(&e)["count"], 2);
+    assert_eq!(params(&e)["references"], "wh:Note.box, wh:Note.doc");
 }
 
 /// Only the end state counts: moving a part to another whole, over the same part reference or

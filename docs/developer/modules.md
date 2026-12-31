@@ -1420,6 +1420,16 @@ export const filters: Record<string, FilterDef> = {
   * a group as holder gains no member in the same order, neither directly nor through a group
     below it.
 
+  An assignment of an agent a person invited (a delegated account) is not moved by a carrier
+  (unless the carrier holds `grant` at the root): the order is refused with 404 `rights.denied`
+  (`reason: delegated`), also when a tenant administrator called the operation; ending one the
+  carrier cannot read answers 404 `object.not_found`. The refusal takes the whole order with it:
+  leave such assignments out of the move. An invited agent calling the operation itself gets
+  `grant.reserved` (see [agents a person invites](api.md#agents-a-person-invites)). Such
+  assignments are copies taken when the person invited the agent and do not follow the person
+  afterwards; when the module's rooms change, the person adds the new pair
+  (`POST /v1/agent-invitations/{id}/assignments`) or a tenant administrator grants it.
+
   The order of the steps in the order does not matter: the kernel pairs new and ended assignments
   at the end of the order, a new one without a mask first, and an assignment left without a
   partner refuses the whole order with `grant.beyond_own`. A refusal without `reason` means the
