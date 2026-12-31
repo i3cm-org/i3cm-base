@@ -158,3 +158,26 @@ export const SEATS_DE = {
   "{seat} at {room}": "{seat} an {room}", "You hold no seats.": "Du sitzt auf keinem Platz.",
   "a room you cannot read": "ein für dich nicht lesbarer Raum", "via a group you cannot read": "über eine für dich nicht lesbare Gruppe", "a room you cannot read ({kind})": "ein für dich nicht lesbarer Raum ({kind})", "{heading}: table, scrolls sideways": "{heading}: Tabelle, seitlich verschiebbar", "Rights of {module}": "Rechte von {module}", "every right": "alle Rechte", "blocked:": "gesperrt:", "all types": "alle Typen",
 };
+// Rooms protected against writing (<base-room-protect>, the marks in the trees).
+export const PROTECT_DE = {
+  "This room has been write-protected since {time}.": "Dieser Raum ist seit {time} schreibgeschützt.",
+  "This room is write-protected.": "Dieser Raum ist schreibgeschützt.",
+  "Write-protected by a room above, {room}, since {time}.": "Schreibgeschützt durch den übergeordneten Raum {room} seit {time}.",
+  "Write-protected by a room above, {room}.": "Schreibgeschützt durch den übergeordneten Raum {room}.",
+  "Write-protected by a room above since {time}.": "Schreibgeschützt durch einen übergeordneten Raum seit {time}.",
+  "Write-protected by a room above.": "Schreibgeschützt durch einen übergeordneten Raum.",
+  "Write-protected by a room above that you cannot read, since {time}.": "Schreibgeschützt durch einen übergeordneten, für dich nicht lesbaren Raum seit {time}.",
+  "Write-protected by a room above that you cannot read.": "Schreibgeschützt durch einen übergeordneten, für dich nicht lesbaren Raum.",
+  "Protect room": "Raum schützen", "Remove protection": "Schutz aufheben", "Protect this room itself": "Diesen Raum selbst schützen",
+  "This room then stays write-protected even when the protection above it is removed.": "Dieser Raum bleibt dann auch schreibgeschützt, wenn der Schutz weiter oben aufgehoben wird.",
+  "Remove protection of {room}": "Schutz von {room} aufheben", "Remove the protection of {room}?": "Schutz von {room} aufheben?",
+  "This removes the write protection that {room} gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected.":
+    "Damit entfällt der Schreibschutz, den {room} an alles darunter weitergibt. Räume, die selbst oder durch einen Raum weiter oben geschützt sind, bleiben geschützt.",
+  "Remove protection of the room above": "Schutz des übergeordneten Raums aufheben", "Remove the protection of the room above?": "Schutz des übergeordneten Raums aufheben?",
+  "This removes the write protection that the room above gives to everything below it. Rooms that are protected themselves, or through a room further up, stay protected.":
+    "Damit entfällt der Schreibschutz, den der übergeordnete Raum an alles darunter weitergibt. Räume, die selbst oder durch einen Raum weiter oben geschützt sind, bleiben geschützt.",
+  "The room is no longer write-protected.": "Der Raum ist nicht mehr schreibgeschützt.",
+  "The change was made, but the room could not be read again.": "Die Änderung ist erfolgt, aber der Raum konnte nicht erneut gelesen werden.",
+  "Try again": "Erneut versuchen",
+  "write-protected": "schreibgeschützt", "Write-protected": "Schreibgeschützt", "Cancel": "Abbrechen", "Write protection": "Schreibschutz",
+};

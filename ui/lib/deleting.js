@@ -13,6 +13,21 @@ export function offersDelete(obj) {
 }
 
 /**
+ * Whether the object page offers "Edit" for an object read with GET /v1/objects/{id}. The server
+ * says `_may.write: false` as soon as one of the object's explicit types is not writable, while
+ * `_may.writeTypes` (type → boolean) names the parts the caller may still write: "Edit" is hidden
+ * only when `write` is false and `writeTypes` is an object with no true value. A missing `_may` or
+ * `writeTypes` is unknown: offered, and the order decides.
+ */
+export function offersEdit(obj) {
+  const may = obj && typeof obj === "object" ? obj._may : null;
+  if (!may || typeof may !== "object" || may.write !== false) return true;
+  const types = may.writeTypes;
+  if (!types || typeof types !== "object" || Array.isArray(types)) return true;
+  return Object.values(types).some((v) => v === true);
+}
+
+/**
  * What deleting `id` would do, from the answer of `DELETE /v1/objects/{id}?dry_run=true`:
  *   dry        the server ran it as a dry run (false: it ignored dry_run, the object is gone)
  *   parts      other objects deleted with it (its parts), as far as the caller may read them

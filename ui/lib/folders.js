@@ -119,7 +119,7 @@ export const offers = (may, key) => !(may && typeof may === "object" && may[key]
 export const titleOf = (x) => str(x?.title) ?? str(x?.name) ?? str(x?.displayName) ?? String(x?.id ?? "");
 
 /**
- * A subfolder or compartment as the tree keeps it: `{id, title, compartment, hasChildren, may}`.
+ * A subfolder or compartment as the tree keeps it: `{id, title, compartment, coincident, hasChildren, may}`.
  * `compartment`: the entry is one (an entry of `compartments`, or a subfolder naming its key).
  */
 export function subfolder(x, compartment = false) {
@@ -127,6 +127,8 @@ export function subfolder(x, compartment = false) {
   return {
     id: x.id.toLowerCase(), title: titleOf(x),
     compartment: compartment || str(x.compartment) != null,
+    // also a room (its protection is shown in the tree)
+    coincident: x.coincident === true,
     // unknown (null) until the subfolder is read: it is shown expandable until then
     hasChildren: typeof x.hasChildren === "boolean" ? x.hasChildren : null,
     may: mayOf(x),

@@ -15,6 +15,7 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 import { seatSections, sectionFor } from "./components/room-seats.js";
 import "./components/my-seats.js";
+import "./components/room-protect.js";
 // the search field of the header and its hits
 import "./components/search.js";
 import "./components/search-slot.js";
@@ -24,7 +25,7 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -33,17 +34,18 @@ import { pageNav, pageAddress, readAddress, aspectModule, scopeOf, setScope, sta
 import { apiCaller } from "./lib/api-call.js";
 import { treeActivation, fromExpander } from "./lib/tree-activation.js";
 import { describeFailure } from "./lib/failure.js";
-import { offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
+import { offersEdit, offersDelete, deleteSummary, deleteLines, folderCount, folderLine } from "./lib/deleting.js";
 import { referencedRefusal } from "./lib/blockers.js";
 import { leaveRefused as leaveQuestion } from "./lib/folders.js";
 import { blockersList as sharedBlockersList, objectGone as objectGoneAt, readAnswer } from "./lib/delete-dialog.js";
 import { updatedModules } from "./lib/modules.js";
 import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter, forgetListSearch } from "./lib/search-slot.js";
-import { serverFeatures, forgetFeatures } from "./lib/features.js";
+import { serverFeatures, forgetFeatures, hasFeature } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
-import { seatGroupIcon } from "./lib/seats.js";
+import { seatGroupIcon, typesOfObject } from "./lib/seats.js";
+import { ProtectionCache, RoomMarks, roomTypes, ROOM_ONLY, PROTECT_FEATURE } from "./lib/room-protect.js";
 import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
 
 const PAGE = 50;
@@ -59,6 +61,7 @@ const UI_DE = {
   ...BLOCKS_DE,
   ...FOLDER_DE,
   ...SEATS_DE,
+  ...PROTECT_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -287,7 +290,7 @@ async function signOut() {
 function clearSession() {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
   nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api);
-  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer);
+  catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer); roomMarks.reset(); roomTypesRead = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
   $("#tree").replaceChildren(); aspectList = []; $("#user").textContent = "";
@@ -334,11 +337,52 @@ function treeItem(aspect, entry, parentName, key) {
   // plain text as label: the tree only reacts to clicks whose target is the tree item itself
   const item = el("fluent-tree-item", {}, entry.displayName, entry.count != null ? el("span", { slot: "aside", class: "count" }, entry.count) : null);
   info.set(item, { aspect, entry, parentName, key });
+  roomMarks.mark(item, entry);
   if (!entry.file) {
     item.append(el("fluent-tree-item", { slot: "item", class: "placeholder" }, T("Loading…")));
-    item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) expand(item); });
+    // expanded: its children are read, and the rooms below that a new reading passed over are marked
+    item.addEventListener("toggle", (ev) => { if (ev.target === item && item.expanded) { expand(item); roomMarks.reveal(item.querySelectorAll("fluent-tree-item")); } });
   }
   return item;
+}
+
+/**
+ * The protection of the rooms the trees show (lib/room-protect.js): read once per room while the
+ * tree is shown, a few at a time, only for entries that are rooms (base:Room and the module types
+ * that are rooms, from the catalog) and only where the server has `room-protect`; a read that
+ * fails shows nothing. Answers of an older generation (before a new reading, a new start or a
+ * sign-out) are dropped.
+ */
+const protectMarks = new ProtectionCache(api, (a) => hasFeature(a, PROTECT_FEATURE));
+/** The room types of the catalog, read once (only on a server with the feature); base:Room alone when it cannot be read. */
+let roomTypesRead = null;
+const roomTypesOnce = () => (roomTypesRead ??= hasFeature(api, PROTECT_FEATURE)
+  .then((yes) => (yes ? catalogOnce().then(roomTypes, () => { roomTypesRead = null; return ROOM_ONLY; }) : ROOM_ONLY), () => { roomTypesRead = null; return ROOM_ONLY; }));
+/** Whether a tree item is not shown: an entry above it is collapsed. */
+const underCollapsed = (item) => { for (let p = item.parentElement; p; p = p.parentElement) if (p.localName === "fluent-tree-item" && !p.expanded) return true; return false; };
+/**
+ * A lock after the name of a tree item whose room is protected (text for screen readers; no
+ * tooltip: the lock takes no clicks, so that a click on it reaches the entry, see index.html).
+ */
+function putProtectMark(item, on) {
+  const had = item.querySelector(":scope > .protect-mark");
+  if (!on) { had?.remove(); return; }
+  if (had) return;
+  item.insertBefore(el("span", { slot: "end", class: "protect-mark" },
+    el("span", { "aria-hidden": "true" }, "🔒"), el("span", { class: "sr-only" }, ` ${T("write-protected")}`)), item.querySelector(":scope > [slot=\"item\"]"));
+}
+const roomMarks = new RoomMarks(protectMarks, { rooms: roomTypesOnce, put: putProtectMark, entryOf: (item) => info.get(item)?.entry ?? null, hidden: underCollapsed });
+/** A protection may have changed: the marks of the rooms in every tree shown (the frame's and those of pages) are read anew. */
+function remarkRooms() { roomMarks.remark(document.querySelectorAll("fluent-tree-item")); }
+/** The protection of one room is read again where the trees show it. */
+function remarkRoom(id) {
+  if (!id) return;
+  roomMarks.drop(id);
+  const key = String(id).toLowerCase();
+  // shown: marked now; under a collapsed entry: marked once shown (a lock there may be stale)
+  for (const item of document.querySelectorAll("fluent-tree-item")) if (String(info.get(item)?.entry?.id ?? "").toLowerCase() === key) {
+    if (underCollapsed(item)) roomMarks.defer(item); else roomMarks.mark(item);
+  }
 }
 
 /** The tree items whose children are loaded (and not being loaded): what an operation may have changed below them. */
@@ -403,7 +447,13 @@ async function refreshItem(item) {
       const e = fresh.get(k);
       let c = byKey.get(k);
       if (c) {
-        Object.assign(info.get(c).entry, e);
+        const was = info.get(c).entry;
+        const kind = (x) => JSON.stringify([x.id ?? null, x.type ?? null, x.types ?? null, x.coincident ?? null]);
+        const moved = kind(was) !== kind({ ...was, ...e });
+        Object.assign(was, e);
+        // its protection is read again only when the entry is another room or of other types now
+        // (a change of protection is followed by a remark, which reads the marks anew)
+        if (moved && e.id) { roomMarks.drop(e.id); roomMarks.mark(c); }
         const text = [...c.childNodes].find((n) => n.nodeType === 3);
         if (text && text.data !== e.displayName) text.data = e.displayName;
         const count = c.querySelector(":scope > .count");
@@ -896,6 +946,18 @@ function wireModules(root, context) {
 }
 // a component wrote: show the current state again
 document.addEventListener("i3cm-changed", (ev) => {
+  // the protection of a room changed: it writes no version and reads itself again; the node is not
+  // shown anew, only the marks in the trees, the other blocks of protection and what the Details
+  // tab offers are read again (also while a page or a form is shown)
+  const source = ev.composedPath?.()[0] ?? ev.target;
+  if (source?.localName === "base-room-protect") {
+    remarkRooms();
+    // the other blocks of protection shown (the Details and a template may show the same room, or
+    // one below it) read themselves again; the Details tab what the caller may do with its object
+    for (const b of document.querySelectorAll("base-room-protect")) if (b !== source) Promise.resolve(b.load()).catch(() => {});
+    detailsChanged?.();
+    return;
+  }
   // a seat left in My seats can take pages away: the list is checked again
   if ((ev.composedPath?.()[0] ?? ev.target)?.localName === "base-my-seats") { nav.recheck({ after: true }).catch(() => {}); return; }
   if (!$("#page").hidden) return;
@@ -917,7 +979,8 @@ function treeAfterWrite(aspect, entry) {
   const id = entry.id ?? (entry.node?.startsWith("o:") ? entry.node.slice(2) : null);
   for (const item of refreshPlan(unknownWrite(id), id, loadedItems(aspect, entry)).reload) treeAfterChange.add(item);
   clearTimeout(treeTimer);
-  treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); items.forEach(refreshItem); }, 300);
+  // the marks of protected rooms too: a write may have moved a room under a protected one
+  treeTimer = setTimeout(() => { const items = [...treeAfterChange]; treeAfterChange.clear(); Promise.all(items.map(refreshItem)).then(remarkRooms); }, 300);
 }
 // a block of seats a module put into its template or page: the room is gone for the caller after
 // a write (the sections of the Details tab handle this themselves); the focus goes to the heading
@@ -1360,7 +1423,12 @@ class BaseAspectTree extends HTMLElement {
     const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
     if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));
     // a component in the pane wrote: the node is read again (an operation's answer stays shown)
-    this.pane?.addEventListener("i3cm-changed", () => this.nav.again().catch(failed("reading the node")));
+    // (blocks of seats and of the protection read themselves again: showing the node anew would take their focus)
+    this.pane?.addEventListener("i3cm-changed", (ev) => {
+      const from = (ev.composedPath?.()[0] ?? ev.target)?.localName;
+      if (from === "base-room-protect" || from === "base-room-seats") return;
+      this.nav.again().catch(failed("reading the node"));
+    });
     // the address is read after the page's components were connected, so one of them may preset
     // `a` (replaceState) in its connectedCallback
     const navigated = drives() && !!page()?.i3cmNavigated;
@@ -1441,7 +1509,7 @@ class BaseAspectTree extends HTMLElement {
     this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
     if (summary) wireModules(this.pane, summary.i3cmContext);
     // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
-    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats, base-room-protect")) Object.assign(e, { t: T, api });
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1513,6 +1581,8 @@ async function select(aspect, entry, parentName) {
   const fromPage = !$("#page").hidden;
   if (fromPage) hidePage();
   current = { aspect, entry, parentName };
+  // the protection of the room chosen is read again for its mark in the trees
+  if (entry.id) remarkRoom(entry.id);
   // the detail pane of a module's aspect carries the module (hook for its colours)
   setScope($("#view"), scopeOf({ aspect }));
   const h = pageAddress({ a: aspect, n: entry.node, ...(entry.file ? { f: entry.name || entry.displayName } : {}) });
@@ -1536,7 +1606,7 @@ async function select(aspect, entry, parentName) {
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
-  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats")) Object.assign(e, { t: T, api });
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats, base-room-protect")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1561,7 +1631,8 @@ async function select(aspect, entry, parentName) {
       // the tree is matched also when another node is shown by now; the node only if it still is
       const shown = current?.entry === entry;
       const plan = refreshPlan(writtenOf(ev.detail), detail.node?.id ?? entry.id ?? null, loadedItems(aspect, entry));
-      for (const item of plan.reload) refreshItem(item);
+      // the marks once the entries are matched (one read per room, not one before and one after)
+      Promise.all(plan.reload.map(refreshItem)).then(remarkRooms);
       if (shown && plan.node && !formOpen()) { lastAction = { key, answer: ev.detail, op: b.getAttribute("op") }; select(aspect, entry, parentName); }
     });
   });
@@ -1591,7 +1662,9 @@ function detailsView(detail, id) {
   // shown once the read settles, unless the server says the caller may not delete it (a missing
   // `_may`, or a read that failed, is unknown: the button is shown and the server decides)
   const object = api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json());
-  object.then((o) => offersDelete(o), () => true).then((yes) => { del.hidden = !yes; });
+  // what the caller may do now (`_may`): Edit unless the server says no write, Delete likewise
+  const offers = (o) => { editBtn.hidden = !offersEdit(o); del.hidden = !offersDelete(o); };
+  object.then(offers, () => { del.hidden = false; });
   const show = () => box.replaceChildren(
     note ? el("div", { class: "of-note of-ok", role: "status" }, note.text, ...note.warnings.map((w) => el("div", { class: "error-hint" }, typeof w === "string" ? w : w.description ?? w.error_id ?? ""))) : "",
     el("div", { class: "of-bar" }, editBtn, del),
@@ -1612,10 +1685,46 @@ function detailsView(detail, id) {
     f.addEventListener("cancel", () => { if (current) select(current.aspect, current.entry, current.parentName); else show(); });
     f.addEventListener("saved", (ev) => { savedNote = { id, text: T(ev.detail.mode === "create" ? "Created." : "Saved."), warnings: ev.detail.answer?.warnings ?? [] }; });
     box.replaceChildren(f);
+    // the protection cannot be changed while the form is open (the form is written against the state
+    // it read): neither here nor in a block the template shows
+    protection.disabled(true);
+    for (const b of $("#summary").querySelectorAll("base-room-protect")) b.disabled = true;
     f.edit(id).then(() => f.focusFirst());
   };
+  // a protection changed (here, in a template block, or of a room above): what the caller may do
+  // with the object is read again (a protected room takes away writing and deleting); with a form
+  // open, or another node shown, nothing (the frame's listener calls it)
+  detailsChanged = () => {
+    if (stale()) return;
+    api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!stale()) offers(o); }, () => {});
+  };
+  const protection = roomProtection(id, object);
   show();
-  return el("div", {}, box, seats.box);
+  return el("div", {}, box, protection.box, seats.box);
+}
+/** The Details tab shown last: what the caller may do with its object is read again (a protection changed). */
+let detailsChanged = null;
+/**
+ * The write protection of a room shown in its Details (components/room-protect.js), above its
+ * seats: only for an object that is a room (base:Room or a module type that is one, from the
+ * catalog), only on a server with `room-protect` (the block asks nothing else then). `object` is
+ * the object's answer as the Details tab read it; after a change the frame's listener for
+ * `i3cm-changed` reads the rest again. Returns `{ box, disabled(on) }`: `disabled` keeps the
+ * block's buttons from working (an open form).
+ */
+function roomProtection(id, object) {
+  const box = el("div", { class: "room-protect" });
+  let block = null, off = false;
+  Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => {
+    if (!typesOfObject(o).some((t) => rooms.has(t))) return;
+    const b = document.createElement("base-room-protect");
+    b.setAttribute("room", id);
+    b.t = T; b.lang = navigator.language || "en"; b.disabled = off;
+    box.append(b);
+    block = b;
+    b.api = api;
+  }, () => {});
+  return { box, disabled: (on) => { off = !!on; if (block) block.disabled = off; } };
 }
 /**
  * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
@@ -1741,8 +1850,10 @@ function deleted(id, here, answer) {
     $("#summary").append(el("div", { class: "of-note of-ok", role: "status" }, T("Deleted.")));
     $("#title").tabIndex = -1; $("#title").focus();
   }
-  for (const it of plan.reload) if (!own.has(it)) refreshItem(it);
-  if (parent && !plan.reload.includes(parent)) refreshItem(parent);
+  // the marks once the entries are matched (a deleted room may have protected what lay below it)
+  const refreshes = plan.reload.filter((it) => !own.has(it)).map(refreshItem);
+  if (parent && !plan.reload.includes(parent)) refreshes.push(refreshItem(parent));
+  Promise.all(refreshes).then(remarkRooms);
 }
 /** The note after deleting an object, shown once above the entry the frame goes to (and only there). */
 let deletedNote = null;
@@ -1997,6 +2108,7 @@ async function start() {
   if (!r) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
   aspectList = r.aspects;
+  roomMarks.reset();
   $("#tree").replaceChildren(...r.aspects.map(aspectItem));
   renderPages();
   $("#new").hidden = false;

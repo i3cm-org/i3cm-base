@@ -402,8 +402,10 @@ has one reader for them, `ui/lib/features.js` (`serverFeatures` and `hasFeature`
 exported from `@i3cm/ui`; `forgetFeatures` is the frame's own); every part that
 depends on a feature asks there: the [search slot](#the-search-slot) (`list-search`),
 [`<base-folder>`](#building-blocks) (`folders`, `seats`), the [seats of a room](#seats-of-a-room)
-and [My settings](#my-settings-and-my-seats) (`seats`), and the [module console](#module-console)
-in both modes (`room-kinds`, `seats`; for the dry run of an installation `install-dry-run`).
+and [My settings](#my-settings-and-my-seats) (`seats`), the
+[write protection of rooms](#write-protection-of-rooms) with its lock marks (`room-protect`), and
+the [module console](#module-console) in both modes (`room-kinds`, `seats`; for the dry run of an
+installation `install-dry-run`).
 
 * `serverFeatures(api)` resolves to a Set of names. `api` is the frame's `api(path, init)` or a
   fetch-like function such as the operator page's (an answer that is not ok counts as an error
@@ -426,10 +428,11 @@ in both modes (`room-kinds`, `seats`; for the dry run of an installation `instal
   answer is empty.
 
 What each caller does with a failure: the search slot then probes the lists (see there); the
-seats of a room and My seats show nothing, as without the feature; My settings asks again when
-the person menu opens or its address is used (the address once more right away); `<base-folder>` shows the failure with "Try
-again"; the module console shows what it shows on a server without the features and reads them
-again at the next load or before an installation. Tested in `ui/test/features.test.mjs`.
+seats of a room, My seats and the write protection of rooms show nothing, as without the feature;
+My settings asks again when the person menu opens or its address is used (the address once more
+right away); `<base-folder>` shows the failure with "Try again"; the module console shows what it
+shows on a server without the features and reads them again at the next load or before an
+installation. Tested in `ui/test/features.test.mjs`.
 
 ### Module console
 
@@ -1049,7 +1052,10 @@ In the frame (`ui/frame.js`):
   the form in their place and, once it is loaded, the focus into its first editable input. After
   a save the frame shows the object again (`i3cm-changed`), and the Details tab shows the note
   of that save ("Saved." and the warnings of the answer) once. "Cancel" also shows the object
-  again, as it is now.
+  again, as it is now. "Edit" is hidden only when `GET /v1/objects/{id}` answers
+  `_may.write: false` and `_may.writeTypes` (type → boolean) names no type the caller may write
+  (`offersEdit` in `ui/lib/deleting.js`); a missing `_may` or `writeTypes`, or a read that failed,
+  is unknown: the button is shown and the server decides.
 * **Delete:** beside "Edit" the Details tab offers "Delete…" once `GET /v1/objects/{id}` has
   answered, unless it answers `_may.delete: false` or a deleted object (a missing `_may`, as from
   kernels before 0.13, or a read that failed counts as unknown: the button is shown and the server
@@ -1305,6 +1311,117 @@ Known limits:
   seats appear only in the Details tab.
 * The link "Seats" in the header of the folder block, for a folder that is a room with a kind,
   comes with the folder block; it is not part of this block.
+
+### Write protection of rooms
+
+`<base-room-protect>` (`ui/components/room-protect.js`) shows whether a room is protected against
+writing and lets a person with the right protect it or remove the protection. A protected room
+refuses every write in it and below it (the kernel's `room.protected`, see
+[Protected rooms](api.md#protected-rooms)); reading stays. The decisions without DOM are in
+`ui/lib/room-protect.js`, tested in `ui/test/room-protect.test.mjs` together with the component
+(`fakeApi`).
+
+**Only with the feature.** The block and the lock marks ask the
+[features reader](#features-of-the-server) (`hasFeature(api, "room-protect")`). Without the
+feature, or when the version cannot be read, they ask nothing more and show nothing.
+
+**Where it stands.** In the **Details** tab of a room, between the attributes and the
+[seats](#seats-of-a-room): at an object one of whose types is a room type (see Lock marks below).
+A module can put the block into a template of its own or into a page (`room="<id>"`); the frame
+gives it `api` and its texts (a node's template, also in the detail pane of an aspect tree) or
+`api` (a page).
+
+**Source.** `GET /v1/rooms/{id}`: `{id, protected, protectedAt, protectedBy, _may: {protect}}`.
+`protectedBy` is the nearest protected room on the path: the room itself (its **own** protection)
+or a room above it (an **inherited** one). For an inherited protection the block also reads
+`GET /v1/rooms/{id}` of the protecting room (the caller's right there) and its object (its title:
+the `name` of `base:Room`, since the display name says "Room <name>" and the sentence says "room"
+already; without a name the display name).
+A room the caller cannot ask about shows nothing, as without the feature: the block is `hidden`
+and `absent`, and dispatches `protect-absent`. A room that is not protected and offers the caller
+no button is hidden too (`absent`), without the event.
+
+**Status line.** A lock and one line; without `protectedAt` the same line without "since {time}"
+(the time in the person's language):
+
+| Case | Text |
+|---|---|
+| own protection | "This room has been write-protected since {time}." |
+| inherited, the protecting room readable | "Write-protected by a room above, {room}, since {time}.", `{room}` its title as a link to its object |
+| inherited, the protecting room readable but without a title | "Write-protected by a room above since {time}." |
+| inherited, the protecting room not readable | "Write-protected by a room above that you cannot read, since {time}." |
+
+The id of a protecting room is never shown as text: a display name that is the room's id, or any
+UUID, counts as no title.
+
+**Buttons.** Only with `_may.protect: true` of the room concerned; a missing value offers
+nothing.
+
+| State | Offered | Request |
+|---|---|---|
+| not protected | "Protect room" (`_may.protect` of the room) | `POST /v1/rooms/{id}/protect` |
+| own protection | "Remove protection" (`_may.protect` of the room) | `POST /v1/rooms/{id}/unprotect` |
+| inherited | "Protect this room itself" (`_may.protect` of the room), with the note "This room then stays write-protected even when the protection above it is removed." | `POST /v1/rooms/{id}/protect` |
+| inherited | "Remove protection of {room}" (`_may.protect` at the protecting room; "… of the room above" when it has no title), after a confirmation | `POST /v1/rooms/{id}/unprotect` of the protecting room |
+
+The confirmation asks "Remove the protection of {room}?" and says "This removes the write
+protection that {room} gives to everything below it. Rooms that are protected themselves, or
+through a room further up, stay protected."; its buttons are the action and "Cancel". The focus
+moves to the question when the confirmation opens; Escape cancels, and the focus returns to the
+button that asked.
+
+**After an action** the block reads the room again and shows the new state in its line, also "The
+room is no longer write-protected." (kept until the block is loaded anew). The focus goes to the
+button now offered, and a live region says the new state; without a button the focus goes to the
+line. The block dispatches `i3cm-changed` and `room-protect-changed` (`detail`: the new state
+`{room, state, by, at, canProtect}`, `state` one of `none`, `own`, `inherited`; `null` when the
+room could not be read again). In that case it claims no state and shows "The change was made,
+but the room could not be read again." with "Try again" (`retry()`).
+
+**Refusals.** The server's text is shown under the buttons, or inside the confirmation (role
+`alert`) at once, and the room is read again behind it, as its state may have changed meanwhile.
+The focus goes back to the button (or the confirmation) only when the same action is still
+offered, else to the refusal.
+
+**What follows a change.** A change of protection writes no version, so the frame does not show
+the node anew (that would take the block's focus and its announcement). It reads instead: the
+lock marks of the trees, every other `<base-room-protect>` in the document (the Details tab and a
+template may show the same room, or one below it), and for the Details tab `_may` of its object,
+so "Edit" and "Delete…" follow (see [Object forms](#object-forms)); with a form open, or another
+node shown by then, the Details tab is left as it is. While an edit form is open the block in the
+Details tab and those of the node's template are `disabled`: the protect and remove buttons are
+shown but do not work.
+
+**Lock marks.** A lock (🔒, for screen readers "write-protected") marks protected rooms, own or
+inherited, where the frame lists rooms:
+
+* **entries of aspect trees** (the frame's tree and [`<base-aspect-tree>`](#building-blocks))
+  that are rooms: object entries one of whose types is a room type. The room types come from
+  `GET /v1/catalog`, read once: `base:Room` and every type that reaches it through `extends`,
+  `brings` or `imprintsOn`, also over several steps; `base:Room` alone when the catalog cannot be
+  read;
+* **[`<base-folder>`](#building-blocks)**: folders that are rooms as well (`coincident: true`) in
+  its tree, and the badge "Write-protected" in the head of such a folder.
+
+No list answer carries the protection yet, so each room shown is read with `GET /v1/rooms/{id}`:
+once per room, at most six reads at a time (the others wait their turn), and kept. A read that
+fails shows no mark. The trees forget what they read at a reload, at sign-out, after a change
+of protection and after a write or a delete that reads the tree again (a room may have moved
+under a protected one, or a protecting room is gone); selecting a room reads its mark again.
+Entries under a collapsed entry are passed over then and marked once it is expanded. The folder
+block keeps its own reads and forgets them when it reads its folders again.
+
+| Attribute | Meaning |
+|---|---|
+| `room` (required) | the id of the room |
+
+Properties: `api`, `t` (default: the frame's texts), `lang` (for the time; default the
+browser's), `disabled` (the protect and remove buttons do not work), `view` (the state last
+read), `actions` and `absent` (read only; `absent` is true whenever a read found nothing to show).
+Methods: `load()` (resolves to `"absent"` without the feature or for a room the caller cannot ask
+about, else to `"ok"`, also for a room not protected without a button; a read overtaken by a newer
+one resolves to the newer one's result), `retry()`, `cancel()` (closes the confirmation). Events:
+`protect-absent` (only with `"absent"`), `room-protect-changed`, `i3cm-changed`.
 
 ### My settings and My seats
 
@@ -2353,7 +2470,8 @@ From 0.13.
 
 ### Building blocks
 
-From 0.13, except `<base-aspect-tree>`, `<base-folder>`, [`<base-room-seats>`](#seats-of-a-room) and
+From 0.13, except `<base-aspect-tree>`, `<base-folder>`, [`<base-room-seats>`](#seats-of-a-room),
+[`<base-room-protect>`](#write-protection-of-rooms) and
 [`<base-my-seats>`](#my-settings-and-my-seats), which are built. A module puts building blocks into the
 template of a page as custom elements. Attributes are text; an object comes from `context`. All
 building blocks use the default views, the rights and the error display of the frame.
@@ -2564,7 +2682,9 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   frozen folder, and for a folder that is a room as well (`coincident: true`) the mark "Room",
   reachable by Tab, named "Room" and described as "Whatever is filed here is shared with everyone
   who has rights in this room" (also its tooltip). A room with a kind gets the link "Seats" to
-  the room's object, where the server names the feature `seats`.
+  the room's object, where the server names the feature `seats`. A room protected against
+  writing gets the badge "Write-protected", and a lock in the tree (feature `room-protect`, see
+  [Write protection of rooms](#write-protection-of-rooms)).
 * **Address:** the folder selected is `fo=<id>`; without `fo` the root is selected. The block
   writes only `fo`: every other parameter keeps its place, also `q` and `v`. Choosing a folder
   adds a history entry (`pushState`, marked in `history.state`); Back and Forward select the
