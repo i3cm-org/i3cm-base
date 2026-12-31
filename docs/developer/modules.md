@@ -2012,7 +2012,10 @@ from the operator's keys, never from the registry:
 ```
 
 `package` and `signature` are URLs or file paths. The installer refuses a package whose checksum
-differs from the entry or whose signature matches none of the trusted keys (see below).
+differs from the entry or whose signature matches none of the trusted keys (see below). An entry
+without `signature` is not installed (`registry.no_signature`); an entry the server cannot read
+(a field missing or of the wrong kind) is left out with a warning in the log. Neither keeps the
+other entries from being listed and installed.
 
 Without a version, the installer takes the newest release of the module by SemVer (`0.10.0` after
 `0.9.0`). A pre-release such as `0.10.0-rc.1` and an entry whose version is no SemVer version are

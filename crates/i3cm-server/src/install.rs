@@ -1782,6 +1782,9 @@ pub struct RegistryEntry {
     pub requires: Vec<String>,
     pub sha256: String,
     pub package: String,
+    /// Empty when the entry names none: such an entry is listed, but not installed
+    /// (`registry.no_signature`).
+    #[serde(default)]
     pub signature: String,
     #[serde(default)]
     pub key: Option<String>,
@@ -1956,10 +1959,34 @@ fn registry_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<
     )
 }
 
-/// Read the registry (URL or file) and return its module entries.
+/// Read the registry (URL or file) and return its module entries. An entry that cannot be read
+/// (a field missing or of the wrong kind) is left out with a warning, so one broken entry does
+/// not hide the others.
 pub async fn registry(src: &str) -> Result<Vec<RegistryEntry>> {
     let v: serde_json::Value = serde_json::from_slice(&fetch(src).await?).context("registry is not JSON")?;
-    serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")
+    let list: Vec<serde_json::Value> = serde_json::from_value(v.get("modules").cloned().unwrap_or_default()).context("registry modules")?;
+    Ok(list
+        .into_iter()
+        .filter_map(|e| match serde_json::from_value::<RegistryEntry>(e.clone()) {
+            Ok(x) => Some(x),
+            Err(err) => {
+                let name = e.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                let version = e.get("version").and_then(|n| n.as_str()).unwrap_or("?");
+                tracing::warn!(module = %name, version = %version, "registry entry left out: {err}");
+                None
+            }
+        })
+        .collect())
+}
+
+/// The entry of `name` (and `version`) to install: as [`registry_entry`], refused when it names
+/// no signature (`registry.no_signature`).
+fn signed_entry<'a>(entries: &'a [RegistryEntry], name: &str, version: Option<&str>) -> Result<&'a RegistryEntry> {
+    let e = registry_entry(entries, name, version)?;
+    if e.signature.trim().is_empty() {
+        bail!("registry.no_signature: the registry entry of {}@{} names no signature; ask its publisher to add one", e.name, e.version);
+    }
+    Ok(e)
 }
 
 /// Install `name@version` from the registry: download package and signature, check the checksum
@@ -1988,7 +2015,7 @@ pub async fn install_from_registry_with(
     trust: &Trust,
 ) -> Result<Installed> {
     let entries = registry(registry_src).await?;
-    let e = registry_entry(&entries, name, version)?.clone();
+    let e = signed_entry(&entries, name, version)?.clone();
     let pkg = fetch_from(&e.package, registry_src).await?;
     if hex_sha(&pkg) != e.sha256 {
         bail!("package checksum differs from the registry entry");
@@ -2014,7 +2041,7 @@ pub async fn dry_install_from_registry_with(
     trust: &Trust,
 ) -> Result<(String, DryInstall)> {
     let entries = registry(registry_src).await?;
-    let e = registry_entry(&entries, name, version)?.clone();
+    let e = signed_entry(&entries, name, version)?.clone();
     let pkg = fetch_from(&e.package, registry_src).await?;
     if hex_sha(&pkg) != e.sha256 {
         bail!("package checksum differs from the registry entry");
