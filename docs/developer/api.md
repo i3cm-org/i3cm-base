@@ -1820,7 +1820,8 @@ room). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
 `seat.single_taken` (names the holder when the caller reads it; unseat and seat in one order hand
 the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
 `assign` for a group on a seat with profiles for accounts, `delegated` for an account an agent
-acts for that the caller reads), `object.not_found` for a holder the caller does not read (an
+acts for that the caller reads, `deactivated` for a deactivated account; `adopt` keeps such
+members), `object.not_found` for a holder the caller does not read (an
 invited agent's account lies in the park room of `base`, which tenant administrators and the
 inviting person do not read: such an agent cannot be seated), `seat.operation_only`
 (`params.operation`), `rights.denied` without `grant` on `base:GroupMembership` at the room,

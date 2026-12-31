@@ -479,6 +479,19 @@ async fn seating_grants_the_profiles_and_derives_the_references() {
     assert_eq!(env.seat(&env.admin, room, "owner", g).await, Err("seat.holder_invalid".into()));
     env.seat(&env.admin, room, "reader", g).await.unwrap();
     anna_c.get_object(mailbox, None).await.unwrap();
+    // a deactivated account takes no seat
+    let (carl, _) = env.person("carl", &[]).await;
+    let mut o = Order::new();
+    o.update(carl, json!({"base:Account": {"deactivated": true}}));
+    env.admin.order(&o).await.unwrap();
+    let mut o = Order::new();
+    o.seat(room, "reader", carl);
+    let e = env.admin.order(&o).await.unwrap_err();
+    assert_eq!(e.error_id(), Some("seat.holder_invalid"), "{e:?}");
+    match &e {
+        i3cm_client::ClientError::Api { params, .. } => assert_eq!(params["reason"], "deactivated", "{params}"),
+        other => panic!("{other:?}"),
+    }
     let mut want = vec![bert, g];
     want.sort();
     assert_eq!(env.ends(mailbox, "readers").await, want);
