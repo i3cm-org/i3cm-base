@@ -245,8 +245,8 @@ async fn a_second_whole_is_refused() {
 
 /// The refusal names neither a whole the caller cannot read nor counts it. A note from before
 /// with two wholes, a box and a document; the caller reads notes and boxes but not documents:
-/// moving the note to another box is refused with one whole counted, and the document is not
-/// named.
+/// moving the note to another box is refused with one whole counted, and neither the document
+/// nor the reference to it is named.
 #[tokio::test]
 async fn a_second_whole_counts_only_wholes_the_caller_reads() {
     let env = env().await;
@@ -273,10 +273,11 @@ async fn a_second_whole_counts_only_wholes_the_caller_reads() {
     let p = params(&e);
     assert_eq!(p["id"], n.to_string());
     assert_eq!(p["count"], 1, "{p}");
-    assert!(!p.to_string().contains(&doc.to_string()), "{p}");
+    assert_eq!(p["references"], "wh:Note.box", "the reference to the document is not named: {p}");
     // the admin reads both
     let e = env.admin.order(&o).await.unwrap_err();
     assert_eq!(params(&e)["count"], 2);
+    assert_eq!(params(&e)["references"], "wh:Note.box, wh:Note.doc");
 }
 
 /// Only the end state counts: moving a part to another whole, over the same part reference or

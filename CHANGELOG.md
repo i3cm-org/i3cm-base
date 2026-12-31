@@ -24,7 +24,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`partner`, `widening`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within
   the carrier's own rights needs no partner. Only module code gets this: not a request made
   directly as the carrier's account, not persons, not explicit transactions. An assignment of an
-  agent a person invited is never moved (`rights.denied`, `reason: delegated`). The new assignment
+  agent a person invited is never moved (`rights.denied`, `reason: delegated`, or
+  `object.not_found` when the carrier cannot read it). The new assignment
   records the room of the ended one in the new attribute `movedFrom` of `base:Assignment`, which
   only the kernel sets (`base.managed`); `GET /v1/assignments` lists it. See
   [moving assignments](docs/developer/modules.md#moving-assignments).
@@ -33,8 +34,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refuses it too). Several single part references on one type, or inherited ones, stay allowed,
   but an order that leaves an object it linked to a whole with two or more live wholes, over any
   part references of any modules, is refused at its end with 409 `object.second_whole`
-  (`params.id`, `references`, `count`; a dry run answers the same). `count` counts only the
-  wholes the caller may read, and the object is named only when the caller may read it. The
+  (`params.id`, `references`, `count`; a dry run answers the same). `count` and `references`
+  take in only the wholes the caller may read, and the object is named only when the caller may
+  read it. The
   same whole over two part references is one whole; an explicit transaction is checked at its end
   with the links of all its requests. Only the end state of the order counts, so moving a part from one whole to another in
   one order passes, and a link to a deleted whole does not count. Existing data is not changed:
@@ -160,7 +162,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   invitation is made refuse it the same way. The sign-in refuses a carrier's token as an unknown
   token (`auth.invalid_token`), and tokens a carrier holds from before are revoked at every start
   (logged with their number) and by a restore. An upload token issued to an account before it
-  became a carrier is refused at its next upload (`upload.bad_token`, 401).
+  became a carrier is refused at its next upload or session read (`upload.bad_token`, 401).
 
   Upgrade: integrations that used a token of a module's carrier stop working at the first start
   of this version (the tokens are revoked, the sign-in answers 401); move them to the module's

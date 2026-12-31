@@ -643,6 +643,7 @@ impl Store {
     pub async fn session_info(&self, tok: &UploadToken, s: &str) -> Result<Value> {
         let fs = self.files()?;
         let c = self.client().await?;
+        self.token_alive(&**c, tok.tenant, tok.account).await?;
         let r = c
             .query_opt(
                 "SELECT bytes, expires_at FROM upload_session WHERE id=$1 AND tenant_id=$2 AND expires_at > now()",

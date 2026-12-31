@@ -1780,33 +1780,34 @@ impl Exec<'_> {
         }
         .map_err(db)?;
         let refs = crate::parts::part_refs(self.m);
-        let mut wholes: BTreeMap<Uuid, (BTreeSet<Uuid>, BTreeSet<&str>)> = BTreeMap::new();
+        // per part: its wholes, each with the part references over which it hangs
+        let mut wholes: BTreeMap<Uuid, BTreeMap<Uuid, BTreeSet<&str>>> = BTreeMap::new();
         for r in &rows {
             let k: i32 = r.get(0);
-            let e = wholes.entry(r.get(1)).or_default();
-            e.0.insert(r.get(2));
-            e.1.insert(refs[k as usize].name.as_str());
+            wholes.entry(r.get(1)).or_default().entry(r.get(2)).or_default().insert(refs[k as usize].name.as_str());
         }
-        match wholes.into_iter().find(|(_, (w, _))| w.len() > 1) {
-            Some((id, (w, via))) => {
-                let via: Vec<&str> = via.into_iter().collect();
-                // the object is named, and a whole counted, only when the caller may read it
-                let named = !self.unnamed.contains(&id) && self.readable_now(id).await?;
-                let mut seen = 0;
-                for x in w {
-                    if self.readable_now(x).await? {
+        match wholes.into_iter().find(|(_, w)| w.len() > 1) {
+            Some((id, w)) => {
+                // the object is named only when the caller may read it; a whole counts, and the
+                // references to it are named, only when the caller may read that whole
+                let named = !self.unnamed.contains(&id) && (self.new_objects.contains(&id) || self.readable(id).await?);
+                let (mut seen, mut via) = (0, BTreeSet::new());
+                for (x, names) in w {
+                    if self.readable(x).await? {
                         seen += 1;
+                        via.extend(names);
                     }
                 }
+                let via: Vec<&str> = via.into_iter().collect();
                 Err(second_whole(named.then_some(id), &via, seen))
             }
             None => Ok(()),
         }
     }
 
-    /// Whether the caller may read live object `id` now; an object this order created always.
-    async fn readable_now(&self, id: Uuid) -> Result<bool> {
-        Ok(self.new_objects.contains(&id) || self.store.readable_on(self.tx, self.ctx, id).await?)
+    /// Whether the caller may read live object `id` now, as the order leaves it.
+    async fn readable(&self, id: Uuid) -> Result<bool> {
+        self.store.readable_on(self.tx, self.ctx, id).await
     }
 
     /// Lock existing objects this operation changes, in id order, before anything about them is
@@ -5997,9 +5998,9 @@ fn held_by_deleted(t: &str, attr: &str, id: Uuid) -> BaseError {
         .hint("the value lies in the deleted: choose another value; it becomes free when the deleted object is removed for good")
 }
 
-/// `object.second_whole`: object `id` ends the order as a part of more than one live whole, over
-/// the part references `via`; `count` of them the caller may read. The wholes are not named, nor
-/// the object when it was taken from a model object or the caller may not read it.
+/// `object.second_whole`: object `id` ends the order as a part of more than one live whole;
+/// `count` of them the caller may read, over the part references `via`. The wholes are not
+/// named, nor the object when it was taken from a model object or the caller may not read it.
 fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     let mut e = BaseError::conflict("object.second_whole", "an object is a part of one whole only");
     if let Some(id) = id {
