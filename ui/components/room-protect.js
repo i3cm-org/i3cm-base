@@ -23,10 +23,10 @@ let blocks = 0;
  * <room>" (asked first: it removes what that room gives to everything below it), when the caller
  * may protect at the protecting room.
  * Attribute: `room` (the room's id, required). Properties: `api`, `t` (texts; default the frame's),
- * `lang` (for the time; default the browser's), `disabled` (no button works, e.g. while a form is open).
- * A server without the feature is asked nothing but its version; a room not protected without a
- * button for the caller, or one the caller cannot ask about, shows nothing (`hidden`, `absent`,
- * event `protect-absent`). After a change it reads the room again and shows the new state in its
+ * `lang` (for the time; default the browser's), `disabled` (the protect and remove buttons do not
+ * work, e.g. while a form is open). A server without the feature is asked nothing but its version;
+ * a room the caller cannot ask about shows nothing (`hidden`, `absent`, event `protect-absent`); a
+ * room not protected without a button for the caller is hidden too (`absent`), without the event. After a change it reads the room again and shows the new state in its
  * line (focusable, also "no longer write-protected") until it is loaded anew from outside; the
  * focus goes to the button now offered (and the live region says the new state) or else to the
  * line; it dispatches `i3cm-changed` and `room-protect-changed` (detail: the new state, null when
@@ -171,7 +171,8 @@ export class BaseRoomProtect extends HTMLElement {
       const again = this.actions.find(same);
       this.render();
       const key = !again ? null : this.#confirm ? "confirm" : again.focus ?? "act";
-      if (!key || !this.#focusKey(key)) this.#focusKey("error");
+      // an outside load() may have cleared the refusal meanwhile: then the line takes the focus
+      if (!key || !this.#focusKey(key)) this.#focusKey("error") || this.#focusKey("line");
       return;
     }
     this.#busy = false; this.#confirm = null; this.#error = null;

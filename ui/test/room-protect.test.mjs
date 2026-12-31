@@ -654,6 +654,25 @@ test("<base-room-protect>: after a refusal the room is read again; the refusal s
   assert.equal(document.activeElement, byFocus(b, "error"), "the focus on the refusal, not on the opposite action");
 });
 
+test("<base-room-protect>: a load from outside overtaking the re-read after a refusal, the state flipped: the focus on the line, not lost", async () => {
+  resetFocus();
+  let sent = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    // someone else protected the room meanwhile; another block's load clears the refusal
+    [`GET /v1/rooms/${R}`]: async () => { if (sent) { await gate; return own(); } return none(); },
+    [`POST /v1/rooms/${R}/protect`]: () => { sent = true; return { status: 403, body: { error_id: "rights.denied", description: "not allowed" } }; },
+  });
+  await b.load();
+  click(button(b, "Protect room"));
+  await settled();
+  const outside = b.load();
+  release();
+  await outside; await settled();
+  assert.ok(button(b, "Remove protection"));
+  assert.equal(document.activeElement, byFocus(b, "line"), "the line takes the focus, not the opposite action");
+});
+
 test("<base-room-protect>: a refusal is shown at once, before the room is read again", async () => {
   resetFocus();
   let sent = false, release;
