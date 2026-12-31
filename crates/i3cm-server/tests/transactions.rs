@@ -171,6 +171,25 @@ fn update(id: Uuid, values: Value) -> Value {
     json!({"op": "update", "id": id.to_string(), "types": {"x:Item": values}})
 }
 
+/// Begins a transaction with a one-second deadline and runs `ops` in it. Under load the first
+/// order can miss that deadline itself; then it begins again, at most five times.
+async fn begin_short(c: &Client, ops: impl Fn() -> Vec<Value>) -> Uuid {
+    for _ in 0..5 {
+        let t = begin(c, json!({"ttl": 1})).await;
+        match order(c, Some(t), ops()).await {
+            Ok(_) => return t,
+            Err(e) => assert!(matches!(err_id(e).as_str(), "tx.expired" | "tx.not_open")),
+        }
+    }
+    panic!("five transactions in a row expired before their first order");
+}
+
+/// The error of a request to a transaction past its deadline: `tx.expired`, or `tx.not_open`
+/// when the sweep of `deadline_rolls_back` aborted it first.
+fn expired(id: String) {
+    assert!(matches!(id.as_str(), "tx.expired" | "tx.not_open"), "{id}");
+}
+
 fn err_id(e: ClientError) -> String {
     e.error_id().unwrap_or_default().to_string()
 }
@@ -365,16 +384,14 @@ async fn deadline_rolls_back() {
     let e = env().await;
     let (_, u) = e.user().await;
     let x = e.item("old").await;
-    let t = begin(&u, json!({"ttl": 1})).await;
-    order(&u, Some(t), vec![update(x, json!({"title": "newer"}))]).await.unwrap();
+    let t = begin_short(&u, || vec![update(x, json!({"title": "newer"}))]).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(err_id(order(&u, Some(t), vec![update(x, json!({"title": "y"}))]).await.unwrap_err()), "tx.expired");
     let st = state(&u, t).await;
     assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("expired")), "{st}");
     assert_eq!(title(&e.admin, x).await.as_deref(), Some("old"));
     // the sweep
-    let t2 = begin(&u, json!({"ttl": 1})).await;
-    order(&u, Some(t2), vec![update(x, json!({"title": "newer"}))]).await.unwrap();
+    let t2 = begin_short(&u, || vec![update(x, json!({"title": "newer"}))]).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert!(e.store.sweep_transactions().await.unwrap() >= 1);
     assert_eq!(state(&u, t2).await["state"], "aborted");
@@ -1098,22 +1115,11 @@ async fn tickets_come_back_after_a_rollback() {
     assert_eq!(state(&u, t).await["state"], "aborted");
     // aborted at its deadline (by the next request; the sweep takes the same way, and it is left
     // to `deadline_rolls_back`, which counts what it aborts)
-    // under load the first order can miss the one-second deadline itself: begin again
-    let mut tries = 0;
-    let t = loop {
-        let t = begin(&u, json!({"ttl": 1})).await;
-        match order(&u, Some(t), vec![content(&ds, &tk)]).await {
-            Ok(_) => break t,
-            Err(e) => {
-                assert_eq!(err_id(e), "tx.expired");
-                tries += 1;
-                assert!(tries < 5, "five transactions in a row expired before their first order");
-            }
-        }
-    };
+    let t = begin_short(&u, || vec![content(&ds, &tk)]).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    assert_eq!(err_id(order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap_err()), "tx.expired");
-    assert_eq!(state(&u, t).await["state"], "aborted");
+    expired(err_id(order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap_err()));
+    let st = state(&u, t).await;
+    assert_eq!((st["state"].as_str(), st["cause"].as_str()), (Some("aborted"), Some("expired")), "{st}");
     // the end uses it
     let t = begin(&u, json!({})).await;
     order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
