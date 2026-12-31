@@ -1470,8 +1470,11 @@ link); it ends by `delete`, or with its room, its group or its account. Creating
 needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
 (`grant.beyond_own`; module code acting as a module's carrier is spared this when it moves an
 assignment of the module's own profile for the same holder, ending one in the same order, within
-the module's rooms, with no wider mask and, for the carrier's own assignments, to no broader room
-(`reason` `widening`), see [moving assignments](modules.md#moving-assignments)), and for reserved profiles more (`grant.reserved`, see
+the module's rooms (the old room may be one an earlier version of the module declared), with no
+wider mask and, for the carrier's own assignments and those of groups it belongs to, only to the
+old room or one below it (`reason` `widening`), see
+[moving assignments](modules.md#moving-assignments)), and for reserved profiles more
+(`grant.reserved`, see
 [profiles and rights](../tenant-admin/profiles-and-rights.md#assignments-are-objects)). Creating,
 changing and deleting groups and memberships needs `grant` too; adding or taking out a member
 also needs the two limits above for every assignment of the group and of the groups above it.

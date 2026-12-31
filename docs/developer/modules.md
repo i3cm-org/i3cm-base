@@ -1391,13 +1391,15 @@ export const filters: Record<string, FilterDef> = {
   them would fail with `grant.beyond_own`. A new assignment within the carrier's own rights needs
   nothing more; one beyond them is allowed as a move, when all of this holds:
   * it is written by module code acting as the module's carrier (`impersonate`, or a hook or
-    lifecycle hook as the carrier), not with a token of the carrier's account, not by a carrier
-    of another module, and not in an explicit transaction. Who called the module's operation
-    does not matter: a person calling an operation that impersonates the carrier moves
+    lifecycle hook as the carrier), not in a request made directly as the carrier's account, not
+    by a carrier of another module, and not in an explicit transaction. Who called the module's
+    operation does not matter: a person calling an operation that impersonates the carrier moves
     assignments just as well;
   * the profile is one of the module's own, without `profileRooms`;
   * the same order ends an assignment of the same profile for the same holder that existed before
-    the order, without `profileRooms`; each ended assignment allows one new one (one for one);
+    the order, without `profileRooms`; each ended assignment allows one new one (one for one).
+    The old assignment may also end with its room: an order that deletes the old room and creates
+    the new assignments is a move;
   * the old room and the new room both lie in the module's own rooms (its declared rooms under
     the root and the rooms below them) as the order leaves the tree. For the old room that also
     takes in a room an earlier version of the module declared: the tenant keeps such a room when
@@ -1418,19 +1420,36 @@ export const filters: Record<string, FilterDef> = {
 
   The order of the steps in the order does not matter: the kernel pairs new and ended assignments
   at the end of the order, a new one without a mask first, and an assignment left without a
-  partner refuses the whole order with `grant.beyond_own`. Its `reason` says why: `partner` (no
-  ended assignment to pair with), `widening` (the carrier's own assignment to a broader room),
-  `ended` (the new one ended again), `holder` (the new one has no holder or changed it), `room`
-  (its room left the module's rooms) or `groupMembers`. Everything else still applies: `grant` on
-  `base:Assignment` at both rooms, the reserved profiles (`grant.reserved`), park rooms, protected
-  rooms. The new assignment names the room of the ended one in `movedFrom` (the kernel sets it;
-  an order that sets it gets `base.managed`), and `GET /v1/assignments` shows it:
+  partner refuses the whole order with `grant.beyond_own`. A refusal without `reason` means the
+  assignment was no move at all: not written by the module's code as its carrier, a profile of
+  another module or with `profileRooms`, a new room outside the rooms the current version
+  declares, or an explicit transaction. Otherwise `reason` says why: `partner` (no ended
+  assignment left for this one: none of the same profile and holder that existed before the
+  order, or it lay outside the module's current and former rooms, had `profileRooms`, had mask
+  `read` while the new one has none, or is already paired with another new one), `widening` (an
+  assignment of the carrier itself, or of a group it belongs to, whose new room is neither the old
+  room nor below it), `ended` (the order ended the new one again), `holder` (the new one has no
+  holder at the end of the order, or its holder changed), `room` (the new one's room was moved
+  out of the module's rooms later in the same order), `groupMembers` (the holder is a group, and
+  the order added a member to it or to a group below it). `params.id` names the refused new
+  assignment.
+
+  Everything else still applies: `grant` on `base:Assignment` at both rooms (ending the old one
+  needs that `grant` at its room, not the profile's rights: a carrier takes its module's own
+  assignments back without that limit), the reserved profiles (`grant.reserved`), park rooms (a
+  park room is none of the module's rooms here, neither as old nor as new room), protected rooms.
+  The new assignment names the room of the ended one in `movedFrom` (the kernel sets it; an order
+  that sets it gets `base.managed`). `movedFrom` is an id, no reference; it stays when the old
+  room is gone. The order of a move, as the `upgrade` hook passes it to `order(ops)` as the
+  carrier:
 
   ```json
   [{"op": "delete", "id": "<old assignment>"},
    {"op": "create", "ref": "a", "room": "<new room>", "types": {"base:Assignment": {"profile": "dms:clerk"}}},
    {"op": "link", "reference": "base:Assignment.holder", "from": "a", "to": "<same holder>"}]
   ```
+
+  `GET /v1/assignments` then lists the new one with `"movedFrom": "<old room>"`.
 * <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
   room has its kind (set in the `upgrade` hook), the module turns a group that stands for a seat
   into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The

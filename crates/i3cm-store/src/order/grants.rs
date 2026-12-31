@@ -2,10 +2,11 @@
 //!
 //! An assignment lies in the room it acts at. Creating or ending one needs `grant` on
 //! `base:Assignment` there, and the actor must hold every right of the profile at that room
-//! itself (`grant.beyond_own`). Profiles that hand out moving or granting rights, or a block, are
-//! reserved to the guardian role and to the carriers of the profile's module inside the module's
-//! rooms (`grant.reserved`). The kernel keeps `room_grant`, derived from the live assignments, in
-//! the same transaction as the objects; requests read their rights from it.
+//! itself (`grant.beyond_own`, except a carrier's move, see `Exec::check_new_grant`). Profiles
+//! that hand out moving or granting rights, or a block, are reserved to the guardian role and to
+//! the carriers of the profile's module inside the module's rooms (`grant.reserved`). The kernel
+//! keeps `room_grant`, derived from the live assignments, in the same transaction as the objects;
+//! requests read their rights from it.
 
 use super::{Exec, GROUP_MEMBERSHIP, denied};
 use crate::Store;
@@ -219,7 +220,8 @@ impl Exec<'_> {
     /// Whether `room` lies in the tree of module `module` as it is or was: in a room the catalog
     /// declares (see [`Self::in_declared_tree`]), or in a room an earlier version of the module
     /// declared under `root`. The kernel keeps such a room's `module_room` row and the module's
-    /// `base:Registered` key on it when a version renames or drops the room.
+    /// `base:Registered` key on it when a version renames or drops the room. Park rooms never
+    /// count.
     async fn in_former_tree(&self, module: &str, room: Uuid) -> Result<bool> {
         if self.in_declared_tree(module, room).await? {
             return Ok(true);
@@ -240,6 +242,7 @@ impl Exec<'_> {
             .map_err(db)?
             .is_some())
     }
+
     /// The checks for creating or ending assignment `g` (see the module documentation).
     pub(super) async fn check_grant(&self, g: &Grant) -> Result<()> {
         let tenant = self.tenant();
@@ -271,8 +274,9 @@ impl Exec<'_> {
     /// rooms, without `profileRooms`, and the new mask is no wider than the old one. Whether it
     /// does is known only at the end of the order (the holder is linked later, the old assignment
     /// may end after the new one is made): the assignment is kept with its refusal, its module and
-    /// the carrier until [`Self::settle_moves`] pairs it. Not in an explicit transaction, whose
-    /// requests do not check the end state.
+    /// the carrier until [`Self::settle_moves`] pairs it (see there for the full conditions). Not
+    /// in an explicit transaction, whose requests do not check the end state. A `grant.beyond_own`
+    /// returned here carries no `reason`.
     pub(super) async fn check_new_grant(&mut self, id: Uuid, g: &Grant) -> Result<()> {
         let Err(e) = self.check_grant(g).await else { return Ok(()) };
         if e.error_id != "grant.beyond_own" || g.profile_rooms || self.ctx.order.transaction.is_some() {
