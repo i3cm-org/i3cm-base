@@ -563,7 +563,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
     (
         "object.second_whole",
-        "an object is a part of one whole only: end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of them you may read",
+        "an object is a part of one whole only: end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of its wholes you may read",
     ),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
     ("path.ambiguous", "name the type of the step explicitly"),

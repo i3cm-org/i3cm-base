@@ -6008,7 +6008,7 @@ fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     }
     e.with("references", via.join(", "))
         .with("count", count)
-        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of them you may read")
+        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many of its wholes you may read")
 }
 
 /// The live part links (rows: part reference index, part, whole) of the live objects that hold a

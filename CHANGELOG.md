@@ -24,8 +24,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   (`partner`, `widening`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within
   the carrier's own rights needs no partner. Only module code gets this: not a request made
   directly as the carrier's account, not persons, not explicit transactions. An assignment of an
-  agent a person invited is never moved (`rights.denied`, `reason: delegated`, or
-  `object.not_found` when the carrier cannot read it). The new assignment
+  agent a person invited is not moved (`rights.denied`, `reason: delegated`, or
+  `object.not_found` when the carrier cannot read it; the whole order is refused). The new assignment
   records the room of the ended one in the new attribute `movedFrom` of `base:Assignment`, which
   only the kernel sets (`base.managed`); `GET /v1/assignments` lists it. See
   [moving assignments](docs/developer/modules.md#moving-assignments).
@@ -162,7 +162,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   invitation is made refuse it the same way. The sign-in refuses a carrier's token as an unknown
   token (`auth.invalid_token`), and tokens a carrier holds from before are revoked at every start
   (logged with their number) and by a restore. An upload token issued to an account before it
-  became a carrier is refused at its next upload or session read (`upload.bad_token`, 401).
+  became a carrier is refused at its next upload request, also reading or releasing a session
+  (`upload.bad_token`, 401).
 
   Upgrade: integrations that used a token of a module's carrier stop working at the first start
   of this version (the tokens are revoked, the sign-in answers 401); move them to the module's

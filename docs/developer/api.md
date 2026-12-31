@@ -27,7 +27,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | part of an upload session, and a file sent in one request with `?single=1` (`MAX_UPLOAD_PART`) | 64 MiB; any size below, recommended 8 MiB for parts; a larger file goes through a session | fits under usual proxy limits | `upload.part_too_large` |
 | file (`MAX_UPLOAD_SIZE`) | 16 GiB | protects the storage from accidents | `upload.too_large` |
 | parts of one session (`MAX_SESSION_PARTS`) | 100 000 | | `upload.bad_part` |
-| age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active and the account has not become a module's carrier since | a leaked token is useless soon | `upload.token_expired` |
+| age of an upload token (operator: `I3CM_UPLOAD_TOKEN_MAX_AGE`) | 1 hour; a token's signature is checked first, then the database is asked whether tenant and account are still active and the account has not become a module's carrier since | a leaked token is useless soon | `upload.token_expired`; `upload.bad_token` from the database check |
 | uploads in flight per token (operator: `I3CM_UPLOADS_PER_TOKEN`) | 8: running requests (single files, parts, `complete`) plus, for a single file and for opening a session, the token's open sessions | one token cannot fill the server | 409 `upload.too_many` |
 | ticket not yet attached (operator: `I3CM_TICKET_TTL`) | expires after 24 hours; an open session as well | interrupted transfers can be resumed within a day | 409 `ticket.invalid`, 404 `upload.session_not_found` |
 | bytes uploaded but not attached, per account and per tenant (operator: `I3CM_STAGED_BYTES_PER_ACCOUNT`, `I3CM_STAGED_BYTES_PER_TENANT`) | 8 GiB and 64 GiB; tickets of uploads and open sessions count until attached, released or expired (a ticket given back by a rollback counts again) | protects the storage | 409 `upload.staging_full` |
@@ -838,9 +838,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -d '{"ticket": "tk_…"}' $SERVER
   is `upload.wrong_tenant`, a forged or broken one `upload.bad_token`, a too old one
   `upload.token_expired` (all 401). The token is a bearer credential for uploads only; it reads
   nothing and attaches nothing.
-* Each request that stores something (a single file, opening a session, a part, `complete`) then
-  asks the database whether the tenant still exists and the account is active. A token of a purged
-  tenant, or of a deleted or deactivated account, is `upload.bad_token` (401), also within its hour.
+* Each upload request (a single file, opening a session, a part, `complete`, reading a session,
+  releasing one) then asks the database whether the tenant still exists, the account is active
+  and it has not become a module's carrier. A token of a purged tenant, of a deleted or
+  deactivated account, or of an account that is now a carrier, is `upload.bad_token` (401), also
+  within its hour. Only a repeat of a part already kept is answered without this check.
 * A ticket is a bearer credential as well: whoever holds it may attach the content once, the
   rights on the object decide (409 `ticket.invalid` for an unknown, used, released or expired
   ticket, one an open transaction holds, also one of another tenant). Only a hash of the ticket
@@ -1704,11 +1706,14 @@ They keep their own placements in addition.
   whole over all part references, whichever modules declare them. Otherwise the order is refused
   with 409 `object.second_whole`: `params.id` the object, `references` the part references over
   which it hangs in the wholes the caller may read (one comma-separated string), `count` the
-  number of its live wholes the caller may read; the wholes are not named. An object the order created or cloned is named by the id it would have had,
-  which does not exist after the refusal (for a clone, the id of the clone). `params.id` is left
-  out when the object is one the order took from a model object without naming it (a whole of
-  `sameWholeAs`, a room of `sameRoomsAs`) or one the caller may not read (a hook's link, say). A dry run answers the same. The same whole over two
-  part references is one whole. An explicit transaction is checked at its end (and its dry run),
+  number of its live wholes the caller may read; the wholes are not named. So `count` may be 0
+  or 1 and `references` empty: the object then has wholes the caller cannot read, and only
+  someone who reads them can end those links. An object the order created or cloned is named by
+  the id it would have had, which does not exist after the refusal (for a clone, the id of the
+  clone). `params.id` is left out when the object is one the order took from a model object
+  without naming it (a whole of `sameWholeAs`, a room of `sameRoomsAs`) or one the caller may not
+  read (a hook's link, say). A dry run answers the same. The same whole over two part references
+  is one whole. An explicit transaction is checked at its end (and its dry run),
   with the links of all its requests. Only the end state counts: to move a part to another
   whole, end its link to the old whole and link the new one in the same order, in either
   sequence, or link with `"replace": true` over the same reference. A link to a deleted whole
