@@ -1720,8 +1720,8 @@ They keep their own placements in addition.
   with 409 `object.second_whole` while the object ends the order with more than one whole: end
   its links to all but one whole first, or in the same order. A clone that would give a clone of
   such a part two wholes is refused alike (see [Cloning](#cloning)), and so is a `create` with
-  `sameWholeAs` such an object. The server counts them at every start and logs one warning per
-  tenant (`objects that are parts of more than one whole`, with `objects` and up to five ids in
+  `sameWholeAs` such an object. The server counts them when `serve` (or `dev`) starts, one instance
+  at a time, and logs one warning per tenant (`objects that are parts of more than one whole`, with `objects` and up to five ids in
   `examples`); see the [operator guide](../operator/README.md#upgrades).
 
 ### Rights
