@@ -1820,8 +1820,8 @@ room). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
 `seat.single_taken` (names the holder when the caller reads it; unseat and seat in one order hand
 the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
 `assign` for a group on a seat with profiles for accounts, `delegated` for an account an agent
-acts for that the caller reads, `deactivated` for a deactivated account; `adopt` keeps such
-members), `object.not_found` for a holder the caller does not read (an
+acts for that the caller reads, `deactivated` for a deactivated account that does not hold the seat yet; `adopt` keeps
+deactivated members), `object.not_found` for a holder the caller does not read (an
 invited agent's account lies in the park room of `base`, which tenant administrators and the
 inviting person do not read: such an agent cannot be seated), `seat.operation_only`
 (`params.operation`), `rights.denied` without `grant` on `base:GroupMembership` at the room,
@@ -3864,6 +3864,7 @@ tenant.
 | `rights.denied` | 404 | no right to install, or no controller or operator for the operator routes |
 | `registry.stale_list` | 409 | an older list, or the same version with other entries |
 | `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
+| `registry.no_signature`, `registry.unreadable_entry` | 400 | `POST /v1/operator/modules/install`: the registry entry names no signature, or cannot be read (see [modules](modules.md)) |
 | `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
 | `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` unless both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` are set; then with `params.source` `dev` and a hint naming both switches); without a version also when only pre-releases are offered; the same answer for all |
 | `install.withdrawn` | 409 | the entry was withdrawn |

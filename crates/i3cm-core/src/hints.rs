@@ -410,6 +410,8 @@ pub const HINTS: &[(&str, &str)] = &[
     ),
     ("registry.stale_list", "write the list with a higher listVersion than the one stored; the same version must carry the same entries"),
     ("registry.not_found", "name an entry of the catalog by its source, name and version"),
+    ("registry.no_signature", "ask the publisher to add a signature to the registry entry, or install the package from its file"),
+    ("registry.unreadable_entry", "ask the publisher to fix the registry entry; name another version to install that one"),
     ("install.not_offered", "ask the operator of the instance to offer the module (GET /v1/registry lists what is offered)"),
     ("install.withdrawn", "install another version that is offered; this one was withdrawn from the catalog"),
     ("install.version_conflict", "install the version that is on the instance, or ask the operator to change the version for all tenants"),

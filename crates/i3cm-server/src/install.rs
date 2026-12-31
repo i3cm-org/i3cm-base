@@ -1992,7 +1992,7 @@ async fn registry_all(src: &str) -> Result<(Vec<RegistryEntry>, Vec<(String, Str
 /// The entry of `name` (and `version`) to install: as [`registry_entry`], refused when it names
 /// no signature (`registry.no_signature`), and when an entry the registry lists but the server
 /// cannot read is the version named or a newer release than the one chosen
-/// (`registry.bad_entry`): the installation never falls back to an older version silently.
+/// (`registry.unreadable_entry`): the installation never falls back to an older version silently.
 fn signed_entry<'a>(
     entries: &'a [RegistryEntry],
     skipped: &[(String, String)],
@@ -2000,7 +2000,9 @@ fn signed_entry<'a>(
     version: Option<&str>,
 ) -> Result<&'a RegistryEntry> {
     let broken: Vec<&str> = skipped.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str()).collect();
-    let bad = |v: &str| anyhow::anyhow!("registry.bad_entry: the registry entry of {name}@{v} cannot be read; ask its publisher to fix it");
+    let bad = |v: &str| {
+        anyhow::anyhow!("registry.unreadable_entry: the registry entry of {name}@{v} cannot be read; ask its publisher to fix it")
+    };
     if let Some(v) = version
         && broken.contains(&v)
     {

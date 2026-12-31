@@ -100,7 +100,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   refused only when it is installed (`registry.no_signature`, 400), and an entry the server cannot
   read is left out with a warning in the log (`registry entry left out`); when it is the version
   named, or newer than the one that would be installed, the installation stops with
-  `registry.bad_entry` instead of falling back to an older version.
+  `registry.unreadable_entry` instead of falling back to an older version.
 - **Docs:** module code has no network access; it reaches the outside only through host functions.
 - **Save conflicts are called conflicts.** The frame page and a case's name say "Conflicts" and
   "Conflict: <document>" (German "Konflikte", "Konflikt: <Dokument>"). `GET /v1/save-conflicts`

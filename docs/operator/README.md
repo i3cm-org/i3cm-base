@@ -656,7 +656,7 @@ kept package. At start the server fetches their packages in the background from 
 of the installation, and checks the signature; the start does not wait (at most 30 s per package and
 5 minutes in all). Until then the module is out with the hint that its package is being fetched; a
 fetched package is in force after the next start (the log says `restart needed`). Without a registry,
-or when it lacks the package or does not answer, the module stays out with a hint to install it
+or when it lacks the package, its entry names no signature, or it does not answer, the module stays out with a hint to install it
 again; the service and the other modules run. To avoid the second start, install the modules again
 with the 0.11.1 tools before the upgrade, or put each package and its signature at
 `<modules dir>/.packages/<module>.tar.gz` (`.sig`) before starting 0.11.1. A module placed by hand in

@@ -994,7 +994,7 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         std::fs::write(&reg, json!({"format": 1, "modules": [older, newer]}).to_string()).unwrap();
         for b in [json!({"name": "example"}), json!({"name": "example", "version": "0.7.0"})] {
             let (code, v) = install("?dry_run=true", b.clone()).await;
-            assert_eq!((code, v["error_id"].as_str()), (400, Some("registry.bad_entry")), "{b}: {v}");
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("registry.unreadable_entry")), "{b}: {v}");
         }
         // a registry entry with a wrong checksum is refused before anything is installed
         std::fs::write(&reg, json!({"format": 1, "modules": [{
