@@ -395,6 +395,22 @@ async fn several_wholes_from_before_stay_and_are_counted() {
     let e = env.admin.order(&o).await.unwrap_err();
     assert_eq!(err_id(&e), "object.second_whole", "{e}");
     assert_eq!(params(&e)["count"], 2);
+    // a new object like it (`sameWholeAs`) would be a part of both its wholes: refused, named by
+    // the id it would have had, and nothing is created
+    let e = env
+        .admin
+        .post_value(
+            "/orders",
+            &json!({"ops": [{"op": "create", "ref": "m", "room": env.root, "sameWholeAs": n, "types": {"wh:Note": {"title": "like"}}}]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_id(&e), "object.second_whole", "{e}");
+    let p = params(&e);
+    assert_eq!(p["count"], 2, "{p}");
+    let m: Uuid = p["id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(m, n);
+    assert!(env.wholes(m).await.is_empty(), "nothing created");
     // ending one of its wholes passes, and leaves one
     let l: Uuid = c.query_one("SELECT id FROM r_wh_note_doc WHERE a_id=$1 AND valid_to IS NULL", &[&n]).await.unwrap().get(0);
     let mut o = Order::new();

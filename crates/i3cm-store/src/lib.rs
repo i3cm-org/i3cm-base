@@ -539,7 +539,7 @@ impl Store {
     }
 
     /// Objects that are parts of more than one live whole, from before the kernel kept an object to
-    /// one whole: counted at every start in a background task (the start does not wait for it),
+    /// one whole or from a module update that made an existing reference a part reference: counted at every start in a background task (the start does not wait for it),
     /// one warning per tenant with their number and a few ids. They stay as they are; a count that
     /// fails or runs past [`SEVERAL_WHOLES_TIMEOUT_MS`] is logged and does not stop the server.
     fn log_several_wholes(&self) {
@@ -560,7 +560,7 @@ impl Store {
                     for (tenant, objects, examples) in rows {
                         let examples: Vec<String> = examples.iter().map(|x| x.to_string()).collect();
                         tracing::warn!(%tenant, objects, examples = %examples.join(", "),
-                            "objects that are parts of more than one whole: they stay so; an order that links one of them to another whole is refused (object.second_whole)");
+                            "objects that are parts of more than one whole: they stay so; an order that links one of them to a whole is refused while it keeps more than one (object.second_whole)");
                     }
                 }
                 Err(e) if e.params.get("sqlstate").and_then(serde_json::Value::as_str) == Some("57014") => {

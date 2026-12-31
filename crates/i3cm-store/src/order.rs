@@ -1758,8 +1758,8 @@ impl Exec<'_> {
     /// deleted whole does not count. At the end of an explicit transaction the links its earlier
     /// requests made (pending in it, current now) count as made by the order. Objects that already
     /// had several wholes before this rule are left alone unless the order links them, then they
-    /// are refused even when the link leads to a whole they have. One
-    /// statement, and none for an order that made no link.
+    /// are refused even when the link leads to a whole they have. One statement, and none for an
+    /// order that made no link (outside the end of a transaction).
     async fn check_single_whole(&self) -> Result<()> {
         let tx = self.ctx.order.transaction.filter(|_| self.ctx.order.tx_end);
         if self.links.is_empty() && tx.is_none() {
@@ -5985,7 +5985,7 @@ fn second_whole(id: Option<Uuid>, via: &[&str], count: usize) -> BaseError {
     }
     e.with("references", via.join(", "))
         .with("count", count)
-        .hint("end the link to its current whole in the same order (unlink, or link with replace) to move it")
+        .hint("end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many it would have")
 }
 
 /// The live part links (rows: part reference index, part, whole) of the live objects that hold a
@@ -6027,8 +6027,9 @@ fn second_whole_sql(m: &Model, pending: bool) -> Option<String> {
 
 /// Live objects that are parts of more than one live whole, per tenant: (tenant, how many, up to
 /// `examples` of their ids), over every part reference in one statement. Such objects stem from
-/// before the kernel kept an object to one whole; they stay as they are, and an order that links
-/// one of them to yet another whole is refused (`object.second_whole`).
+/// before the kernel kept an object to one whole, or from a module update that made an existing
+/// reference a part reference; they stay as they are, and an order that links one of them to a
+/// whole while it keeps more than one is refused (`object.second_whole`).
 pub async fn several_wholes<C: GenericClient>(c: &C, m: &Model, examples: i32) -> Result<Vec<(Uuid, i64, Vec<Uuid>)>> {
     let refs = crate::parts::part_refs(m);
     if refs.is_empty() {

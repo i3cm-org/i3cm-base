@@ -563,7 +563,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("partOf.too_deep", "attach the part to a whole higher up: parts of the same type nest at most four levels deep"),
     (
         "object.second_whole",
-        "an object is a part of one whole only: end the link to its current whole in the same order (unlink, or link with replace) to move it",
+        "an object is a part of one whole only: end its links to its other wholes in the same order (unlink, or link with replace over the same reference); `count` says how many it would have",
     ),
     ("partOf.too_many_wholes", "a change of a part versions every whole above it; split the order, or link fewer wholes over @partOf"),
     ("path.ambiguous", "name the type of the step explicitly"),
@@ -722,7 +722,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("reference.inherits_without_part", "mark the reference as part of (@partOf) or drop @inheritsRights"),
     (
         "reference.part_of_list",
-        "declare the @partOf reference as a single reference (Ref<T, End>, not Ref<T, End>[]): an object is a part of one whole",
+        "declare the @partOf reference as a single reference (Ref<T, End>, not Ref<T, End>[]): an object is a part of at most one whole",
     ),
     (
         "reference.weak_not_allowed",

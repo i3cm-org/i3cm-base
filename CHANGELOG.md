@@ -10,16 +10,20 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   references is refused when a catalog or a module is loaded (`reference.part_of_list`; `typecat`
   refuses it too). Several single part references on one type, or inherited ones, stay allowed,
   but an order that leaves an object it linked to a whole with two or more live wholes, over any
-  part references of any modules, is refused at its end with 409 `object.second_whole` (the
-  object and the part references; a dry run alike). The same whole over two part references is
-  one whole; an explicit transaction is checked at its end with the links of all its requests. Only the end state of the order counts, so
-  moving a part from one whole to another in one order passes, and a link to a deleted whole does
-  not count. Existing data is not changed: objects that already have several wholes keep them
-  (a clone of one of their wholes that would give the cloned part two wholes is refused), and the
-  server logs one warning per tenant at every start (counted in the background) with their number and a few ids
-  (`objects that are parts of more than one whole`). An installed module that declares a list of
-  `@partOf` references is left out at the start with `reference.part_of_list`, like any module
-  part the catalog check refuses, until a version without it is installed.
+  part references of any modules, is refused at its end with 409 `object.second_whole`
+  (`params.id`, `references`, `count`; a dry run answers the same). The same whole over two part
+  references is one whole; an explicit transaction is checked at its end with the links of all its
+  requests. Only the end state of the order counts, so moving a part from one whole to another in
+  one order passes, and a link to a deleted whole does not count. Existing data is not changed:
+  objects that already have several wholes keep them, but any order that links one of them to a
+  whole is refused while it keeps more than one, and so are a clone of such a part or of one of
+  its wholes and a `create` with `sameWholeAs` such a part. A module update that adds `@partOf`
+  to an existing reference can create such objects too. The server logs one warning per tenant at
+  every start (counted in the background) with their number and up to five ids
+  (`objects that are parts of more than one whole`); end the links to all but one whole of each to
+  clear it. An installed module that declares a list of `@partOf` references is left out at the
+  start with `reference.part_of_list`, like any module part the catalog check refuses, until a
+  version without it is installed.
 - **Requests of transactions module code makes end with its deadline too.** An `order` naming an
   explicit transaction, `begin-transaction`, `transaction-lock`, `transactions` and `fail` run in
   a database transaction of their own beside the order. Each statement in it may now take at most

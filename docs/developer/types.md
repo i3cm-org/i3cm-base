@@ -157,8 +157,8 @@ export class JournalLine {
   (`Ref<T, End>`), never on a list (`Ref<T, End>[]`): `typecat` and the server refuse it with
   `reference.part_of_list`. A type may declare several part references (a note that is a part of
   a document or of a box), and a facet may add one, but each object has at most one live whole
-  over all of them at the end of an order (`409 object.second_whole`, see the API reference,
-  "References, rights and deletion").
+  over all of them at the end of an order (409 `object.second_whole`, see
+  [Parts](api.md#parts) in the API reference).
 
 ## Value types
 
