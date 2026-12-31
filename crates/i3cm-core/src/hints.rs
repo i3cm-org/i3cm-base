@@ -584,7 +584,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("profile.reserved", "base:self is assigned by the kernel at a person's own room only; give the profile the rights it needs instead"),
     ("profile.guardian_not_allowed", "only the module base brings guardian profiles; give the profile the rights it needs instead"),
     ("profile.foreign_room", "name only rooms of modules the module requires"),
-    ("assignment.alone", "create a base:Assignment in an order of its own: the assignment and the link of its holder"),
+    ("assignment.alone", "a base:Assignment carries no other type: create it with only the link of its holder"),
     ("assignment.fixed", "an assignment does not change: delete it and create a new one"),
     ("membership.fixed", "group and member of a membership do not change: delete it and create a new one"),
     ("grant.beyond_own", "assign only profiles whose rights you hold yourself at that room"),

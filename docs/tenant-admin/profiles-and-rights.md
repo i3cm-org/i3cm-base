@@ -86,7 +86,7 @@ carrier does the same in an ordinary order with `impersonate`:
 ]}
 ```
 
-- An assignment is created in an order of its own (`assignment.alone`) and never changes: to
+- An assignment carries no other type (`assignment.alone`) and never changes: to
   change it, delete it and create another (`assignment.fixed`).
 - Creating or deleting it needs `grant` on `base:Assignment` at its room.
 - Nobody hands on more than they hold: each plus right of the profile must be one the actor holds
@@ -100,10 +100,10 @@ carrier does the same in an ordinary order with `impersonate`:
   holds the profile over more of the module's rooms than before, and blocks and minus rights that
   limited the holder at the old room do not reach the new one. The carrier's own assignments, and
   those of groups it belongs to, only move to the old room or below it: the carrier widens no
-  right of its own. A group that gains a member in the same order is not moved. The carrier still
+  right of its own. An order that also adds a member to the holding group (or a group below it) is refused. The carrier still
   needs `grant` on `base:Assignment` at both rooms, and reserved profiles stay reserved. The new
-  assignment names the old room in `movedFrom`; `GET /v1/assignments` finds moved assignments by
-  `movedFrom` and by `origin` `module:<m>`. The exact conditions are in
+  assignment names the old room in `movedFrom`; `GET /v1/assignments` lists it: a moved
+  assignment has `movedFrom` set and `origin` `module:<m>`. The exact conditions are in
   [moving assignments](../developer/modules.md#moving-assignments).
 - Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each
   right at its own fixed room) only by a tenant administrator at the root; a profile with `place`,

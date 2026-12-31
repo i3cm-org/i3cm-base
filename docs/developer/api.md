@@ -1464,7 +1464,7 @@ The command line: `i3cm default-views <id>… [--all] [--aspect ASPECT]` prints 
 
 An assignment of a profile is an object of type `base:Assignment` (`profile`, `profileRooms`,
 `mask`, `origin`, `movedFrom`) linked to its holder (`base:Assignment.holder`, an account or a group); it lies in the room where
-the profile's rights act. Created alone in an order (`assignment.alone`) with its holder link, it
+the profile's rights act. Created with no other type (`assignment.alone`) and with its holder link, it
 never changes afterwards (`assignment.fixed` for `update`, `attach`, `detach` and the holder
 link); it ends by `delete`, or with its room, its group or its account. Creating and deleting it
 needs `grant` on `base:Assignment` at its room, rights of the profile the actor holds there
