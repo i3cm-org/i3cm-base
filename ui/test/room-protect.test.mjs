@@ -90,6 +90,12 @@ test("roomTitle, roomTypes and isRoomEntry: module types that are rooms count, a
   assert.equal(roomTitle({ types: [{ type: "base:Room", implied: true, displayName: "Only" }] }), "Only");
   assert.equal(roomTitle({ types: [] }), null);
   assert.equal(roomTitle(null), null);
+  assert.equal(roomTitle({ id: TOP, displayName: TOP }), null, "the id is no title");
+  assert.equal(roomTitle({ id: TOP, displayName: TOP.toUpperCase() }), null, "case ignored");
+  assert.equal(roomTitle({ displayName: "room-7" }, "ROOM-7"), null, "the id given");
+  assert.equal(roomTitle({ id: "x", displayName: R }), null, "any UUID is no title");
+  assert.equal(roomTitle({ id: TOP, displayName: TOP, types: [{ type: "p:Project", implied: false, displayName: "Project" }] }), "Project", "then the type's name");
+  assert.equal(roomTitle({ id: TOP, displayName: "Top room" }), "Top room");
   const rooms = roomTypes({ types: [
     { name: "base:Room" },
     { name: "p:Project", extends: "base:Room" },
@@ -629,7 +635,7 @@ test("<base-room-protect>: two blocks of the same room have ids of their own", a
   }
 });
 
-test("<base-room-protect>: after a refusal the room is read again; the refusal stays and the state shown is the new one", async () => {
+test("<base-room-protect>: after a refusal the room is read again; the refusal stays and the state shown is the new one; the state flipped: the focus on the refusal", async () => {
   resetFocus();
   let reads = 0;
   const { b } = block({
@@ -643,7 +649,94 @@ test("<base-room-protect>: after a refusal the room is read again; the refusal s
   assert.equal(reads, 2, "read again after the refusal");
   assert.match(text(find(b, (e) => e.getAttribute("role") === "alert")[0]), /rights\.denied/);
   assert.match(text(byFocus(b, "line")), /^🔒 This room has been write-protected since /);
-  assert.equal(document.activeElement, button(b, "Remove protection"), "the focus on the button in the place of the one pressed");
+  // the button in the place of the one pressed does the opposite now: a second Enter must not remove the protection
+  assert.ok(button(b, "Remove protection"));
+  assert.equal(document.activeElement, byFocus(b, "error"), "the focus on the refusal, not on the opposite action");
+});
+
+test("<base-room-protect>: a refusal is shown at once, before the room is read again", async () => {
+  resetFocus();
+  let sent = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: async () => { if (sent) await gate; return own(); },
+    [`POST /v1/rooms/${R}/unprotect`]: () => { sent = true; return { status: 403, body: { error_id: "rights.denied", description: "not allowed" } }; },
+  });
+  await b.load();
+  click(button(b, "Remove protection"));
+  await settled();
+  const err = find(b, (e) => e.getAttribute("role") === "alert")[0];
+  assert.match(text(err), /rights\.denied: not allowed/, "shown while the re-read still runs");
+  assert.equal(button(b, "Remove protection").getAttribute("disabled"), "", "the buttons wait for the re-read");
+  release();
+  await settled();
+  assert.equal(find(b, (e) => e.getAttribute("role") === "alert")[0], err, "the same node: not said twice");
+  assert.equal(document.activeElement, button(b, "Remove protection"), "the same action still offered: the focus back on it");
+});
+
+test("<base-room-protect>: a refusal inside the confirmation when the protection above is gone meanwhile: the question closes, the focus on the refusal", async () => {
+  resetFocus();
+  let reads = 0;
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: () => (++reads === 1 ? inherited(true) : none(true)),
+    [`GET /v1/rooms/${TOP}`]: TOP_ROOM,
+    [`GET /v1/objects/${TOP}`]: TOP_OBJECT,
+    [`POST /v1/rooms/${TOP}/unprotect`]: { status: 409, body: { error_id: "room.not_protected", description: "already lifted" } },
+  });
+  await b.load();
+  click(button(b, "Remove protection of Top room"));
+  click(byFocus(b, "confirm"));
+  await settled();
+  assert.equal(byFocus(b, "question"), undefined, "the action asked about is no longer offered");
+  assert.ok(button(b, "Protect room"), "the opposite action in its place");
+  const err = find(b, (e) => e.getAttribute("role") === "alert")[0];
+  assert.match(text(err), /room\.not_protected/);
+  assert.equal(document.activeElement, err);
+});
+
+test("<base-room-protect>: the live region is cleared by a load and when an action is sent", async () => {
+  resetFocus();
+  let state = "own", release = null;
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: () => (state === "own" ? own() : none()),
+    [`POST /v1/rooms/${R}/unprotect`]: () => { state = "none"; return { body: {} }; },
+    [`POST /v1/rooms/${R}/protect`]: async () => { await new Promise((r) => (release = r)); state = "own"; return { body: {} }; },
+  });
+  await b.load();
+  click(button(b, "Remove protection"));
+  await settled();
+  assert.equal(text(live(b)), "The room is no longer write-protected.");
+  click(button(b, "Protect room"));
+  await settle();
+  assert.equal(text(live(b)), "", "cleared when sent");
+  release();
+  await settled();
+  assert.match(text(live(b)), /^This room has been write-protected since /);
+  await b.load();
+  assert.equal(text(live(b)), "", "cleared by a load");
+});
+
+test("<base-room-protect>: a load from outside overtaking the re-read after lifting from above, no right here: the line stays and takes the focus", async () => {
+  resetFocus();
+  let lifted = false, release;
+  const gate = new Promise((r) => (release = r));
+  const { b } = block({
+    [`GET /v1/rooms/${R}`]: async () => { if (lifted) { await gate; return none(false); } return inherited(false); },
+    [`GET /v1/rooms/${TOP}`]: TOP_ROOM,
+    [`GET /v1/objects/${TOP}`]: TOP_OBJECT,
+    [`POST /v1/rooms/${TOP}/unprotect`]: () => { lifted = true; return { body: {} }; },
+  });
+  await b.load();
+  click(button(b, "Remove protection of Top room"));
+  click(byFocus(b, "confirm"));
+  await settle(); await settle();
+  const outside = b.load();
+  release();
+  await outside; await settled();
+  assert.equal(b.hidden, false, "the block stays");
+  const line = byFocus(b, "line");
+  assert.equal(text(line), "The room is no longer write-protected.");
+  assert.equal(document.activeElement, line, "the focus on the line, not lost");
 });
 
 test("<base-room-protect>: a refusal is shown with the server's text, role alert; the button stays and keeps the focus", async () => {
@@ -725,6 +818,7 @@ test("the frame: the block in the Details of a room, the marks in the trees, no 
   assert.match(frame, /function remarkRooms\(\) \{ roomMarks\.remark\(document\.querySelectorAll\("fluent-tree-item"\)\); \}/, "every tree, also those of pages");
   assert.match(frame, /Promise\.all\(items\.map\(refreshItem\)\)\.then\(remarkRooms\)/, "after the pause of treeAfterWrite, once the entries are matched");
   assert.match(frame, /Promise\.all\(plan\.reload\.map\(refreshItem\)\)\.then\(remarkRooms\)/, "after an operation's done, once the entries are matched");
+  assert.match(frame, /Promise\.all\(refreshes\)\.then\(remarkRooms\)/, "after a delete, once the entries are matched");
   assert.match(frame, /if \(moved && e\.id\) \{ roomMarks\.drop\(e\.id\); roomMarks\.mark\(c\); \}/, "an entry matched again is read again only when it changed");
   assert.match(frame, /if \(underCollapsed\(item\)\) roomMarks\.defer\(item\); else roomMarks\.mark\(item\);/, "a stale lock under a collapsed entry is marked once shown");
   assert.match(frame, /for \(const b of document\.querySelectorAll\("base-room-protect"\)\) if \(b !== source\)/, "the other blocks read themselves again");

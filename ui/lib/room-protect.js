@@ -116,11 +116,22 @@ export function timeText(at, lang) {
   try { return d.toLocaleString(lang || undefined); } catch { return d.toLocaleString(); }
 }
 
-/** The title of a room from its object (`GET /v1/objects/{id}`): its display name, else null. */
-export function roomTitle(obj) {
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The title of a room from its object (`GET /v1/objects/{id}`): its display name, else null. A
+ * name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
+ * (the id is never shown as the room's name).
+ */
+export function roomTitle(obj, id = obj?.id) {
   if (!obj || typeof obj !== "object") return null;
+  const own = str(id)?.trim().toLowerCase() ?? null, oid = str(obj.id)?.trim().toLowerCase() ?? null;
+  const title = (v) => {
+    const s = str(v), k = s?.trim().toLowerCase();
+    return !s || !k || k === own || k === oid || UUID.test(k) ? null : s;
+  };
   const types = Array.isArray(obj.types) ? obj.types.filter((t) => t && typeof t === "object") : [];
-  return str(obj.displayName) ?? str(types.find((t) => !t.implied && str(t.displayName))?.displayName) ?? str(types.find((t) => str(t.displayName))?.displayName);
+  return title(obj.displayName) ?? title(types.find((t) => !t.implied && title(t.displayName))?.displayName) ?? title(types.find((t) => title(t.displayName))?.displayName);
 }
 
 /** The type of rooms. */

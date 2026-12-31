@@ -452,7 +452,7 @@ async function refreshItem(item) {
         const moved = kind(was) !== kind({ ...was, ...e });
         Object.assign(was, e);
         // its protection is read again only when the entry is another room or of other types now
-        // (else the remark that follows a change reads the marks anew)
+        // (a change of protection is followed by a remark, which reads the marks anew)
         if (moved && e.id) { roomMarks.drop(e.id); roomMarks.mark(c); }
         const text = [...c.childNodes].find((n) => n.nodeType === 3);
         if (text && text.data !== e.displayName) text.data = e.displayName;
@@ -1850,8 +1850,10 @@ function deleted(id, here, answer) {
     $("#summary").append(el("div", { class: "of-note of-ok", role: "status" }, T("Deleted.")));
     $("#title").tabIndex = -1; $("#title").focus();
   }
-  for (const it of plan.reload) if (!own.has(it)) refreshItem(it);
-  if (parent && !plan.reload.includes(parent)) refreshItem(parent);
+  // the marks once the entries are matched (a deleted room may have protected what lay below it)
+  const refreshes = plan.reload.filter((it) => !own.has(it)).map(refreshItem);
+  if (parent && !plan.reload.includes(parent)) refreshes.push(refreshItem(parent));
+  Promise.all(refreshes).then(remarkRooms);
 }
 /** The note after deleting an object, shown once above the entry the frame goes to (and only there). */
 let deletedNote = null;

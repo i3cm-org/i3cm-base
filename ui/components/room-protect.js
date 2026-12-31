@@ -31,8 +31,9 @@ let blocks = 0;
  * focus goes to the button now offered (and the live region says the new state) or else to the
  * line; it dispatches `i3cm-changed` and `room-protect-changed` (detail: the new state, null when
  * the room could not be read again: then an error says so, with "Try again"). A refusal is shown
- * under the buttons, or in the question, (role alert) with the server's text, and the room is
- * read again behind it.
+ * at once under the buttons, or in the question, (role alert) with the server's text, and the room
+ * is read again behind it; the focus then goes back to the button (or the confirmation) only when
+ * the same action is still offered, else to the refusal.
  */
 export class BaseRoomProtect extends HTMLElement {
   #t = frameTexts;
@@ -87,6 +88,7 @@ export class BaseRoomProtect extends HTMLElement {
    */
   load() {
     this.#error = null; this.#confirm = null; this.#after = null;
+    if (this.#live) this.#live.textContent = "";
     return this.#reading({ after: false });
   }
   #reading(opts) {
@@ -119,7 +121,7 @@ export class BaseRoomProtect extends HTMLElement {
       [above, byObject] = await Promise.all([
         api(`/v1/rooms/${enc(by)}`).then((r) => r.json()).then((a) => protectionOf(a, by), () => null),
         // read, or not readable (a title is not claimed then, and no id is shown either way)
-        api(`/v1/objects/${enc(by)}`).then((r) => r.json()).then((o) => ({ title: roomTitle(o) }), () => null),
+        api(`/v1/objects/${enc(by)}`).then((r) => r.json()).then((o) => ({ title: roomTitle(o, by) }), () => null),
       ]);
       if (gen !== this.#gen) return STALE;
     }
@@ -149,19 +151,27 @@ export class BaseRoomProtect extends HTMLElement {
       return;
     }
     const { path, init } = protectRequest(action);
+    if (this.#live) this.#live.textContent = "";
     this.#busy = true; this.#error = null; this.render();
     try {
       await this.#api(path, init);
     } catch (e) {
+      // the refusal is shown at once; the room is read again behind it (the state may have changed
+      // meanwhile); a read that fails keeps what is shown; the refusal stays (the same node: it is
+      // not said twice)
       this.#error = { e, node: el("div", { class: "error", role: "alert", tabindex: "-1", "data-focus": "error" }, describeFailure(e, this.#T)) };
-      // the room is read again behind the refusal (the state may have changed meanwhile); a read
-      // that fails keeps what is shown; the refusal stays (the same node: it is not said twice)
+      this.render();
       await this.#reading({ after: true });
       this.#busy = false;
+      // the focus goes back to a button only when the same action (op and room) is still offered:
+      // after the state flipped, the button in that place may do the opposite
+      const same = (x) => !!x && x.op === action.op && String(x.room).toLowerCase() === String(action.room).toLowerCase();
       const q = this.#confirm;
       if (q && !this.actions.some((x) => x.op === q.op && x.room === q.room)) this.#confirm = null;
+      const again = this.actions.find(same);
       this.render();
-      if (!this.#focusKey(this.#confirm ? "confirm" : action.focus ?? "act")) this.#focusKey("error");
+      const key = !again ? null : this.#confirm ? "confirm" : again.focus ?? "act";
+      if (!key || !this.#focusKey(key)) this.#focusKey("error");
       return;
     }
     this.#busy = false; this.#confirm = null; this.#error = null;
@@ -185,6 +195,9 @@ export class BaseRoomProtect extends HTMLElement {
     }
     // overtaken by a read from outside that found nothing to show: nothing is said
     if (read !== "ok") return;
+    // a read from outside may have overtaken this one (and dropped the line): the line of the new
+    // state is shown again, so that "no longer write-protected" stays there and takes the focus
+    if (!this.#after) this.#after = { ok: true };
     this.render();
     const v = this.#view;
     const said = v?.state === "none" ? this.#T("The room is no longer write-protected.") : this.statusText();
