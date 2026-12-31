@@ -1088,8 +1088,8 @@ export const filters: Record<string, FilterDef> = {
   another module, and the kernel's (`base:Folder.of`, `base:Folder.parent`), whatever types the
   object deleted carries. So an account that may attach a type of another module to your object,
   or a type of your module to a throwaway whole, and link your object as a part over a reference
-  you do not guard cannot bypass your delete guard by deleting the whole. A document of your
-  module filed in a kernel folder runs your `delete` hooks when the folder is deleted. The hooks
+  you do not guard cannot bypass your delete guard by deleting the whole. Filing is no part
+  reference: deleting a folder deletes its sub-folders, never what it files. The hooks
   run also for a part the caller cannot read; a refusal for such a part (in `before`, `after` or
   `commit`, and a transaction hook refusing over it) is answered with the generic 409
   `delete.part_refused`, which names neither the part nor anything of the hook's error (a

@@ -2466,8 +2466,9 @@ old versions and hide the values instead. Only the operator redacts, with
   objects at F's datum ends pinned: node `p:<F>:<X>`, with `"pinned": true`, `at`, `via` and
   `end`, display name and plain attributes in their state when F was frozen; attribute paths
   over links follow the links of now, and `_changedBy`, `_changedAt` and `changedAt` are left
-  out. A pinned node has no children, no files, no tabs and no functions; read it through the
-  object API with `via`. `GET /v1/aspects/{aspect}/node` and `…/data` take such node ids. Objects
+  out. A pinned node shows only when the caller reads X now; otherwise it is left out, and
+  nothing tells that an object hung there. A pinned node has no children, no files, no tabs and
+  no functions; read it through the object API with `via`. `GET /v1/aspects/{aspect}/node` and `…/data` take such node ids. Objects
   reached over lookup ends show as they are now.
 
 ### Hiding
