@@ -437,13 +437,13 @@ else names or marks a group like one, whether creating, updating or attaching `b
 nowhere else (`seat.holder_invalid`, reason `seat`). Only a group of the kernel's that lies in its
 room counts as a seat.
 
-**A seat names a role, never a right.** Name a seat for what its holder is at the room
-("editor", "responsible", "informed", "deputy"); the rights come from the seat's profiles. A seat
-that only repeats a right ("readers", "writers") is a poor name: give it the role it stands for.
-A seat acts at its room and the rooms below it, not
-at rooms beside it; what other rooms a role reaches is up to the module's code. A tenant has no
-seats of its own: there are only the seats modules declare, and direct assignments at a room
-stay possible beside them.
+**A seat names a role, never a right.** Name a seat for what its holder is at the room ("owner",
+"clerk", "reviewer", "deputy"); the rights come from the seat's profiles. A seat that only repeats
+a right ("readers", "writers") is a poor name: give it the role it stands for. The rights of a seat
+hold at its room and the rooms below it, not at rooms beside it; a module that wants the same role
+at another room seats the holder there in its code. A tenant has no seats of its own: the only
+seats are those modules declare. Profiles can still be assigned directly at a room, beside its
+seats.
 
 - `profiles`: profiles of the module itself (`seat.foreign_profile`), without rights for a fixed
   room and not `assign: "data"` (`seat.profile_fixed_room`). A profile with `*` or foreign types
