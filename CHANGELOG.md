@@ -4,7 +4,14 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.6 (2026-12-31)
+
+Pre-release of milestone 0.13, the sixth beta. The latest stable release stays 0.12.10. It adds
+rooms protected against writing, personal tool tokens and a page to issue them, moving
+assignments by a module's carrier, and parts that belong to at most one whole. Module code
+requests end with their deadline, an aborted order no longer reports success, registry entries
+without a signature are refused, a deactivated account takes no seat, and the online office is
+for persons only.
 
 - **A deactivated account takes no seat.** `seat` refuses it with `seat.holder_invalid`
   (`reason: deactivated`). A seat it already holds stays (seating it again changes nothing), and
