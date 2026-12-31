@@ -949,8 +949,8 @@ makes the index, and from then on the server refuses a second one (`config.exist
 second configuration can be created in every tenant for that type.
 
 A warning `objects that are parts of more than one whole` at the start (with the tenant, the
-number in `objects` and in `examples` the ids of at most five of them, the same five at every
-start while they are left; logged at every start while any is left): these objects are linked to
+number in `objects` and in `examples` the ids of at most five of them, the lowest ids, so the
+same ones until they are fixed; logged at every start while any is left): these objects are linked to
 two or more wholes over `@partOf` references, from before the server kept an object to one whole,
 or from a module update that made an existing reference a part reference (objects that already
 hang at a whole over another part reference and are linked over this one). They stay as they
@@ -958,7 +958,8 @@ are, and leaving them is valid: writes to them pass, and so do orders that only 
 their wholes. An order that links one of them to a whole (a further one, one it already has, or
 with `replace`) is refused (`object.second_whole`) while the object ends it with more than one
 whole. To clear the warning, end the links to all but one whole: `GET /v1/objects/{id}/ends/{end}`
-lists the objects at an end of an object (its wholes at the ends of its part references, see the
+lists the objects at an end of an object (for a part, `{end}` is the name of a `@partOf` reference
+of its types, as the module's catalog names it; call it once per part reference; see the
 [API reference](../developer/api.md#parts)), and an order
 `{"op": "unlink", "id": "<object>", "end": "<end>", "target": "<whole>"}` ends one such link. Both
 are API calls of an account that may read the object and end the link, not operator commands.
