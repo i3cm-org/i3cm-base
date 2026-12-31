@@ -1098,8 +1098,19 @@ async fn tickets_come_back_after_a_rollback() {
     assert_eq!(state(&u, t).await["state"], "aborted");
     // aborted at its deadline (by the next request; the sweep takes the same way, and it is left
     // to `deadline_rolls_back`, which counts what it aborts)
-    let t = begin(&u, json!({"ttl": 1})).await;
-    order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap();
+    // under load the first order can miss the one-second deadline itself: begin again
+    let mut tries = 0;
+    let t = loop {
+        let t = begin(&u, json!({"ttl": 1})).await;
+        match order(&u, Some(t), vec![content(&ds, &tk)]).await {
+            Ok(_) => break t,
+            Err(e) => {
+                assert_eq!(err_id(e), "tx.expired");
+                tries += 1;
+                assert!(tries < 5, "five transactions in a row expired before their first order");
+            }
+        }
+    };
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(err_id(order(&u, Some(t), vec![content(&ds, &tk)]).await.unwrap_err()), "tx.expired");
     assert_eq!(state(&u, t).await["state"], "aborted");
