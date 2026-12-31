@@ -19,9 +19,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   whole is refused while it keeps more than one, and so are a clone of such a part or of one of
   its wholes and a `create` with `sameWholeAs` such a part. A module update that adds `@partOf`
   to an existing reference can create such objects too. The server logs one warning per tenant at
-  every start (counted in the background) with their number and up to five ids
-  (`objects that are parts of more than one whole`); end the links to all but one whole of each to
-  clear it. An installed module that declares a list of `@partOf` references is left out at the
+  every start of `serve` or `dev` (counted in the background, by one instance at a time) with
+  their number and up to five ids (`objects that are parts of more than one whole`); end the links
+  to all but one whole of each to clear it. An installed module that declares a list of `@partOf` references is left out at the
   start with `reference.part_of_list`, like any module part the catalog check refuses, until a
   version without it is installed.
 - **The online office is for persons only.** `POST /v1/objects/{id}/wopi-session` for an agent

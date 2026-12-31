@@ -381,8 +381,15 @@ async fn several_wholes_from_before_stay_and_are_counted() {
     assert_eq!(mine[0].1, 1);
     assert_eq!(mine[0].2, vec![n]);
     assert!(!mine[0].2.contains(&single));
-    // the start logs them and goes on
-    Store::connect(&db_url(), Model::new(catalog()).unwrap(), 2).await.unwrap();
+    // the count of a serving start finds it too, unless another instance counts at the moment
+    let store = Store::connect(&db_url(), Model::new(catalog()).unwrap(), 2).await.unwrap();
+    let found = store.count_several_wholes().await.unwrap().expect("no other count runs");
+    assert!(found.iter().any(|(t, _, ids)| *t == tenant && ids == &vec![n]), "{found:?}");
+    let mut other = sql().await;
+    let tx = other.transaction().await.unwrap();
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&i3cm_store::SEVERAL_WHOLES_LOCK]).await.unwrap();
+    assert!(store.count_several_wholes().await.unwrap().is_none(), "another instance counts");
+    tx.rollback().await.unwrap();
 
     // other writes to it pass
     let mut o = Order::new();
