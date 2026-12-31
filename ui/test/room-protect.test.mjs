@@ -94,6 +94,8 @@ test("roomTitle, roomTypes and isRoomEntry: module types that are rooms count, a
   assert.equal(roomTitle({ id: TOP, displayName: TOP.toUpperCase() }), null, "case ignored");
   assert.equal(roomTitle({ displayName: "room-7" }, "ROOM-7"), null, "the id given");
   assert.equal(roomTitle({ id: "x", displayName: R }), null, "any UUID is no title");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "Archiv" } }] }), "Archiv", "the room's name, not its display name");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "" } }] }), "Raum Archiv", "no name: the display name");
   assert.equal(roomTitle({ id: TOP, displayName: TOP, types: [{ type: "p:Project", implied: false, displayName: "Project" }] }), "Project", "then the type's name");
   assert.equal(roomTitle({ id: TOP, displayName: "Top room" }), "Top room");
   const rooms = roomTypes({ types: [

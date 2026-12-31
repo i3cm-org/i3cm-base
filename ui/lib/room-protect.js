@@ -130,6 +130,11 @@ export function roomTitle(obj, id = obj?.id) {
     const s = str(v), k = s?.trim().toLowerCase();
     return !s || !k || k === own || k === oid || UUID.test(k) ? null : s;
   };
+  // the room's own name first: its display name says "Room <name>" (to tell rooms apart in mixed
+  // lists), which a sentence about a room would repeat
+  const room = Array.isArray(obj.parts) ? obj.parts.find((x) => x && x.type === ROOM_TYPE) : null;
+  const named = title(room?.attributes?.name);
+  if (named) return named;
   const types = Array.isArray(obj.types) ? obj.types.filter((t) => t && typeof t === "object") : [];
   return title(obj.displayName) ?? title(types.find((t) => !t.implied && title(t.displayName))?.displayName) ?? title(types.find((t) => title(t.displayName))?.displayName);
 }
