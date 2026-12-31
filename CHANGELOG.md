@@ -8,10 +8,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 Pre-release of milestone 0.13, the sixth beta. The latest stable release stays 0.12.10. It adds
 rooms protected against writing, personal tool tokens and a page to issue them, moving
-assignments by a module's carrier, and parts that belong to at most one whole. Module code
-requests end with their deadline, an aborted order no longer reports success, registry entries
-without a signature are refused, a deactivated account takes no seat, and the online office is
-for persons only.
+assignments by a module's carrier, and parts that belong to at most one whole. Requests of
+transactions that module code makes end with its deadline, an aborted order no longer reports
+success, a registry entry without a signature no longer makes the whole registry unreadable (it
+is refused only when installed), the registry token never goes over plain http, a deactivated
+account takes no seat, and the online office is for persons only. Upgrade: a module's carrier
+no longer gets a token, device or invitation, and tokens it holds are revoked at the first
+start; see the upgrade note below.
 
 - **A deactivated account takes no seat.** `seat` refuses it with `seat.holder_invalid`
   (`reason: deactivated`). A seat it already holds stays (seating it again changes nothing), and
