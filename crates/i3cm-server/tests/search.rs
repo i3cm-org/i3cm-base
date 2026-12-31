@@ -448,27 +448,42 @@ async fn a_rebuild_resumes_and_keeps_concurrent_writes() {
     let c = sql().await;
     c.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
     e.store.queue_reindex(e.tenant, None, true, true).await.unwrap();
+    // as if the process stopped after a batch that ended with the first page; a rebuild run of
+    // a concurrent test may already have taken batches of this tenant: the row lock waits for
+    // it, and what it built is dropped again; a batch that holds index rows of this tenant
+    // can deadlock with the delete, and then the set-up runs again
+    let mut c = c;
+    for attempt in 1.. {
+        let tx = c.transaction().await.unwrap();
+        let r = async {
+            tx.execute("SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope='' FOR UPDATE", &[&e.tenant]).await?;
+            tx.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await?;
+            tx.execute(
+                // `retry_at` keeps rebuild runs of concurrent tests off it until the test lets go
+                "UPDATE search_state SET cursor=$2, done=1, total=4, finished_at=NULL, retry_at=now() + interval '1 hour' \
+                 WHERE tenant_id=$1 AND scope=''",
+                &[&e.tenant, &pages[0]],
+            )
+            .await
+        }
+        .await;
+        match r {
+            Ok(_) => {
+                tx.commit().await.unwrap();
+                break;
+            }
+            Err(err) if attempt < 5 && err.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED) => {}
+            Err(err) => panic!("{err:?}"),
+        }
+    }
     let page = e.admin.search(&q("kestrel")).await.unwrap();
     assert_eq!(page.body["complete"], false, "{}", page.body);
     assert!(page.body["progress"].is_number(), "{}", page.body);
-    // as if the process stopped after a batch that ended with the first page; a rebuild run of
-    // a concurrent test may already have taken batches of this tenant: the row lock waits for
-    // it, and what it built is dropped again
-    let mut c = c;
-    let tx = c.transaction().await.unwrap();
-    tx.execute("SELECT 1 FROM search_state WHERE tenant_id=$1 AND scope='' FOR UPDATE", &[&e.tenant]).await.unwrap();
-    tx.execute("DELETE FROM search_doc WHERE tenant_id=$1", &[&e.tenant]).await.unwrap();
-    tx.execute(
-        "UPDATE search_state SET cursor=$2, done=1, total=4, finished_at=NULL WHERE tenant_id=$1 AND scope=''",
-        &[&e.tenant, &pages[0]],
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
     // written while the rebuild is open
     let mut o = Order::new();
     o.update(pages[3], json!({"s:Page": {"status": "fresh"}}));
     e.admin.order(&o).await.unwrap();
+    c.execute("UPDATE search_state SET retry_at=NULL WHERE tenant_id=$1 AND scope=''", &[&e.tenant]).await.unwrap();
     rebuilt(&e).await;
     let page = e.admin.search(&q("kestrel")).await.unwrap();
     assert_eq!(page.body["complete"], true, "{}", page.body);
