@@ -1786,6 +1786,7 @@ fn module_error(e: &str) -> BaseError {
                 | "filter.unknown"
                 | "tenant.unknown" => i3cm_core::ErrorKind::NotFound,
                 "auth.account_inactive" => i3cm_core::ErrorKind::Unauthenticated,
+                "room.protected" => i3cm_core::ErrorKind::Forbidden,
                 _ => b.kind,
             };
             b
@@ -5789,6 +5790,23 @@ impl v12::i3cm::module::host::HostConnection for HostState {
     }
     async fn drop(&mut self, rep: Resource<ConnRep>) -> wasmtime::Result<()> {
         HostConnection::drop(self, rep).await
+    }
+}
+
+#[cfg(test)]
+mod module_error_tests {
+    use super::module_error;
+
+    /// A kernel error that module code passes on keeps the kernel's status: a write into a
+    /// protected room stays 403, also when an operation of a module made it.
+    #[test]
+    fn a_protected_room_stays_forbidden_through_module_code() {
+        let e =
+            module_error(r#"{"error_id":"room.protected","description":"the room is protected against writing","params":{"art":"write"}}"#);
+        assert_eq!((e.error_id.as_str(), e.kind), ("room.protected", i3cm_core::ErrorKind::Forbidden));
+        // a status the module asks for does not change it
+        let e = module_error(r#"{"error_id":"room.protected","description":"x","status":409}"#);
+        assert_eq!(e.kind, i3cm_core::ErrorKind::Forbidden);
     }
 }
 

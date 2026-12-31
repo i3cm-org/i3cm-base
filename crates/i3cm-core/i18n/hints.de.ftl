@@ -226,6 +226,7 @@ link-replace_changed = die Verknüpfungen am vollen Ende haben sich geändert, w
 unlink-refused = eine Verknüpfung an diesem Ende lässt sich nicht beenden: frage, wer ihr anderes Ende lesen darf, sie zu beenden
 partOf-too_deep = hänge den Teil an ein Ganzes weiter oben: Teile desselben Typs schachteln höchstens vier Ebenen tief
 object-second_whole = ein Objekt ist Teil höchstens eines Ganzen: beende im selben Auftrag seine Verknüpfungen zu den anderen Ganzen (unlink, oder link mit replace über dieselbe Referenz); `count` nennt, wie viele seiner Ganzen du lesen darfst
+object-second_whole--description = ein Objekt ist Teil höchstens eines Ganzen
 partOf-too_many_wholes = eine Änderung an einem Teil versioniert jedes Ganze darüber; teile den Auftrag oder verbinde weniger Ganze über @partOf
 path-ambiguous = nenne den Typ des Schritts ausdrücklich
 path-arguments = übergib so viele Argumente, wie die Funktion nimmt

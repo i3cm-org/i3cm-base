@@ -11663,8 +11663,8 @@ fn a_protection_set_by_module_code_acts_in_its_next_order() {
         );
         // protected in the first order(), refused in the second
         let (code, v) = e.op("orderRaw", json!({"first": [{"op": "protect", "room": r}], "order": update("again")})).await;
-        // (module code hands the refusal back as its own error: 400)
-        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (400, Some("room.protected"), Some(r.as_str())), "{v}");
+        // (module code hands the refusal back; it keeps the kernel's 403)
+        assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (403, Some("room.protected"), Some(r.as_str())), "{v}");
         let (_, s) = e.get(&format!("/v1/rooms/{r}")).await;
         assert_eq!(s["protected"], false, "the refused order took its protect back: {s}");
     });

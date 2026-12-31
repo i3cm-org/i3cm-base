@@ -59,6 +59,10 @@ mod tests {
         let i = i18n::I18n::new(&m).unwrap();
         let attrs = json!({"x": "one"}).as_object().unwrap().clone();
         assert_eq!(i.names("en", "m:A", &attrs).0, "A one");
+        // a module that names its types in English only: the English name in any language
+        assert_eq!(i.names("de", "m:A", &attrs).0, "A one");
+        // without any name message: the type's name
+        assert_eq!(i.names("de", "m:B", &attrs).0, "m:B");
         assert_eq!(i.pick(Some("de-DE,de;q=0.9")), "en");
     }
 

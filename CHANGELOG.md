@@ -4,6 +4,17 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
+  an operation of a module made, and that the module passed on, answered 400 instead of 403.
+  It now keeps 403 like the same refusal of an order sent directly.
+- **Fixed: `object.second_whole` stayed English.** Its hint differed from the hint table, so it was
+  never translated, and it had no German description; both now follow `Accept-Language`.
+- **Fixed: names of objects of a module without the caller's language.** A module that brings
+  only English texts showed the type name (`ns:Type`) as `displayName` to a caller asking for
+  another language. Names and descriptions of types now come in English then.
+
 ## 0.13.0-beta.6 (2026-12-31)
 
 Pre-release of milestone 0.13, the sixth beta. The latest stable release stays 0.12.10. It adds
