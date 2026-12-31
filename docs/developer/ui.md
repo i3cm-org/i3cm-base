@@ -115,8 +115,13 @@ Like every page they are shown in the place of the detail pane, beside the tree.
   their expiry and "Revoke" (`DELETE /v1/invitations/{id}`).
 * **Conflicts** (every signed-in person; not drones or invited agents; in the person menu): the person's open conflicts, regular saves of the online office that the server
   refused and kept for them (see [api.md](api.md#save-conflicts); `GET /v1/save-conflicts`), with
-  document, reason, time, size and "Open". One conflict shows its reason, "Download"
-  (`GET /v1/objects/{id}/content`) and the document's version now, and offers "Accept"
+  document, reason, time, size and "Open". The reason is the server's sentence in the person's
+  language (`reasonText`; the frame sends `Accept-Language`), else the frame's own words for the
+  `reason`. In the view of one conflict, what the refusal said (`text`) follows the reason in
+  brackets when the interface is not German or a module refused the content (`hook`), unless it
+  only repeats the reason.
+  One conflict shows its reason, "Download" (`GET /v1/objects/{id}/content`) and the document's
+  version now, and offers "Accept"
   (`POST /v1/save-conflicts/{id}/accept` with `expectVersion`; it makes the conflict the
   document's next version and replaces the current content), "Discard"
   (`POST /v1/save-conflicts/{id}/discard`) and "Keep as a new document"
