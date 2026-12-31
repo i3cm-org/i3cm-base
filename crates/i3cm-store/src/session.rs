@@ -79,7 +79,7 @@ struct State {
     /// Rooms whose protection the order lifted, for the objects rules passed over there.
     released: Vec<Uuid>,
     /// Assignments a carrier created as moves, paired at the end of the order.
-    pending_moves: Vec<(Uuid, i3cm_core::BaseError)>,
+    pending_moves: Vec<crate::order::PendingMove>,
 }
 
 /// Work on the order's state outside a single operation.

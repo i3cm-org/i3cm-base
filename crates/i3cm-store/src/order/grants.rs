@@ -15,7 +15,7 @@ use crate::schema::{ref_table, type_table};
 use i3cm_core::catalog::{Art, Model, PERSON_SETTINGS, SELF_PROFILE, Sign};
 use i3cm_core::{BaseError, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
@@ -134,6 +134,39 @@ pub(crate) async fn profile_info<C: GenericClient>(c: &C, tenant: Uuid, name: &s
     Ok(Some(info))
 }
 
+/// An assignment a carrier of the profile's module created beyond its own rights as a move (see
+/// [`Exec::check_new_grant`]), kept with its refusal until the end of the order pairs it.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingMove {
+    pub id: Uuid,
+    /// What the order answers unless the move is paired.
+    pub refusal: BaseError,
+    /// The profile's module, whose carrier created it.
+    pub module: String,
+    /// That carrier's account.
+    pub carrier: Uuid,
+}
+
+/// An augmenting path from new assignment `u` (Kuhn's matching): `adj[u]` the old assignments it
+/// may take, `owner[j]` the new one old assignment `j` is paired with.
+fn augment(u: usize, adj: &[Vec<usize>], seen: &mut [bool], owner: &mut [Option<usize>]) -> bool {
+    for &j in &adj[u] {
+        if seen[j] {
+            continue;
+        }
+        seen[j] = true;
+        let free = match owner[j] {
+            None => true,
+            Some(w) => augment(w, adj, seen, owner),
+        };
+        if free {
+            owner[j] = Some(u);
+            return true;
+        }
+    }
+    false
+}
+
 /// One assignment as written: profile, room, `profileRooms`.
 #[derive(Debug, Clone)]
 pub(crate) struct Grant {
@@ -148,8 +181,9 @@ impl Exec<'_> {
         self.ctx.subject.guardian && self.ctx.me().is_nil()
     }
 
-    /// Whether `room` lies in a room the carrier's module declares under `root` (or is one): the
-    /// part of the tree a module's carrier hands out reserved profiles in.
+    /// Whether `room` lies in a room the carrier's module declares under `root` (or is one), and
+    /// the caller is a carrier of the module: the part of the tree a module's carrier hands out
+    /// reserved profiles in.
     pub(super) async fn in_module_tree(&self, module: &str, room: Uuid) -> Result<bool> {
         let carrier = self
             .tx
@@ -160,9 +194,12 @@ impl Exec<'_> {
             .await
             .map_err(db)?
             .is_some();
-        if !carrier {
-            return Ok(false);
-        }
+        Ok(carrier && self.in_declared_tree(module, room).await?)
+    }
+
+    /// Whether `room` lies in a room module `module` declares under `root` in the catalog (or is
+    /// one), whoever asks.
+    async fn in_declared_tree(&self, module: &str, room: Uuid) -> Result<bool> {
         let names: Vec<String> =
             self.m.catalog.modules.iter().find(|x| x.name == module).map(|x| x.tree_rooms().cloned().collect()).unwrap_or_default();
         if names.is_empty() {
@@ -179,6 +216,30 @@ impl Exec<'_> {
             .is_some())
     }
 
+    /// Whether `room` lies in the tree of module `module` as it is or was: in a room the catalog
+    /// declares (see [`Self::in_declared_tree`]), or in a room an earlier version of the module
+    /// declared under `root`. The kernel keeps such a room's `module_room` row and the module's
+    /// `base:Registered` key on it when a version renames or drops the room.
+    async fn in_former_tree(&self, module: &str, room: Uuid) -> Result<bool> {
+        if self.in_declared_tree(module, room).await? {
+            return Ok(true);
+        }
+        let rt = type_table(self.m.require_type(crate::registry::REGISTERED)?);
+        Ok(self
+            .tx
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM room_anc a JOIN module_room r ON r.tenant_id=a.tenant_id AND r.room_id=a.anc_id \
+                     JOIN {rt} g ON g.tenant_id=a.tenant_id AND g.object_id=r.room_id AND g.valid_to IS NULL AND g.deleted_at IS NULL \
+                     WHERE a.tenant_id=$1 AND a.room_id=$2 AND NOT (r.name LIKE '%:park' OR r.name LIKE '%:park/%') \
+                     AND starts_with(g.\"key\", $3) LIMIT 1"
+                ),
+                &[&self.tenant(), &room, &format!("{module}:")],
+            )
+            .await
+            .map_err(db)?
+            .is_some())
+    }
     /// The checks for creating or ending assignment `g` (see the module documentation).
     pub(super) async fn check_grant(&self, g: &Grant) -> Result<()> {
         let tenant = self.tenant();
@@ -207,10 +268,11 @@ impl Exec<'_> {
     /// moves: a carrier of the profile's module, acting through the module's code, may create an
     /// assignment of the module's own profile in the module's rooms beyond its own rights when the
     /// same order ends a live assignment of the same profile for the same holder in the module's
-    /// rooms, without `profileRooms`, and the new mask is no wider than the old one. Whether it does is known only at
-    /// the end of the order (the holder is linked later, the old assignment may end after the new
-    /// one is made): the assignment is kept with its refusal until [`Self::settle_moves`] pairs
-    /// it. Not in an explicit transaction, whose requests do not check the end state.
+    /// rooms, without `profileRooms`, and the new mask is no wider than the old one. Whether it
+    /// does is known only at the end of the order (the holder is linked later, the old assignment
+    /// may end after the new one is made): the assignment is kept with its refusal, its module and
+    /// the carrier until [`Self::settle_moves`] pairs it. Not in an explicit transaction, whose
+    /// requests do not check the end state.
     pub(super) async fn check_new_grant(&mut self, id: Uuid, g: &Grant) -> Result<()> {
         let Err(e) = self.check_grant(g).await else { return Ok(()) };
         if e.error_id != "grant.beyond_own" || g.profile_rooms || self.ctx.order.transaction.is_some() {
@@ -220,30 +282,36 @@ impl Exec<'_> {
         if !self.carrier_of(module).await? || !self.in_module_tree(module, g.room).await? {
             return Err(e);
         }
-        self.pending_moves.push((id, e));
+        self.pending_moves.push(PendingMove { id, refusal: e, module: module.to_string(), carrier: self.ctx.me() });
         Ok(())
     }
 
     /// At the end of the order: each assignment kept as a move (see [`Self::check_new_grant`])
     /// takes one ended assignment as its partner and records that one's room in `movedFrom`, or
-    /// the order fails with the refusal it was kept with (`grant.beyond_own`, with `reason`).
+    /// the order fails with the refusal it was kept with (`grant.beyond_own`, with `reason`). The
+    /// end of the order runs as the order's caller, who need not be the carrier (a person calling
+    /// a module operation that impersonates it): the carrier was asked when the move was kept, and
+    /// nothing here asks the caller's account.
     ///
-    /// The new assignment must still live with its holder (`ended`: one ended again in the order
-    /// gave its rights for part of the order, whatever it was paired with; only one a refused step
-    /// undid, which left no object, is passed over), have had one holder throughout the order (`holder`), lie
-    /// in the module's tree as the order leaves the rooms (`room`), and, held by a group, the
-    /// order added no member to that group or a group below it (`groupMembers`): those members
-    /// would get rights the holder held before only for its old members. Its partner (`partner`)
-    /// existed before the order and ended in it, has the same profile and holder, lay in a room
-    /// of the module's tree (its last room, as the order leaves the tree), has no `profileRooms`,
-    /// and a mask no narrower than the new one: a new one without a mask needs an old one without
-    /// a mask, a new one with `read` takes either. Each ended assignment is a partner at most once.
+    /// The new assignment must still live (`ended`: one ended again in the order gave its rights
+    /// for part of the order, whatever it was paired with; only one a refused step undid, which
+    /// left no object, is passed over), have one holder, the same throughout the order
+    /// (`holder`), lie in the module's tree as the catalog declares it and as the order leaves the
+    /// rooms (`room`), and, held by a group, the order added no member to that group or a group
+    /// below it (`groupMembers`): those members would get rights the holder held before only for
+    /// its old members. Its partner existed before the order and ended in it, has the same profile
+    /// and holder, lay in a room of the module's tree (its last room, as the order leaves the
+    /// tree; a room an earlier version of the module declared counts, see
+    /// [`Self::in_former_tree`]), has no `profileRooms`, and a mask no narrower than the new one:
+    /// a new one without a mask needs an old one without a mask, a new one with `read` takes
+    /// either. When the holder is the carrier that made the move, or a group the carrier is a
+    /// member of (directly or through groups), the new room is the old one or lies below it: the
+    /// carrier widens no rights it holds itself (`widening`). Each ended assignment is a partner
+    /// at most once (`partner`).
     ///
-    /// The pairing is greedy, first the new assignments without a mask (they accept only old ones
-    /// without a mask), then those with `read` (they accept any). Within one profile and holder
-    /// that pairs all of them whenever any pairing does: the first group needs at most as many
-    /// old ones without a mask as there are, and takes only such; the second then needs at most
-    /// as many as are left, and takes any.
+    /// The pairing is a maximum matching per profile and holder (augmenting paths), the new
+    /// assignments without a mask first, by id within each: whenever all moves of the order can be
+    /// paired, they are.
     pub(crate) async fn settle_moves(&mut self) -> Result<()> {
         let pending = std::mem::take(&mut self.pending_moves);
         if pending.is_empty() {
@@ -253,17 +321,18 @@ impl Exec<'_> {
         let txn = self.txn;
         let at = type_table(self.m.require_type(ASSIGNMENT)?);
         let hr = ref_table(self.m.ref_def(ASSIGNMENT_HOLDER).ok_or_else(|| BaseError::internal("catalog lacks base:Assignment.holder"))?);
-        let mut ids: Vec<Uuid> = pending.iter().map(|(id, _)| *id).collect();
+        let mut ids: Vec<Uuid> = pending.iter().map(|p| p.id).collect();
         ids.sort();
         ids.dedup();
         let refuse = |refusal: BaseError, id: Uuid, reason: &str| {
             refusal.with("id", id.to_string()).with("reason", reason).hint(
                 "a module's carrier hands on rights it lacks only to move an assignment: end one of the same profile for the same holder, \
-                 in the module's rooms, in the same order; the new mask is no wider than the old",
+                 in the module's rooms, in the same order; the new mask is no wider than the old, and an assignment of the carrier itself \
+                 (or of a group it belongs to) moves only within its old room",
             )
         };
         // the new ones as the order leaves them: live, with profile, holder, room and mask
-        let new: std::collections::BTreeMap<Uuid, (String, Uuid, Uuid, bool)> = self
+        let new: HashMap<Uuid, (String, Uuid, Uuid, bool)> = self
             .tx
             .query(
                 &format!(
@@ -280,17 +349,23 @@ impl Exec<'_> {
             .iter()
             .map(|r| (r.get(0), (r.get(1), r.get(2), r.get(3), r.get(4))))
             .collect();
-        // the objects the order left (one a refused step undid has none)
-        let exists: BTreeSet<Uuid> = self
+        // the objects the order left, and those of them still live (one a refused step undid has
+        // no object)
+        let mut exists: HashMap<Uuid, bool> = HashMap::new();
+        for r in self
             .tx
-            .query("SELECT id FROM object WHERE tenant_id=$1 AND id = ANY($2)", &[&tenant, &ids])
+            .query(
+                "SELECT o.id, s.deleted_at IS NULL FROM object o JOIN object_state s ON s.tenant_id=o.tenant_id AND s.object_id=o.id AND s.valid_to IS NULL \
+                 WHERE o.tenant_id=$1 AND o.id = ANY($2)",
+                &[&tenant, &ids],
+            )
             .await
             .map_err(db)?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        {
+            exists.insert(r.get(0), r.get(1));
+        }
         // how many holders each new one had in the order
-        let holders: std::collections::BTreeMap<Uuid, i64> = self
+        let holders: HashMap<Uuid, i64> = self
             .tx
             .query(
                 &format!("SELECT a_id, count(DISTINCT b_id) FROM {hr} WHERE tenant_id=$1 AND a_id = ANY($2) GROUP BY a_id"),
@@ -302,10 +377,12 @@ impl Exec<'_> {
             .map(|r| (r.get(0), r.get(1)))
             .collect();
         // the assignments that lived before the order and ended in it (deleted now, in a state
-        // row of this order), with their last holder and room, mask and `profileRooms`; those
-        // outside the module's tree or with `profileRooms` are no partner
+        // row of this order), with their last holder and room, mask and `profileRooms`, by
+        // profile and holder; those outside the module's tree or with `profileRooms` are no
+        // partner
         let profiles: Vec<String> = new.values().map(|(p, ..)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let mut ended: Vec<(String, Uuid, Uuid, bool)> = vec![];
+        let mut former: HashMap<(String, Uuid), bool> = HashMap::new();
+        let mut ended: HashMap<(String, Uuid), Vec<(Uuid, bool)>> = HashMap::new();
         for r in self
             .tx
             .query(
@@ -323,48 +400,151 @@ impl Exec<'_> {
             .map_err(db)?
         {
             let (profile, holder, room, read, profile_rooms): (String, Uuid, Uuid, bool, bool) = (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4));
-            if !profile_rooms && self.in_module_tree(Model::module_of(&profile), room).await? {
-                ended.push((profile, holder, room, read));
+            if profile_rooms {
+                continue;
+            }
+            let key = (Model::module_of(&profile).to_string(), room);
+            let inside = match former.get(&key) {
+                Some(b) => *b,
+                None => {
+                    let b = self.in_former_tree(&key.0, room).await?;
+                    former.insert(key, b);
+                    b
+                }
+            };
+            if inside {
+                ended.entry((profile, holder)).or_default().push((room, read));
             }
         }
-        // the constrained ones first: without a mask, then with `read`; by id within each
+        // the checks of each new one on its own; then the moves by profile and holder, the
+        // constrained ones first (without a mask, then with `read`), by id within each
         let mut pending = pending;
-        pending.sort_by_key(|(id, _)| (new.get(id).is_some_and(|n| n.3), *id));
+        pending.sort_by_key(|p| (new.get(&p.id).is_some_and(|n| n.3), p.id));
         let mut seen = BTreeSet::new();
-        for (id, refusal) in pending {
-            if !seen.insert(id) {
+        let mut declared: HashMap<(String, Uuid), bool> = HashMap::new();
+        let mut gained: HashMap<Uuid, bool> = HashMap::new();
+        let mut groups_of_carrier: HashMap<Uuid, BTreeSet<Uuid>> = HashMap::new();
+        // per profile and holder: the move, its room and mask, and whether it is the carrier's own
+        type Moves = Vec<(PendingMove, Uuid, bool, bool)>;
+        let mut moves: BTreeMap<(String, Uuid), Moves> = BTreeMap::new();
+        for p in pending {
+            if !seen.insert(p.id) {
                 continue;
             }
-            let Some((profile, holder, room, read)) = new.get(&id) else {
-                if exists.contains(&id) {
-                    return Err(refuse(refusal, id, "ended"));
+            let Some((profile, holder, room, read)) = new.get(&p.id).cloned() else {
+                match exists.get(&p.id) {
+                    // live without a holder
+                    Some(true) => return Err(refuse(p.refusal, p.id, "holder")),
+                    Some(false) => return Err(refuse(p.refusal, p.id, "ended")),
+                    None => continue,
                 }
-                continue;
             };
-            if holders.get(&id).copied().unwrap_or(0) != 1 {
-                return Err(refuse(refusal, id, "holder"));
+            if holders.get(&p.id).copied().unwrap_or(0) != 1 {
+                return Err(refuse(p.refusal, p.id, "holder"));
             }
-            if !self.in_module_tree(Model::module_of(profile), *room).await? {
-                return Err(refuse(refusal, id, "room"));
-            }
-            if self.group_gained_members(*holder).await? {
-                return Err(refuse(refusal, id, "groupMembers"));
-            }
-            let Some(i) = ended.iter().position(|(p, h, _, old_read)| p == profile && h == holder && (*read || !*old_read)) else {
-                return Err(refuse(refusal, id, "partner"));
+            let key = (p.module.clone(), room);
+            let inside = match declared.get(&key) {
+                Some(b) => *b,
+                None => {
+                    let b = self.in_declared_tree(&p.module, room).await?;
+                    declared.insert(key, b);
+                    b
+                }
             };
-            let (_, _, from, _) = ended.remove(i);
-            self.tx
-                .execute(
-                    &format!("UPDATE {at} SET \"{MOVED_FROM}\"=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
-                    &[&tenant, &id, &from.to_string()],
-                )
-                .await
-                .map_err(db)?;
+            if !inside {
+                return Err(refuse(p.refusal, p.id, "room"));
+            }
+            let joined = match gained.get(&holder) {
+                Some(b) => *b,
+                None => {
+                    let b = self.group_gained_members(holder).await?;
+                    gained.insert(holder, b);
+                    b
+                }
+            };
+            if joined {
+                return Err(refuse(p.refusal, p.id, "groupMembers"));
+            }
+            if let std::collections::hash_map::Entry::Vacant(v) = groups_of_carrier.entry(p.carrier) {
+                v.insert(self.groups_of(p.carrier).await?);
+            }
+            let own = holder == p.carrier || groups_of_carrier[&p.carrier].contains(&holder);
+            moves.entry((profile, holder)).or_default().push((p, room, read, own));
+        }
+        for (key, list) in moves {
+            let olds = ended.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            // the old ones each new one may take: by mask, and for the carrier's own by room
+            let mut adj: Vec<Vec<usize>> = Vec::with_capacity(list.len());
+            let mut by_mask: Vec<bool> = Vec::with_capacity(list.len());
+            for (_, room, read, own) in &list {
+                let (mut edges, mut any) = (vec![], false);
+                for (j, (from, old_read)) in olds.iter().enumerate() {
+                    if *old_read && !*read {
+                        continue;
+                    }
+                    any = true;
+                    if *own && !self.room_within(*room, *from).await? {
+                        continue;
+                    }
+                    edges.push(j);
+                }
+                adj.push(edges);
+                by_mask.push(any);
+            }
+            let mut owner: Vec<Option<usize>> = vec![None; olds.len()];
+            for u in 0..list.len() {
+                augment(u, &adj, &mut vec![false; olds.len()], &mut owner);
+            }
+            let mut partner: Vec<Option<usize>> = vec![None; list.len()];
+            for (j, o) in owner.iter().enumerate() {
+                if let Some(u) = o {
+                    partner[*u] = Some(j);
+                }
+            }
+            for (u, (p, _, _, own)) in list.into_iter().enumerate() {
+                let Some(j) = partner[u] else {
+                    let reason = if own && by_mask[u] && adj[u].is_empty() { "widening" } else { "partner" };
+                    return Err(refuse(p.refusal, p.id, reason));
+                };
+                self.tx
+                    .execute(
+                        &format!("UPDATE {at} SET \"{MOVED_FROM}\"=$3 WHERE tenant_id=$1 AND object_id=$2 AND valid_to IS NULL"),
+                        &[&tenant, &p.id, &olds[j].0.to_string()],
+                    )
+                    .await
+                    .map_err(db)?;
+            }
         }
         Ok(())
     }
 
+    /// Whether room `room` is room `within` or lies below it, as the order leaves the tree.
+    async fn room_within(&self, room: Uuid, within: Uuid) -> Result<bool> {
+        Ok(self
+            .tx
+            .query_opt("SELECT 1 FROM room_anc WHERE tenant_id=$1 AND room_id=$2 AND anc_id=$3", &[&self.tenant(), &room, &within])
+            .await
+            .map_err(db)?
+            .is_some())
+    }
+
+    /// The groups `account` is a member of, directly or through groups, with the memberships as
+    /// the order leaves them and those it ended.
+    async fn groups_of(&self, account: Uuid) -> Result<BTreeSet<Uuid>> {
+        let (Some(member), Some(gref)) = (self.m.ref_def(MEMBERSHIP_MEMBER), self.m.ref_def(MEMBERSHIP_GROUP)) else {
+            return Ok(BTreeSet::new());
+        };
+        let (member, gref) = (ref_table(member), ref_table(gref));
+        let sql = format!(
+            "WITH RECURSIVE g(id) AS (SELECT $2::uuid UNION \
+               SELECT gr.b_id FROM {member} mb JOIN g ON mb.b_id=g.id \
+               JOIN object_state ms ON ms.tenant_id=mb.tenant_id AND ms.object_id=mb.a_id AND ms.valid_to IS NULL AND (ms.deleted_at IS NULL OR ms.valid_from=$3) \
+               JOIN {gref} gr ON gr.tenant_id=mb.tenant_id AND gr.a_id=mb.a_id AND (gr.valid_to IS NULL OR gr.valid_to=$3) \
+               WHERE mb.tenant_id=$1 AND (mb.valid_to IS NULL OR mb.valid_to=$3)) \
+             SELECT id FROM g WHERE id <> $2"
+        );
+        Ok(self.tx.query(&sql, &[&self.tenant(), &account, &self.txn]).await.map_err(db)?.iter().map(|r| r.get(0)).collect())
+    }
     /// Whether `holder` is a group that this order added a member to, directly or through a
     /// group below it (a member of it, as the order leaves memberships or ended them): a
     /// membership created in this order into one of those groups.

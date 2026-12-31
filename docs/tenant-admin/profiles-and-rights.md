@@ -94,9 +94,12 @@ carrier does the same in an ordinary order with `impersonate`:
   the module's carrier, may move an assignment of one of the module's own profiles beyond its own
   rights: in one order it ends an assignment of that profile and creates one for the same holder,
   with no wider mask, both rooms in the module's own rooms (its declared rooms under the root and
-  the rooms below them). The new room may be a broader one of those: the holder then holds the
-  profile over more of the module's rooms than before, and blocks and minus rights that limited
-  the holder at the old room do not reach the new one. The new assignment names the old room in
+  the rooms below them; the old room may also be one an earlier version of the module declared).
+  This works also when a person calls the module operation that does it. The new room may be a
+  broader one of those: the holder then holds the profile over more of the module's rooms than
+  before, and blocks and minus rights that limited the holder at the old room do not reach the
+  new one. The carrier's own assignments, and those of groups it belongs to, only move to the
+  old room or below it: the carrier widens no right of its own. The new assignment names the old room in
   `movedFrom`. The exact conditions are in
   [moving assignments](../developer/modules.md#moving-assignments).
 - Some assignments are reserved (`grant.reserved`): a guardian profile and `profileRooms` (each

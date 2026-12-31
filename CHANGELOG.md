@@ -16,8 +16,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   minus rights at the old room do not reach the new one. The new mask is no wider than the old,
   neither has `profileRooms`, the new assignment keeps its holder and lives at the end of the
   order, and a group as holder gains no member in the same order (also not through a group below
-  it). Otherwise the order is refused with `grant.beyond_own` as before; a refused move names its
-  `reason` (`partner`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within the carrier's
+  it). The old room may also be a room an earlier version of the module declared (the tenant keeps
+  it). The carrier's own assignments, and those of groups it belongs to (directly or through
+  groups), move only to the old room or below it: the carrier widens no right of its own. A move
+  works also when a person calls the module operation that impersonates the carrier. Otherwise
+  the order is refused with `grant.beyond_own` as before; a refused move names its `reason`
+  (`partner`, `widening`, `ended`, `holder`, `room`, `groupMembers`). A new assignment within the carrier's
   own rights needs no partner. Only module code gets this: not a token of the carrier's account,
   not persons, not explicit transactions. The new assignment records the room of the ended one
   in the new attribute `movedFrom` of `base:Assignment`, which only the kernel sets

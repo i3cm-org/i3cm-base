@@ -1392,15 +1392,23 @@ export const filters: Record<string, FilterDef> = {
   nothing more; one beyond them is allowed as a move, when all of this holds:
   * it is written by module code acting as the module's carrier (`impersonate`, or a hook or
     lifecycle hook as the carrier), not with a token of the carrier's account, not by a carrier
-    of another module, and not in an explicit transaction;
+    of another module, and not in an explicit transaction. Who called the module's operation
+    does not matter: a person calling an operation that impersonates the carrier moves
+    assignments just as well;
   * the profile is one of the module's own, without `profileRooms`;
   * the same order ends an assignment of the same profile for the same holder that existed before
     the order, without `profileRooms`; each ended assignment allows one new one (one for one);
   * the old room and the new room both lie in the module's own rooms (its declared rooms under
-    the root and the rooms below them) as the order leaves the tree. Within those rooms the new
-    room may be a broader one: the module owns those rooms and its profiles, so the holder may
-    then hold the profile over more of them than before, and blocks and minus rights that limited
-    the holder at the old room do not reach the new one;
+    the root and the rooms below them) as the order leaves the tree. For the old room that also
+    takes in a room an earlier version of the module declared: the tenant keeps such a room when
+    a version renames or drops it, so a move out of it works. The new room lies in a room the
+    current version declares. Within those rooms the new room may be a broader one: the module
+    owns those rooms and its profiles, so the holder may then hold the profile over more of them
+    than before, and blocks and minus rights that limited the holder at the old room do not reach
+    the new one;
+  * except for the carrier's own rights: when the holder is the carrier itself, or a group the
+    carrier belongs to (directly or through groups), the new room is the old room or lies below
+    it, so the carrier widens no right it holds itself;
   * the new mask is no wider than the old one: an old assignment with mask `read` allows only a
     new one with `read`, one without a mask allows either;
   * the new assignment keeps one holder throughout the order and still lives at its end (one the
@@ -1410,8 +1418,10 @@ export const filters: Record<string, FilterDef> = {
 
   The order of the steps in the order does not matter: the kernel pairs new and ended assignments
   at the end of the order, a new one without a mask first, and an assignment left without a
-  partner refuses the whole order with `grant.beyond_own` (its `reason`: `partner`, `ended`,
-  `holder`, `room` or `groupMembers`). Everything else still applies: `grant` on
+  partner refuses the whole order with `grant.beyond_own`. Its `reason` says why: `partner` (no
+  ended assignment to pair with), `widening` (the carrier's own assignment to a broader room),
+  `ended` (the new one ended again), `holder` (the new one has no holder or changed it), `room`
+  (its room left the module's rooms) or `groupMembers`. Everything else still applies: `grant` on
   `base:Assignment` at both rooms, the reserved profiles (`grant.reserved`), park rooms, protected
   rooms. The new assignment names the room of the ended one in `movedFrom` (the kernel sets it;
   an order that sets it gets `base.managed`), and `GET /v1/assignments` shows it:

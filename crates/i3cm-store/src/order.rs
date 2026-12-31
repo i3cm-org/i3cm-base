@@ -28,7 +28,7 @@ mod seats;
 pub use clone::{CloneStep, MAX_CLONE_LINKS, MAX_CLONE_PARTS};
 pub use grants::assignment_ops;
 pub(crate) use grants::{ASSIGNMENT, ASSIGNMENT_HOLDER, GRANT_TYPES, GROUP, MEMBERSHIP_GROUP, MEMBERSHIP_MEMBER};
-pub(crate) use grants::{profile_info, rebuild_room_grant_on};
+pub(crate) use grants::{PendingMove, profile_info, rebuild_room_grant_on};
 pub use referenced::NAMED_MAX as REFERENCED_NAMED_MAX;
 pub(crate) use rules::{Mode as RulesMode, count_movements, recorded_is_current};
 pub use rules::{movements_total, rules_hash};
@@ -683,7 +683,7 @@ pub(crate) struct Exec<'a> {
     /// Assignments a carrier of the profile's module created beyond its own rights as a move
     /// (see [`Exec::check_new_grant`]), each with the refusal it gets unless the end of the order
     /// pairs it with an assignment the order ended (see [`Exec::settle_moves`]).
-    pub(crate) pending_moves: Vec<(Uuid, BaseError)>,
+    pub(crate) pending_moves: Vec<PendingMove>,
 }
 
 /// What the session laid out for an operation before its hooks ran.
