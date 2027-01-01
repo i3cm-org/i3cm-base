@@ -4448,10 +4448,15 @@ impl Exec<'_> {
                 need.extend(vals.keys());
                 for t in need {
                     // a write-protected object (the protected room itself included, whose path
-                    // lies above it) takes no new part: asked first, so that the refusal names
-                    // the room its `protectedBy` names
-                    let r = if self.new_objects.contains(&id) { Ok(()) } else { self.not_protected(create_art(t), id).await };
-                    let r = r.and_then(|()| self.check_part(create_art(t), t, &closure, &path));
+                    // lies above it) takes no new part. A caller who lacks the right anyway gets
+                    // that refusal; otherwise the object's protection answers, so that the
+                    // refusal names the room its `protectedBy` names
+                    let r = self.check_part(create_art(t), t, &closure, &path);
+                    let r = match r {
+                        Err(e) if e.error_id != "room.protected" => Err(e),
+                        r if self.new_objects.contains(&id) => r,
+                        r => self.not_protected(create_art(t), id).await.and(r),
+                    };
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
