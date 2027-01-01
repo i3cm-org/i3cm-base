@@ -405,7 +405,9 @@ depends on a feature asks there: the [search slot](#the-search-slot) (`list-sear
 and [My settings](#my-settings-and-my-seats) (`seats`), the
 [write protection of rooms](#write-protection-of-rooms) with its lock marks (`room-protect`), and
 the [module console](#module-console) in both modes (`room-kinds`, `seats`; for the dry run of an
-installation `install-dry-run`).
+installation `install-dry-run`). The feature `object-protected-by` is not asked for: the
+[line of a write-protected object](#objects-write-protected-by-a-room) goes by the field
+`protectedBy` of the object's answer alone, which a server without the feature does not send.
 
 * `serverFeatures(api)` resolves to a Set of names. `api` is the frame's `api(path, init)` or a
   fetch-like function such as the operator page's (an answer that is not ok counts as an error
@@ -981,7 +983,9 @@ checks everything again.
 * **Errors:** an error that names a type and an attribute, or a reference (attribute errors,
   violations of a cardinality with the allowed range and the count), is shown at its field, with
   the server's description and hint. Errors for fields the form does not show, violations of
-  other objects and everything else appear above the form. Typing into a field removes its error
+  other objects and everything else appear above the form; under a refusal `room.protected`
+  there, a line links the protecting room (see
+  [Objects write-protected by a room](#objects-write-protected-by-a-room)). Typing into a field removes its error
   without rebuilding the form. After a refused check or save (by the server, or because of an
   input the form cannot read), the focus goes to the first field with an error. Otherwise,
   after a check or a refused save, the control that sent the order (Enter in a field, "Save",
@@ -1064,7 +1068,9 @@ In the frame (`ui/frame.js`):
   the object, the references that end and the changes the caller cannot read. "Delete" sends the
   delete; the focus starts on "Cancel", Escape cancels, and "Cancel" is disabled while the delete
   runs. A refusal, in the dry run or in the delete, shows the error with its `hint` (a module that
-  still holds the object says so there, e.g. with 409). A refusal `object.referenced` (live
+  still holds the object says so there, e.g. with 409). A refusal `room.protected` also links the
+  protecting room (see [Objects write-protected by a room](#objects-write-protected-by-a-room)).
+  A refusal `object.referenced` (live
   references point at the object, see [api](api.md)) also shows what stands in the way
   (`ui/lib/blockers.js`): the count from `params.total` ("At least …" with `total_capped`), a
   list of links to the referencing objects (type and short id, with the field, the target when it is a
@@ -1422,6 +1428,72 @@ Methods: `load()` (resolves to `"absent"` without the feature or for a room the 
 about, else to `"ok"`, also for a room not protected without a button; a read overtaken by a newer
 one resolves to the newer one's result), `retry()`, `cancel()` (closes the confirmation). Events:
 `protect-absent` (only with `"absent"`), `room-protect-changed`, `i3cm-changed`.
+
+#### Objects write-protected by a room
+
+`<base-protected-by>` (also in `ui/components/room-protect.js`) is the line of an object that a
+protected room keeps from being written: it names that room and links it. It has no buttons; the
+protection is changed at the room. The decisions without DOM are in `ui/lib/room-protect.js`
+(`protectedByOf`, `protectedRoomOf`, `objectStatusKey`), tested in
+`ui/test/object-protect.test.mjs` together with the element.
+
+**Source.** `protectedBy` of `GET /v1/objects/{id}` (the kernel's feature `object-protected-by`,
+see [Protected rooms](api.md#protected-rooms)): the id of the protected room that keeps the object
+from being written, the same for every caller, absent when the object is not write-protected.
+The frame takes only this field and never works the protection out from the object's placements.
+Without the field (an object that is not write-protected, or a server without the feature) there
+is no line and nothing more is requested; the features are not read for it. Whether the caller
+may write stays `_may` (see [Object forms](#object-forms)).
+
+**Where it stands.** At the top of the **Details** tab, above the attributes, of an object that
+is not a room: none of its types is a room type (see Lock marks above). A room has
+`<base-room-protect>` instead, which says the same for a room. The Details tab reads the object
+for it anyway; with the field it reads the protecting room: `GET /v1/objects/{room}` for the
+title (as for an inherited protection above) and `GET /v1/rooms/{room}` for `protectedAt`. When
+the Details tab reads its object again after a change of protection (see "What follows a change"
+above), the line follows: another room is read and shown, and without the field the line goes.
+An older read that answers after a newer one is dropped. The line is not a live region.
+
+**Line.** A lock and one line; without a known time (no `protectedAt`, or the room cannot be
+asked about) the same line without "since {time}" (the time in the person's language):
+
+| Case | Text |
+|---|---|
+| the protecting room readable | "Write-protected by the room {room} since {time}.", `{room}` its title as a link to its object |
+| the protecting room readable but without a title | "Write-protected by a room since {time}." |
+| the protecting room not readable | "Write-protected by a room you cannot read, since {time}." |
+
+The id of the protecting room is never shown as text, as in the block of a room: a display name
+that is the room's id, or any UUID, counts as no title. The title is a link only when the id is a
+UUID, else plain text.
+
+**Under a refusal.** A refusal `room.protected` names the protecting room in `params.room`, the
+same room as `protectedBy`. The server's text and hint are shown as before; below them the frame
+puts `<base-protected-by refusal>` of that room (`protectedRefusal(e, {api, t, lang})` in
+`ui/components/room-protect.js`; null for any other failure, without `params.room` or without
+`api`): "Write-protected by the room {room}.", `{room}` the link. With `refusal` only the room's
+object is read, the line names no time, and it is shown only when there is a link to give: for a
+room the caller cannot read, or one without a title, the element stays empty and `hidden`, since
+the refusal says the rest. It stands:
+
+* under every error the frame shows with its error display (operations, pages, lists);
+* in the refusal of "Delete…" in the Details tab, in the dry run or in the delete;
+* in [`<base-object-form>`](#object-forms), under the errors above the form after a refused check
+  or save; it goes with those errors at the next check or save;
+* in [`<base-folder>`](#building-blocks), under a refused action below the list and in the refusal
+  of "Delete object…"; it goes with the refusal at the next own write.
+
+| Attribute | Meaning |
+|---|---|
+| `room` (required) | the id of the protecting room |
+| `refusal` | the line under a refusal: without the time, and only with a link |
+
+Properties: `api` (setting it reads the room once the element is connected), `t` (default: the
+frame's texts), `lang` (for the time; default the browser's), `room` and `refusal` (read only,
+the attributes), `state` (read only: what was read, `{room, readable, title, at}`, or `null`).
+Methods: `load()` (reads the room again), `show(room)` (another protecting room, which is read;
+without a room the line goes), `statusText()` (the line as text, or `null` when nothing is
+shown). No events. While nothing is shown the element is `hidden` and empty.
 
 ### My settings and My seats
 
@@ -2471,7 +2543,8 @@ From 0.13.
 ### Building blocks
 
 From 0.13, except `<base-aspect-tree>`, `<base-folder>`, [`<base-room-seats>`](#seats-of-a-room),
-[`<base-room-protect>`](#write-protection-of-rooms) and
+[`<base-room-protect>`](#write-protection-of-rooms),
+[`<base-protected-by>`](#objects-write-protected-by-a-room) and
 [`<base-my-seats>`](#my-settings-and-my-seats), which are built. A module puts building blocks into the
 template of a page as custom elements. Attributes are text; an object comes from `context`. All
 building blocks use the default views, the rights and the error display of the frame.
@@ -2772,7 +2845,8 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
   again.", the focus on it). A refused Undo shows the server's text in place of the status; the
   button goes, the focus goes to the list.
 * **Refusals:** every refusal shows the server's text and hint below the list (a refused delete of
-  an object in its question). `folder.coincident`
+  an object in its question). A refusal `room.protected` also links the protecting room there
+  (see [Objects write-protected by a room](#objects-write-protected-by-a-room)). `folder.coincident`
   (the kernel changes a folder that is a room only through the room, and its `_may` offers
   nothing there) leaves the folder read only in the block;
   `folder.compartment_fixed` and `object.frozen` read the folder again; `folder.item_unknown`
