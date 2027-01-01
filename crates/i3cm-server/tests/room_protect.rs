@@ -1,7 +1,9 @@
 //! Rooms protected against writing: a path through a protected room (the room itself or one
 //! above it) grants only `read`, `history` and `derive`; every other art is refused there with
 //! `room.protected` (403, `room` the protecting room, `art`), for persons, administrators and a
-//! module's carrier alike. Rights from an unprotected room of the same object still count.
+//! module's carrier alike. Rights from an unprotected room of the same object still count where
+//! the object lies there by a placement of its own; a placement rule's or a whole's placement
+//! there does not lift the protection.
 
 use i3cm_client::{Client, ClientError, Order};
 use i3cm_core::{Catalog, Model};
@@ -49,11 +51,12 @@ fn db_url() -> String {
 
 /// The kernel catalog plus a module `rp` with a room `desk`: documents with content, a text and
 /// a derived text, parts of other documents (`whole`) and pointing to others (`see`, both ends
-/// data), a type `rp:Tag` without attributes, and a room kind `rp:box` with a seat `member` filled
+/// data), a type `rp:Tag` without attributes, cards (`rp:Card`) that a placement rule puts into
+/// the rooms they name (`at`), and a room kind `rp:box` with a seat `member` filled
 /// by grant. Profiles: `rp:writer` (every art on documents and rooms but `grant`), `rp:keeper`
 /// (`protect` on rooms), `rp:reader` (reading) and `rp:editor` (reading and writing, no
 /// `derive`) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
-/// `rp:system` writes documents and rooms in `desk`.
+/// `rp:system` writes documents and rooms in `desk` and places cards anywhere.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -67,6 +70,17 @@ fn model() -> Model {
     c.types.push(
         serde_json::from_value(json!({"name": "rp:Tag", "ns": "rp", "local": "Tag", "abstract": false, "extends": null,
             "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Card", "ns": "rp", "local": "Card", "abstract": false, "extends": null,
+            "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.references.push(
+        serde_json::from_value(json!({"name": "rp:Card.at", "holder": {"type": "rp:Card", "end": "at", "min": 0, "max": null},
+            "target": {"type": "base:Room", "end": "rpCards", "min": 0, "max": null}, "partOf": false, "ordered": false}))
         .unwrap(),
     );
     for (name, end, back, part, mutual) in [("rp:Doc.whole", "whole", "parts", true, false), ("rp:Doc.see", "see", "seenBy", false, true)] {
@@ -95,8 +109,10 @@ fn model() -> Model {
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
-                    {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"}]}
+                    {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"},
+                    {"sign": "+", "art": ["read", "place", "remove"], "types": ["rp:Card"], "room": "root"}]}
             ],
+            "placements": [{"name": "pinned", "type": "rp:Card", "on": "at", "action": "place", "target": "at"}],
             "carriers": [{"name": "rp:system", "profiles": ["rp:sys"]}]}))
         .unwrap(),
     );
@@ -631,4 +647,107 @@ async fn a_lock_inside_is_refused_as_protected() {
     assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
     let (code, v) = env.post(&editor, "/locks", json!({"objects": [d2], "ttl": 60})).await;
     assert_eq!(code, 200, "lifted: {v}");
+}
+
+impl Env {
+    /// `protectedBy` of object `id` as `c` reads it (`None`: absent).
+    async fn protected_by(&self, c: &Client, id: Uuid) -> Option<String> {
+        let v = c.get_q_value(&format!("/objects/{id}"), &[]).await.unwrap();
+        v.get("protectedBy").map(|r| r.as_str().expect("an id").to_string())
+    }
+}
+
+/// `room.protected` for an update of `id` as `c`, its `params.room` returned.
+async fn refused_update(c: &Client, id: Uuid, what: &str) -> String {
+    let e = c.order(&one(|o| o.update(id, json!({"rp:Doc": {"title": "x"}})))).await.expect_err(what);
+    let (status, eid, params) = refusal(e);
+    assert_eq!((status, eid.as_str()), (403, "room.protected"), "{what}: {params}");
+    params["room"].as_str().expect("room named").to_string()
+}
+
+/// Only an object's own placements outside every protected area lift the protection; a
+/// placement by a placement rule does not. `protectedBy` names the room the refusal names, a
+/// protected room above the object's room included, and is absent where the object is writable.
+#[tokio::test]
+async fn only_own_placements_lift_a_protection() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let sub = env.room(a, "sub").await;
+    let other = env.room(env.root, "other").await;
+    let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
+    let both = env.doc(a, "both").await;
+    env.admin.order(&one(|o| o.place(both, other))).await.unwrap();
+    let inside = env.doc(sub, "inside").await;
+    // a card created in the protected room, which the rule `pinned` puts into `other` as well
+    let card = env
+        .admin
+        .order(&one(|o| o.create("c", Some(a), json!({"rp:Card": {"title": "c"}})).link("rp:Card.at", "c", other)))
+        .await
+        .unwrap()
+        .created["c"];
+    let v = env.admin.get_q_value(&format!("/objects/{card}"), &[]).await.unwrap();
+    assert!(v["placements"].as_array().unwrap().contains(&json!({"room": other.to_string(), "origin": "rule"})), "{v}");
+    assert!(v.get("protectedBy").is_none(), "nothing protected yet: {v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+
+    // an own placement outside: writable, no `protectedBy`
+    p.order(&one(|o| o.update(both, json!({"rp:Doc": {"title": "free"}})))).await.unwrap();
+    assert_eq!(env.protected_by(&p, both).await, None);
+    // own placements inside only (below the protected room): refused, the room above named
+    let room = refused_update(&p, inside, "inside").await;
+    assert_eq!(room, a.to_string());
+    assert_eq!(env.protected_by(&p, inside).await, Some(room), "protectedBy is the refusal's room");
+    // a rule's placement in an unprotected room does not lift it, neither for writing nor deleting
+    let e = p.order(&one(|o| o.update(card, json!({"rp:Card": {"title": "x"}})))).await.unwrap_err();
+    assert_protected(e, a, "write", "a card with a rule placement outside");
+    let e = env.admin.order(&one(|o| o.delete(card))).await.unwrap_err();
+    assert_protected(e, a, "delete", "deleting the card");
+    assert_eq!(env.protected_by(&p, card).await, Some(a.to_string()));
+    let v = p.get_q_value(&format!("/objects/{card}"), &[]).await.unwrap();
+    assert_eq!(v["_may"]["write"], false, "{v}");
+    // the protected room itself names itself, whoever reads it
+    assert_eq!(env.protected_by(&env.admin, a).await, Some(a.to_string()));
+    assert_eq!(env.protected_by(&p, sub).await, Some(a.to_string()));
+    // a protected room below names itself for what lies in it
+    assert_eq!(env.protect(&env.admin, sub).await.0, 200);
+    assert_eq!(refused_update(&p, inside, "inside sub").await, sub.to_string());
+    assert_eq!(env.protected_by(&p, inside).await, Some(sub.to_string()));
+    // lifted: writable again, no `protectedBy`
+    assert_eq!(env.unprotect(&env.admin, sub).await.0, 200);
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    p.order(&one(|o| o.update(card, json!({"rp:Card": {"title": "y"}})).update(inside, json!({"rp:Doc": {"title": "y"}})))).await.unwrap();
+    for id in [card, inside, a] {
+        assert_eq!(env.protected_by(&p, id).await, None, "lifted: {id}");
+    }
+}
+
+/// A part's placement through its whole does not lift the protection of its own placement; an
+/// own placement outside does, whatever its whole's placement inside.
+#[tokio::test]
+async fn a_wholes_placement_does_not_lift_a_protection() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
+    // the whole lies unprotected, the part by its own placement in the protected room
+    let whole = env.doc(other, "whole").await;
+    let part = env.doc(a, "part").await;
+    // the reverse: the whole lies in the protected room, the part by its own placement outside
+    let whole2 = env.doc(a, "whole2").await;
+    let part2 = env.doc(other, "part2").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", part, whole).link("rp:Doc.whole", part2, whole2))).await.unwrap();
+    let v = env.admin.get_q_value(&format!("/objects/{part}"), &[]).await.unwrap();
+    assert!(v["placements"].as_array().unwrap().contains(&json!({"room": other.to_string(), "origin": "whole"})), "{v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let room = refused_update(&p, part, "a part lying outside only through its whole").await;
+    assert_eq!(room, a.to_string());
+    assert_eq!(env.protected_by(&p, part).await, Some(room));
+    // the whole outside stays writable
+    p.order(&one(|o| o.update(whole, json!({"rp:Doc": {"title": "w"}})))).await.unwrap();
+    assert_eq!(env.protected_by(&p, whole).await, None);
+    // the part with an own placement outside is written, although its whole lies inside
+    p.order(&one(|o| o.update(part2, json!({"rp:Doc": {"title": "p2"}})))).await.unwrap();
+    assert_eq!(env.protected_by(&p, part2).await, None);
+    assert_eq!(refused_update(&p, whole2, "the whole inside").await, a.to_string());
+    assert_eq!(env.protected_by(&p, whole2).await, Some(a.to_string()));
 }

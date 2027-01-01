@@ -511,6 +511,14 @@ impl Store {
             }
             return Ok(false);
         }
+        // an object none of whose own placements lies outside a protection is written by nobody
+        // but the kernel, whatever rule or whole placements it has elsewhere
+        if let Some(room) = self.object_protection(c, ctx, art, id).await? {
+            if self.may_obj_unprotected(c, ctx, art, t, places, id).await? {
+                ctx.subject.note_protect_hit(room, art);
+            }
+            return Ok(false);
+        }
         // the part `base:Structure` (`name`) follows the right on the room part of the object,
         // else on its folder part; rights on a folder type cover the folder part
         let cands = if t == STRUCTURE || t == FOLDER {

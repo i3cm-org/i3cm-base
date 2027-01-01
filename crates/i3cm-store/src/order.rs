@@ -1324,9 +1324,9 @@ impl Exec<'_> {
     }
 
     /// A delete takes no part out of a protected area: a part that lies in a protected room (or
-    /// below one) by a placement of its own, not only through a whole, and has no placement of
-    /// its own outside a protection is refused (`room.protected`, the room named where the caller
-    /// reads it).
+    /// below one) by a placement of its own or of a placement rule, not only through a whole, and
+    /// has no placement of its own outside a protection (a rule's placement there does not lift
+    /// it) is refused (`room.protected`, the room named where the caller reads it).
     async fn part_not_protected(&self, x: Uuid) -> Result<()> {
         if self.ctx.subject.protected.is_empty() || self.ctx.subject.kernel() {
             return Ok(());
@@ -1339,7 +1339,8 @@ impl Exec<'_> {
             let path = anc_path(self.tx, self.tenant(), room).await?;
             match self.ctx.subject.protecting(Art::Delete, &one(&path)) {
                 Some(p) => hit = hit.or(Some(p)),
-                None => return Ok(()),
+                None if crate::read::placement_origin(&origin) == "own" => return Ok(()),
+                None => {}
             }
         }
         let Some(room) = hit else { return Ok(()) };

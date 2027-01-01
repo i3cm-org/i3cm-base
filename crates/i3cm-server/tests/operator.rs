@@ -684,6 +684,7 @@ async fn version_names_the_features() {
         "weak-references",
         "get-with",
         "host-room-protection",
+        "object-protected-by",
         "solo-http",
         "cli-out",
         "operator-tenant",

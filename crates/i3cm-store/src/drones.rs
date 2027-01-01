@@ -1209,6 +1209,18 @@ impl Store {
             }
             return Ok(Some(i3cm_core::catalog::ROOM.to_string()));
         }
+        // an object none of whose own placements lies outside a protection (rule and whole
+        // placements do not lift it): the answer without protection, noted as the protection's
+        if let Some(room) = self.object_protection(c, ctx, art, id).await? {
+            let mut free = ctx.clone();
+            free.subject.protected.clear();
+            let r = Box::pin(self.whole_right(c, &free, art, id, fresh, except_own)).await?;
+            if r.is_some() {
+                return Ok(r);
+            }
+            ctx.subject.note_protect_hit(room, art);
+            return Ok(Some(ANY.to_string()));
+        }
         // every live placement counts: modules place objects by rule and parts through their
         // whole only
         if ctx.subject.may(art, ANY, &st.places) {

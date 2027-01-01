@@ -518,6 +518,10 @@ pub struct ObjectView {
     /// behalf and why; `inheritedFrom` names the whole it is hidden through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<crate::rights::Hidden>,
+    /// The protected room that keeps the object from being written, whoever reads it (see
+    /// `protect::protected_by`); only for the current state, absent when none.
+    #[serde(rename = "protectedBy", default, skip_serializing_if = "Option::is_none")]
+    pub protected_by: Option<Uuid>,
 }
 
 /// A room an object lies in and the origin of that placement.
@@ -1144,6 +1148,11 @@ impl Store {
         }
         // the first visible room; none visible: no room (a room the caller may not read is not named)
         let room = rooms.first().copied();
+        // the protection of the current state, as the rights checks apply it
+        let protected_by = match at {
+            None => crate::protect::protected_by(&self.protected_rooms(c, ctx).await?, id, st),
+            Some(_) => None,
+        };
         Ok(ObjectView {
             id,
             room,
@@ -1160,6 +1169,7 @@ impl Store {
             frozen: frozen_version.is_some(),
             frozen_version,
             hidden,
+            protected_by,
         })
     }
 

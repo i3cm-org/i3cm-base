@@ -296,7 +296,8 @@ struct Mods {
 /// operations marked `secretResult`), `module-list` (WIT 0.12.0: `modules`, the installed
 /// modules with their state and color start for module code), `module-transactions` (WIT 0.13.0:
 /// explicit transactions, `fail` and `may-with` for module code, module operations by route inside a
-/// transaction with `?transaction=`), `pane-typed` (typing into an agent's pane needs `write` on
+/// transaction with `?transaction=`), `object-protected-by` (`protectedBy` on an object's answer:
+/// the protected room that keeps it from being written), `pane-typed` (typing into an agent's pane needs `write` on
 /// the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
 /// length, never the text), `query-room` (the filter key `room` of `query` in module code: only
 /// objects placed in that room), `redact` (`i3cm-server redact` and
@@ -338,6 +339,7 @@ pub const FEATURES: &[&str] = &[
     "module-agents",
     "module-list",
     "module-transactions",
+    "object-protected-by",
     "operator-tenant",
     "pane-typed",
     "personal-tool-tokens",

@@ -6,6 +6,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Changed: placement rules and wholes no longer lift a protection.** This is a change of
+  behaviour. Until now an object that lay in an unprotected room as well was written through the
+  rights there, whatever put it there. Now only the object's own placements (created, placed or
+  moved there) count: an object none of whose own placements lies outside a protected area, and
+  that lies in one, is refused with `room.protected` for every writing art, also when a module's
+  placement rule or its whole puts it into an unprotected room. Deleting a whole elsewhere is
+  refused as before for a part lying inside by a placement of its own; a rule's placement outside
+  no longer lets that delete through.
+- **Added: `protectedBy` on objects.** `GET /v1/objects/{id}` (and `POST /v1/objects/batch`) name
+  the protected room that keeps a write-protected object from being written, the same for every
+  caller and the same room a refusal names in `params.room`; absent when the object is not
+  write-protected. Feature `object-protected-by` in `GET /v1/version`.
 - **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
   an operation of a module made, and that the module passed on, answered 400 instead of 403.
   It now keeps 403 like the same refusal of an order sent directly.
