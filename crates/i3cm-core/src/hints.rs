@@ -868,7 +868,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("room.not_empty", "move or delete the room's objects first"),
     (
         "room.protected",
-        "the room named in room is protected against writing; reading, earlier versions and derived texts stay possible; lift the protection with POST /v1/rooms/{id}/unprotect (the right `protect` on rooms), or write through a room that is not protected",
+        "reading still works; the protection is set on the room itself or on a room above it, and someone who may protect that room can remove it in the room's details",
     ),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),

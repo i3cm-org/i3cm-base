@@ -1335,7 +1335,16 @@ export const filters: Record<string, FilterDef> = {
   it was. `unprotect` of an unprotected room succeeds and says nothing: lift and set again only
   rooms whose protection the module sets itself, and read the state with `room-protection`
   (0.13.0, feature `host-room-protection`) where it has to know, for example to skip protected
-  rooms in repair work. No hooks run on `protect` or `unprotect`. Placement rules run at the end of the order,
+  rooms in repair work. A room someone else protected stays protected: an `upgrade` hook that
+  writes in rooms asks `room-protection` first and passes over the protected rooms whose
+  protection the module does not set itself (also a room of its own under a protection from
+  above). It notes them in an object of its own that lies outside the protection. No hook tells
+  the module that a protection was lifted, so a schedule of the module asks `room-protection`
+  again for the noted rooms and does there what the hook left out. The hook does not fail on
+  such a room: a failing hook is undone as a whole and leaves the module held in the tenant
+  (`module.upgrade_pending` for its operations, its schedules, orders of others that would run
+  its hooks and calls of other modules to it) until its next sync. No hooks run on
+  `protect` or `unprotect`. Placement rules run at the end of the order,
   when the room is protected again: a rule that would move a changed object across the protection
   passes it over until a later lift.
 * A new version that adds `@requires` to a type (or changes what it requires) does not stop the
