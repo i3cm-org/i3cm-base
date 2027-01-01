@@ -10,6 +10,8 @@
 //   protectedByOf(obj)                the protected room that keeps an object from being written, or null
 //   protectedRoomOf(e)                the protecting room of a refusal `room.protected`, or null
 //   objectStatusKey(o)                the line of an object write-protected by a room (English key)
+//   unreadable(e)                     whether a failed read of a room's object means the caller cannot read it
+//   ProtectedLineGate                 whether the Details of an object show the line, and of which room
 //   roomTypes(catalog)                the types that are rooms (base:Room and what reaches it)
 //   isRoomEntry(entry, rooms)         whether a tree entry is a room (its mark is read)
 //   ProtectionCache                   at most one read per room until cleared, a few at a time
@@ -119,9 +121,6 @@ export function timeText(at, lang) {
   try { return d.toLocaleString(lang || undefined); } catch { return d.toLocaleString(); }
 }
 
-/** The feature of the server whose object answers carry `protectedBy`. */
-export const PROTECTED_BY_FEATURE = "object-protected-by";
-
 /**
  * The protected room that keeps an object from being written: `protectedBy` of its answer
  * (`GET /v1/objects/{id}`), or null when the answer has none (not write-protected, or a kernel
@@ -132,9 +131,51 @@ export function protectedByOf(obj) {
   return obj && typeof obj === "object" ? str(obj.protectedBy) : null;
 }
 
-/** The protecting room of a refusal `room.protected` (`params.room`), or null for any other failure. */
-export function protectedRoomOf(e) {
-  return e && e.error_id === "room.protected" ? str(e.params?.room) : null;
+/**
+ * The protecting room of a refusal `room.protected` (`params.room`), or null for any other failure
+ * and when it is `self`, the object at hand (a protected room written from its own page: a link
+ * would lead where the person is).
+ */
+export function protectedRoomOf(e, self = null) {
+  const room = e && e.error_id === "room.protected" ? str(e.params?.room) : null;
+  return room && str(self) && room.toLowerCase() === self.toLowerCase() ? null : room;
+}
+
+/**
+ * Whether a failed read of a room's object says the caller cannot read it: only 403 and 404. Any
+ * other failure (no answer, a server error) says nothing about the caller: the room is named
+ * without its title then, not as unreadable.
+ */
+export function unreadable(e) {
+  return e?.status === 403 || e?.status === 404;
+}
+
+/**
+ * Whether the Details of an object show the line of a protecting room, and of which: `put(room)`
+ * is called with the room (`protectedBy` of the latest answer) or with null to take a line away.
+ * Nothing before the types are known (`types(isRoom)`; a room has its own block and never gets the
+ * line), nothing for an answer without the field while no line is shown (no request is made for
+ * it), the latest answer given by `object(o)` counts.
+ */
+export class ProtectedLineGate {
+  #put;
+  #room = null;      // null until the types are known, then whether the object is a room
+  #latest = null;
+  #shown = null;
+  constructor(put) { this.#put = put; }
+  /** The room shown now, or null. */
+  get shown() { return this.#shown; }
+  /** The object's answer (read first, or again). */
+  object(o) { this.#latest = o; this.#step(); }
+  /** The types are known: whether the object is a room. */
+  types(isRoom) { this.#room = !!isRoom; this.#step(); }
+  #step() {
+    if (this.#room === null || !this.#latest) return;
+    const by = this.#room ? null : protectedByOf(this.#latest);
+    if (!by && !this.#shown) return;
+    this.#shown = by;
+    this.#put(by);
+  }
 }
 
 /**

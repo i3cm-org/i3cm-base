@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { protectedByOf, protectedRoomOf, objectStatusKey, PROTECTED_BY_FEATURE } from "../lib/room-protect.js";
+import { protectedByOf, protectedRoomOf, objectStatusKey, unreadable, ProtectedLineGate } from "../lib/room-protect.js";
 import { PROTECT_DE } from "../lib/texts-de.js";
 import { ApiError } from "../lib/api-error.js";
 import { fakeApi, installDom } from "../lib/testing.js";
@@ -15,7 +15,6 @@ const de = (en) => PROTECT_DE[en] ?? en;
 const re = (id) => new RegExp(id, "i");
 
 test("protectedByOf: only the field of the answer; absent, empty or not a string is none", () => {
-  assert.equal(PROTECTED_BY_FEATURE, "object-protected-by");
   assert.equal(protectedByOf({ id: O, protectedBy: TOP }), TOP);
   assert.equal(protectedByOf({ id: O }), null, "a kernel without the feature, or an object not write-protected");
   assert.equal(protectedByOf({ id: O, protectedBy: "" }), null);
@@ -29,6 +28,35 @@ test("protectedRoomOf: params.room of a refusal room.protected only", () => {
   assert.equal(protectedRoomOf(new ApiError(403, { error_id: "room.protected", params: {} })), null);
   assert.equal(protectedRoomOf(new ApiError(403, { error_id: "access.denied", params: { room: TOP } })), null);
   assert.equal(protectedRoomOf(null), null);
+  const e = new ApiError(403, { error_id: "room.protected", params: { room: TOP } });
+  assert.equal(protectedRoomOf(e, TOP.toUpperCase()), null, "the object at hand is the room: no link to where the person is");
+  assert.equal(protectedRoomOf(e, O), TOP);
+});
+
+test("unreadable: only 403 and 404 mean a room one cannot read", () => {
+  assert.equal(unreadable(new ApiError(403, {})), true);
+  assert.equal(unreadable(new ApiError(404, {})), true);
+  assert.equal(unreadable(new ApiError(500, {})), false);
+  assert.equal(unreadable(new ApiError(502, {})), false);
+  assert.equal(unreadable(new TypeError("network failure")), false);
+  assert.equal(unreadable(new SyntaxError("not JSON")), false);
+});
+
+test("ProtectedLineGate: nothing before the types are known, never for a room, the latest answer, nothing without the field, gone when it goes", () => {
+  const run = (steps) => { const out = []; const g = new ProtectedLineGate((r) => out.push(r)); for (const [k, v] of steps) g[k](v); return { out, g }; };
+  const by = (room) => ({ id: O, ...(room ? { protectedBy: room } : {}) });
+  const OTHER = "44444444-4444-4444-8444-444444444444";
+  assert.deepEqual(run([["object", by(TOP)]]).out, [], "types not known yet: nothing");
+  assert.deepEqual(run([["object", by(TOP)], ["types", false]]).out, [TOP]);
+  assert.deepEqual(run([["types", false], ["object", by(TOP)]]).out, [TOP], "either order");
+  assert.deepEqual(run([["object", by(TOP)], ["types", true]]).out, [], "a room has its block");
+  assert.deepEqual(run([["object", by(TOP)], ["types", true], ["object", by(OTHER)]]).out, []);
+  assert.deepEqual(run([["object", by(TOP)], ["object", by(OTHER)], ["types", false]]).out, [OTHER], "the latest answer counts");
+  assert.deepEqual(run([["object", by(null)], ["types", false], ["object", by(null)]]).out, [], "without the field: nothing, so nothing is read");
+  const { out, g } = run([["types", false], ["object", by(TOP)], ["object", by(OTHER)], ["object", by(null)], ["object", by(null)]]);
+  assert.deepEqual(out, [TOP, OTHER, null], "follows the answers; the field gone takes the line away once");
+  assert.equal(g.shown, null);
+  assert.deepEqual(run([["types", false], ["object", by(TOP)], ["object", by(TOP)]]).out, [TOP, TOP], "read again: the same room is read again (its time may have changed)");
 });
 
 test("objectStatusKey: titled, untitled, unreadable; with and without the time; under a refusal never the time", () => {
@@ -84,6 +112,7 @@ test("<base-protected-by>: a readable room: its name as a link to its object, si
   assert.doesNotMatch(text(b), re(TOP));
   assert.equal(find(b, (e) => e.getAttribute("role") === "status" || e.hasAttribute("aria-live")).length, 0);
   assert.equal(find(b, (e) => e.localName === "fluent-button").length, 0, "no buttons: the protection is changed on the room's page");
+  assert.equal(find(b, (e) => ["p", "div"].includes(e.localName)).length, 0, "inline content: it may stand in a span");
   assert.deepEqual(b.api.calls.map((c) => c.path).sort(), [`/v1/objects/${TOP}`, `/v1/rooms/${TOP}`], "one read of each, no more");
 });
 
@@ -100,6 +129,22 @@ test("<base-protected-by>: a room one cannot read: its own text, no link, never 
   assert.equal(links(b).length, 0);
   assert.doesNotMatch(text(b), re(TOP));
   assert.deepEqual(b.state, { room: TOP, readable: false, title: null, at: null });
+});
+
+test("<base-protected-by>: a read of the room's object failing otherwise (5xx, no answer): a room, with the time, not called unreadable", async () => {
+  const b = line({ [`GET /v1/objects/${TOP}`]: { status: 503, body: { error_id: "server.unavailable" } }, [`GET /v1/rooms/${TOP}`]: roomProt });
+  await b.load();
+  assert.equal(text(b), `🔒 Write-protected by a room since ${when()}.`);
+  assert.equal(links(b).length, 0);
+  assert.doesNotMatch(text(b), re(TOP));
+  const n = line({ [`GET /v1/objects/${TOP}`]: () => { throw new TypeError("network failure"); }, [`GET /v1/rooms/${TOP}`]: denied });
+  n.t = de;
+  await n.load();
+  assert.equal(text(n), "🔒 Schreibgeschützt durch einen Raum.");
+  const r = protectedRefusal(refusal(), { api: fakeApi({ [`GET /v1/objects/${TOP}`]: { status: 500, body: {} } }) });
+  await r.load();
+  assert.equal(r.hidden, true, "under a refusal: no link to give, nothing shown");
+  assert.equal(text(r), "");
 });
 
 test("<base-protected-by>: a readable room without a title (its name is its id): a room, no id, not called unreadable", async () => {
@@ -135,6 +180,26 @@ test("<base-protected-by>: the object read again: another room is read and shown
   assert.equal(b.state, null);
 });
 
+test("<base-protected-by>: show(another room): the old room is neither named nor linked while the new one is read; the same room keeps its line", async () => {
+  const OTHER = "44444444-4444-4444-8444-444444444444";
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const b = line({ [`GET /v1/objects/${TOP}`]: roomObj("Archive"), [`GET /v1/rooms/${TOP}`]: denied,
+    [`GET /v1/objects/${OTHER}`]: async () => { await slow; return { body: { id: OTHER, parts: [{ type: "base:Room", attributes: { name: "Vault" } }] } }; },
+    [`GET /v1/rooms/${OTHER}`]: denied });
+  await b.load();
+  const again = b.show(TOP);
+  assert.equal(text(b), "🔒 Write-protected by the room Archive.", "a re-read of the same room keeps the line");
+  await again;
+  const next = b.show(OTHER);
+  assert.equal(b.hidden, true);
+  assert.doesNotMatch(text(b), /Archive/);
+  assert.equal(links(b).length, 0);
+  release();
+  await next;
+  assert.equal(text(b), "🔒 Write-protected by the room Vault.");
+});
+
 test("<base-protected-by>: an older read answering after a newer one is dropped", async () => {
   let release;
   const slow = new Promise((r) => { release = r; });
@@ -160,6 +225,16 @@ test("protectedRefusal: a link to the protecting room, without the time, only it
   assert.equal(links(b)[0].getAttribute("href"), `#a=_id&n=o:${TOP}`);
   assert.deepEqual(api.calls.map((c) => c.path), [`/v1/objects/${TOP}`]);
   assert.doesNotMatch(text(b), re(TOP));
+});
+
+test("protectedRefusal: hidden until it has something to show; none for the object at hand", async () => {
+  const api = fakeApi({ [`GET /v1/objects/${TOP}`]: roomObj("Archive") });
+  const b = protectedRefusal(refusal(), { api });
+  assert.equal(b.hidden, true, "no margin, no empty line while the room is read");
+  await b.load();
+  assert.equal(b.hidden, false);
+  assert.equal(protectedRefusal(refusal(), { api, self: TOP }), null, "a protected room written from its own page");
+  assert.ok(protectedRefusal(refusal(), { api, self: O }));
 });
 
 test("protectedRefusal: a room one cannot read adds nothing (the refusal says the rest); other failures none", async () => {
@@ -206,6 +281,20 @@ test("the object form: a save refused with room.protected keeps the server's tex
   await f.save().catch(() => {});
   assert.equal(find(f, (e) => e.localName === "base-protected-by").length, 0);
 });
+
+test("the object form: a protected room saved from its own form gets no link to itself", async () => {
+  const f = document.createElement("base-object-form");
+  f.api = fakeApi({ [`GET /v1/types/base%3ARoom`]: { body: { type: { name: "base:Room", attributes: [{ name: "name", vt: { kind: "string" } }] }, references: [] } },
+    [`GET /v1/objects/${TOP}/locks`]: { body: { locks: [] } },
+    [`GET /v1/objects/${TOP}`]: { body: { id: TOP, _version: 2, parts: [{ type: "base:Room", attributes: { name: "Archive" } }], types: [{ type: "base:Room" }] } },
+    "POST /v1/orders": { status: 403, body: refusalBody() } });
+  document.connect(f);
+  await f.edit(TOP);
+  f.setValue("base:Room.name", "Vault");
+  await f.save();
+  assert.match(text(f), /The room is write-protected\./);
+  assert.equal(find(f, (e) => e.localName === "base-protected-by").length, 0);
+});
 function refusalBody() { return { error_id: "room.protected", description: "The room is write-protected.", hint: "Ask someone who may remove the protection.", params: { room: TOP, art: "write" } }; }
 
 // ---- the frame and the folder block ----
@@ -213,14 +302,24 @@ test("the frame: the line in the Details only from protectedBy, not for rooms, u
   const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
   assert.match(frame, /return el\("div", \{\}, guarded\.box, box, protection\.box, seats\.box\);/, "at the top of the Details");
   assert.match(frame, /const guarded = protectedBy\(object\);/, "from the answer the Details tab read (no read of its own)");
-  assert.match(frame, /const by = protectedByOf\(o\);/);
-  assert.match(frame, /room = typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\);/, "a room has its block instead");
-  assert.match(frame, /offers\(o\); guarded\.update\(o\);/, "follows when the object is read again");
-  assert.match(frame, /hint \? el\("div", \{ class: "error-hint" \}, hint\) : null, refusalRoom\(e\)\);/, "errorView: operations and the rest");
-  assert.match(frame, /describeFailure\(e, T\)\),\n\s+refusalRoom\(e\),/, "the refusal of a delete");
+  assert.match(frame, /const gate = new ProtectedLineGate\(/, "the decision is the tested gate's");
+  assert.match(frame, /update: \(o\) => gate\.object\(o\)/);
+  assert.match(frame, /gate\.object\(o\); gate\.types\(typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)\);/, "module room types count");
+  assert.doesNotMatch(frame, /protectedByOf/, "the frame does not decide itself");
+  assert.match(frame, /const n = \+\+rereads;/);
+  assert.match(frame, /if \(!stale\(\) && n === rereads\) \{ offers\(o\); guarded\.update\(o\); \}/, "an older re-read never wins over a newer one");
+  assert.match(frame, /link \? refusalRoom\(e, self\) : null\);/, "errorView: pages, lists and the rest");
+  assert.match(frame, /describeFailure\(e, T\)\),\n\s+refusalRoom\(e, id\),/, "the refusal of a delete, not for the object itself");
+  // operations: the link beside the live region, not in it, and cleared at the next run
+  const action = frame.slice(frame.indexOf("class BaseAction"), frame.indexOf('customElements.define("base-action"'));
+  assert.match(action, /this\.append\(this\.btn, this\.msg, this\.roomLine, this\.out\);/);
+  assert.match(action, /this\.msg\.replaceChildren\(errorView\(e, "span", \{ link: false \}\)\);/);
+  assert.match(action, /this\.roomLine\.replaceChildren\(refusalRoom\(e, this\.context\?\.id \?\? null\) \?\? ""\);/);
+  assert.ok(action.indexOf("this.roomLine?.replaceChildren();") < action.indexOf("splitOp("), "cleared first thing in run()");
   const folder = readFileSync(new URL("../components/folder.js", import.meta.url), "utf8");
   assert.match(folder, /this\.#actionRoom = this\.#protectedRoom\(e\);/, "filing and moving in folders");
-  assert.match(folder, /this\.#describe\(e\)\),\n\s+this\.#protectedRoom\(e\),/, "the refusal of a delete in a folder");
+  assert.match(folder, /this\.#describe\(e\)\),\n\s+this\.#protectedRoom\(e, item\.id\),/, "the refusal of a delete in a folder");
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-  assert.match(html, /base-protected-by \.rp-line \{ margin: 0; overflow-wrap: anywhere; \}/, "wraps on narrow screens");
+  assert.match(html, /base-protected-by \.rp-line \{ overflow-wrap: anywhere; \}/, "wraps on narrow screens");
+  assert.match(html, /\[hidden\] \{ display: none !important; \}/, "hidden wins over display: block (no margin while empty)");
 });

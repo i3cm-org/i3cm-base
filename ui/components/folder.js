@@ -102,6 +102,7 @@ export class BaseFolder extends HTMLElement {
   #dialogItem = null;     // the entry the dialog is about (another selection closes it)
   #actionError = null;
   #actionRoom = null;    // the link to the protecting room under a refusal `room.protected`
+  #statusRoom = null;    // the same under a refusal said in the result line: { text, node }, shown while that text stands
   #batch = null;
   #uploadView = null;     // the rows of the batch shown: { batch, list, rows, halt, haltText }
   #menu = null;           // { area, groups }
@@ -558,7 +559,13 @@ export class BaseFolder extends HTMLElement {
   #busyAct() { return !!this.#list?.loading || this.#acting; }
   #describe(e) { return describeFailure(e, this.#t); }
   /** The link to the protecting room under a refusal `room.protected` (components/room-protect.js), or null. */
-  #protectedRoom(e) { return protectedRefusal(e, { api: this.#api, t: this.#t }); }
+  #protectedRoom(e, self = null) { return protectedRefusal(e, { api: this.#api, t: this.#t, self }); }
+  /** A refusal said in the result line, with the link to a protecting room while it stands there. */
+  #sayRefused(e) {
+    const text = this.#describe(e), node = this.#protectedRoom(e);
+    this.#statusRoom = node ? { text, node } : null;
+    this.#say(text);
+  }
 
   /** The actions of the area (`tree` or `list`) as `{id, label, group}`. */
   #actions(area) {
@@ -770,7 +777,7 @@ export class BaseFolder extends HTMLElement {
       await this.#api(`/v1/folders/${enc(u.folder)}/items`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ object: u.object }) });
     } catch (e) {
       // the server's text where the result stood; the button is gone, the focus goes to the list
-      this.#status = this.#describe(e); this.render(); this.#focusList(); return;
+      this.#sayRefused(e); this.#focusList(); return;
     }
     this.#wrote(u.folder);
     await this.#loadList(true);
@@ -812,7 +819,7 @@ export class BaseFolder extends HTMLElement {
     const ids = this.#rowIds();
     let done;
     try { done = await readAnswer(await this.#api(path, { method: "DELETE" })); }
-    catch (e) { if (still()) await this.#deleteRefused(e, item); else this.#say(this.#describe(e)); return; }
+    catch (e) { if (still()) await this.#deleteRefused(e, item); else this.#sayRefused(e); return; }
     if (done === undefined && !(await objectGone(this.#api, path))) { if (still()) await this.#deleteRefused(unreadable(), item); return; }
     await this.#deleted(item, ids);
   }
@@ -842,7 +849,7 @@ export class BaseFolder extends HTMLElement {
       const box = el("div", { class: "of-note bf-dialog", role: "group", "aria-label": T("Delete object…"),
         onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); done(); } } },
       el("div", { class: "error", role: "alert" }, this.#describe(e)),
-      this.#protectedRoom(e),
+      this.#protectedRoom(e, item.id),
       inFolders ? el("div", {}, inFolders) : null,
       view ? blockersList({ api: this.#api, T, id: item.id, view, signal: paging.signal, cancel }) : null,
       el("div", { class: "of-bar" }, cancel));
@@ -1619,7 +1626,9 @@ export class BaseFolder extends HTMLElement {
     box.append(this.#keep(this.#errorEl ??= el("div", { class: "error", role: "alert" }), this.#actionError ?? ""));
     if (this.#actionError && this.#actionRoom) box.append(this.#actionRoom);
     // the result of an own action; "Undo" beside it (not inside the live region)
-    box.append(el("div", { class: "bf-result" }, status,
+    // the link stays only while the refusal it belongs to is the result line
+    if (this.#statusRoom && this.#statusRoom.text !== this.#status) this.#statusRoom = null;
+    box.append(el("div", { class: "bf-result" }, status, this.#statusRoom?.node ?? null,
       this.#undo ? el("fluent-button", { size: "small", "data-key": "undo", onclick: () => this.#run("undo") }, T("Undo")) : null));
     box.append(this.#uploads ??= el("div", { class: "bf-uploads" }));
     this.#renderUploads();

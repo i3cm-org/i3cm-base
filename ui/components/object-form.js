@@ -358,7 +358,7 @@ export class BaseObjectForm extends HTMLElement {
     }
     this.#errors = errorsByField(e, { known: new Set(this.#fields.map((f) => f.key)), id: this.#id });
     if (!Object.keys(this.#errors.fields).length && !this.#errors.general.length) this.#errors.general.push(this.#msg(e));
-    this.#refusal = protectedRefusal(e, { api: this.api, t: this.t, lang: this.lang });
+    this.#refusal = protectedRefusal(e, { api: this.api, t: this.t, lang: this.lang, self: this.#id });
   }
 
   /** After a conflict: take their value for a field (mine stays otherwise). */

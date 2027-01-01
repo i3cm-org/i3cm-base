@@ -45,7 +45,7 @@ import { serverFeatures, forgetFeatures, hasFeature } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
 import { aspectTreeNav, treeAspects, treeDetail, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon, typesOfObject } from "./lib/seats.js";
-import { ProtectionCache, RoomMarks, roomTypes, ROOM_ONLY, PROTECT_FEATURE, protectedByOf } from "./lib/room-protect.js";
+import { ProtectionCache, RoomMarks, roomTypes, ROOM_ONLY, PROTECT_FEATURE, ProtectedLineGate } from "./lib/room-protect.js";
 import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
 
 const PAGE = 50;
@@ -815,13 +815,17 @@ class BaseAction extends HTMLElement {
     this.textContent = "";
     this.btn = el("fluent-button", { appearance: this.getAttribute("appearance") || "outline", onclick: () => this.run() }, label);
     this.msg = el("span", { class: "action-msg", role: "status" });
+    // the link to a protecting room under a refusal: beside the message, not in its live region
+    // (a link that comes later would say the refusal again)
+    this.roomLine = el("span", { class: "action-room" });
     this.out = actionResult(this.getAttribute("op"), this.api);
-    this.append(this.btn, this.msg, this.out);
+    this.append(this.btn, this.msg, this.roomLine, this.out);
     if (this._pending !== undefined) { this.out.result = this._pending; this._pending = undefined; }
   }
   /** Show an answer of the operation (also after the frame showed the node again). */
   set result(answer) { if (this.out) this.out.result = answer; else this._pending = answer; }
   async run() {
+    this.roomLine?.replaceChildren();
     const name = splitOp(this.getAttribute("op"));
     if (!name) { this.msg.textContent = "op must be module/op"; return; }
     const [module, op] = name;
@@ -841,7 +845,8 @@ class BaseAction extends HTMLElement {
       this.result = result;
       this.dispatchEvent(new CustomEvent("done", { detail: result, bubbles: true }));
     } catch (e) {
-      this.msg.replaceChildren(errorView(e, "span"));
+      this.msg.replaceChildren(errorView(e, "span", { link: false }));
+      this.roomLine.replaceChildren(refusalRoom(e, this.context?.id ?? null) ?? "");
       this.dispatchEvent(new CustomEvent("failed", { detail: e.message, bubbles: true }));
     } finally { this.btn.disabled = false; }
   }
@@ -935,14 +940,15 @@ function textsOf(ns) {
 }
 /**
  * An error as shown in the frame: the message and, below it, the next step (`hint`); a refusal
- * `room.protected` also links the protecting room (components/room-protect.js).
+ * `room.protected` also links the protecting room (components/room-protect.js) unless `link` is
+ * false (the caller puts it elsewhere) or the room is `self`, the object at hand.
  */
-function errorView(e, tag = "div") {
+function errorView(e, tag = "div", { link = true, self = null } = {}) {
   const hint = e?.hint ?? null;
-  return el(tag, { class: "error" }, e?.message ?? String(e), hint ? el("div", { class: "error-hint" }, hint) : null, refusalRoom(e));
+  return el(tag, { class: "error" }, e?.message ?? String(e), hint ? el("div", { class: "error-hint" }, hint) : null, link ? refusalRoom(e, self) : null);
 }
-/** The link to the protecting room under a refusal `room.protected`, or null. */
-const refusalRoom = (e) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en" });
+/** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
+const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
 function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;
@@ -1679,6 +1685,8 @@ function detailsView(detail, id) {
   // seats); after a write there the attributes are read again (derived fields), unless a form is
   // open or another node is shown by the time the answer comes
   const stale = () => !!formOpen() || current !== here;
+  // counts the reads of the object after a change of protection (detailsChanged)
+  let rereads = 0;
   const seats = objectSeats(id, here, object, () => (stale() ? null : nodeDetail(here.aspect, here.entry.node).then((d) => { if (stale()) return; detail = d; show(); }, () => {})));
   const edit = () => {
     // an open confirmation does not survive the form
@@ -1701,7 +1709,9 @@ function detailsView(detail, id) {
   // open, or another node shown, nothing (the frame's listener calls it)
   detailsChanged = () => {
     if (stale()) return;
-    api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!stale()) { offers(o); guarded.update(o); } }, () => {});
+    // reads may overlap (two changes in a row): only the answer of the newest counts
+    const n = ++rereads;
+    api(`/v1/objects/${encodeURIComponent(id)}`).then((r) => r.json()).then((o) => { if (!stale() && n === rereads) { offers(o); guarded.update(o); } }, () => {});
   };
   const protection = roomProtection(id, object);
   const guarded = protectedBy(object);
@@ -1741,28 +1751,22 @@ function roomProtection(id, object) {
  */
 function protectedBy(object) {
   const box = el("div", { class: "object-protect" });
-  // `room`: null until the types are known, then whether the object is a room
-  let line = null, room = null, latest = null;
-  const update = (o) => {
-    latest = o;
-    if (room !== false) return;
-    const by = protectedByOf(o);
-    if (!by && !line) return;
+  let line = null;
+  // the decision is lib/room-protect.js's: the line only for an object that is not a room, from
+  // `protectedBy` of the latest answer; here only what it shows
+  const gate = new ProtectedLineGate((by) => {
     if (!line) {
       line = document.createElement("base-protected-by");
       line.t = T; line.lang = navigator.language || "en";
-      box.append(line);
       line.setAttribute("room", by);
+      box.append(line);
       line.api = api;
       return;
     }
     line.show(by);
-  };
-  Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => {
-    room = typesOfObject(o).some((t) => rooms.has(t));
-    update(latest ?? o);
-  }, () => {});
-  return { box, update };
+  });
+  Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => { gate.object(o); gate.types(typesOfObject(o).some((t) => rooms.has(t))); }, () => {});
+  return { box, update: (o) => gate.object(o) };
 }
 /**
  * The sections "Seats" below the details of an object (lib/seats.js, components/room-seats.js):
@@ -1814,7 +1818,7 @@ async function askDelete(id, here, slot, button, editButton = null) {
     // the folders the object lies in (a server with folders names them; they never stand in the way)
     const inFolders = folderLine(folderCount(e), T);
     const box = el("div", { class: "of-note" }, el("div", { class: "error", role: "alert" }, describeFailure(e, T)),
-      refusalRoom(e),
+      refusalRoom(e, id),
       inFolders ? el("div", {}, inFolders) : "",
       view ? blockersList(id, view, paging.signal, cancel) : "", el("div", { class: "of-bar" }, cancel));
     // Escape closes the refusal as it closes the confirmation

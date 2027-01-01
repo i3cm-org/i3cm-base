@@ -3,7 +3,7 @@ import { frameTexts, fill } from "../lib/frame-texts.js";
 import { hasFeature } from "../lib/features.js";
 import { describeFailure } from "../lib/failure.js";
 import { objectHref } from "../lib/i3cm-ui.js";
-import { PROTECT_FEATURE, protectionOf, protectActions, protectRequest, statusKey, splitAt, timeText, roomTitle, objectStatusKey, protectedRoomOf } from "../lib/room-protect.js";
+import { PROTECT_FEATURE, protectionOf, protectActions, protectRequest, statusKey, splitAt, timeText, roomTitle, objectStatusKey, protectedRoomOf, unreadable } from "../lib/room-protect.js";
 
 const enc = encodeURIComponent;
 const LOCK = "🔒";
@@ -305,13 +305,15 @@ customElements.define("base-room-protect", BaseRoomProtect);
  * <base-protected-by room="<id>">: the line of an object that a protected room keeps from being
  * written (`protectedBy` of the object's answer; the frame never works it out itself): a lock and
  * "Write-protected by the room <room> since …", the room's title as a link to its object (read
- * with GET /v1/objects/{room}, the time with GET /v1/rooms/{room}); "a room" when it has no title,
- * "a room you cannot read" when its object cannot be read; never its id. No buttons: the
+ * with GET /v1/objects/{room}, the time with GET /v1/rooms/{room}); "a room" when it has no title
+ * or its object could not be read for another reason, "a room you cannot read" when that read is
+ * refused (403, 404); never its id. The line is inline content (it may stand in a span). No buttons: the
  * protection is changed on the room's page. Attribute `refusal`: the line under a refusal
  * `room.protected`, without the time (only the object is read) and only when there is a link to
  * give (the refusal says the rest). Properties: `api`, `t`, `lang`, `state` (read only: `{ room,
  * readable, title, at }` or null). Methods: `load()` (reads the room again), `show(room)` (another
- * room, or none: the line goes). Not a live region: it is read where it stands.
+ * room, or none: the line goes; the old room is not named while the new one is read). Not a live
+ * region: it is read where it stands. While nothing is shown it is hidden and empty.
  */
 export class BaseProtectedBy extends HTMLElement {
   #t = frameTexts;
@@ -333,11 +335,16 @@ export class BaseProtectedBy extends HTMLElement {
   get state() { return this.#state; }
 
   // moved within a form that is drawn anew: what was read (or is being read) stays
-  connectedCallback() { if (this.#api && !this.#state && !this.#reading) this.load(); }
+  connectedCallback() {
+    if (!this.#state) this.hidden = true;
+    if (this.#api && !this.#state && !this.#reading) this.load();
+  }
 
   /** Another protecting room (the object was read again), or none: the line goes. */
   show(room) {
     if (!room) { this.removeAttribute("room"); this.#gen++; this.#state = null; this.#reading = null; this.render(); return Promise.resolve(); }
+    // another room: the old one is not named (nor linked) while the new one is read
+    if (this.#state && String(this.#state.room).toLowerCase() !== String(room).toLowerCase()) { this.#state = null; this.render(); }
     this.setAttribute("room", room);
     return this.load();
   }
@@ -348,8 +355,8 @@ export class BaseProtectedBy extends HTMLElement {
     if (!room || typeof api !== "function") return Promise.resolve();
     const gen = ++this.#gen;
     const p = Promise.all([
-      // read, or not readable (no title is claimed then, and the id is never shown)
-      api(`/v1/objects/${enc(room)}`).then((r) => r.json()).then((o) => ({ title: roomTitle(o, room) }), () => null),
+      // read; refused (not readable); or failed otherwise (named without a title). The id is never shown.
+      api(`/v1/objects/${enc(room)}`).then((r) => r.json()).then((o) => ({ title: roomTitle(o, room) }), (e) => (unreadable(e) ? null : { title: null })),
       this.refusal ? null : api(`/v1/rooms/${enc(room)}`).then((r) => r.json()).then((a) => protectionOf(a, room)?.at ?? null, () => null),
     ]).then(([obj, at]) => {
       if (gen !== this.#gen) return;
@@ -380,7 +387,7 @@ export class BaseProtectedBy extends HTMLElement {
     const key = objectStatusKey({ ...this.#kind(), at: s.at, refusal: this.refusal });
     const [before, rest] = splitAt(fill(this.#t(key), { time: timeText(s.at, this.lang) }), "room");
     const link = rest == null ? null : this.#linked() ? el("a", { href: objectHref(s.room) }, s.title) : s.title;
-    this.replaceChildren(el("p", { class: "rp-line" },
+    this.replaceChildren(el("span", { class: "rp-line" },
       el("span", { class: "rp-lock", "aria-hidden": "true" }, LOCK), " ", before, link, rest ?? ""));
   }
 }
@@ -389,15 +396,17 @@ customElements.define("base-protected-by", BaseProtectedBy);
 
 /**
  * The line under a refusal `room.protected`: a <base-protected-by refusal> of `params.room`, which
- * links the protecting room when the caller reads it (else it stays empty), or null for any other
- * failure. The refusal's own text (description and hint) is shown as before.
+ * links the protecting room when the caller reads it (else it stays empty and hidden), or null for
+ * any other failure and when the room is `self`, the object at hand. The refusal's own text
+ * (description and hint) is shown as before.
  */
-export function protectedRefusal(e, { api, t, lang } = {}) {
-  const room = protectedRoomOf(e);
+export function protectedRefusal(e, { api, t, lang, self = null } = {}) {
+  const room = protectedRoomOf(e, self);
   if (!room || typeof api !== "function") return null;
   const b = document.createElement("base-protected-by");
   b.setAttribute("room", room);
   b.setAttribute("refusal", "");
+  b.hidden = true;
   b.t = t; b.lang = lang;
   b.api = api;
   return b;
