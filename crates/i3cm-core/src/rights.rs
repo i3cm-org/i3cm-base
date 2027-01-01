@@ -261,12 +261,14 @@ impl Subject {
     }
 
     /// The protected room on one of `places` that keeps `art` from counting there, if any (none
-    /// for the arts free under protection and for the kernel).
+    /// for the arts free under protection and for the kernel): on the first path through a
+    /// protected room, the nearest protected room (the room itself first, then upwards), as
+    /// `GET /v1/rooms/{id}` names it in `protectedBy`.
     pub fn protecting(&self, art: Art, places: &Places) -> Option<Uuid> {
         if self.protected.is_empty() || art.free_under_protection() || self.account.is_nil() {
             return None;
         }
-        places.iter().flat_map(|p| p.iter()).find(|r| self.protected.contains(r)).copied()
+        places.iter().find_map(|p| p.iter().rev().find(|r| self.protected.contains(r)).copied())
     }
 
     /// Whether the path (a room with its ancestors) runs through a protected room.

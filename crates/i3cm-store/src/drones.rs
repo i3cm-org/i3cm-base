@@ -902,6 +902,13 @@ impl Store {
         if !self.hidden_seen(c, ctx, id, &path).await? {
             return Ok(false);
         }
+        // a write-protected object: every art but those free under protection is refused,
+        // whatever a path outside says (attach, hide, place and remove included; `hide` is free
+        // under protection only for seeing hidden objects)
+        let guarded = if art == Art::Hide { Art::Write } else { art };
+        if self.object_protection(c, ctx, guarded, id).await?.is_some() {
+            return Ok(false);
+        }
         // hide: reading the object, and the right on one of its types in one of its rooms
         if art == Art::Hide {
             if !self.readable_on(c, ctx, id).await? {

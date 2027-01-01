@@ -1623,8 +1623,9 @@ the caller neither reads nor may protect is `room.unknown`.
 * **A protected room on the path of a placement** (the room itself or a room above it) makes that
   placement count for `read`, `history` and `derive` only (and for `protect`, so the protection can
   be lifted). Every other art, `write`, `create`, `place`, `remove`, `delete`, `grant`, `freeze`
-  and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room,
-  `params.art` the art, further params of the refusal (`type`, `op_index`) as they come. A caller
+  and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room
+  (the nearest protected room on the path, the room itself first, as `protectedBy` names it where
+  protected rooms lie inside each other), `params.art` the art, further params of the refusal (`type`, `op_index`) as they come. A caller
   who would lack the right anyway gets the usual refusal. Seeing hidden objects stays.
 * The protected room itself is neither renamed, written, moved nor deleted; a room below it is not
   created, moved or deleted. A room above it may be moved, and the protection goes with the room.
@@ -1632,17 +1633,23 @@ the caller neither reads nor may protect is `room.unknown`.
   of its own placements (created, placed or moved there; `origin` `own` in `placements`) lies
   outside every protected area and at least one of its placements lies in one; every art but
   those free under protection is then refused with `room.protected`, whatever rights the caller
-  holds elsewhere. A placement a module's placement rule made (`rule`) or one the object has
+  holds elsewhere: writing, attaching a type (`create`), deleting, freezing, hiding and showing
+  again (`hide`), a write lock (also one an annotation would allow), and placing or moving it
+  into any other room (`place`, also an unprotected one: an own placement there would lift the
+  protection). Module code's `may()` answers `false` for these arts. A placement a module's placement rule made (`rule`) or one the object has
   through its whole (`whole`, see [Parts](#parts)) lies outside a protection without lifting it:
   it is no way around the protection. An object with an own placement outside every protected
   area is not write-protected; it is written through the rights of its placements outside the
   protected areas (the rights inside one do not count), the check runs per placement as before.
+  Placement rules still pass over what would take an object into or out of a protected area (see
+  below); a rule's placement outside leaves the protection as it is.
 * `GET /v1/objects/{id}` answers `protectedBy` (feature `object-protected-by`): the protected room
   that keeps the object from being written by the rule above, absent when it is not
   write-protected. It is the same for every caller (whether the caller may write is `_may`) and
   comes from the same rule the write check applies, so a refusal names it as `params.room`. A
   protected room names itself, a room below it the protected room above. With several protected
-  rooms it names the nearest protected room on the path of the object's first own placement, or,
+  rooms it names the nearest protected room (a protected room inside a protected room names the
+  inner one) on the path of the object's first own placement, or,
   with no own placement in a protected area, of its first placement lying in one.
 * It binds every caller, the guardian role, agents, drones, modules' carriers and module code
   (an operation of a hook that writes inside a protection fails with `room.protected`), but not

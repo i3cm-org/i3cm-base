@@ -65,6 +65,22 @@ impl Store {
         Ok(protected_by(&s.protected, id, &st))
     }
 
+    /// `may`, the answer of a check that did not look at the protection of object `id`, unless
+    /// the object is write-protected for `art` ([`Store::object_protection`]): then `false`, with
+    /// the protecting room noted, so that the refusal is `room.protected`.
+    pub(crate) async fn unless_protected<C: GenericClient>(&self, c: &C, ctx: &Ctx, art: Art, id: Uuid, may: bool) -> Result<bool> {
+        if !may {
+            return Ok(false);
+        }
+        match self.object_protection(c, ctx, art, id).await? {
+            Some(room) => {
+                ctx.subject.note_protect_hit(room, art);
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// The protected rooms of the tenant, whoever asks (the kernel's own context carries none).
     pub(crate) async fn protected_rooms<C: GenericClient>(&self, c: &C, ctx: &Ctx) -> Result<Vec<Uuid>> {
         if !ctx.subject.account.is_nil() {

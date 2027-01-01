@@ -14,6 +14,14 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   placement rule or its whole puts it into an unprotected room. Deleting a whole elsewhere is
   refused as before for a part lying inside by a placement of its own; a rule's placement outside
   no longer lets that delete through.
+- **Changed: a write-protected object is not placed elsewhere.** `place` and `move` of an object
+  protected by the rule above into any other room, an unprotected one included, are refused with
+  `room.protected` (`art` `place`), as are attaching a type, hiding or showing it again, a write
+  lock through an attachable type and reporting a failed attempt without a lock; module code's
+  `may()` answers `false` for them. Placement rules act as before.
+- **Changed: `params.room` of `room.protected` names the nearest protected room.** Where protected
+  rooms lie inside each other, a refusal named the outermost one; it now names the nearest one on
+  the path, the same room `protectedBy` of rooms and objects names.
 - **Added: `protectedBy` on objects.** `GET /v1/objects/{id}` (and `POST /v1/objects/batch`) name
   the protected room that keeps a write-protected object from being written, the same for every
   caller and the same room a refusal names in `params.room`; absent when the object is not

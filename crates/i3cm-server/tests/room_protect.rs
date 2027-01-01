@@ -6,6 +6,7 @@
 //! there does not lift the protection.
 
 use i3cm_client::{Client, ClientError, Order};
+use i3cm_core::catalog::Art;
 use i3cm_core::{Catalog, Model};
 use i3cm_server::{EmbeddedDb, serve};
 use i3cm_store::Store;
@@ -52,10 +53,10 @@ fn db_url() -> String {
 /// The kernel catalog plus a module `rp` with a room `desk`: documents with content, a text and
 /// a derived text, parts of other documents (`whole`) and pointing to others (`see`, both ends
 /// data), a type `rp:Tag` without attributes, cards (`rp:Card`) that a placement rule puts into
-/// `desk` when their title is `pinned`, and a room kind `rp:box` with a seat `member` filled
+/// `desk` when their title is `pinned`, notes (`rp:Note`) attached to cards, and a room kind `rp:box` with a seat `member` filled
 /// by grant. Profiles: `rp:writer` (every art on documents and rooms but `grant`), `rp:keeper`
-/// (`protect` on rooms), `rp:reader` (reading) and `rp:editor` (reading and writing, no
-/// `derive`) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
+/// (`protect` on rooms), `rp:reader` (reading), `rp:editor` (reading and writing, no
+/// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
 /// `rp:system` writes documents, rooms and cards in `desk`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
@@ -77,6 +78,11 @@ fn model() -> Model {
             "attributes": [{"name": "title", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false},
                 {"name": "note", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
             "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Note", "ns": "rp", "local": "Note", "abstract": false, "extends": null,
+            "attributes": [], "requires": {"mode": "any", "types": ["rp:Card"]}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
         .unwrap(),
     );
     for (name, end, back, part, mutual) in [("rp:Doc.whole", "whole", "parts", true, false), ("rp:Doc.see", "see", "seenBy", false, true)] {
@@ -103,6 +109,7 @@ fn model() -> Model {
                 {"name": "rp:reader", "rights": [{"sign": "+", "art": ["read"], "types": ["rp:Doc", "base:Room"]}]},
                 {"name": "rp:editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["rp:Doc", "base:Room"]}]},
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
+                {"name": "rp:annotator", "rights": [{"sign": "+", "art": ["read", "create"], "types": ["rp:Card", "rp:Note", "base:Room"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
                     {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"},
@@ -317,7 +324,8 @@ async fn every_writing_art_is_refused_under_protection() {
         ("freeze", one(|o| o.freeze(d)), a),
         ("hide", one(|o| o.hide(d, None)), a),
         ("place", one(|o| o.place(outside, a)), a),
-        ("remove", one(|o| o.move_to(d, other)), a),
+        // a move places the write-protected object elsewhere first
+        ("place", one(|o| o.move_to(d, other)), a),
         // the protected room itself: renamed, deleted, moved; its sub room
         ("write", one(|o| o.update(a, json!({"base:Room": {"name": "renamed"}}))), a),
         ("delete", one(|o| o.delete(sub)), a),
@@ -745,4 +753,104 @@ async fn a_wholes_placement_does_not_lift_a_protection() {
     assert_eq!(env.protected_by(&p, part2).await, None);
     assert_eq!(refused_update(&p, whole2, "the whole inside").await, a.to_string());
     assert_eq!(env.protected_by(&p, whole2).await, Some(a.to_string()));
+}
+
+impl Env {
+    /// What `may(id, art[@only])` of module code answers for `account` (as `_may` is computed).
+    async fn may(&self, account: Uuid, id: Uuid, art: Art, only: Option<&str>) -> bool {
+        let c = self.store.client().await.unwrap();
+        let ctx = self.store.ctx(self.tenant, account).await.unwrap();
+        self.store.may_on(&**c, &ctx, id, art, only).await.unwrap()
+    }
+
+    /// A pinned card made in `desk` (the rule `pinned` places it there) and moved into `room`:
+    /// its own placement in `room`, the rule's in `desk`.
+    async fn pinned_card(&self, room: Uuid) -> Uuid {
+        let desk = self.admin.rooms().await.unwrap()["desk"];
+        let card =
+            self.admin.order(&one(|o| o.create("c", Some(desk), json!({"rp:Card": {"title": "pinned"}})))).await.unwrap().created["c"];
+        self.admin.order(&one(|o| o.move_to(card, room))).await.unwrap();
+        card
+    }
+}
+
+/// A write-protected object (here with a rule's placement outside) is neither placed nor moved
+/// elsewhere, gets no new part, is neither hidden nor shown again and takes no write lock; `may`
+/// says so for each of these arts. Lifted, all of it works.
+#[tokio::test]
+async fn a_protected_object_is_not_placed_attached_hidden_or_locked() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let card = env.pinned_card(a).await;
+    let hidden = env.pinned_card(a).await;
+    env.admin.order(&one(|o| o.hide(hidden, None))).await.unwrap();
+    let (pid, p) = env.person("p", &[("rp:all", env.root)]).await;
+    let (nid, annotator) = env.person("n", &[("rp:annotator", env.root)]).await;
+    assert!(env.may(pid, card, Art::Place, None).await, "place before");
+    assert!(env.may(nid, card, Art::Create, Some("rp:Note")).await, "create@rp:Note before");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let pa = |art: &str| (403, "room.protected".to_string(), a.to_string(), art.to_string());
+    let cases: Vec<(&str, Value, Answer)> = vec![
+        ("place", json!([{"op": "place", "id": card, "room": other}]), pa("place")),
+        ("attach", json!([{"op": "attach", "id": card, "type": "rp:Tag", "values": {}}]), pa("create")),
+        ("hide", json!([{"op": "hide", "id": card}]), pa("hide")),
+        ("unhide", json!([{"op": "unhide", "id": hidden}]), pa("hide")),
+    ];
+    for (what, ops, want) in cases {
+        assert_eq!(answer(env.raw(&p, ops).await), want, "{what}");
+    }
+    let (code, id, room, _) = answer(env.raw(&p, json!([{"op": "move", "id": card, "room": other}])).await);
+    assert_eq!((code, id.as_str(), room.as_str()), (403, "room.protected", a.to_string().as_str()), "move");
+    // attaching a note the annotator may create: refused, and no write lock through it either
+    let (code, id, room, _) = answer(env.raw(&annotator, json!([{"op": "attach", "id": card, "type": "rp:Note", "values": {}}])).await);
+    assert_eq!((code, id.as_str(), room.as_str()), (403, "room.protected", a.to_string().as_str()), "attach a note");
+    let r = env.post(&annotator, "/locks", json!({"objects": [card], "ttl": 60})).await;
+    assert_eq!(answer(r), pa("write"), "write lock");
+    // `may` answers false for each of them, reading stays
+    for (art, only) in [(Art::Place, None), (Art::Remove, None), (Art::Hide, None), (Art::Create, Some("rp:Tag")), (Art::Write, None)] {
+        assert!(!env.may(pid, card, art, only).await, "{art:?} {only:?}");
+    }
+    assert!(!env.may(nid, card, Art::Create, Some("rp:Note")).await, "create@rp:Note");
+    assert!(env.may(pid, card, Art::Read, None).await);
+    let v = p.get_q_value(&format!("/objects/{card}"), &[]).await.unwrap();
+    assert_eq!((v["protectedBy"].clone(), v["_may"]["write"].clone()), (json!(a.to_string()), json!(false)), "{v}");
+    // lifted: everything again
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    let (code, v) = env
+        .raw(&p, json!([{"op": "place", "id": card, "room": other}, {"op": "attach", "id": card, "type": "rp:Tag", "values": {}}, {"op": "unhide", "id": hidden}]))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    assert!(env.may(nid, card, Art::Create, Some("rp:Note")).await);
+}
+
+/// With a protected room inside a protected room, the nearest one is named: by `protectedBy`
+/// and by every refusal (`params.room`), whatever the art.
+#[tokio::test]
+async fn nested_protection_names_the_nearest_room() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let sub = env.room(a, "sub").await;
+    let other = env.room(env.root, "other").await;
+    let d = env.doc(sub, "d").await;
+    let whole = env.doc(other, "whole").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", d, whole))).await.unwrap();
+    let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.protect(&env.admin, sub).await.0, 200);
+    assert_eq!(env.protected_by(&p, d).await, Some(sub.to_string()));
+    assert_eq!(env.room_get(&p, sub).await["protectedBy"], json!(sub.to_string()));
+    let s = |art: &str| (403, "room.protected".to_string(), sub.to_string(), art.to_string());
+    let cases: Vec<(&str, Value, Answer)> = vec![
+        ("update", json!([{"op": "update", "id": d, "types": {"rp:Doc": {"title": "x"}}}]), s("write")),
+        ("attach", json!([{"op": "attach", "id": d, "type": "rp:Tag", "values": {}}]), s("create")),
+        ("delete", json!([{"op": "delete", "id": d}]), s("delete")),
+        ("place", json!([{"op": "place", "id": d, "room": other}]), s("place")),
+        ("remove", json!([{"op": "remove", "id": d, "room": sub}]), s("remove")),
+        ("create inside", json!([{"op": "create", "ref": "n", "room": sub, "types": {"rp:Doc": {"title": "n"}}}]), s("create")),
+        ("delete the whole outside", json!([{"op": "delete", "id": whole}]), s("delete")),
+    ];
+    for (what, ops, want) in cases {
+        assert_eq!(answer(env.raw(&p, ops).await), want, "{what}");
+    }
 }
