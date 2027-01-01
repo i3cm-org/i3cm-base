@@ -554,8 +554,10 @@ object at the same time, one per processing type.
   and `write` on the processing type at it, or instead a valid lock by filter the caller holds on
   the object for that processing type (a drone that found the work through a filter on the type,
   with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
-  about the object's state. For a write-protected object only the lock counts, otherwise 403
-  `room.protected` (see [Protected rooms](#protected-rooms)). The report claims the work of the caller's lock by filter: a repeat of
+  about the object's state. For a write-protected object `write` does not count, only the lock:
+  a caller who holds `write` but no lock gets 403 `room.protected` (see
+  [Protected rooms](#protected-rooms)). The report claims the work of the caller's lock by
+  filter: a repeat of
   the report while that lock is valid (an answer that got lost) is the same attempt and answers
   `"counted": false` with the attempts as they are: one lock by filter covers one counted attempt;
   to report another attempt, take the lock anew. With an `Idempotency-Key` a repeat gets the

@@ -298,8 +298,8 @@ struct Mods {
 /// explicit transactions, `fail` and `may-with` for module code, module operations by route
 /// inside a transaction with `?transaction=`), `object-protected-by` (`protectedBy` on an
 /// object's answer: the protected room that keeps it from being written), `pane-typed` (typing
-/// into an agent's pane needs `write` on the pane type the module declares, `pane.type`, only; `pane.keys` audit lines record the
-/// length, never the text), `query-room` (the filter key `room` of `query` in module code: only
+/// into an agent's pane needs `write` on the pane type the module declares, `pane.type`, only;
+/// `pane.keys` audit lines record the length, never the text), `query-room` (the filter key `room` of `query` in module code: only
 /// objects placed in that room), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
 /// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
