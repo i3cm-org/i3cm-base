@@ -1394,7 +1394,8 @@ offered, else to the refusal.
 the node anew (that would take the block's focus and its announcement). It reads instead: the
 lock marks of the trees, every other `<base-room-protect>` in the document (the Details tab and a
 template may show the same room, or one below it), and for the Details tab `_may` of its object,
-so "Edit" and "Delete…" follow (see [Object forms](#object-forms)); with a form open, or another
+so "Edit" and "Delete…" follow (see [Object forms](#object-forms)), and `protectedBy` of it, so
+the [line of a protecting room](#objects-write-protected-by-a-room) follows; with a form open, or another
 node shown by then, the Details tab is left as it is. While an edit form is open the block in the
 Details tab and those of the node's template are `disabled`: the protect and remove buttons are
 shown but do not work.
@@ -1448,10 +1449,14 @@ may write stays `_may` (see [Object forms](#object-forms)).
 
 **Where it stands.** At the top of the **Details** tab, above the attributes, of an object that
 is not a room: none of its types is a room type (see Lock marks above). A room has
-`<base-room-protect>` instead, which says the same for a room. Whether there is a line, and of
-which room, decides `ProtectedLineGate`: nothing before the types are known, never for a room,
+`<base-room-protect>` instead, which says the same for a room. `ProtectedLineGate` decides
+whether there is a line and of which room: nothing before the types are known, never for a room,
 nothing for an answer without the field while no line is shown, and the latest answer of the
-object counts. The Details tab reads the object
+object counts (`object(o)` takes an answer read again; `first(o)` takes the first answer only
+when none has come yet, since a re-read may answer before it). A module can put the element into
+a template of its own or into a page (`room="<id>"`), as `<base-room-protect>`: the frame gives
+it `api` and its texts (a node's template, also in the detail pane of an aspect tree) or `api` (a
+page). The Details tab reads the object
 for it anyway; with the field it reads the protecting room: `GET /v1/objects/{room}` for the
 title (as for an inherited protection above) and `GET /v1/rooms/{room}` for `protectedAt`. When
 the Details tab reads its object again after a change of protection (see "What follows a change"
@@ -1477,8 +1482,9 @@ The id of the protecting room is never shown as text, as in the block of a room:
 that is the room's id, or any UUID, counts as no title. The title is a link only when the id is a
 UUID, else plain text. The line is inline content (a `span`), so it may stand inside a `span`.
 
-**Under a refusal.** A refusal `room.protected` names the protecting room in `params.room`, the
-same room as `protectedBy`. The server's text and hint are shown as before; below them the frame
+**Under a refusal.** A refusal `room.protected` names the protecting room in `params.room`: for
+a write-protected object the same room as its `protectedBy`, for a refused create or place into a
+protected room the room that protects the destination. The server's text and hint are shown as before; below them the frame
 puts `<base-protected-by refusal>` of that room (`protectedRefusal(e, {api, t, lang, self})` in
 `ui/components/room-protect.js`): "Write-protected by the room {room}.", `{room}` the link. With
 `refusal` only the room's object is read, the line names no time, and it is shown only when there
@@ -1489,26 +1495,31 @@ refusal says the rest.
 `protectedRefusal` answers null, so no element, for any other failure, without `params.room`,
 without `api`, and when `params.room` is `self`, the object at hand (compared without regard to
 case): a protected room written from its own page gets no link to the page the person is on.
+Only the places below that name a `self` pass one.
 
 The line stands:
 
 * under the errors the frame shows with its error display (pages, lists, the summary and the tabs
-  of a node), without `self`;
+  of a node);
 * at an operation ([`<base-action>`](#actions)): beside the message, not inside its live region
-  (a link that comes later would have the refusal said again); it goes at the next run. `self` is
-  the `id` of the action's `context`;
+  (a link that comes later would have the refusal said again). It is cleared together with the
+  message when the operation is actually sent, or when `op` or `params` cannot be read; a
+  confirmation that is cancelled keeps the error and its link. `self` is the `id` of the
+  action's `context`;
 * in the refusal of "Delete…" in the Details tab, in the dry run or in the delete; `self` is the
   object;
 * in [`<base-object-form>`](#object-forms), under the errors above the form after a refused check
   or save; it goes with those errors at the next check or save. `self` is the object edited;
 * in [`<base-folder>`](#building-blocks): under a refused action below the list (it goes with the
-  refusal at the next own write), in the refusal of "Delete object…" (`self` is the entry), and
-  beside a refusal said in the result line (a refused Undo, and a delete refused after the
-  selection has moved on), where it stays only while that refusal is the result line.
+  refusal at the next own write), in the refusal of "Delete object…" (also when the entry is the
+  protecting room itself: the block is not that room's page), and beside a refusal said in the
+  result line (a refused Undo, and a delete refused after the selection has moved on), where it
+  stays only while that refusal is the result line. A refused upload shows the server's text at
+  the row of its file, without the link.
 
 | Attribute | Meaning |
 |---|---|
-| `room` (required) | the id of the protecting room |
+| `room` (required) | the id of the protecting room; not observed: changing it alone reads nothing, `show(room)` does |
 | `refusal` | the line under a refusal: without the time, and only with a link |
 
 Properties: `api` (setting it reads the room once the element is connected), `t` (default: the
@@ -1620,7 +1631,7 @@ placeholder keeps the value's type. The button calls `POST /v1/modules/{module}/
 `Idempotency-Key` per run; the server checks the operation as any order. The frame sets the property
 `context` (`{id, attrs}` of the node) when it fills the template. An error is shown next to the
 button with its hint; a refusal `room.protected` also links the protecting room beside it, until
-the next run (see [Objects write-protected by a room](#objects-write-protected-by-a-room)). After success the answer of the operation is shown under the button (events,
+the operation is sent again (see [Objects write-protected by a room](#objects-write-protected-by-a-room)). After success the answer of the operation is shown under the button (events,
 all bubbling: `started`, `done` with the answer as detail and `failed` with the error message), and
 the frame reads again what the operation changed (see "Shown again after an operation"). When that
 includes the node, it is loaded again and the answer is shown once more under the same button (when
@@ -2873,8 +2884,8 @@ other. The routes below are the kernel's, written without their prefix `/v1`.
 * **Refusals:** every refusal shows the server's text and hint below the list (a refused delete of
   an object in its question). A refusal `room.protected` also links the protecting room there,
   and beside a refusal said in the result line (a refused Undo, a delete refused after the
-  selection has moved on) while that refusal stands there; the question of "Delete object…" gives
-  no link to the entry itself
+  selection has moved on) while that refusal stands there; a refused upload shows the server's
+  text at the row of its file, without the link
   (see [Objects write-protected by a room](#objects-write-protected-by-a-room)). `folder.coincident`
   (the kernel changes a folder that is a room only through the room, and its `_may` offers
   nothing there) leaves the folder read only in the block;
