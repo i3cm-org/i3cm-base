@@ -227,11 +227,16 @@ is never protected (`room.root_fixed`).
   (`base:admin`) alike: an administrator lifts the protection first. Only the kernel itself is not
   bound (setting up the tenant, the module sync, its own scheduled work). A module's carrier may
   lift and set again the protection of the module's own rooms, for example in an upgrade.
-- **Other rooms still count.** An object that also lies in an unprotected room can be written
-  through the rights there.
+- **Only the object's own placements count.** An object is write-protected when none of its own
+  placements (created, placed or moved there) lies outside every protected area and at least one
+  of its placements lies in one. A placement a module's placement rule made, or one the object
+  has through its whole, in an unprotected room does not lift the protection. An object with an
+  own placement outside is written through the rights there. `GET /v1/objects/{id}` names the
+  protecting room in `protectedBy`.
 - **Nothing moves in or out.** Putting an object into the protected area and taking it out are
   refused, as are creating a room below it and renaming, moving or deleting the protected room or
-  a room below it. A room above it may still be moved; the protection goes with the room.
+  a room below it. A room above it may still be moved; the protection goes with the room. A
+  write-protected object is not placed into any other room either, an unprotected one included.
 - **Assignments stay.** Assignments in the protected area keep acting (for reading), but none is made,
   ended, or filled or emptied as a seat until the protection is lifted; a holder cannot take
   itself off a seat there either. The life of an account goes on, though: when an account or a

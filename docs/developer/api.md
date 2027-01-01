@@ -554,7 +554,8 @@ object at the same time, one per processing type.
   and `write` on the processing type at it, or instead a valid lock by filter the caller holds on
   the object for that processing type (a drone that found the work through a filter on the type,
   with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
-  about the object's state. The report claims the work of the caller's lock by filter: a repeat of
+  about the object's state. For a write-protected object only the lock counts, otherwise 403
+  `room.protected` (see [Protected rooms](#protected-rooms)). The report claims the work of the caller's lock by filter: a repeat of
   the report while that lock is valid (an answer that got lost) is the same attempt and answers
   `"counted": false` with the attempts as they are: one lock by filter covers one counted attempt;
   to report another attempt, take the lock anew. With an `Idempotency-Key` a repeat gets the
@@ -751,7 +752,8 @@ The single-operation shortcuts take the same fields as the operations of an orde
 object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)). A
 write-protected object carries `protectedBy`, the protected room that keeps it from being
 written, the same for every caller (see [Protected rooms](#protected-rooms); current state only,
-also in `POST /v1/objects/batch`, not in lists and summaries; kernels without the feature
+also in `POST /v1/objects/batch` and in the object module code reads with `get`, not in lists
+and summaries; kernels without the feature
 `object-protected-by` do not send it).
 
 `_may` tells what the caller may do with the object now, with the caller's own rights, so a
@@ -1624,21 +1626,25 @@ the caller neither reads nor may protect is `room.unknown`.
   placement count for `read`, `history` and `derive` only (and for `protect`, so the protection can
   be lifted). Every other art, `write`, `create`, `place`, `remove`, `delete`, `grant`, `freeze`
   and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room
-  (the nearest protected room on the path, the room itself first, as `protectedBy` names it where
-  protected rooms lie inside each other), `params.art` the art, further params of the refusal (`type`, `op_index`) as they come. A caller
-  who would lack the right anyway gets the usual refusal. Seeing hidden objects stays.
+  (the nearest protected room on the path, the room itself first; the same room `protectedBy`
+  names), `params.art` the art, further params of the refusal (`type`, `op_index`) as they come.
+  A caller who would lack the right anyway gets the usual refusal. Seeing hidden objects stays.
 * The protected room itself is neither renamed, written, moved nor deleted; a room below it is not
   created, moved or deleted. A room above it may be moved, and the protection goes with the room.
 * Only an object's own placements lift a protection. An object is **write-protected** when none
-  of its own placements (created, placed or moved there; `origin` `own` in `placements`) lies
-  outside every protected area and at least one of its placements lies in one; every art but
-  those free under protection is then refused with `room.protected`, whatever rights the caller
-  holds elsewhere: writing, attaching a type (`create`), deleting, freezing, hiding and showing
-  again (`hide`), a write lock (also one an annotation would allow), and placing or moving it
-  into any other room (`place`, also an unprotected one: an own placement there would lift the
-  protection). Module code's `may()` answers `false` for these arts. A placement a module's placement rule made (`rule`) or one the object has
-  through its whole (`whole`, see [Parts](#parts)) lies outside a protection without lifting it:
-  it is no way around the protection. An object with an own placement outside every protected
+  of its own placements (created, placed or moved there, also a rule's fallback room; `origin`
+  `own` in `placements`) lies outside every protected area and at least one of its placements
+  lies in one; every art but those free under protection is then refused with `room.protected`,
+  whatever rights the caller holds elsewhere: writing, attaching a type (`create`), deleting,
+  freezing, hiding and showing again (`hide`), `grant`, `remove`, a write lock (also one through
+  an attachable type), reporting a failed attempt without a lock (`POST /v1/objects/{id}/fail`,
+  art `write`), and placing or moving it into any other room (`place`, also an unprotected one:
+  an own placement there would lift the protection). Module code's `may()` answers `false` for
+  these arts. What stays: reading, earlier versions (`history`), derived texts (`derive`),
+  reporting a failed attempt under a lock the caller holds, releasing or refreshing a lock. A
+  placement a module's placement rule made (`rule`) or one the object has through its whole
+  (`whole`, see [Parts](#parts)) lies outside a protection without lifting it: it is no way
+  around the protection. An object with an own placement outside every protected
   area is not write-protected; it is written through the rights of its placements outside the
   protected areas (the rights inside one do not count), the check runs per placement as before.
   Placement rules still pass over what would take an object into or out of a protected area (see
@@ -1646,11 +1652,15 @@ the caller neither reads nor may protect is `room.unknown`.
 * `GET /v1/objects/{id}` answers `protectedBy` (feature `object-protected-by`): the protected room
   that keeps the object from being written by the rule above, absent when it is not
   write-protected. It is the same for every caller (whether the caller may write is `_may`) and
-  comes from the same rule the write check applies, so a refusal names it as `params.room`. A
-  protected room names itself, a room below it the protected room above. With several protected
-  rooms it names the nearest protected room (a protected room inside a protected room names the
-  inner one) on the path of the object's first own placement, or,
-  with no own placement in a protected area, of its first placement lying in one.
+  names the room also to a caller who does not read it (the id only). It comes from the same rule
+  the write check applies, so a refusal names it as `params.room`. A protected room names itself,
+  a room below it the protected room above. It names the nearest protected room (a protected room
+  inside a protected room names the inner one) on the path of one placement: of the object's own
+  placements (all of them lie in protected areas then) the one in the room with the lowest id;
+  with no own placement at all, of its rule and whole placements lying in a protected area the
+  one in the room with the lowest id.
+* An object that is not write-protected can still answer `room.protected` to a caller whose
+  rights lie only inside a protected area; `protectedBy` is then absent, and `_may` tells.
 * It binds every caller, the guardian role, agents, drones, modules' carriers and module code
   (an operation of a hook that writes inside a protection fails with `room.protected`), but not
   the kernel itself (tenant setup, module sync, the kernel's scheduled work).
@@ -1664,8 +1674,8 @@ the caller neither reads nor may protect is `room.unknown`.
   hiding or showing again a whole elsewhere does not take its parts along out of a protected
   area: a part that lies there by a placement of its own or of a placement rule (not only through
   its whole), and nowhere unprotected by one of its own, refuses it (`art` `delete`, `freeze` or
-  `hide`, `params.room` the part's `protectedBy`; a part linked later in the same order counts
-  when the whole is frozen).
+  `hide`, `params.room` the part's `protectedBy`, left out when the caller does not read that
+  room; a part linked later in the same order counts when the whole is frozen).
 * Placement rules neither put an object into a protected area nor take one out of it, nor move a
   protected room or a room below it (rule `parent`): the rule passes the object over (logged at
   info with rule, room and object) and the order or rules run goes on; so does a module version
