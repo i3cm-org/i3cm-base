@@ -57,6 +57,11 @@ test("ProtectedLineGate: nothing before the types are known, never for a room, t
   assert.deepEqual(out, [TOP, OTHER, null], "follows the answers; the field gone takes the line away once");
   assert.equal(g.shown, null);
   assert.deepEqual(run([["types", false], ["object", by(TOP)], ["object", by(TOP)]]).out, [TOP, TOP], "read again: the same room is read again (its time may have changed)");
+  // the first answer arrives after a newer re-read: the newer one stays
+  assert.deepEqual(run([["object", by(OTHER)], ["first", by(TOP)], ["types", false]]).out, [OTHER], "the first answer, late, does not override");
+  assert.deepEqual(run([["types", false], ["object", by(null)], ["first", by(TOP)]]).out, [], "a newer answer without the field stays");
+  assert.deepEqual(run([["types", false], ["object", by(OTHER)], ["first", by(TOP)]]).out, [OTHER]);
+  assert.deepEqual(run([["first", by(TOP)], ["types", false]]).out, [TOP], "the first answer when it is the only one");
 });
 
 test("objectStatusKey: titled, untitled, unreadable; with and without the time; under a refusal never the time", () => {
@@ -304,22 +309,26 @@ test("the frame: the line in the Details only from protectedBy, not for rooms, u
   assert.match(frame, /const guarded = protectedBy\(object\);/, "from the answer the Details tab read (no read of its own)");
   assert.match(frame, /const gate = new ProtectedLineGate\(/, "the decision is the tested gate's");
   assert.match(frame, /update: \(o\) => gate\.object\(o\)/);
-  assert.match(frame, /gate\.object\(o\); gate\.types\(typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)\);/, "module room types count");
+  assert.match(frame, /gate\.first\(o\); gate\.types\(typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)\);/, "module room types count");
   assert.doesNotMatch(frame, /protectedByOf/, "the frame does not decide itself");
   assert.match(frame, /const n = \+\+rereads;/);
   assert.match(frame, /if \(!stale\(\) && n === rereads\) \{ offers\(o\); guarded\.update\(o\); \}/, "an older re-read never wins over a newer one");
-  assert.match(frame, /link \? refusalRoom\(e, self\) : null\);/, "errorView: pages, lists and the rest");
+  assert.match(frame, /link \? refusalRoom\(e\) : null\);/, "errorView: pages, lists and the rest");
   assert.match(frame, /describeFailure\(e, T\)\),\n\s+refusalRoom\(e, id\),/, "the refusal of a delete, not for the object itself");
   // operations: the link beside the live region, not in it, and cleared at the next run
   const action = frame.slice(frame.indexOf("class BaseAction"), frame.indexOf('customElements.define("base-action"'));
   assert.match(action, /this\.append\(this\.btn, this\.msg, this\.roomLine, this\.out\);/);
   assert.match(action, /this\.msg\.replaceChildren\(errorView\(e, "span", \{ link: false \}\)\);/);
   assert.match(action, /this\.roomLine\.replaceChildren\(refusalRoom\(e, this\.context\?\.id \?\? null\) \?\? ""\);/);
-  assert.ok(action.indexOf("this.roomLine?.replaceChildren();") < action.indexOf("splitOp("), "cleared first thing in run()");
+  assert.match(action, /this\.msg\.textContent = "…"; this\.roomLine\.replaceChildren\(\);/, "cleared with the message when it runs, not before a confirmation is answered");
+  assert.ok(action.indexOf("this.msg.textContent = \"…\"; this.roomLine.replaceChildren();") > action.indexOf("window.confirm("), "a cancelled confirmation keeps the old error with its link");
+  assert.match(frame, /this\.pane\.querySelectorAll\("base-room-seats, base-room-protect, base-protected-by"\)/, "a building block of templates in the aspect tree's pane");
+  assert.match(frame, /\$\("#summary"\)\.querySelectorAll\("base-room-seats, base-room-protect, base-protected-by"\)\) Object\.assign/, "and in the node's template");
   const folder = readFileSync(new URL("../components/folder.js", import.meta.url), "utf8");
   assert.match(folder, /this\.#actionRoom = this\.#protectedRoom\(e\);/, "filing and moving in folders");
-  assert.match(folder, /this\.#describe\(e\)\),\n\s+this\.#protectedRoom\(e, item\.id\),/, "the refusal of a delete in a folder");
+  assert.match(folder, /this\.#describe\(e\)\),\n\s+this\.#protectedRoom\(e\),/, "the refusal of a delete in a folder");
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   assert.match(html, /base-protected-by \.rp-line \{ overflow-wrap: anywhere; \}/, "wraps on narrow screens");
+  assert.match(html, /base-folder \.bf-result \{ display: flex; flex-wrap: wrap;/, "the room line is not squeezed on narrow panes");
   assert.match(html, /\[hidden\] \{ display: none !important; \}/, "hidden wins over display: block (no margin while empty)");
 });

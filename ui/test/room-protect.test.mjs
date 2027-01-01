@@ -868,7 +868,7 @@ test("the frame: the block in the Details of a room, the marks in the trees, no 
   assert.match(frame, /typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)/, "module room types count in the Details");
   assert.match(frame, /catalogOnce\(\)\.then\(roomTypes/);
   assert.match(frame, /roomMarks\.mark\(item, entry\);/);
-  assert.match(frame, /querySelectorAll\("base-room-seats, base-room-protect"\)/);
+  assert.match(frame, /querySelectorAll\("base-room-seats, base-room-protect, base-protected-by"\)/);
   assert.match(frame, /protection\.disabled\(true\)/, "no change of the protection while a form is open");
   // the frame's listener: the protection is handled before the early returns, and the tree is not read again
   const h = frame.slice(frame.indexOf('document.addEventListener("i3cm-changed"'));

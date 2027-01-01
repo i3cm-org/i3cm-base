@@ -155,7 +155,7 @@ export function unreadable(e) {
  * is called with the room (`protectedBy` of the latest answer) or with null to take a line away.
  * Nothing before the types are known (`types(isRoom)`; a room has its own block and never gets the
  * line), nothing for an answer without the field while no line is shown (no request is made for
- * it), the latest answer given by `object(o)` counts.
+ * it), the latest answer given by `object(o)` counts; `first(o)` never overrides one.
  */
 export class ProtectedLineGate {
   #put;
@@ -165,8 +165,10 @@ export class ProtectedLineGate {
   constructor(put) { this.#put = put; }
   /** The room shown now, or null. */
   get shown() { return this.#shown; }
-  /** The object's answer (read first, or again). */
+  /** The object's answer read again (newer than every answer before). */
   object(o) { this.#latest = o; this.#step(); }
+  /** The object's first answer: taken only when no answer came yet (a newer re-read may answer first). */
+  first(o) { if (!this.#latest) this.object(o); }
   /** The types are known: whether the object is a room. */
   types(isRoom) { this.#room = !!isRoom; this.#step(); }
   #step() {

@@ -806,6 +806,38 @@ test("Delete object…: the question names the object; another selection closes 
   assert.ok(f.textContent.includes("x:Y"), "the references in the way");
 });
 
+test("Delete object… refused by a protected room after the selection moved on: the refusal and the link in the result line", async () => {
+  let release;
+  const api = tree({
+    [`DELETE /v1/objects/${D}?dry_run=true`]: { body: { dry_run: true, params: { folders: 1 } } },
+    [`DELETE /v1/objects/${D}`]: () => new Promise((r) => { release = () => r({ status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: R, art: "delete" } } }); }),
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete", shiftKey: true });
+  await until(() => f.textContent.includes("Delete Angebot?"));
+  fire(button(dialog(f), "Delete"), "click");
+  await until(() => !!release);
+  fire(byKey(f, `i:${E}`), "click");
+  await settle();
+  release();
+  await until(() => f.textContent.includes("The room is write-protected."));
+  const links = roomLinks(f);
+  assert.equal(links.length, 1, "the link beside the result line");
+  assert.equal(links[0].getAttribute("room"), R);
+  assert.notEqual(links[0].parentNode?.getAttribute?.("role"), "status", "not inside the live region");
+});
+
+test("Delete object… of a room refused by its own protection: the folder page links the room", async () => {
+  const api = tree({ [`DELETE /v1/objects/${D}?dry_run=true`]: { status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: D, art: "delete" } } } });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete", shiftKey: true });
+  await until(() => f.textContent.includes("The room is write-protected."));
+  assert.equal(roomLinks(dialog(f)).length, 1);
+  assert.equal(roomLinks(dialog(f))[0].getAttribute("room"), D);
+});
+
 test("the tree: F2 on a folder not selected selects it first; a held key does nothing more", async () => {
   const api = tree();
   const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });

@@ -196,7 +196,7 @@ export class BaseFolder extends HTMLElement {
     this.#gen++; this.#nav++;
     this.#folders.clear(); this.#nodes.clear(); this.#fail.clear(); this.#moreFail.clear(); this.#open.clear(); this.#pinned.clear();
     this.#sel = null; this.#list = null; this.#item = null; this.#roots = null; this.#gone = false; this.#loadError = null;
-    this.#undo = null; this.#status = ""; this.#actionError = null; this.#actionRoom = null; this.#menu = null; this.#pane = null; this.#context = null;
+    this.#undo = null; this.#status = ""; this.#statusRoom = null; this.#actionError = null; this.#actionRoom = null; this.#menu = null; this.#pane = null; this.#context = null;
     this.#closeDialog();
     this.#supported = null; this.#featureError = null;
     this.#protect = null;
@@ -488,7 +488,7 @@ export class BaseFolder extends HTMLElement {
 
   /** What belongs to the folder left: its undo, status, menu, dialog, entry, search text and a batch that ended. */
   #leaveFolder() {
-    this.#undo = null; this.#status = ""; this.#actionError = null; this.#actionRoom = null; this.#menu = null;
+    this.#undo = null; this.#status = ""; this.#statusRoom = null; this.#actionError = null; this.#actionRoom = null; this.#menu = null;
     this.#closeDialog();
     this.#selectItem(null);
     if (this.#slotEl?.value) this.#slotEl.value = "";
@@ -559,7 +559,7 @@ export class BaseFolder extends HTMLElement {
   #busyAct() { return !!this.#list?.loading || this.#acting; }
   #describe(e) { return describeFailure(e, this.#t); }
   /** The link to the protecting room under a refusal `room.protected` (components/room-protect.js), or null. */
-  #protectedRoom(e, self = null) { return protectedRefusal(e, { api: this.#api, t: this.#t, self }); }
+  #protectedRoom(e) { return protectedRefusal(e, { api: this.#api, t: this.#t }); }
   /** A refusal said in the result line, with the link to a protecting room while it stands there. */
   #sayRefused(e) {
     const text = this.#describe(e), node = this.#protectedRoom(e);
@@ -638,7 +638,7 @@ export class BaseFolder extends HTMLElement {
 
   /** An own write: the undo and the result line of the one before end, the page hears of it. */
   #wrote(folder = this.#sel) {
-    this.#undo = null; this.#actionError = null; this.#actionRoom = null; this.#status = "";
+    this.#undo = null; this.#actionError = null; this.#actionRoom = null; this.#status = ""; this.#statusRoom = null;
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { folder }, bubbles: true, composed: true }));
   }
   #say(text) { this.#status = text; this.render(); }
@@ -849,7 +849,7 @@ export class BaseFolder extends HTMLElement {
       const box = el("div", { class: "of-note bf-dialog", role: "group", "aria-label": T("Delete object…"),
         onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); done(); } } },
       el("div", { class: "error", role: "alert" }, this.#describe(e)),
-      this.#protectedRoom(e, item.id),
+      this.#protectedRoom(e),
       inFolders ? el("div", {}, inFolders) : null,
       view ? blockersList({ api: this.#api, T, id: item.id, view, signal: paging.signal, cancel }) : null,
       el("div", { class: "of-bar" }, cancel));

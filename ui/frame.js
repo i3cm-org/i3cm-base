@@ -825,17 +825,16 @@ class BaseAction extends HTMLElement {
   /** Show an answer of the operation (also after the frame showed the node again). */
   set result(answer) { if (this.out) this.out.result = answer; else this._pending = answer; }
   async run() {
-    this.roomLine?.replaceChildren();
     const name = splitOp(this.getAttribute("op"));
-    if (!name) { this.msg.textContent = "op must be module/op"; return; }
+    if (!name) { this.msg.textContent = "op must be module/op"; this.roomLine.replaceChildren(); return; }
     const [module, op] = name;
     // the question in the user's language: data-confirm-label names a text of the module
     const question = confirmText(this.getAttribute("data-confirm-label"), this.getAttribute("confirm"), textsOf(module));
     if (question && !window.confirm(question)) return;
     let params = {};
     try { params = fillParams(JSON.parse(this.getAttribute("params") || "{}"), this.context); }
-    catch { this.msg.textContent = "params is not JSON"; return; }
-    this.btn.disabled = true; this.msg.textContent = "…"; this.result = null;
+    catch { this.msg.textContent = "params is not JSON"; this.roomLine.replaceChildren(); return; }
+    this.btn.disabled = true; this.msg.textContent = "…"; this.roomLine.replaceChildren(); this.result = null;
     this.dispatchEvent(new CustomEvent("started", { bubbles: true }));
     try {
       const r = await this.api(`/v1/modules/${encodeURIComponent(module)}/ops/${encodeURIComponent(op)}`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` }, body: JSON.stringify(params) });
@@ -941,11 +940,11 @@ function textsOf(ns) {
 /**
  * An error as shown in the frame: the message and, below it, the next step (`hint`); a refusal
  * `room.protected` also links the protecting room (components/room-protect.js) unless `link` is
- * false (the caller puts it elsewhere) or the room is `self`, the object at hand.
+ * false (the caller puts it elsewhere).
  */
-function errorView(e, tag = "div", { link = true, self = null } = {}) {
+function errorView(e, tag = "div", { link = true } = {}) {
   const hint = e?.hint ?? null;
-  return el(tag, { class: "error" }, e?.message ?? String(e), hint ? el("div", { class: "error-hint" }, hint) : null, link ? refusalRoom(e, self) : null);
+  return el(tag, { class: "error" }, e?.message ?? String(e), hint ? el("div", { class: "error-hint" }, hint) : null, link ? refusalRoom(e) : null);
 }
 /** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
 const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
@@ -1520,7 +1519,7 @@ class BaseAspectTree extends HTMLElement {
     this.pane.replaceChildren(el("h2", {}, title), r.failure ? errorView(r.failure) : r.notice ? el("p", { class: "empty" }, T("This object is not available to you.")) : "", summary ?? "");
     if (summary) wireModules(this.pane, summary.i3cmContext);
     // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
-    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats, base-room-protect")) Object.assign(e, { t: T, api });
+    if (summary) for (const e of this.pane.querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1617,7 +1616,7 @@ async function select(aspect, entry, parentName) {
   if (note) $("#summary").prepend(el("div", { class: "of-note of-ok", role: "status" }, note));
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
-  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats, base-room-protect")) Object.assign(e, { t: T, api });
+  if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
@@ -1765,7 +1764,7 @@ function protectedBy(object) {
     }
     line.show(by);
   });
-  Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => { gate.object(o); gate.types(typesOfObject(o).some((t) => rooms.has(t))); }, () => {});
+  Promise.all([object, roomTypesOnce()]).then(([o, rooms]) => { gate.first(o); gate.types(typesOfObject(o).some((t) => rooms.has(t))); }, () => {});
   return { box, update: (o) => gate.object(o) };
 }
 /**
