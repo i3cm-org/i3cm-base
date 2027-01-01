@@ -1655,11 +1655,10 @@ the caller neither reads nor may protect is `room.unknown`.
   it ran.
 * Freezing is refused; frozen objects stay frozen; lifting the protection changes no object.
 * Protecting and lifting are not possible inside a transaction (`tx.unsupported`).
-* Locks for writing (`POST /v1/locks`) answer `room.protected`. A save of the
+* Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
+  `room.protected` where the protection takes the right away. A save of the
   [online office](#online-office-wopi) into a protected room gets 404 `rights.denied`, as after a
   withdrawn right to write, and is kept as a save conflict with the reason `denied`.
-* Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
-  `room.protected` as well where the protection takes the right away.
 * `GET /v1/rooms/{id}` answers `protected`, `protectedBy` (the nearest protected room on the
   room's path, the room itself first; `null` when none), `protectedAt` (since when) and
   `_may.protect` (whether the caller may protect the room or lift its protection; never at the

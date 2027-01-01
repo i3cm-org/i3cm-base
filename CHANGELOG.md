@@ -14,6 +14,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: names of objects of a module without the caller's language.** A module that brings
   only English texts showed the type name (`ns:Type`) as `displayName` to a caller asking for
   another language. Names and descriptions of types now come in English then.
+- **Changed: the hint of `room.protected` speaks to people.** It no longer names a route and a
+  parameter but says that reading still works and that someone with the right can lift the
+  protection on the room's page. `params.room` still names the protecting room.
+- **Docs: upgrade hooks under a protection.** A hook passes rooms someone else protected over,
+  notes them and catches up after the protection is lifted, instead of failing and leaving the
+  module waiting for its upgrade.
 
 ## 0.13.0-beta.6 (2026-12-31)
 
