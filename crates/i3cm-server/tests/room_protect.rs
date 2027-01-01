@@ -854,3 +854,57 @@ async fn nested_protection_names_the_nearest_room() {
         assert_eq!(answer(env.raw(&p, ops).await), want, "{what}");
     }
 }
+
+/// Freezing, hiding or showing again a whole outside does not take a part along that is
+/// write-protected on its own: refused with the part's `protectedBy`.
+#[tokio::test]
+async fn a_whole_outside_does_not_freeze_or_hide_a_protected_part() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let whole = env.doc(other, "whole").await;
+    let part = env.doc(a, "part").await;
+    let shown = env.doc(other, "shown").await;
+    let part2 = env.doc(a, "part2").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", part, whole).link("rp:Doc.whole", part2, shown))).await.unwrap();
+    env.admin.order(&one(|o| o.hide(shown, None))).await.unwrap();
+    let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.protected_by(&p, part).await, Some(a.to_string()));
+    let pa = |art: &str| (403, "room.protected".to_string(), a.to_string(), art.to_string());
+    let cases: Vec<(&str, Value, Answer)> = vec![
+        ("freeze the whole", json!([{"op": "freeze", "id": whole}]), pa("freeze")),
+        ("hide the whole", json!([{"op": "hide", "id": whole}]), pa("hide")),
+        ("show the whole again", json!([{"op": "unhide", "id": shown}]), pa("hide")),
+    ];
+    for (what, ops, want) in cases {
+        assert_eq!(answer(env.raw(&p, ops).await), want, "{what}");
+    }
+    let v = env.admin.get_q_value(&format!("/objects/{part}"), &[]).await.unwrap();
+    assert_eq!(v["frozen"], false, "{v}");
+    // lifted: the whole takes its part along
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    let (code, v) = env.raw(&p, json!([{"op": "freeze", "id": whole}, {"op": "unhide", "id": shown}])).await;
+    assert_eq!(code, 200, "{v}");
+    let v = env.admin.get_q_value(&format!("/objects/{part}"), &[]).await.unwrap();
+    assert_eq!(v["frozen"], true, "{v}");
+}
+
+/// Attaching to an object with a rule's placement in another protected room names the room its
+/// `protectedBy` names (the one of its own placement), whichever placement a path check meets
+/// first.
+#[tokio::test]
+async fn attach_names_the_objects_protected_by() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let desk = env.admin.rooms().await.unwrap()["desk"];
+    let card = env.pinned_card(a).await;
+    let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
+    assert_eq!(env.protect(&env.admin, desk).await.0, 200);
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.protected_by(&p, card).await, Some(a.to_string()));
+    let r = env.raw(&p, json!([{"op": "attach", "id": card, "type": "rp:Tag", "values": {}}])).await;
+    assert_eq!(answer(r), (403, "room.protected".to_string(), a.to_string(), "create".to_string()));
+    let e = p.order(&one(|o| o.update(card, json!({"rp:Card": {"note": "x"}})))).await.unwrap_err();
+    assert_protected(e, a, "write", "update");
+}

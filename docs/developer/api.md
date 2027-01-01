@@ -1660,10 +1660,12 @@ the caller neither reads nor may protect is `room.unknown`.
   when an account (or group) is deleted, its assignments, memberships and seats end with it, also
   in a protected area. Deactivating an account ends none of them, here or anywhere.
 * Attaching or detaching a type on the protected room itself is refused like writing it; ending
-  its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting a whole
-  elsewhere does not take its parts out of a protected area: a part that lies there by a placement
-  of its own or of a placement rule (not only through its whole), and nowhere unprotected by one
-  of its own, refuses the delete.
+  its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting, freezing,
+  hiding or showing again a whole elsewhere does not take its parts along out of a protected
+  area: a part that lies there by a placement of its own or of a placement rule (not only through
+  its whole), and nowhere unprotected by one of its own, refuses it (`art` `delete`, `freeze` or
+  `hide`, `params.room` the part's `protectedBy`; a part linked later in the same order counts
+  when the whole is frozen).
 * Placement rules neither put an object into a protected area nor take one out of it, nor move a
   protected room or a room below it (rule `parent`): the rule passes the object over (logged at
   info with rule, room and object) and the order or rules run goes on; so does a module version

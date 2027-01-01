@@ -18,7 +18,9 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   protected by the rule above into any other room, an unprotected one included, are refused with
   `room.protected` (`art` `place`), as are attaching a type, hiding or showing it again, a write
   lock through an attachable type and reporting a failed attempt without a lock; module code's
-  `may()` answers `false` for them. Placement rules act as before.
+  `may()` answers `false` for them. Freezing, hiding or showing again a whole outside is refused
+  when it would take such an object along as its part, as deleting it already was. Placement
+  rules act as before.
 - **Changed: `params.room` of `room.protected` names the nearest protected room.** Where protected
   rooms lie inside each other, a refusal named the outermost one; it now names the nearest one on
   the path, the same room `protectedBy` of rooms and objects names.

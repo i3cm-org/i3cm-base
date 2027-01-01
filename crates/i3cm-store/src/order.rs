@@ -1323,13 +1323,15 @@ impl Exec<'_> {
         }
     }
 
-    /// A delete takes no part out of a protected area: a part that lies in a protected room (or
-    /// below one) by a placement of its own or of a placement rule, not only through a whole, and
-    /// has no placement of its own outside a protection (a rule's placement there does not lift
-    /// it) is refused (`room.protected`, the room named where the caller reads it).
-    async fn part_not_protected(&self, x: Uuid) -> Result<()> {
-        // write-protected (the room named as `protectedBy` names it) ...
-        let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Delete, x).await? else { return Ok(()) };
+    /// A delete, freeze or hide (`art`) of a whole takes no part along out of a protected area:
+    /// a part that lies in a protected room (or below one) by a placement of its own or of a
+    /// placement rule, not only through a whole, and has no placement of its own outside a
+    /// protection (a rule's placement there does not lift it) is refused (`room.protected`, the
+    /// room its `protectedBy` names, named where the caller reads it).
+    async fn part_not_protected(&self, x: Uuid, art: Art) -> Result<()> {
+        // write-protected (the room named as `protectedBy` names it; asked as for writing, as
+        // `hide` is free under protection for seeing hidden objects) ...
+        let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Write, x).await? else { return Ok(()) };
         // ... and lying in a protected area by more than its whole
         let Some(st) = crate::read::state_of(self.tx, self.tenant(), x, None).await? else { return Ok(()) };
         let beyond_whole = st.places.iter().enumerate().any(|(i, path)| {
@@ -1338,7 +1340,7 @@ impl Exec<'_> {
         if !beyond_whole {
             return Ok(());
         }
-        let mut e = protected_error(room, Art::Delete.as_str());
+        let mut e = protected_error(room, art.as_str());
         if !self.store.readable_on(self.tx, self.ctx, room).await? {
             e.params.remove("room");
         }
@@ -2768,6 +2770,11 @@ impl Exec<'_> {
             if self.is_frozen(x).await? {
                 continue;
             }
+            // a part write-protected on its own (also one linked after the `freeze`) is not
+            // frozen with its whole
+            if x != marked {
+                self.part_not_protected(x, Art::Freeze).await?;
+            }
             // checked again on the end state: types attached, parts linked or created after the
             // `freeze` (or before it, in any order) count as well; a resolved failure does not
             let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
@@ -2815,6 +2822,12 @@ impl Exec<'_> {
             && let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Write, id).await?
         {
             return Err(protected_error(room, Art::Hide.as_str()));
+        }
+        // parts take the hidden state of their whole: one write-protected on its own refuses
+        for x in self.with_parts(id).await? {
+            if x != id && !self.new_objects.contains(&x) {
+                self.part_not_protected(x, Art::Hide).await?;
+            }
         }
         // seeing hidden objects stays under a protection, hiding and showing again do not: the
         // right has to come from a room no protection lies on
@@ -4434,13 +4447,11 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
-                    let r = self.check_part(create_art(t), t, &closure, &path);
                     // a write-protected object (the protected room itself included, whose path
-                    // lies above it) takes no new part
-                    let r = match r {
-                        Ok(()) if !self.new_objects.contains(&id) => self.not_protected(create_art(t), id).await,
-                        r => r,
-                    };
+                    // lies above it) takes no new part: asked first, so that the refusal names
+                    // the room its `protectedBy` names
+                    let r = if self.new_objects.contains(&id) { Ok(()) } else { self.not_protected(create_art(t), id).await };
+                    let r = r.and_then(|()| self.check_part(create_art(t), t, &closure, &path));
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
@@ -4765,7 +4776,7 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Delete, x, &p).await? {
                         return Err(denied(Art::Delete, &t));
                     }
-                    self.part_not_protected(x).await?;
+                    self.part_not_protected(x, Art::Delete).await?;
                 }
                 // open save conflicts end with the account only when the order confirms it; asked
                 // after every right and block, so that the refusal names cases only to a caller
@@ -4881,6 +4892,10 @@ impl Exec<'_> {
                     let (_, p) = self.live(x).await?;
                     if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
                         return Err(denied(Art::Freeze, &t));
+                    }
+                    // a part write-protected on its own is not frozen with its whole
+                    if x != id {
+                        self.part_not_protected(x, Art::Freeze).await?;
                     }
                     let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {
