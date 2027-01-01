@@ -4450,10 +4450,20 @@ impl Exec<'_> {
                     // a write-protected object (the protected room itself included, whose path
                     // lies above it) takes no new part. A caller who lacks the right anyway gets
                     // that refusal; otherwise the object's protection answers, so that the
-                    // refusal names the room its `protectedBy` names
+                    // refusal names the room its `protectedBy` names (a refusal the protection
+                    // of one of its paths caused is no lack of the right)
                     let r = self.check_part(create_art(t), t, &closure, &path);
+                    let by_protection = |e: &BaseError| {
+                        e.error_id == "room.protected"
+                            || e.error_id == "rights.denied" && {
+                                let hit = self.ctx.subject.take_protect_hit();
+                                let some = hit.is_some();
+                                self.ctx.subject.restore_protect_hit(hit);
+                                some
+                            }
+                    };
                     let r = match r {
-                        Err(e) if e.error_id != "room.protected" => Err(e),
+                        Err(e) if !by_protection(&e) => Err(e),
                         r if self.new_objects.contains(&id) => r,
                         r => self.not_protected(create_art(t), id).await.and(r),
                     };
