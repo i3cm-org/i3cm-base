@@ -7,6 +7,9 @@
 //   splitAt(text, name)               a text cut at a placeholder (to put a link in its place)
 //   timeText(at, lang)                the time of `protectedAt` as shown
 //   roomTitle(obj)                    the title of a room from GET /v1/objects/{id}
+//   protectedByOf(obj)                the protected room that keeps an object from being written, or null
+//   protectedRoomOf(e)                the protecting room of a refusal `room.protected`, or null
+//   objectStatusKey(o)                the line of an object write-protected by a room (English key)
 //   roomTypes(catalog)                the types that are rooms (base:Room and what reaches it)
 //   isRoomEntry(entry, rooms)         whether a tree entry is a room (its mark is read)
 //   ProtectionCache                   at most one read per room until cleared, a few at a time
@@ -114,6 +117,37 @@ export function timeText(at, lang) {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return String(at);
   try { return d.toLocaleString(lang || undefined); } catch { return d.toLocaleString(); }
+}
+
+/** The feature of the server whose object answers carry `protectedBy`. */
+export const PROTECTED_BY_FEATURE = "object-protected-by";
+
+/**
+ * The protected room that keeps an object from being written: `protectedBy` of its answer
+ * (`GET /v1/objects/{id}`), or null when the answer has none (not write-protected, or a kernel
+ * without the feature). The frame takes only this field; it never works the rule out from
+ * placements.
+ */
+export function protectedByOf(obj) {
+  return obj && typeof obj === "object" ? str(obj.protectedBy) : null;
+}
+
+/** The protecting room of a refusal `room.protected` (`params.room`), or null for any other failure. */
+export function protectedRoomOf(e) {
+  return e && e.error_id === "room.protected" ? str(e.params?.room) : null;
+}
+
+/**
+ * The line of an object that a room keeps from being written (English key with `{room}` when the
+ * room is `readable` and `titled`, `{time}` when `at` is known). A room the caller cannot read is
+ * said to be so; one that is readable but has no title is "a room", never its id. `refusal`: the
+ * line under a refusal, without the time.
+ */
+export function objectStatusKey({ at = null, readable = true, titled = readable, refusal = false } = {}) {
+  const t = !refusal && !!str(at);
+  if (!readable) return t ? "Write-protected by a room you cannot read, since {time}." : "Write-protected by a room you cannot read.";
+  if (!titled) return t ? "Write-protected by a room since {time}." : "Write-protected by a room.";
+  return t ? "Write-protected by the room {room} since {time}." : "Write-protected by the room {room}.";
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -4,6 +4,7 @@ import { fieldsOf, toInput, fromInput, valuesOf, buildOrder, errorsByField, merg
 import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
 import { derivedNote } from "../lib/seats.js";
 import "./search-slot.js";
+import { protectedRefusal } from "./room-protect.js";
 
 import { frameTexts } from "../lib/frame-texts.js";
 const T0 = frameTexts;
@@ -53,6 +54,7 @@ export class BaseObjectForm extends HTMLElement {
   #truncated = new Set();// ref keys with more targets than the form read
   #names = new Map();    // displayName by object id
   #errors = { fields: {}, general: [] };
+  #refusal = null;       // the link to the protecting room under a refusal `room.protected` (kept while shown)
   #note = null;          // {kind: "ok"|"info"|"conflict"|"lock", ...}
   #lock = null;          // own lock {lock, expires}
   #foreignLocks = [];
@@ -137,7 +139,7 @@ export class BaseObjectForm extends HTMLElement {
     const gen = ++this.#gen;
     this.#mode = mode; this.#id = this.#version = this.#room = null; this.#types = []; this.#fields = []; this.#readonly = new Set();
     this.#original = {}; this.#raw = {}; this.#format = {}; this.#refs = {}; this.#links = {}; this.#truncated = new Set();
-    this.#errors = { fields: {}, general: [] }; this.#note = null; this.#picker = null; this.#foreignLocks = []; this.#idem = null;
+    this.#errors = { fields: {}, general: [] }; this.#refusal = null; this.#note = null; this.#picker = null; this.#foreignLocks = []; this.#idem = null;
     this.#loading = true; this.#busy = false;
     return gen;
   }
@@ -250,13 +252,13 @@ export class BaseObjectForm extends HTMLElement {
     }
     if (this.#busy) return null;
     const o = this.#order();
-    if (o.errors) { this.#errors = o.errors; this.#note = null; this.render(); this.focusFirst(); return null; }
+    if (o.errors) { this.#errors = o.errors; this.#refusal = null; this.#note = null; this.render(); this.focusFirst(); return null; }
     if (!o.order.ops.length) { this.#note = { kind: "info", text: this.t("Nothing changed.") }; this.render(); return null; }
     const gen = this.#gen, mode = this.#mode, savedId = this.#id;
     // the control that sent the order (Enter in a field, Save, Check): the disabled fieldsets take its focus
     const active = globalThis.document?.activeElement;
     const focusKey = active && this.contains?.(active) ? active.getAttribute?.("data-focus") : null;
-    this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#note = null; this.render();
+    this.#busy = true; this.#errors = { fields: {}, general: [] }; this.#refusal = null; this.#note = null; this.render();
     try { return await this.#sendIn(dry, o, gen, mode, savedId); }
     finally {
       if (gen === this.#gen && this.#busy) { this.#busy = false; this.render(); }
@@ -356,6 +358,7 @@ export class BaseObjectForm extends HTMLElement {
     }
     this.#errors = errorsByField(e, { known: new Set(this.#fields.map((f) => f.key)), id: this.#id });
     if (!Object.keys(this.#errors.fields).length && !this.#errors.general.length) this.#errors.general.push(this.#msg(e));
+    this.#refusal = protectedRefusal(e, { api: this.api, t: this.t, lang: this.lang });
   }
 
   /** After a conflict: take their value for a field (mine stays otherwise). */
@@ -506,6 +509,7 @@ export class BaseObjectForm extends HTMLElement {
       this.#foreignLocks.length ? el("p", { class: "of-lock-info", role: "status" }, this.#foreignLocks.map((l) => fill(t(l.scope === "content" ? "Being edited in an online office until {time} (attributes stay writable)." : "Locked by someone else until {time}."), { time: this.#time(l.expires) })).join(" ")) : null,
       this.#renderNote(),
       this.#errors.general.length ? el("div", { class: "error", role: "alert" }, this.#errors.general.map((m) => el("div", {}, m))) : null,
+      this.#errors.general.length ? this.#refusal : null,
       ...groups.map((g) => el("fieldset", { class: "of-group", disabled: this.#readonly.has(g) || busy },
         el("legend", {}, g, this.#readonly.has(g) ? ` (${t("implied, read only")})` : ""),
         ...this.#fields.filter((f) => f.type === g).map((f) => this.#renderField(f)))),

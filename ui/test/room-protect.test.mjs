@@ -864,7 +864,7 @@ test("<base-room-protect>: German texts through t", async () => {
 
 test("the frame: the block in the Details of a room, the marks in the trees, no new showing of the node after a change", () => {
   const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
-  assert.match(frame, /return el\("div", \{\}, box, protection\.box, seats\.box\);/);
+  assert.match(frame, /return el\("div", \{\}, guarded\.box, box, protection\.box, seats\.box\);/);
   assert.match(frame, /typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)/, "module room types count in the Details");
   assert.match(frame, /catalogOnce\(\)\.then\(roomTypes/);
   assert.match(frame, /roomMarks\.mark\(item, entry\);/);

@@ -8,6 +8,7 @@ import { ProtectionCache, PROTECT_FEATURE } from "../lib/room-protect.js";
 import { deleteSummary, deleteLines, folderCount, folderLine } from "../lib/deleting.js";
 import { referencedRefusal } from "../lib/blockers.js";
 import { blockersList, objectGone, readAnswer } from "../lib/delete-dialog.js";
+import { protectedRefusal } from "./room-protect.js";
 import {
   FOLDER_FEATURE, FOLDER_STATE, folderDetail, isId, objectAddress, addressFolder, withFolder, folderPage, readerOf,
   folderView, childrenPath, childrenPage, chainOf, underRoot, itemOf, listPage, rootOf, listState, folderActions, itemActions,
@@ -100,6 +101,7 @@ export class BaseFolder extends HTMLElement {
   #dialogClose = null;    // closes it as cancelled
   #dialogItem = null;     // the entry the dialog is about (another selection closes it)
   #actionError = null;
+  #actionRoom = null;    // the link to the protecting room under a refusal `room.protected`
   #batch = null;
   #uploadView = null;     // the rows of the batch shown: { batch, list, rows, halt, haltText }
   #menu = null;           // { area, groups }
@@ -193,7 +195,7 @@ export class BaseFolder extends HTMLElement {
     this.#gen++; this.#nav++;
     this.#folders.clear(); this.#nodes.clear(); this.#fail.clear(); this.#moreFail.clear(); this.#open.clear(); this.#pinned.clear();
     this.#sel = null; this.#list = null; this.#item = null; this.#roots = null; this.#gone = false; this.#loadError = null;
-    this.#undo = null; this.#status = ""; this.#actionError = null; this.#menu = null; this.#pane = null; this.#context = null;
+    this.#undo = null; this.#status = ""; this.#actionError = null; this.#actionRoom = null; this.#menu = null; this.#pane = null; this.#context = null;
     this.#closeDialog();
     this.#supported = null; this.#featureError = null;
     this.#protect = null;
@@ -485,7 +487,7 @@ export class BaseFolder extends HTMLElement {
 
   /** What belongs to the folder left: its undo, status, menu, dialog, entry, search text and a batch that ended. */
   #leaveFolder() {
-    this.#undo = null; this.#status = ""; this.#actionError = null; this.#menu = null;
+    this.#undo = null; this.#status = ""; this.#actionError = null; this.#actionRoom = null; this.#menu = null;
     this.#closeDialog();
     this.#selectItem(null);
     if (this.#slotEl?.value) this.#slotEl.value = "";
@@ -555,6 +557,8 @@ export class BaseFolder extends HTMLElement {
   #rowIds() { return (this.#list?.rows ?? []).map((r) => r.id); }
   #busyAct() { return !!this.#list?.loading || this.#acting; }
   #describe(e) { return describeFailure(e, this.#t); }
+  /** The link to the protecting room under a refusal `room.protected` (components/room-protect.js), or null. */
+  #protectedRoom(e) { return protectedRefusal(e, { api: this.#api, t: this.#t }); }
 
   /** The actions of the area (`tree` or `list`) as `{id, label, group}`. */
   #actions(area) {
@@ -618,6 +622,7 @@ export class BaseFolder extends HTMLElement {
     const r = refusal(e);
     this.#undo = null;
     this.#actionError = this.#describe(e);
+    this.#actionRoom = this.#protectedRoom(e);
     if (r.readOnly && folder) this.#readOnly.add(folder);
     if (r.reload && folder) await this.#read(folder).catch(() => null);
     if (r.relist && folder === this.#sel) { await this.#loadList(true); this.#actionError = `${this.#t("The entry is gone.")} ${this.#actionError}`; }
@@ -626,7 +631,7 @@ export class BaseFolder extends HTMLElement {
 
   /** An own write: the undo and the result line of the one before end, the page hears of it. */
   #wrote(folder = this.#sel) {
-    this.#undo = null; this.#actionError = null; this.#status = "";
+    this.#undo = null; this.#actionError = null; this.#actionRoom = null; this.#status = "";
     this.dispatchEvent(new CustomEvent("i3cm-changed", { detail: { folder }, bubbles: true, composed: true }));
   }
   #say(text) { this.#status = text; this.render(); }
@@ -837,6 +842,7 @@ export class BaseFolder extends HTMLElement {
       const box = el("div", { class: "of-note bf-dialog", role: "group", "aria-label": T("Delete object…"),
         onkeydown: (ev) => { if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); done(); } } },
       el("div", { class: "error", role: "alert" }, this.#describe(e)),
+      this.#protectedRoom(e),
       inFolders ? el("div", {}, inFolders) : null,
       view ? blockersList({ api: this.#api, T, id: item.id, view, signal: paging.signal, cancel }) : null,
       el("div", { class: "of-bar" }, cancel));
@@ -928,10 +934,10 @@ export class BaseFolder extends HTMLElement {
   /** Upload files into folder `id`, one after the other; the rows show each file's state. */
   async #upload(id, files) {
     if (!id || !files.length) return;
-    if (this.#batch?.busy) { this.#actionError = this.#t("Uploads are still running."); this.render(); return; }
+    if (this.#batch?.busy) { this.#actionError = this.#t("Uploads are still running."); this.#actionRoom = null; this.render(); return; }
     // a halted batch gives way to the new one: its files left are cancelled
     this.#batch?.cancelAll();
-    this.#undo = null; this.#actionError = null;
+    this.#undo = null; this.#actionError = null; this.#actionRoom = null;
     const b = this.#batch = uploadBatch({
       api: this.#api, send: uploadSender({ base: this.apiBase ?? "", lang: this.lang, T: this.#t }), folder: id, files,
       describe: (e) => this.#describe(e),
@@ -1611,6 +1617,7 @@ export class BaseFolder extends HTMLElement {
       if (l.loading) box.append(el("p", { class: "bf-note" }, T("Loading…")));
     }
     box.append(this.#keep(this.#errorEl ??= el("div", { class: "error", role: "alert" }), this.#actionError ?? ""));
+    if (this.#actionError && this.#actionRoom) box.append(this.#actionRoom);
     // the result of an own action; "Undo" beside it (not inside the live region)
     box.append(el("div", { class: "bf-result" }, status,
       this.#undo ? el("fluent-button", { size: "small", "data-key": "undo", onclick: () => this.#run("undo") }, T("Undo")) : null));
