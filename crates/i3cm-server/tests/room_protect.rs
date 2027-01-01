@@ -457,7 +457,7 @@ async fn the_refusal_names_room_and_art_with_a_hint() {
     let v: Value = resp.json().await.unwrap();
     assert_eq!(v["error_id"], "room.protected", "{v}");
     assert_eq!((v["params"]["room"].as_str(), v["params"]["art"].as_str()), (Some(a.to_string().as_str()), Some("write")), "{v}");
-    assert!(v["hint"].as_str().is_some_and(|h| h.contains("schreibgeschützt")), "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| h.contains("übergeordneten Raum")), "{v}");
 }
 
 /// `(status, error id, room, art)` of an answer.
