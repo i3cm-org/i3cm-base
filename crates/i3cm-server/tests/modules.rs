@@ -11552,11 +11552,15 @@ fn a_carrier_seats_the_person_who_asked_without_reading_accounts() {
         let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": pid, "usher": true})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
         // a hook serves no person's request: seating the writer there needs the read right
-        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
         assert_eq!(code, 200, "{v}");
         let note = v["created"]["n"].as_str().unwrap().to_string();
         let (code, v) = e
-            .post("/v1/orders", json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": format!("usher seat {room}")}}}]}))
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": format!("usher seat {room}")}}}]}),
+            )
             .await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
         assert_eq!(v["params"]["id"].as_str(), Some(admin.as_str()), "the writer: {v}");
