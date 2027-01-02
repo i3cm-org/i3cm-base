@@ -25,7 +25,8 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, INVITE_DE } from "./lib/texts-de.js";
+import { inviteRunner, addressRestore } from "./lib/invite-run.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -62,6 +63,7 @@ const UI_DE = {
   ...FOLDER_DE,
   ...SEATS_DE,
   ...PROTECT_DE,
+  ...INVITE_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -75,7 +77,6 @@ const UI_DE = {
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
-  "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
   "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
@@ -269,7 +270,7 @@ const nodeIndex = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/i
 const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file?${q({ node, name })}`);
 
 // ---- sign in ----------------------------------------------------------------------------
-function show(id) { for (const s of ["#loading", "#login", "#app"]) $(s).hidden = s !== id; }
+function show(id) { for (const s of ["#loading", "#login", "#invite-offer", "#app"]) $(s).hidden = s !== id; }
 /** Sign out: the server removes the cookie and revokes the device where it may. */
 async function signOut() {
   let note = "";
@@ -287,9 +288,9 @@ async function signOut() {
  * with its ETag, the page or node shown, tree, header and menus, the catalog, the state and load
  * errors of modules, the notices above a page. Every request still running becomes stale.
  */
-function clearSession() {
+function clearSession({ keepOffer = false } = {}) {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api);
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api); if (!keepOffer) invites.leave();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer); roomMarks.reset(); roomTypesRead = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
@@ -298,10 +299,14 @@ function clearSession() {
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
   closeMenu(); hidePage();
 }
-/** Sign-out and a 401: clearSession, then the sign-in screen. */
+/**
+ * Sign-out and a 401: clearSession, then the sign-in screen. An invitation's offer shown needs no
+ * session: a 401 of a start still running clears the session but leaves the offer standing.
+ */
 function resetSession() {
-  clearSession();
-  show("#login");
+  const keepOffer = invites.offering();
+  clearSession({ keepOffer });
+  if (!keepOffer) show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1039,6 +1044,11 @@ function moduleSummary(aspect, type, detail) {
 // What an address shows, the start, the re-checks and the account switch are decided in
 // lib/pagenav.js; here they are rendered. A page stands in the place of the detail pane, beside the tree.
 function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")].map((t) => ({ page: t.dataset.page, name: t.dataset.name, el: t })); }
+/**
+ * Another view is opened (a page, a node, the search hits, a tool's form): the messages of the view
+ * left go from the bar, and so does the error of an earlier invitation.
+ */
+function viewChanged() { barMessage("open", null); invites.navigated(); }
 /** A message in the frame's error bar, one per kind; without text the message of that kind goes. */
 function barMessage(kind, text) {
   const bar = $("#module-errors");
@@ -1249,7 +1259,7 @@ async function openPage(key, { push = false, a = null, n = null, navigated = fal
   // uploads still running on the page shown: asked first (an address change asked already)
   if (push && leaveRefused()) { treeBack(); markCurrent(); return; }
   current = null;
-  barMessage("open", null);
+  viewChanged();
   const view = await nav.resolve({ p: key, a, n }, { push });
   if (view.stale) return;
   const p = view.page;
@@ -1586,7 +1596,7 @@ async function select(aspect, entry, parentName) {
   const note = deletedNote?.entry === entry ? deletedNote.text : null;
   deletedNote = null;
   // a page still opening gives way to the node, which takes the page's place (with its message)
-  nav.hide(); barMessage("open", null);
+  nav.hide(); viewChanged();
   // a node chosen while a page (or the search hits) is shown gets an entry of its own, so Back returns there
   const fromPage = !$("#page").hidden;
   if (fromPage) hidePage();
@@ -2145,9 +2155,10 @@ const moduleNames = (aspects) => new Set([...aspects.map((a) => aspectModule(a.n
  * Start the app for the signed-in account (lib/pagenav.js decides the requests; every failure stops
  * the start). A start overtaken by a clearing of the session or by a newer start renders nothing.
  */
-async function start() {
+async function start(still = () => true) {
   const r = await nav.start({ modules: async (mods, aspects) => { applyModules(mods); await Promise.all([...moduleNames(aspects)].map(loadModule)); } });
-  if (!r) return;
+  // overtaken, or an invitation shown its offer meanwhile: that offer stays
+  if (!r || !still()) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
   aspectList = r.aspects;
   roomMarks.reset();
@@ -2166,7 +2177,10 @@ async function start() {
   else if (h.a) select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
-const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
+const runStart = () => {
+  const still = invites.startGuard();
+  return start(still).catch((e) => { if (!still()) return; show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
+};
 /**
  * Leaving the page shown while a <base-folder> on it uploads files (lib/folders.js leaveRefused):
  * asked first; confirmed, the uploads are cancelled; declined, the page stays, and after Back or
@@ -2184,6 +2198,8 @@ window.addEventListener("hashchange", (ev) => {
   const inv = inviteFromHash(location.hash);
   // a tool's address open when the invitation came: opened again after the sign-in
   if (inv) { const back = ev.oldURL ? new URL(ev.oldURL).hash : ""; return redeemInvite(inv, toolTokenRequest(back) ? back : null); }
+  // another address: the error of an earlier invitation goes from the bar
+  invites.navigated();
   // before the app runs the start opens the address
   if ($("#app").hidden) return;
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
@@ -2250,20 +2266,25 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * Redeem `#invite=<secret>`: the fragment goes at once; a signed-in browser asks first. Declined,
  * a running app stays as it is. Confirmed, the session is cleared and the loading screen shown
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
+ * A server that names whom an invitation signs in gets it looked up first: a browser not signed
+ * in shows "Sign in this browser as <name>" and redeems only on the click; a refusal of the
+ * look-up leaves a running or signed-in app as it is, with the error in the bar. A newer link
+ * takes over from one still running (lib/invite-run.js).
  */
+const invites = inviteRunner({
+  nav, t: T, show, bar: barMessage,
+  appShown: () => !$("#app").hidden,
+  loginError: (text, { add = false } = {}) => { const e = $("#login-error"); e.textContent = add && e.textContent ? `${e.textContent} ${text}` : text; },
+  ask: (text) => confirm(text),
+  clear: () => clearSession(),
+  start: () => runStart(),
+  offerBox: () => $("#invite-offer"),
+  deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
+});
 function redeemInvite(secret, back = null) {
-  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
-  const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
-  const refused = (e) => { restore(); show("#login"); $("#login-error").textContent = describeFailure(e, T); };
-  return nav.invite(secret, {
-    confirm: () => confirm(T("This browser is signed in already. Switch it to the invited account?")),
-    running: () => !$("#app").hidden,
-    clear: () => clearSession(),
-    loading: () => show("#loading"),
-    start: () => { restore(); return runStart(); },
-    refused,
-    deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
-  }).then((r) => { if (r?.declined) restore(); return r; }, refused);
+  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it);
+  // without one, the address an older link replaced is handed on
+  return invites.redeem(secret, { restore: addressRestore(back, { location, history }) });
 }
 /**
  * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
@@ -2484,7 +2505,7 @@ async function showAgents() {
 async function showToolToken(req) {
   current = null;
   // no page of the list is shown (menus unmarked, an open still running is overtaken), no tree entry
-  nav.hide(); pageBar = null; selectInTree(null); barMessage("open", null);
+  nav.hide(); pageBar = null; selectInTree(null); viewChanged();
   const page = pageArea();
   markCurrent();
   const heading = el("h2", { tabindex: "-1", class: "sc-heading" }, T("A token for a tool of your own"));
@@ -2631,7 +2652,7 @@ function showSearch(query, { keep = false, all = false } = {}) {
     searchResults.addEventListener("searchall", (ev) => history.replaceState(null, "", searchHref(ev.detail, true)));
   }
   // the hits take the place of the detail pane beside the tree, like a page (no page is shown then)
-  nav.hide(); pageBar = null; barMessage("open", null);
+  nav.hide(); pageBar = null; viewChanged();
   showSearchIn({ page: pageArea(), main: $("#detail"), field: $("#search"), results: searchResults, loc: location, hist: history }, query, { keep, all });
   selectInTree(null); markCurrent();
 }
@@ -2648,8 +2669,9 @@ document.addEventListener("keydown", (ev) => {
   $("#search").focus();
 });
 
-const invite = inviteFromHash(location.hash);
-if (invite) redeemInvite(invite);
+let invite = inviteFromHash(location.hash);
+// handed over: the secret is not held here any longer
+if (invite) { redeemInvite(invite); invite = null; }
 // signed in by the device cookie, or not
 // a start that fails for another reason than a missing session says why (no silent fallback)
 else runStart();

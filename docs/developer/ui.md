@@ -18,7 +18,45 @@ is no build step and no server-side rendering. Deploying is copying the director
   and is not cleared before the answer. Confirmed, the frame first clears everything of the previous
   account (list of pages, page or node shown, tree, menus, module state) and shows the loading
   screen, then redeems the invitation and starts for the new account; a refusal shows the sign-in
-  screen with the error. Declined, nothing is redeemed and a running app stays as it is. A token
+  screen with the error. Declined, nothing is redeemed and a running app stays as it is. With a
+  kernel that names the feature `invitation-peek` in `GET /v1/version`, the frame redeems only
+  after a click, so that a mail scanner opening the link in a real browser uses nothing up: it
+  first asks `POST /v1/invitations/peek` whom the invitation signs in and shows the page "Sign in
+  this browser as <name>" with the tenant (`displayName`, `tenant.name`), a `main` landmark whose
+  heading takes the focus, and one button; only the click redeems. A secret that does not begin
+  with `inv_` (a claim) is not looked up and gets the page without a name. The version is read by the
+  frame's one reader of features (`ui/lib/features.js`, with its time limit); if it cannot be read
+  (no answer, an error status, no JSON, the time limit), the invitation is not looked up and the
+  page is shown without a name: again only the click redeems. Only a version read that lacks the
+  feature redeems at once, as before. A refused look-up (`invitation.unknown` for every secret
+  that is not an open device invitation; 404, 429, 503 or no answer) shows the error before
+  anything is cleared: on the sign-in screen when the browser is not signed in; a browser signed
+  in (`GET /v1/me` succeeds) starts the app as usual and shows the error in its bar, as does a
+  running app. Too many attempts (429 `invitation.rate_limited`) have a text of their own. The
+  error in the bar goes with the next view opened (an address, a page button, a node chosen in
+  the tree, the search hits; a node chosen in a page's own tree keeps the page and the error) and with an invitation redeemed later; if the start of the signed-in
+  browser fails, the error stands on the sign-in screen after the start's error. A
+  browser signed in already is asked as before, the question naming the invited person and
+  tenant. Name and tenant are shown as text only: control characters (line breaks, C0 and C1,
+  bidirectional marks and overrides) are taken out, and each value is isolated (`<bdi>` on the
+  page, U+2068 … U+2069 in the question), so that a name written right to left cannot reorder
+  the text around it. Leaving the page without the click keeps nothing: the secret was only in
+  memory, and the page is emptied when the session ends. A newer link takes over from an
+  invitation still running, in any step: the older one shows and redeems nothing more, its page
+  gives way to the loading screen (a running app stays), and a start still running does not
+  cover the new page; while that page waits for the click, a 401 of the start does not cover it
+  either (the session is cleared, the page stays), after the click it shows the sign-in screen as
+  usual. The address of a tool the older link had replaced comes back after the newer one, unless
+  that replaced one of its own. The older link's secret is dropped as soon as the newer one takes
+  over, also while its redeem still runs. A redeem already sent is not taken back: the newer link waits for its answer (at most
+  ten seconds) before it asks `GET /v1/me`, so that it sees the session that answer may set and
+  asks before it switches. Should the server still answer 409 `invitation.session_active` (the
+  browser was signed in meanwhile, in another tab, say), the frame asks as for a browser signed in
+  already: declined, the app starts with the session it has; confirmed, the session is cleared
+  and the invitation redeemed with `"replace": true`. If an invitation was used up by another device after all, an
+  administrator lists the account's devices with `GET /v1/devices?account=<id>`, revokes that
+  device with `DELETE /v1/devices/{id}` and sends a new invitation; the frame's page "Devices"
+  shows only the devices of the signed-in account. A token
   (`i3cm-server create-token`, `POST /v1/tokens`) can be pasted on the sign-in screen instead
   (operators, tests); it is kept in the page's memory only, not in any storage, and is gone with a
   reload; the field is emptied when the session ends. Every API call of the frame carries
