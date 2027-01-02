@@ -261,10 +261,11 @@ then held. Locking needs write on the object, or read on it and `derive` (so
 a worker that writes derived texts can lock a frozen object), or read on it and create on a type
 that can be attached to it and is not attached yet. A lock by filter (kernel feature
 `writable-filter`) asks for the filter's own type: it takes an object only where the caller may
-write that type there as [`_writable`](#writable) says (or attach it where it is not attached), or
-write a type the filter's type requires at the object (the document a processing type hangs on),
-or read it and hold `derive` on one of its types; write on another type of the object does not
-count, and a write-protected object is left out. A frozen object is taken as before; a filter that
+write that type there as [`_writable`](#writable) says (or attach it where it is not attached), or,
+where the type is attached, write a type it requires (the document a processing type hangs on), or
+read the object and hold `derive` on one of its types (derived texts are free under protection, so
+this also takes a write-protected object). Write on another type of the object does not count, and
+otherwise a write-protected object is left out. A delegated account locks as with a list of ids. A frozen object is taken as before; a filter that
 names `_frozen = false` or `_writable('<type>')` leaves it out. Name `_writable('<type>')` in the
 filter itself, so that the same filter without a lock finds what the lock would take. A lock by filter on a processing type leaves
 out objects with an open failure of it or waiting for their next attempt
@@ -1184,10 +1185,13 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   the type at the object as an order would. Where the type is attached, that is `write` on it; where
   it is not, the right to attach it (`create`, `grant` for the types that decide rights). A frozen
   object is not writable. Room protection counts as in writing: the right counts only through
-  placements outside protected rooms, a protected room itself is not writable, and neither is an
-  object that lies only in protected areas (see [Protected rooms](#protected-rooms)). The type is
-  one the entry type carries (itself, a supertype) or one that can be attached to it, qualified or
-  by its local name (`path.unknown_writable` otherwise). It works in every search (queries, lists,
+  placements outside protected rooms; a protected room itself is not writable, and neither is an
+  object with a placement in a protected area and no own placement outside them (see
+  [Protected rooms](#protected-rooms)). An object carrying a subtype carries the type. Attaching
+  counts only where an attach would take the type (not abstract, no room or assignment, the hosts
+  it requires there); types the module sync manages are writable for nobody else. The type is one
+  the entry type carries (itself, a supertype) or one that can be attached to it, qualified or by
+  its local name (`path.unknown_writable` otherwise). It works in every search (queries, lists,
   module code's `query`, named filters) and combines with `and`, `or` and `not()`. It depends on
   the caller, so a filter bound to hooks or events, and the `where` of a filter with `first`,
   cannot use it (`filter.not_bindable`, `filter.bad_first`);

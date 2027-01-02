@@ -162,12 +162,13 @@ impl Store {
         Ok(false)
     }
 
-    /// May the caller lock this object found by a filter on type `t`: a delete lock as
-    /// [`Store::may_lock_as`]; otherwise it may write `t` there (where `t` is attached `write` on
+    /// May the caller lock this object found by a filter on type `t`: a delete lock, and any lock
+    /// of a delegated account (bound by its mask), as [`Store::may_lock_as`]; otherwise it may write `t` there (where `t` is attached `write` on
     /// it, where not the right to attach it; not write-protected) as `_writable` says, or a type
-    /// `t` requires that the object carries (the document a processing type hangs on), or it may
-    /// lock it for derived texts as before (read on it and `derive` on one of its types). Rights
-    /// on the object's other types do not count. Unlike `_writable`, a frozen object is taken; a
+    /// `t` requires where `t` is attached (the document a processing type hangs on), or it may
+    /// lock it for derived texts as before (read on it and `derive` on one of its types; free
+    /// under protection, like writing derived texts). Rights on the object's other types do not
+    /// count. Unlike `_writable`, a frozen object is taken; a
     /// filter leaves it out with `_frozen = false`.
     async fn may_lock_found<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, t: &str, mode: &str) -> Result<bool> {
         if mode == "delete" || ctx.delegated.is_some() {
@@ -184,15 +185,17 @@ impl Store {
         }
         let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
         let types = types_of(c, ctx.tenant, id, None).await?;
-        if types.contains_key(t) {
-            if self.may_obj(c, ctx, Art::Write, t, &path, id).await? {
+        // the types the object is (its supertypes included): carrying a subtype is carrying `t`
+        let is = self.model.table_types(&types.keys().cloned().collect());
+        if is.contains(t) {
+            if self.may_obj(c, ctx, crate::order::write_art(t), t, &path, id).await? {
                 return Ok(true);
             }
             // a type the filter's type requires, at the object (the document a processing type
             // hangs on): its writer does the work as well
             let required = self.model.type_def(t).map(|d| d.requires.types.clone()).unwrap_or_default();
-            for r in required.iter().filter(|r| types.contains_key(*r) && !ctx.inactive.contains(i3cm_core::Model::module_of(r))) {
-                if self.may_obj(c, ctx, Art::Write, r, &path, id).await? {
+            for r in required.iter().filter(|r| is.contains(*r) && !ctx.inactive.contains(i3cm_core::Model::module_of(r))) {
+                if self.may_obj(c, ctx, crate::order::write_art(r), r, &path, id).await? {
                     return Ok(true);
                 }
             }

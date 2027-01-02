@@ -1063,25 +1063,32 @@ impl Lower<'_> {
         }
     }
 
-    /// Qualified name of the text type `name` (local or qualified) owned by `t` or a type it shares objects with.
     /// The type `_writable` names: one the entry type carries (itself, a supertype) or one that
-    /// can be attached to it, qualified or by its local name.
+    /// can be attached to it, of an active module, qualified or by its local name (one only: a
+    /// local name two such types share is to be qualified).
     fn writable_type(&self, t: &str, name: &str) -> Result<String> {
-        let fits = |d: &&&crate::catalog::TypeDef| d.name == name || d.name.split_once(':').map(|x| x.1) == Some(name);
         let own = self.m.path_types(t);
         let att = self.attachable(t);
-        own.iter()
-            .find(fits)
-            .or_else(|| att.iter().find(fits))
+        let mut found: Vec<String> = own
+            .iter()
+            .chain(att.iter())
             .filter(|d| !self.inactive.contains(Model::module_of(&d.name)))
+            .filter(|d| d.name == name || (!name.contains(':') && d.name.split_once(':').map(|x| x.1) == Some(name)))
             .map(|d| d.name.clone())
-            .ok_or_else(|| {
-                self.bad("path.unknown_writable", "_writable() names a type the entry type carries or that can be attached to it")
-                    .with("type", t)
-                    .with("name", name)
-            })
+            .collect();
+        found.sort();
+        found.dedup();
+        match found.as_slice() {
+            [one] => Ok(one.clone()),
+            _ => Err(self
+                .bad("path.unknown_writable", "_writable() names one type the entry type carries or that can be attached to it")
+                .hint("qualify a local name that several types share")
+                .with("type", t)
+                .with("name", name)),
+        }
     }
 
+    /// Qualified name of the text type `name` (local or qualified) owned by `t` or a type it shares objects with.
     fn text_type(&self, t: &str, name: &str) -> Result<String> {
         let owners: Vec<String> =
             self.m.path_types(t).iter().map(|d| d.name.clone()).chain(self.attachable(t).iter().map(|d| d.name.clone())).collect();

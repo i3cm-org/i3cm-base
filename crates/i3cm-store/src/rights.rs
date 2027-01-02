@@ -335,6 +335,13 @@ impl Store {
             params.push(Box::new(p.block.clone()));
             cond = format!("{cond} AND NOT {}", below(params.len()));
         }
+        // a parent lying in a protected room passes no write on (as [`placed_below_free`])
+        if let Some(k) = unprotected_param(a, params) {
+            cond = format!(
+                "{cond} AND EXISTS (SELECT 1 FROM object_room pf WHERE pf.tenant_id=pl.tenant_id AND pf.object_id=pl.b_id AND pf.valid_to IS NULL \
+                 AND NOT pf.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${k}))))"
+            );
+        }
         format!(
             "EXISTS (SELECT 1 FROM {} pl JOIN object_type pt ON pt.tenant_id=pl.tenant_id AND pt.object_id=pl.b_id AND pt.type_name=${t} \
              AND pt.valid_to IS NULL AND pt.deleted_at IS NULL WHERE pl.tenant_id=x.tenant_id AND pl.a_id=x.object_id AND pl.valid_to IS NULL AND {cond})",
@@ -394,6 +401,10 @@ impl Store {
     /// Condition on the part `x` for the rights reaching it through its wholes: a placement it
     /// has from them, below a room where a right on a whole type acts, and none below a block.
     fn whole_sql(a: &Access, w: &WholeAccess, params: &mut Vec<Param>) -> String {
+        // before any parameter: an untyped statement refuses one it does not use
+        if w.block.contains(&a.root) {
+            return "false".to_string();
+        }
         params.push(Box::new(w.origins.clone()));
         let o = params.len();
         let grant = if !a.parks && (w.all || w.grant.contains(&a.root)) {
@@ -407,9 +418,6 @@ impl Store {
         };
         let k = unprotected_param(a, params);
         let mut s = placed_by_free(o, grant, k);
-        if w.block.contains(&a.root) {
-            return "false".to_string();
-        }
         if !w.block.is_empty() {
             params.push(Box::new(w.block.clone()));
             s = format!("{s} AND NOT {}", placed_by(o, Some(params.len())));
@@ -420,8 +428,7 @@ impl Store {
     /// The direct (not through wholes) branches of an access, each a condition on `x`.
     fn direct_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
         let mut out = vec![];
-        let k = unprotected_param(a, params);
-        if !a.parks && (a.sets.all || a.sets.grant.contains(&a.root)) && k.is_none() {
+        if !a.parks && (a.sets.all || a.sets.grant.contains(&a.root)) && a.unprotected.is_empty() {
             // everything placed lies below the root (or, for a type that never lies in a park
             // room, may be taken as if)
             out.push("true".to_string());
@@ -431,10 +438,14 @@ impl Store {
             let mut rooms = vec![a.root];
             rooms.extend(a.sets.grant.iter().copied());
             params.push(Box::new(rooms));
-            out.push(placed_below_free(params.len(), k));
+            let n = params.len();
+            let k = unprotected_param(a, params);
+            out.push(placed_below_free(n, k));
         } else if !a.sets.grant.is_empty() {
             params.push(Box::new(a.sets.grant.clone()));
-            out.push(placed_below_free(params.len(), k));
+            let n = params.len();
+            let k = unprotected_param(a, params);
+            out.push(placed_below_free(n, k));
         }
         if !a.own_rooms.is_empty() {
             params.push(Box::new(a.own_rooms.clone()));
@@ -1615,12 +1626,11 @@ impl Store {
         ))
     }
 
-    /// Column of attribute `n` (defined on `owner`) for the entry object `x` of type `t`: the
-    /// entry table itself, or a subquery on the owner's table for inherited, host or attached
-    /// attributes (absent, so NULL, when the owner type is not attached).
     /// `_writable('<type>')` on `x`: the caller may write type `tn` there as an order would, where
-    /// it is attached `write` on it, where not the right to attach it (`create`; `grant` for the
-    /// types that decide rights). Not frozen, and, for a caller the protection binds, not
+    /// it (or a subtype) is attached `write` on it, where not the right to attach it (`create`;
+    /// `grant` for the types that decide rights; `write` is `grant` for them as well) where an
+    /// attach would take it (not abstract, no room or assignment, its hosts there). Not managed
+    /// by the module sync, not frozen, and, for a caller the protection binds, not
     /// write-protected: the right counts only through placements outside the protected areas,
     /// the object is no protected room, and it has an own placement outside them or none in them
     /// ([`crate::protect::protected_by`]).
@@ -1629,6 +1639,13 @@ impl Store {
             return Ok("false".to_string());
         }
         let s = &ctx.subject;
+        let m = &self.model;
+        let def = m.require_type(tn)?;
+        // written and attached by the module sync alone
+        let implied = m.implied_closure_in(&[tn.to_string()].into(), &ctx.inactive);
+        if !s.kernel() && implied.iter().any(|t| i3cm_core::rights::MANAGED.contains(&t.as_str())) {
+            return Ok("false".to_string());
+        }
         let protected = (!s.protected.is_empty() && !s.account.is_nil()).then(|| s.protected.clone());
         let clause = |art: Art, params: &mut Vec<Param>| -> Result<String> {
             let mut a = self.access(ctx, art, tn)?;
@@ -1637,14 +1654,31 @@ impl Store {
             }
             if a.is_empty() { Ok("false".to_string()) } else { self.rights_clause(&a, ctx, params) }
         };
-        let write = clause(Art::Write, params)?;
-        let attach = clause(crate::order::create_art(tn), params)?;
-        params.push(Box::new(tn.to_string()));
-        let attached = format!(
-            "EXISTS (SELECT 1 FROM object_type wt WHERE wt.tenant_id=x.tenant_id AND wt.object_id=x.object_id AND wt.type_name=${} \
-             AND wt.valid_to IS NULL AND wt.deleted_at IS NULL)",
-            params.len()
-        );
+        let write = clause(crate::order::write_art(tn), params)?;
+        // the object carries the type or a subtype of it
+        let carries = |t: &str, params: &mut Vec<Param>| {
+            params.push(Box::new(m.subtypes_closure(t)));
+            format!(
+                "EXISTS (SELECT 1 FROM object_type wt WHERE wt.tenant_id=x.tenant_id AND wt.object_id=x.object_id AND wt.type_name = ANY(${}) \
+                 AND wt.valid_to IS NULL AND wt.deleted_at IS NULL)",
+                params.len()
+            )
+        };
+        // attaching: what an attach refuses whatever the rights (abstract types, rooms and
+        // assignments only at their creation), and the hosts the type requires
+        let no_attach = def.is_abstract || implied.iter().any(|t| m.is_a(t, ROOM) || m.is_a(t, crate::order::ASSIGNMENT));
+        let attach = if no_attach {
+            "false".to_string()
+        } else {
+            let mut attach = clause(crate::order::create_art(tn), params)?;
+            if !def.requires.types.is_empty() {
+                let hosts: Vec<String> = def.requires.types.iter().map(|h| carries(h, params)).collect();
+                let join = if def.requires.mode == i3cm_core::catalog::RequireMode::All { " AND " } else { " OR " };
+                attach = format!("{attach} AND ({})", hosts.join(join));
+            }
+            attach
+        };
+        let attached = carries(tn, params);
         let mut out = format!(
             "(NOT EXISTS (SELECT 1 FROM object_state wf WHERE wf.tenant_id=x.tenant_id AND wf.object_id=x.object_id AND wf.valid_to IS NULL AND wf.frozen) \
              AND (({attached} AND {write}) OR (NOT {attached} AND {attach})))"
@@ -1663,6 +1697,9 @@ impl Store {
         Ok(out)
     }
 
+    /// Column of attribute `n` (defined on `owner`) for the entry object `x` of type `t`: the
+    /// entry table itself, or a subquery on the owner's table for inherited, host or attached
+    /// attributes (absent, so NULL, when the owner type is not attached).
     pub(crate) fn attr_col(&self, t: &str, owner: &str, n: &str) -> String {
         if owner == t {
             format!("x.{}", col(n))
