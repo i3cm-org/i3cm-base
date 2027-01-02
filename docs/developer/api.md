@@ -1732,14 +1732,22 @@ the caller neither reads nor may protect is `room.unknown`.
   write-protected: a `protect` that would make one of them write-protected is refused with **409
   `room.open_processing`**, and so is a `remove` (or the `remove` of a `move`) that takes away the
   last own placement outside every protected area of such an object. `params.count` is the
-  number of open objects, `params.ids` names at most ten of them that the caller may read
-  (comma-separated, absent when it reads none), `params.filters` the filters of open work that
-  find them (comma-separated, `ns:name`). Objects that are write-protected already (an open
-  object inside a protected room protected anew, inside or around it) do not refuse it. Unlike
-  the rights, this check sees orders that commit while the protecting order runs: an order that
-  wrote an object that is open and that a room another order protected meanwhile makes
-  write-protected is refused at its commit with the same error, and a `protect` is refused at its
-  commit when another order left work open in the room meanwhile. The kernel's own orders are not bound.
+  number of open objects, `params.ids` names those of the first ten (by id) that the caller may
+  read (comma-separated, absent when it reads none), `params.filters` the filters of open work
+  that find them (comma-separated, `ns:name`). Objects that are write-protected already (an open
+  object inside a protected room protected anew, inside or around it) do not refuse it. A room
+  with open work cannot be moved under a protected room by this route anyway: placing it there
+  needs `place` inside the protection (403 `room.protected`).
+  Unlike the rights, this check sees orders that commit while the protecting order runs, checked
+  again at the commit (then without `params.ids`): a `protect` is refused at its commit when
+  another order committed open work in the room meanwhile, and an order is refused at its commit
+  when an object it wrote (for a room it wrote, moved say, the objects below it) is open and a
+  room another order protected meanwhile makes it write-protected. The end of an
+  [explicit transaction](transactions.md) checks every object the transaction wrote against all
+  protected rooms: its requests wrote pending work no `protect` could see. This covers work that
+  the racing order makes open by writing the object itself (or moving its room); an object that
+  becomes open only through other objects (a filter with reference paths or `first`) is found by
+  the next `protect` or freeze, not at this commit. The kernel's own orders are not bound.
 * Protecting and lifting are not possible inside a transaction (`tx.unsupported`).
 * Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
   `room.protected` where the protection takes the right away. Only a save of the
@@ -1764,9 +1772,10 @@ own nor as a part ([Freezing](#freezing), `object.open_work`).
   without the rights of the caller, at the time of the check: a filter with `now()` or `today()`
   counts as it stands then. Such a filter cannot use `%me` (typecat and the catalog load refuse it
   with `filter.open_work_me`).
-* An object that carries a failure type (its work failed for good, see
+* An object that carries an unresolved failure type (its work failed for good, see
   [Failures of processing work](#failures-of-processing-work)) is not open: finally failed work
-  blocks nothing; resolving the failure makes it open again where the filter still finds it.
+  blocks nothing. A resolved failure (`resolution` set, also one kept on the object) no longer
+  shields it, as it no longer stops a freeze: where the filter still finds the object, it is open.
 * Each check is one statement over the objects concerned (all objects in the room and below it
   for `protect`), however many there are.
 * The kernel's own orders are not bound, as for protection. An open object that lies in a
@@ -2427,9 +2436,10 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   links to the frozen one.
 * **Work still open** (found by a filter of [open work](#open-work)) at the object or at one of
   its parts, at any depth, refuses the freeze with 409 `object.open_work`, also for an object
-  created with a type marked `@autoFreeze` (the order is refused). It is checked on the end state
-  of the order: work finished in the same order (the filter no longer finds the object) lets the
-  freeze pass. `params.whole` is the object frozen, `params.id` the open object or part (left out
+  created with a type marked `@autoFreeze` (the order is refused). It is checked when the order
+  freezes: after its operations and their hooks and placement rules, before its transaction hooks
+  (`phase: "transaction"`). Work finished earlier in the same order (the filter no longer finds
+  the object) lets the freeze pass; work a transaction hook finishes comes too late. `params.whole` is the object frozen, `params.id` the open object or part (left out
   for a part the caller cannot read), `params.filter` the filters of open work that find it
   (comma-separated). A part frozen already does not stop it; an object whose work failed for good
   is refused with `object.no_freeze` as above.

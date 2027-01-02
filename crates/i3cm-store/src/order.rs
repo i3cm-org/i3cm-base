@@ -5750,7 +5750,9 @@ impl Exec<'_> {
         }
         // its last own placement outside a protection: an object still being worked on does not
         // become write-protected (the kernel is not bound)
-        let binds = !self.ctx.subject.protected.is_empty() && !self.ctx.subject.account.is_nil();
+        let binds = !self.ctx.subject.protected.is_empty()
+            && !self.ctx.subject.account.is_nil()
+            && !self.store.open_work_filters(self.ctx).is_empty();
         let was_protected = if binds {
             state_of(self.tx, tenant, id, None)
                 .await?

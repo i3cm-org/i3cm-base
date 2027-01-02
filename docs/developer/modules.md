@@ -913,7 +913,7 @@ export const filters: Record<string, FilterDef> = {
   last own placement outside a protection, answers `room.open_processing`) and is not frozen,
   neither on its own nor as a part, also not by `@autoFreeze` (`object.open_work`). The kernel
   evaluates the filter itself, without the rights of a caller, when it checks; an object that
-  carries a failure type does not count (its work failed for good). The filter may use `now()`,
+  carries an unresolved failure type does not count (its work failed for good). The filter may use `now()`,
   but not `%me` (`filter.open_work_me` in typecat and when the catalog is loaded), also not
   through a named filter it refers to. See [open work](api.md#open-work).
 

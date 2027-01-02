@@ -105,14 +105,13 @@ impl Store {
             params.push(Box::new(before.to_vec()));
             conds.push(format!("NOT {}", write_protected(params.len())));
         }
-        // finally failed work blocks nothing
-        let failures: Vec<String> = self.model.catalog.types.iter().filter(|d| d.failure_of.is_some()).map(|d| d.name.clone()).collect();
-        if !failures.is_empty() {
-            params.push(Box::new(failures));
+        // finally failed work blocks nothing: an unresolved failure (as `Store::freeze_types`
+        // reads it; a resolved one kept on the object does not shield it)
+        for d in self.model.catalog.types.iter().filter(|d| d.failure_of.is_some()) {
             conds.push(format!(
-                "NOT EXISTS (SELECT 1 FROM object_type ft WHERE ft.tenant_id=$1 AND ft.object_id=c.object_id AND ft.type_name = ANY(${}) \
-                 AND ft.valid_to IS NULL AND ft.deleted_at IS NULL)",
-                params.len()
+                "NOT EXISTS (SELECT 1 FROM {} ft WHERE ft.tenant_id=$1 AND ft.object_id=c.object_id AND ft.valid_to IS NULL AND ft.deleted_at IS NULL \
+                 AND ft.\"resolution\" IS NULL)",
+                crate::schema::type_table(d)
             ));
         }
         let mut arms = vec![];
@@ -170,15 +169,21 @@ impl Store {
     /// visible now, and whatever commits later sees this order. `protect` checks its room when it
     /// runs; an order that made work open in that room and committed meanwhile is found here (in
     /// the rooms this order protected), and so is work this order left open in a room another
-    /// order protected meanwhile (among the objects it wrote). Both answer
-    /// `room.open_processing`. Without filters of open work, and for the kernel, nothing is
-    /// asked.
+    /// order protected meanwhile (among the objects it wrote, and for a room it wrote, moved
+    /// say, the objects below it). The end of an explicit transaction (`tx_end`) checks what the
+    /// transaction wrote against every protected room: its earlier requests wrote pending rows
+    /// nobody else saw, whatever the protection when the end began. All answer
+    /// `room.open_processing`, naming no ids (only `count` and `filters`: no lookups under the
+    /// tenant's clock row). Openness that arises only through other objects (reference paths,
+    /// `first` windows) is not looked for here; the next `protect` or freeze finds it. Without
+    /// filters of open work, and for the kernel, nothing is asked.
     pub(crate) async fn open_work_at_commit<C: GenericClient>(
         &self,
         c: &C,
         ctx: &Ctx,
         protected_new: &[Uuid],
         written: &std::collections::BTreeSet<Uuid>,
+        tx_end: bool,
     ) -> Result<()> {
         if ctx.subject.account.is_nil() || self.open_work_filters(ctx).is_empty() {
             return Ok(());
@@ -193,43 +198,55 @@ impl Store {
             let before: Vec<Uuid> = fresh.iter().filter(|r| !mine.contains(r)).copied().collect();
             let open = self.open_under_protection(c, ctx, &mine, &before).await?;
             if !open.is_empty() {
-                return Err(self.open_processing_error(c, ctx, &open).await?);
+                return Err(open_processing(&open, vec![]));
             }
         }
-        let theirs: Vec<Uuid> = fresh.iter().filter(|r| !ctx.subject.protected.contains(r) && !mine.contains(r)).copied().collect();
-        if !theirs.is_empty() && !written.is_empty() {
-            let before: Vec<Uuid> = fresh.iter().filter(|r| !theirs.contains(r)).copied().collect();
-            let ids: Vec<Uuid> = written.iter().copied().collect();
-            let open = self.open_among(c, ctx, Among::Ids(&ids), Some((&fresh, &before))).await?;
-            if !open.is_empty() {
-                return Err(self.open_processing_error(c, ctx, &open).await?);
+        if written.is_empty() || fresh.is_empty() {
+            return Ok(());
+        }
+        let before: Vec<Uuid> = if tx_end {
+            vec![]
+        } else {
+            let theirs: Vec<Uuid> = fresh.iter().filter(|r| !ctx.subject.protected.contains(r) && !mine.contains(r)).copied().collect();
+            if theirs.is_empty() {
+                return Ok(());
             }
+            fresh.iter().filter(|r| !theirs.contains(r)).copied().collect()
+        };
+        // a room written (moved, say) brings the objects below it
+        let ids: Vec<Uuid> = written.iter().copied().collect();
+        let open = self.open_among(c, ctx, Among::Under(&ids), Some((&fresh, &before))).await?;
+        if !open.is_empty() {
+            return Err(open_processing(&open, vec![]));
         }
         Ok(())
     }
 
-    /// 409 `room.open_processing`: objects still being worked on would become write-protected.
-    /// `count` counts them all; `ids` names at most ten the caller may read, `filters` the
-    /// filters of open work that find them.
+    /// 409 `room.open_processing` for the open objects `open`, naming in `ids` those of the
+    /// first ten the caller may read (at most ten probes).
     pub(crate) async fn open_processing_error<C: GenericClient>(&self, c: &C, ctx: &Ctx, open: &[Open]) -> Result<BaseError> {
         let mut ids = vec![];
-        for o in open {
-            if ids.len() >= NAMED_IDS {
-                break;
-            }
+        for o in open.iter().take(NAMED_IDS) {
             if self.readable_on(c, ctx, o.id).await? {
                 ids.push(o.id.to_string());
             }
         }
-        let mut filters: Vec<String> = open.iter().flat_map(|o| o.filters.iter().cloned()).collect();
-        filters.sort();
-        filters.dedup();
-        let mut e = BaseError::conflict("room.open_processing", "objects that are still being worked on would become write-protected")
-            .with("count", open.len().to_string())
-            .with("filters", filters.join(","));
-        if !ids.is_empty() {
-            e = e.with("ids", ids.join(","));
-        }
-        Ok(e)
+        Ok(open_processing(open, ids))
     }
+}
+
+/// 409 `room.open_processing`: objects still being worked on would become write-protected.
+/// `count` counts them all, `ids` names `ids` (absent when empty), `filters` the filters of open
+/// work that find them.
+fn open_processing(open: &[Open], ids: Vec<String>) -> BaseError {
+    let mut filters: Vec<String> = open.iter().flat_map(|o| o.filters.iter().cloned()).collect();
+    filters.sort();
+    filters.dedup();
+    let mut e = BaseError::conflict("room.open_processing", "objects that are still being worked on would become write-protected")
+        .with("count", open.len().to_string())
+        .with("filters", filters.join(","));
+    if !ids.is_empty() {
+        e = e.with("ids", ids.join(","));
+    }
+    e
 }

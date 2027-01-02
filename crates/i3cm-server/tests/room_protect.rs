@@ -76,8 +76,10 @@ fn failure_attributes() -> Value {
 /// (`protect` on rooms), `rp:reader` (reading), `rp:editor` (reading and writing, no
 /// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
 /// `rp:system` writes documents, rooms and cards in `desk`. Open work: documents with the
-/// processing type `rp:Work` attached (filter `rp:working`) and receipts (`rp:Receipt`,
-/// `@autoFreeze`) in the state `draft` (filter `rp:drafting`).
+/// processing type `rp:Work` attached (filter `rp:working`), receipts (`rp:Receipt`,
+/// `@autoFreeze`) in the state `draft` (filter `rp:drafting`) and the first card titled `queued`
+/// (filter `rp:queued`, with `first`); the module `rq`, not active, marks documents titled
+/// `rq-open`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -159,7 +161,8 @@ fn model() -> Model {
     c.modules.push(
         serde_json::from_value(json!({"name": "rp", "requires": ["base"], "rooms": ["desk"], "mandatory": true,
             "filters": [{"name": "rp:working", "type": "rp:Work", "where": "_frozen = false", "openWork": true},
-                        {"name": "rp:drafting", "type": "rp:Receipt", "where": "state = 'draft'", "openWork": true}],
+                        {"name": "rp:drafting", "type": "rp:Receipt", "where": "state = 'draft'", "openWork": true},
+                        {"name": "rp:queued", "type": "rp:Card", "where": "title = 'queued'", "first": {"n": 1}, "openWork": true}],
             "i18n": {"en": "rp-Doc-name = { $title }\n"},
             "roomKinds": [{"name": "box", "title": {"en": "Box"},
                 "seats": [{"name": "member", "title": {"en": "Member"}, "profiles": ["rp:reader"], "fill": "grant"}]}],
@@ -179,6 +182,12 @@ fn model() -> Model {
             "carriers": [{"name": "rp:system", "profiles": ["rp:sys"]}]}))
         .unwrap(),
     );
+    // a module not active in the test tenants, with a filter of open work on documents
+    c.modules.push(
+        serde_json::from_value(json!({"name": "rq", "requires": ["rp"], "rooms": [], "i18n": {}, "mandatory": false, "profiles": [],
+            "filters": [{"name": "rq:titled", "type": "rp:Doc", "where": "title = 'rq-open'", "openWork": true}]}))
+        .unwrap(),
+    );
     Model::new(c).unwrap()
 }
 
@@ -189,6 +198,7 @@ struct Env {
     http: reqwest::Client,
     store: Store,
     tenant: Uuid,
+    admin_id: Uuid,
 }
 
 async fn env() -> Env {
@@ -202,7 +212,7 @@ async fn env() -> Env {
     let base = format!("http://{addr}");
     let admin = Client::new(&base, &init.token);
     let root = admin.rooms().await.unwrap()["root"];
-    Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant }
+    Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant, admin_id: init.admin_account }
 }
 
 fn one(f: impl FnOnce(&mut Order) -> &mut Order) -> Order {
@@ -1357,4 +1367,95 @@ fn a_filter_of_open_work_cannot_use_me() {
     c.modules.iter_mut().find(|m| m.name == "rp").unwrap().filters =
         serde_json::from_value(json!([{"name": "rp:mine", "type": "rp:Doc", "where": "_createdBy = %me"}])).unwrap();
     Model::new(c).unwrap();
+}
+
+/// Only the first card of the window of `rp:queued` is open; a filter of a module not active in
+/// the tenant marks nothing.
+#[tokio::test]
+async fn open_work_by_a_window_and_not_by_an_inactive_module() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let mut ids = vec![];
+    for _ in 0..2 {
+        ids.push(env.admin.order(&one(|o| o.create("c", Some(a), json!({"rp:Card": {"title": "queued"}})))).await.unwrap().created["c"]);
+    }
+    env.doc(a, "rq-open").await;
+    let (code, v) = env.protect(&env.admin, a).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!(
+        (code, id, params["count"].clone(), params["ids"].clone()),
+        (409, "room.open_processing", json!("1"), json!(ids[0].to_string())),
+        "{v}"
+    );
+    assert_eq!(params["filters"], json!("rp:queued"), "the inactive module's filter counts nothing: {v}");
+    env.admin
+        .order(&one(|o| o.update(ids[0], json!({"rp:Card": {"title": "sent"}})).update(ids[1], json!({"rp:Card": {"title": "sent"}}))))
+        .await
+        .unwrap();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+}
+
+impl Env {
+    /// An order as the administrator, kept open: apply `op`, finish later.
+    async fn open_order(&self, op: Value) -> (i3cm_store::session::Session, i3cm_store::context::Ctx) {
+        let mut ctx = self.store.ctx(self.tenant, self.admin_id).await.unwrap();
+        let mut s = self.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+        let op: i3cm_store::Op = serde_json::from_value(op).unwrap();
+        s.apply(&self.store, &mut ctx, &op).await.unwrap();
+        (s, ctx)
+    }
+}
+
+/// Orders that run at the same time: a `protect` that passed its check is refused at its commit
+/// when another order committed open work in the room meanwhile; an order that leaves work open
+/// is refused at its commit when another order protected the room meanwhile.
+#[tokio::test]
+async fn open_work_and_a_protection_committed_meanwhile() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let x = env.doc(a, "x").await;
+    let (s, mut ctx) = env.open_order(json!({"op": "protect", "room": a})).await;
+    env.start_work(x).await;
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params["count"].clone()), ("room.open_processing", json!("1")), "{e:?}");
+    assert!(e.params.get("ids").is_none(), "no ids at commit: {e:?}");
+    assert_eq!(env.room_get(&env.admin, a).await["protected"], false);
+    // the other way round, in a room below the protected one
+    let b = env.room(env.root, "b").await;
+    let sub = env.room(b, "sub").await;
+    let y = env.doc(sub, "y").await;
+    let (s, mut ctx) = env.open_order(json!({"op": "attach", "id": y, "type": "rp:Work", "values": {}})).await;
+    assert_eq!(env.protect(&env.admin, b).await.0, 200, "the work is not committed yet");
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!(e.error_id, "room.open_processing", "{e:?}");
+    assert!(!env.admin.get_object(y, None).await.unwrap().has_type("rp:Work"));
+    // a room with open work moved under a room below one protected meanwhile (the move holds
+    // only its new parent)
+    let c = env.room(env.root, "c").await;
+    let cs = env.room(c, "cs").await;
+    let r = env.room(env.root, "r").await;
+    let z = env.doc(r, "z").await;
+    env.start_work(z).await;
+    let (s, mut ctx) = env.open_order(json!({"op": "move", "id": r, "room": cs})).await;
+    assert_eq!(env.protect(&env.admin, c).await.0, 200, "r does not lie below c yet");
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!(e.error_id, "room.open_processing", "{e:?}");
+}
+
+/// What the requests of an explicit transaction wrote is pending, unseen by a `protect` in the
+/// meantime: its end is refused when it would leave open work write-protected.
+#[tokio::test]
+async fn open_work_of_an_explicit_transaction_and_a_protection_meanwhile() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let x = env.doc(a, "x").await;
+    let t = env.admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().to_string();
+    let (code, v) = env
+        .post(&env.admin, "/orders", json!({"transaction": t, "ops": [{"op": "attach", "id": x, "type": "rp:Work", "values": {}}]}))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200, "the work is pending");
+    let (code, v) = env.post(&env.admin, &format!("/transactions/{t}/end"), json!({})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("room.open_processing")), "{v}");
+    assert!(!env.admin.get_object(x, None).await.unwrap().has_type("rp:Work"));
 }

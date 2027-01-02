@@ -13,8 +13,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   freezing it, or a whole with such a part, also by `@autoFreeze`, answers 409
   `object.open_work`, on the end state of the order. The kernel evaluates the filter without the
   caller's rights; an object whose work failed for good does not count, and the kernel's own
-  orders are not bound. The check also covers an order that leaves work open in a room another
-  order protects at the same time. A filter of open work cannot use `%me`
+  orders are not bound. The check is repeated at the commit, so it also covers an order that
+  writes open work (or moves a room holding it) into a room another order protects at the same
+  time, and the end of an explicit transaction; work that becomes open only through other
+  objects (reference paths, `first`) is found by the next `protect` or freeze. A filter of open work cannot use `%me`
   (`filter.open_work_me`). `GET /v1/filters` shows `openWork`. Feature `open-work` in
   `GET /v1/version`.
 - **Added: `_writable('<type>')`, what the caller may write, as a filter criterion.** It holds where
