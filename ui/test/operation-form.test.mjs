@@ -3,11 +3,13 @@
 // the body, the Idempotency-Key, the dry run, the events, errors at fields and the protected room.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { fakeApi, installDom, settle, resetFocus } from "../lib/testing.js";
 import { ApiError } from "../lib/api-error.js";
 import { NetworkError } from "../lib/failure.js";
 import {
-  operationPath, parseSchema, readSchema, startValues, checkValues, operationBody, shownValues, clearedValues, errorDetail, errorField,
+  operationPath, parseSchema, readSchema, SchemaError, startValues, checkValues, operationBody, shownValues, clearedValues, errorDetail, errorField,
+  parseNumber, isDate,
 } from "../lib/operation-form.js";
 import { principalTypes, principalName, mergeHits, candidatesPath, PRINCIPAL_TYPES } from "../lib/principal-search.js";
 import * as seats from "../lib/seats.js";
@@ -35,13 +37,43 @@ test("operationPath: both spellings of an operation; anything else throws", () =
 });
 
 test("readSchema: fields with a name, a known kind; a ref without refType is left out", () => {
-  const s = readSchema([{ name: "a", kind: "nope" }, { kind: "text" }, { name: "a", kind: "number" }, { name: "r", kind: "ref" }, { name: "o", kind: "ref", refType: "mail:Mailbox" },
+  const s = readSchema([{ name: "a" }, { kind: "text" }, { name: "a", kind: "number" }, { name: "r", kind: "ref" }, { name: "o", kind: "ref", refType: "mail:Mailbox" },
     { name: "e", kind: "enum", options: ["x", { value: "y", labelKey: "k" }, { value: "" }] }, { name: "t", kind: "text", multiple: true }]);
   assert.deepEqual(s.map((f) => [f.name, f.kind]), [["a", "text"], ["o", "ref"], ["e", "enum"], ["t", "text"]]);
   assert.deepEqual(s[2].options, [{ value: "x", label: "x", labelKey: undefined }, { value: "y", label: undefined, labelKey: "k" }]);
   assert.equal(s[3].multiple, false, "only choices and picked fields take several values");
   assert.equal(parseSchema("[oops"), null);
   assert.deepEqual(parseSchema(null), []);
+});
+
+test("readSchema: an unknown kind is an error of the schema, not a text field", () => {
+  assert.throws(() => readSchema([{ name: "pw", kind: "pasword" }]), SchemaError);
+  assert.throws(() => readSchema([{ name: "a", kind: "text" }, { name: "b", kind: 3 }]), SchemaError);
+  assert.equal(readSchema([{ name: "a" }])[0].kind, "text", "a field without kind is text");
+});
+
+test("numbers are decimal only; dates are checked, also those preset", () => {
+  for (const ok of ["993", "-2", "+2", "1,5", "1.5", ".5", "1."]) assert.ok(Number.isFinite(parseNumber(ok)), ok);
+  for (const bad of ["0x10", "1e3", "1_000", "1.000,5", "Infinity", "", " ", "12a", "0b1"]) assert.ok(Number.isNaN(parseNumber(bad)), bad);
+  assert.equal(parseNumber(" 1,25 "), 1.25);
+  const s = readSchema([{ name: "n", kind: "number" }, { name: "d", kind: "date" }]);
+  assert.ok(checkValues(s, { n: "0x10", d: "" }).n, "hex is no number here");
+  assert.ok(checkValues(s, { n: "1e3", d: "" }).n, "no exponent");
+  for (const bad of ["2026-02-30", "26-1-1", "2026-1-01", "tomorrow", "2026-12-31T00:00"]) assert.ok(checkValues(s, startValues(s, { d: bad })).d, bad);
+  assert.deepEqual(checkValues(s, startValues(s, { n: "7", d: "2028-02-29" })), {});
+  assert.equal(isDate("2027-02-29"), false);
+  assert.deepEqual(operationBody(s, { n: "1,5", d: "2026-12-31" }), { n: 1.5, d: "2026-12-31" });
+});
+
+test("the dry-run parameter: always true in a dry run, over a field of that name too; else the field's value or false", () => {
+  const s = readSchema([{ name: "dryRun", kind: "boolean" }]);
+  assert.equal(operationBody(s, { dryRun: false }, { dryRunParam: "dryRun", dryRun: true }).dryRun, true);
+  assert.equal(operationBody(s, { dryRun: false }, { dryRunParam: "dryRun" }).dryRun, false);
+  assert.equal(operationBody(s, { dryRun: true }, { dryRunParam: "dryRun" }).dryRun, true, "the field's value counts");
+  const t = readSchema([{ name: "dryRun", kind: "text" }]);
+  assert.deepEqual(operationBody(t, { dryRun: "" }, { dryRunParam: "dryRun", dryRun: true }), { dryRun: true });
+  assert.deepEqual(operationBody(t, { dryRun: "" }, { dryRunParam: "dryRun" }), {}, "a field not set is not sent");
+  assert.deepEqual(operationBody([], {}, { dryRunParam: "dryRun" }), { dryRun: false });
 });
 
 test("the body: only fields that are set, booleans always, numbers as numbers, picked fields as ids", () => {
@@ -68,6 +100,7 @@ test("checkValues: required, numbers and options; values without secrets; cleari
   assert.equal(clearedValues(s, { ...raw, name: "n", password: "pw" }, true).password, "");
   assert.equal(clearedValues(s, { ...raw, name: "n", password: "pw" }, true).name, "n");
   assert.equal(clearedValues(s, { ...raw, name: "n" }, false).name, "");
+  assert.equal(clearedValues(s, { ...raw, name: "n" }, false, { name: "Box" }).name, "Box", "back to the values set last");
 });
 
 test("errorDetail and errorField", () => {
@@ -98,6 +131,17 @@ test("principal types: person and group by default, drones by their account type
 installDom();
 const { extendDom, fire } = await import("./browser-fake.mjs");
 extendDom();
+// as in a browser: an element put into a connected tree is connected (connectedCallback), with all
+// it holds; the form does not connect its pickers itself
+{
+  const E = HTMLElement.prototype, append = E.append;
+  E.append = function (...kids) {
+    append.apply(this, kids);
+    if (!this.isConnected) return;
+    for (const k of kids) if (k instanceof HTMLElement) for (const x of [k, ...k.querySelectorAll("*")]) x.connectedCallback?.();
+  };
+}
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 globalThis.navigator ??= { language: "en" };
 const { BaseOperationForm } = await import("../components/operation-form.js");
 await import("../components/principal-picker.js");
@@ -124,6 +168,7 @@ const type = (input, value) => { input.value = value; fire(input, "input"); };
 const posts = (f) => f.api.calls.filter((c) => c.method === "POST");
 const events = (f, ...names) => { const out = []; for (const n of names) f.addEventListener(n, (ev) => out.push([n, ev.detail])); return out; };
 const button = (f, label) => all(f).find((e) => e.localName === "fluent-button" && e.textContent === label);
+const resultView = (f) => all(f).find((e) => e.localName === "base-action-result");
 
 test("the component is exported through @i3cm/ui and registered", () => {
   assert.equal(ui.BaseOperationForm, BaseOperationForm);
@@ -459,6 +504,295 @@ test("the picker in the form: the choice goes into the body as ids", async () =>
 });
 
 test("German texts for every text of the form and the picker", () => {
-  for (const k of ["Run", "Dry run", "Fill in this field.", "Dry run: nothing was written.", "Remove {name}", "(no name)", "Search people and groups…", "Drone"]) assert.ok(FORM_DE[k], k);
+  for (const k of ["Run", "Dry run", "Fill in this field.", "Dry run: nothing was written.", "Remove {name}", "(no name)", "Search people and groups…", "Drone", "Person", "Group", "Object"]) assert.ok(FORM_DE[k], k);
   assert.equal(FORM_DE["Dry run"], "Probelauf");
+  // every text the two building blocks ask the frame's texts for
+  const src = ["operation-form", "principal-picker"].map((f) => readFileSync(new URL(`../components/${f}.js`, import.meta.url), "utf8")).join("\n")
+    + readFileSync(new URL("../lib/operation-form.js", import.meta.url), "utf8");
+  const keys = new Set();
+  for (const [, args] of src.matchAll(/\bT\(([^()]*)\)/g)) for (const [, k] of args.matchAll(/"((?:[^"\\]|\\.)+)"/g)) keys.add(k);
+  assert.ok(keys.size >= 15, `found ${keys.size} texts`);
+  const de = readFileSync(new URL("../frame.js", import.meta.url), "utf8") + readFileSync(new URL("../lib/texts-de.js", import.meta.url), "utf8");
+  assert.deepEqual([...keys].filter((k) => !de.includes(`"${k}": "`)), []);
+});
+
+// ---- the corrections: each test fails without its correction ----
+test("the dry run sends its parameter true also when the schema has a field of that name", async () => {
+  const f = form({ [OP]: { body: {} } }, { "dry-run-param": "dryRun" }, { schema: [{ name: "name", kind: "text" }, { name: "dryRun", label: "Only check", kind: "boolean" }] });
+  assert.equal(await f.dryRun(), true);
+  assert.equal(posts(f)[0].body.dryRun, true, "the dry run overrides the field");
+  await f.submit();
+  assert.equal(posts(f)[1].body.dryRun, false, "the normal button: the field's value");
+  f.values = { dryRun: true };
+  await f.submit();
+  assert.equal(posts(f)[2].body.dryRun, true);
+});
+
+test("after done without keep the form goes back to the values set last and the defaults; reset does the same", async () => {
+  const f = form({ [OP]: { body: {} }, [`GET /v1/objects/${A}`]: { body: { id: A, displayName: "Ada" } } });
+  f.values = { name: "Box", readers: [A] };
+  type(field(f, "name"), "Other");
+  type(field(f, "port"), "1");
+  assert.equal(await f.submit(), true);
+  assert.equal(field(f, "name").value, "Box", "the preset stays");
+  assert.equal(field(f, "port").value, "");
+  assert.equal(f.values.access, "imap", "the default");
+  assert.deepEqual(f.values.readers, [A]);
+  type(field(f, "name"), "Again");
+  f.reset();
+  assert.equal(field(f, "name").value, "Box");
+});
+
+test("Open in the answer goes where the property open says, the download through save", async () => {
+  const f = form({ [OP]: { body: { open: M } } });
+  const opened = [];
+  f.open = (id) => opened.push(id);
+  const saver = () => true;
+  f.save = saver;
+  type(field(f, "name"), "x");
+  await f.submit();
+  const view = resultView(f);
+  assert.equal(view.save, saver);
+  let stopped = false;
+  for (const h of view.listeners.open ?? []) h({ type: "open", detail: M, stopPropagation() { stopped = true; } });
+  assert.deepEqual(opened, [M]);
+  assert.ok(stopped, "handled here: it does not bubble on");
+  // the frame sets open and save as it does for <base-action>, also for forms connected later
+  const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
+  assert.match(frame, /function operationForm\(e\) \{[\s\S]{0,300}open: \(id\) =>[\s\S]{0,200}save: /);
+  assert.match(frame, /document\.addEventListener\("i3cm-operation-form"/);
+});
+
+test("ask may answer with a Promise; nothing else is sent while it is open", async () => {
+  const f = form({ [OP]: { body: {} } }, { confirm: "Sure?" });
+  type(field(f, "name"), "x");
+  f.ask = async () => { await settle(); return false; };
+  assert.equal(await f.submit(), false);
+  assert.equal(posts(f).length, 0, "an async no sends nothing");
+  let answer;
+  f.ask = () => new Promise((r) => { answer = r; });
+  const first = f.submit();
+  assert.equal(await f.submit(), false, "a second sending while the question is open");
+  answer(true);
+  assert.equal(await first, true);
+  assert.equal(posts(f).length, 1);
+});
+
+test("without api submit fails with form.no_api; connected without api the form asks the frame", async () => {
+  const f = form();
+  f.api = null;
+  const seen = events(f, "failed");
+  type(field(f, "name"), "x");
+  assert.equal(await f.submit(), false);
+  assert.equal(seen[0]?.[1].error.id, "form.no_api");
+  assert.match(f.textContent, /This form is not connected to the server\./);
+  const g = document.createElement("base-operation-form");
+  g.setAttribute("operation", "mail:createMailbox");
+  g.schema = [{ name: "name", kind: "text" }];
+  const asked = [];
+  g.addEventListener("i3cm-operation-form", (ev) => { asked.push(ev); g.api = fakeApi({ [OP]: { body: {} } }); g.t = (s) => s; });
+  document.connect(g);
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].bubbles && asked[0].composed, "the request reaches the frame's listener on the document");
+  type(field(g, "name"), "x");
+  assert.equal(await g.submit(), true);
+  const h = document.createElement("base-operation-form");
+  h.api = fakeApi({});
+  const none = [];
+  h.addEventListener("i3cm-operation-form", (ev) => none.push(ev));
+  document.connect(h);
+  assert.equal(none.length, 0, "a form with api asks nothing");
+});
+
+test("a refused dry run keeps the secret and says dryRun in failed", async () => {
+  const f = form({ [OP]: { status: 400, body: { error_id: "mail.bad", description: "no" } } }, { "dry-run-param": "dryRun" });
+  const seen = events(f, "failed");
+  type(field(f, "name"), "x");
+  type(field(f, "password"), "pw");
+  assert.equal(await f.dryRun(), false);
+  assert.equal(field(f, "password").value, "pw", "a dry run does not empty the secret");
+  assert.deepEqual(seen, [["failed", { error: { id: "mail.bad", params: {}, hint: null }, dryRun: true }]]);
+  await f.submit();
+  assert.equal(field(f, "password").value, "", "a refused real sending empties it");
+  assert.equal(seen.at(-1)[1].dryRun, undefined);
+});
+
+test("a dry run between a request without answer and its repeat keeps the key of the repeat", async () => {
+  let fail = 1;
+  const f = form({ [OP]: ({ body }) => { if (!body.dryRun && fail > 0) { fail--; throw new NetworkError(new TypeError("offline")); } return { body: {} }; } }, { "dry-run-param": "dryRun" });
+  type(field(f, "name"), "x");
+  assert.equal(await f.submit(), false);
+  assert.equal(await f.dryRun(), true);
+  assert.equal(await f.submit(), true);
+  const [k1, k2, k3] = posts(f).map((c) => c.headers["Idempotency-Key"]);
+  assert.equal(k3, k1, "the repeat has the key of the request without answer");
+  assert.notEqual(k2, k1, "the dry run has a key of its own");
+});
+
+test("the form: onsubmit sends; the busy lock stops a second sending", async () => {
+  const d = deferred();
+  const f = form({ [OP]: () => d.promise });
+  type(field(f, "name"), "x");
+  const ev = fire(all(f).find((e) => e.localName === "form"), "submit");
+  assert.ok(ev.defaultPrevented, "the browser does not send the form itself");
+  await settle();
+  assert.equal(posts(f).length, 1, "onsubmit calls submit()");
+  assert.equal(f.state.busy, true);
+  assert.equal(await f.submit(), false, "busy: no second sending");
+  assert.equal(posts(f).length, 1);
+  d.resolve({ body: {} });
+  await settle(); await settle();
+  assert.equal(f.state.busy, false);
+});
+
+test("events bubble and are composed: done, failed, dry-run; the picker's change bubbles", async () => {
+  let refuse = false;
+  const f = form({ [OP]: ({ body }) => (refuse ? { status: 400, body: { error_id: "x.y" } } : { body: { ok: body.dryRun } }) }, { "dry-run-param": "dryRun", keep: "" });
+  const flags = [];
+  for (const n of ["done", "failed", "dry-run"]) f.addEventListener(n, (ev) => flags.push([n, ev.bubbles, ev.composed]));
+  type(field(f, "name"), "x");
+  await f.submit(); await f.dryRun(); refuse = true; await f.submit();
+  assert.deepEqual(flags, [["done", true, true], ["dry-run", true, true], ["failed", true, true]]);
+  const p = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
+  const changes = [];
+  p.addEventListener("change", (ev) => changes.push(ev.bubbles));
+  await p.search("ad");
+  p.choose(p.hits[0]);
+  assert.deepEqual(changes, [true]);
+});
+
+test("an unknown kind: the schema's message instead of fields, nothing sent", async () => {
+  const f = form({ [OP]: { body: {} } }, {}, { schema: [{ name: "name", kind: "text" }, { name: "pw", label: "Password", kind: "pasword" }] });
+  const seen = events(f, "failed");
+  assert.equal(all(f).filter((e) => ["input", "textarea", "select"].includes(e.localName)).length, 0, "no field at all, so no open password");
+  assert.match(f.textContent, /The schema of this form names an unknown kind of field\./);
+  assert.equal(all(f).find((e) => e.getAttribute("class") === "of-bar").hasAttribute("hidden"), true, "no button to send");
+  assert.equal(await f.submit(), false);
+  assert.equal(posts(f).length, 0);
+  assert.equal(seen[0][1].error.id, "form.bad_schema");
+  f.schema = [{ name: "name", kind: "text" }];
+  assert.doesNotMatch(f.textContent, /unknown kind/, "a good schema ends the message");
+  assert.ok(field(f, "name"));
+});
+
+test("messages are not announced again when nothing changed; no live region inside another", async () => {
+  const f = form({ [OP]: { status: 400, body: { error_id: "mail.bad_server", description: "unknown host", params: { field: "server" } } } });
+  type(field(f, "name"), "x");
+  type(field(f, "server"), "nohost");
+  await f.submit();
+  const alert = all(f).find((e) => e.getAttribute("class") === "opf-alert");
+  const shown = alert.children[0];
+  assert.match(shown.textContent, /unknown host/);
+  type(field(f, "server"), "other");
+  assert.equal(field(f, "server").getAttribute("aria-invalid"), null, "the form was drawn again");
+  assert.equal(alert.children[0], shown, "the alert keeps its message element");
+  const out = all(f).find((e) => e.getAttribute("class") === "opf-out");
+  assert.equal(out.getAttribute("role"), null);
+  const view = resultView(f);
+  for (let x = view.parentNode; x && x !== f; x = x.parentNode) assert.ok(!["status", "alert"].includes(x.getAttribute("role")), "the answer's live region is not inside another");
+  // the picker's alert too
+  const p = picker({ [persons("ad")]: { status: 500, body: { error_id: "boom", description: "down" } }, [groups("ad")]: { body: [] } });
+  await p.search("ad");
+  const pa = all(p).find((e) => e.getAttribute("role") === "alert");
+  const msg = pa.children[0];
+  assert.match(msg.textContent, /down/);
+  p.invalid = true;
+  assert.equal(pa.children[0], msg, "rendering again keeps the message");
+});
+
+test("no test hooks in the product code", () => {
+  const src = readFileSync(new URL("../components/operation-form.js", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /document\??\.connect/);
+  assert.doesNotMatch(src, /\.textContent = /);
+});
+
+test("field ids are unique: a.b and a_b do not meet", () => {
+  const f = form({}, {}, { schema: [{ name: "a.b", kind: "text" }, { name: "a_b", kind: "text" }] });
+  const ids = [field(f, "a.b"), field(f, "a_b")].map((x) => x.getAttribute("id"));
+  assert.notEqual(ids[0], ids[1]);
+});
+
+test("the picker: a late answer after close, choose or clear does not open the list again", async () => {
+  for (const act of ["close", "choose", "clear"]) {
+    const d = deferred();
+    const p = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] } });
+    const pending = p.search("ad");
+    if (act === "choose") p.choose({ id: G, label: "Admins" }); else p[act]();
+    d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+    assert.equal(await pending, null, act);
+    assert.equal(p.input.getAttribute("aria-expanded"), "false", act);
+    assert.equal(options(p).length, 0, act);
+  }
+});
+
+test("the picker: stale hits are dropped; aria-expanded false for an empty list", async () => {
+  const d = deferred();
+  const p = picker({
+    [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] },
+    [persons("bo")]: { body: [{ id: D, displayName: "Bob" }] }, [groups("bo")]: { body: [] },
+    [persons("zz")]: { body: [] }, [groups("zz")]: { body: [] },
+  });
+  const first = p.search("ad");
+  const second = await p.search("bo");
+  d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+  assert.equal(await first, null, "the older search is overtaken");
+  assert.deepEqual(second.map((x) => x.label), ["Bob"]);
+  assert.deepEqual(p.hits.map((x) => x.label), ["Bob"]);
+  await p.search("zz");
+  assert.equal(p.input.getAttribute("aria-expanded"), "false", "no hits: not expanded");
+  assert.equal(all(p).find((e) => e.getAttribute("role") === "listbox").hidden, true);
+  assert.match(p.textContent, /No hits for “zz”/);
+});
+
+test("the picker: the list closes when the focus leaves it; Enter never sends; the field's change stays inside", async () => {
+  const p = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [{ id: G, displayName: "Admins" }] } });
+  await p.search("ad");
+  fire(p, "focusout", { relatedTarget: options(p)[0] });
+  assert.equal(p.input.getAttribute("aria-expanded"), "true", "the focus on a hit: still open");
+  fire(p, "focusout", { relatedTarget: null });
+  assert.equal(p.input.getAttribute("aria-expanded"), "false", "the focus left the picker");
+  let ev = fire(p.input, "keydown", { key: "Enter" });
+  assert.ok(ev.defaultPrevented, "Enter with the list closed: the form is not sent");
+  assert.equal(p.value, null, "and nothing chosen");
+  await p.search("ad");
+  assert.equal(p.input.getAttribute("aria-activedescendant"), options(p)[0].getAttribute("id"));
+  ev = fire(p.input, "keydown", { key: "Enter" });
+  assert.ok(ev.defaultPrevented);
+  assert.equal(p.value, A, "Enter with the list open chooses the active hit");
+  let stopped = false;
+  fire(p.input, "change", { stopPropagation() { stopped = true; } });
+  assert.ok(stopped, "the text field's change does not leave the picker");
+});
+
+test("the picker: chosen without internals; value without doubles; an unreadable id is never shown", async () => {
+  const p = picker({ [`GET /v1/objects/${A}`]: { body: { id: A, displayName: "Ada" } }, [`GET /v1/objects/${D}`]: { body: { id: D, displayName: D } } }, { multiple: "" });
+  p.value = [A, { id: A, label: "Ada" }, G, "", null, D];
+  assert.deepEqual(p.value, [A, G, D], "each id once");
+  assert.deepEqual(Object.keys(p.chosen[0]), ["id", "label", "kind"], "while its name is read");
+  await settle(); await settle();
+  for (const x of p.chosen) assert.deepEqual(Object.keys(x), ["id", "label", "kind"]);
+  assert.deepEqual(p.chosen.map((x) => x.label), ["Ada", null, null]);
+  assert.match(p.textContent, /Ada/);
+  assert.match(p.textContent, /\(not readable\)/, "G cannot be read");
+  assert.match(p.textContent, /\(no name\)/, "D has only its id as a name");
+  for (const id of [G, D]) assert.doesNotMatch(p.textContent, new RegExp(id), "never the id");
+  assert.ok(chipButtons(p).every((b) => !b.getAttribute("aria-label").includes(G) && !b.getAttribute("aria-label").includes(D)));
+  const one = picker({});
+  one.value = [A, G];
+  assert.equal(one.value, A, "one id without multiple");
+});
+
+test("the form keeps the chosen entries with their names: built anew, no (not readable)", async () => {
+  const f = form({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
+  const p = all(f).find((e) => e.localName === "base-principal-picker");
+  await p.search("ad");
+  p.choose(p.hits[0]);
+  f.mt = (k) => k;
+  const p2 = all(f).find((e) => e.localName === "base-principal-picker");
+  assert.notEqual(p2, p, "the form was built anew");
+  await settle(); await settle();
+  assert.match(p2.textContent, /Ada/);
+  assert.doesNotMatch(p2.textContent, /not readable/);
+  assert.equal(f.api.calls.some((c) => c.path.startsWith("/v1/objects/")), false, "the name was not read again");
+  assert.deepEqual(f.values.readers, [A]);
 });

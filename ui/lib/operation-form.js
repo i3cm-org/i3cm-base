@@ -4,11 +4,15 @@
 //   operationPath(operation)          POST path of "<ns>:<op>" (also "<ns>/<op>"); throws for anything else
 //   parseSchema(text)                 the schema of the attribute `schema` (JSON), null when it is not JSON
 //   readSchema(raw)                   the schema normalized: fields with a name, a known kind and options
+//                                     (throws a SchemaError for an unknown kind)
+//   parseNumber(text)                 a decimal number as typed (`,` or `.`), NaN for anything else
+//   isDate(text)                      whether a text is a date YYYY-MM-DD
 //   startValues(schema, values)       the raw values of the form: the given values over the defaults
 //   checkValues(schema, raw, T)       what is missing or malformed, by field name (before sending)
 //   operationBody(schema, raw, opts)  the JSON body: only fields that are set, booleans always
 //   shownValues(schema, raw)          the values to read back (`values`): without secrets
-//   clearedValues(schema, raw, keep)  the values after sending: empty, secrets emptied also with `keep`
+//   clearedValues(schema, raw, keep, given)  the values after sending: `given` and the defaults again,
+//                                     with `keep` as they are; secrets emptied either way
 //   errorDetail(e)                    the detail of `failed`: { id, params, hint }
 //   errorField(e, schema)             the field an error names in `params.field`, else null
 //   fieldText(key, fallback, mt)      a text of a field: its key in the module's texts, else the text
@@ -36,17 +40,24 @@ export function parseSchema(text) {
 const option = (o) => (o && typeof o === "object" ? { value: str(o.value), label: o.label == null ? undefined : str(o.label), labelKey: o.labelKey == null ? undefined : str(o.labelKey) }
   : { value: str(o), label: str(o), labelKey: undefined });
 
+/** A schema the form cannot show: a field of an unknown kind (`kind`, `field`). */
+export class SchemaError extends Error {
+  constructor(field, kind) { super(`unknown kind ${JSON.stringify(kind)} of the field ${JSON.stringify(field)}`); this.name = "SchemaError"; this.field = field; this.kind = kind; }
+}
+
 /**
  * The schema normalized: a list of fields `{name, kind, label, labelKey, required, default, hint,
  * hintKey, options, multiple, refType, include}`. An entry without a name is left out, a name
- * given twice counts once (the first); an unknown kind is `text`; a `ref` without `refType` is
- * left out (it could list nothing).
+ * given twice counts once (the first); a field without `kind` is `text`; a `ref` without `refType`
+ * is left out (it could list nothing). A kind that is not one of FIELD_KINDS throws a SchemaError:
+ * the form shows no field then (a misspelt "secret" must not become a visible text field).
  */
 export function readSchema(raw) {
   const seen = new Set(), out = [];
   for (const f of Array.isArray(raw) ? raw : []) {
     if (!f || typeof f !== "object" || typeof f.name !== "string" || !f.name || seen.has(f.name)) continue;
-    const kind = FIELD_KINDS.includes(f.kind) ? f.kind : "text";
+    if (f.kind != null && !FIELD_KINDS.includes(f.kind)) throw new SchemaError(f.name, f.kind);
+    const kind = f.kind ?? "text";
     if (kind === "ref" && !(typeof f.refType === "string" && f.refType)) continue;
     seen.add(f.name);
     out.push({
@@ -88,17 +99,35 @@ export function isEmpty(f, v) {
   return str(v).trim() === "";
 }
 
+const DECIMAL = /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
+/** A number as a person types it: decimal digits with an optional sign and at most one decimal
+ *  separator (`,` or `.`). Anything else (an exponent, hex, thousands separators, words) is NaN. */
+export function parseNumber(text) {
+  const s = str(text).trim();
+  return DECIMAL.test(s) ? Number(s.replace(",", ".")) : NaN;
+}
+
+/** Whether a text is a date `YYYY-MM-DD` that exists in the calendar. */
+export function isDate(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str(text).trim());
+  if (!m) return false;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
+}
+
 /**
- * What stops sending, by field name: "required" for a required field that is not set, "number" for
- * a number field that holds no number, "option" for a value outside the options. The texts are the
- * frame's (`T`). Empty object: nothing stops.
+ * What stops sending, by field name: a required field that is not set, a number field that holds
+ * no decimal number (parseNumber), a date field that holds no date YYYY-MM-DD (also a date preset
+ * through `values`), a value outside the options. The texts are the frame's (`T`). Empty object:
+ * nothing stops.
  */
 export function checkValues(schema, raw, T = (s) => s) {
   const out = {};
   for (const f of schema) {
     const v = raw?.[f.name];
     if (isEmpty(f, v)) { if (f.required) out[f.name] = T("Fill in this field."); continue; }
-    if (f.kind === "number" && !Number.isFinite(Number(str(v).trim().replace(",", ".")))) out[f.name] = T("Enter a number.");
+    if (f.kind === "number" && !Number.isFinite(parseNumber(v))) out[f.name] = T("Enter a number.");
+    if (f.kind === "date" && !isDate(v)) out[f.name] = T("Enter a date (YYYY-MM-DD).");
     if (f.kind === "enum" && f.options.length) {
       const known = new Set(f.options.map((o) => o.value));
       if ([].concat(v).some((x) => !known.has(x))) out[f.name] = T("Choose one of the options.");
@@ -111,8 +140,8 @@ export function checkValues(schema, raw, T = (s) => s) {
  * The JSON body of the operation: every field that is set, each as its kind sends it (text as
  * written, a number as a number, a date as `YYYY-MM-DD`, a choice as its value, a picked field as
  * one id or, with `multiple`, a list of ids); fields not set are left out. A boolean is always sent.
- * `dryRunParam` (a parameter name) goes with `dryRun` (true for a dry run, false otherwise) unless a
- * field of that name is in the schema.
+ * `dryRunParam` (a parameter name): a dry run always sends it as true, also over a field of that
+ * name; otherwise a field of that name sends its value, and without one it is sent as false.
  */
 export function operationBody(schema, raw, { dryRunParam = null, dryRun = false } = {}) {
   const body = {};
@@ -122,12 +151,15 @@ export function operationBody(schema, raw, { dryRunParam = null, dryRun = false 
     if (isEmpty(f, v)) continue;
     if (PICKED.has(f.kind)) { const ids = [].concat(v).map(idOf).filter(Boolean); body[f.name] = f.multiple ? ids : ids[0]; }
     else if (f.kind === "enum") body[f.name] = f.multiple ? [].concat(v) : str(v);
-    else if (f.kind === "number") body[f.name] = Number(str(v).trim().replace(",", "."));
+    else if (f.kind === "number") body[f.name] = parseNumber(v);
     else if (f.kind === "secret") body[f.name] = str(v);
     else if (f.kind === "date") body[f.name] = str(v).trim();
     else body[f.name] = str(v);
   }
-  if (dryRunParam && !schema.some((f) => f.name === dryRunParam)) body[dryRunParam] = dryRun === true;
+  if (dryRunParam) {
+    if (dryRun === true) body[dryRunParam] = true;
+    else if (!schema.some((f) => f.name === dryRunParam)) body[dryRunParam] = false;
+  }
   return body;
 }
 
@@ -145,10 +177,10 @@ export function shownValues(schema, raw) {
   return out;
 }
 
-/** The values after sending: the start values again (defaults), or with `keep` the values as they
- *  are; secrets are emptied either way. */
-export function clearedValues(schema, raw, keep = false) {
-  if (!keep) return startValues(schema, {});
+/** The values after sending: the start values again (`given`, the values set last, over the
+ *  defaults), or with `keep` the values as they are; secrets are emptied either way. */
+export function clearedValues(schema, raw, keep = false, given = {}) {
+  if (!keep) return startValues(schema, given);
   return Object.fromEntries(schema.map((f) => [f.name, f.kind === "secret" ? "" : raw?.[f.name]]));
 }
 

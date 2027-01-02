@@ -951,11 +951,25 @@ function errorView(e, tag = "div", { link = true } = {}) {
 }
 /** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
 const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
-/** The forms of operations in a template: the api, the frame's texts and the texts of the module of
- *  their operation (for `labelKey`, `hintKey`, `submit-label-key`, `data-confirm-label`). */
-function operationForms(root) {
-  for (const e of root.querySelectorAll("base-operation-form")) Object.assign(e, { api, t: T, mt: textsOf(splitOp(e.getAttribute("operation"))?.[0] ?? "") });
+/** A form of an operation wired as <base-action> is (actionResult): the api, the frame's texts, the
+ *  texts of the module of its operation (for `labelKey`, `hintKey`, `submit-label-key`,
+ *  `data-confirm-label`), "Open" through the address and the frame's download. */
+function operationForm(e) {
+  Object.assign(e, {
+    api, t: T, mt: textsOf(splitOp(e.getAttribute("operation"))?.[0] ?? ""),
+    open: (id) => { location.hash = pageAddress({ a: "_id", n: `o:${id}` }); },
+    save: (blob, name) => (save(blob, name), true),
+  });
 }
+/** The forms of operations in a template. */
+function operationForms(root) {
+  for (const e of root.querySelectorAll("base-operation-form")) operationForm(e);
+}
+// a form put into the page later (by module code) asks for the same when it is connected
+document.addEventListener("i3cm-operation-form", (ev) => {
+  const e = ev.composedPath?.()[0] ?? ev.target;
+  if (e?.localName === "base-operation-form") operationForm(e);
+});
 function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;
