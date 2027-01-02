@@ -26,6 +26,8 @@
     box-shadow: var(--shadow16);
   }
   #login h1, #invite-offer h1 { margin: 0; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
+  /* the offer's main is no app layout: one cell as wide as the page, the card centred in it */
+  #invite-offer > main { display: grid; place-items: center; grid-template: none / 1fr; width: 100%; min-height: 0; }
   #invite-offer h1, #invite-offer p { overflow-wrap: anywhere; }
   #invite-offer p { margin: 0; }
   #invite-offer .hint { color: var(--colorNeutralForeground2); }

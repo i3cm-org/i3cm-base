@@ -548,6 +548,10 @@ test("the page fits 390 px: the form keeps a margin and long names wrap", () => 
   assert.match(html, /#login form, #invite-offer form \{\s*width: min\(440px, calc\(100% - 32px\)\)/);
   assert.match(html, /#invite-offer h1, #invite-offer p \{ overflow-wrap: anywhere; \}/);
   assert.match(html, /<div id="invite-offer" hidden><\/div>/);
+  // the offer sits in a main, and the app's rule for main (two columns, rows on a narrow screen)
+  // must not shape it: the offer's own rule is more specific and gives one cell as wide as the page
+  assert.match(html, /\n\s*main \{ display: grid; grid-template-columns:/);
+  assert.match(html, /#invite-offer > main \{ display: grid; place-items: center; grid-template: none \/ 1fr; width: 100%;/);
 });
 
 test("the answer of the look-up: account, displayName and tenant.name; empty ones are null", () => {
