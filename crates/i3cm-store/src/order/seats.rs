@@ -1167,10 +1167,7 @@ impl Exec<'_> {
                 return Err(foreign());
             }
             if !carrier || !self.created_by_caller(room).await? {
-                return Err(room_kind_fixed(room).hint(
-                    "an existing room without a kind takes one in a lifecycle hook of the kind's module, \
-                     or from the module's carrier that created the room",
-                ));
+                return Err(room_kind_fixed(room));
             }
         }
         if !carrier {

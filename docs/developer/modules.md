@@ -1343,11 +1343,12 @@ export const filters: Record<string, FilterDef> = {
   again for the noted rooms and does there what the hook left out. That includes giving such a
   room its [room kind](types.md#room-kinds-and-seats) (feature `room-kind-later`): outside the
   hook the carrier that created the room gives it the kind with the same `update`, once the
-  protection is gone, without a new version of the module. The hook does not fail on
-  such a room: a failing hook is undone as a whole and leaves the module held in the tenant
-  (`module.upgrade_pending` for its operations, its schedules, orders of others that would run
-  its hooks and calls of other modules to it) until its next sync. No hooks run on
-  `protect` or `unprotect`. Placement rules run at the end of the order,
+  protection is gone, without a new version of the module. Giving a protected room its kind in the
+  hook is refused like any write there (`room.protected`), also where the room itself is the
+  protected one, so the hook passes over such a room rather than fail: a failing hook is undone as a
+  whole and leaves the module held in the tenant (`module.upgrade_pending` for its operations, its
+  schedules, orders of others that would run its hooks and calls of other modules to it) until its
+  next sync. No hooks run on `protect` or `unprotect`. Placement rules run at the end of the order,
   when the room is protected again: a rule that would move a changed object across the protection
   passes it over until a later lift.
 * A new version that adds `@requires` to a type (or changes what it requires) does not stop the
@@ -1474,19 +1475,18 @@ export const filters: Record<string, FilterDef> = {
   ```
 
   `GET /v1/assignments` then lists the new one with `"movedFrom": "<old room>"`.
-* <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
-  room has its kind (set in the `upgrade` hook, or later by the carrier that created the room), the
-  module turns a group that stands for a seat
-  into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The
-  members stay and hold the seat with exactly the rights they had: there is no step with more
-  rights. The kernel renames the group `seat:<room>:<seat>`, marks it as the seat, and writes the
-  origin of its assignments as the seat's (`seat:<module>:<kind>/<seat>`), so from then on the seat
-  group, its assignments and memberships are the kernel's, and seat changes of later module
-  versions apply to them. The `seat` hook runs once per member with `change: "add"`, and the
-  references derived from the seat are written. Only module code of the kind's module running as
-  its carrier adopts (`seat.operation_only` otherwise), with the rights of seating (`grant` on
-  `base:GroupMembership` at the room, the limits of granting over the seat's profiles); an order
-  of an agent a person invited adopts nothing. Refusals:
+* <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a room
+  has its kind (set in the `upgrade` hook, or later by the carrier that created the room), the
+  module turns a group that stands for a seat into that seat's group with the order operation
+  `{"op": "adopt", "room", "seat", "group"}`. The members stay and hold the seat with exactly the
+  rights they had: there is no step with more rights. The kernel renames the group
+  `seat:<room>:<seat>`, marks it as the seat, and writes the origin of its assignments as the seat's
+  (`seat:<module>:<kind>/<seat>`), so from then on the seat group, its assignments and memberships
+  are the kernel's, and seat changes of later module versions apply to them. The `seat` hook runs
+  once per member with `change: "add"`, and the references derived from the seat are written. Only
+  module code of the kind's module running as its carrier adopts (`seat.operation_only` otherwise),
+  with the rights of seating (`grant` on `base:GroupMembership` at the room, the limits of granting
+  over the seat's profiles); an order of an agent a person invited adopts nothing. Refusals:
   * `seat.adopt_mismatch` (`reason`): `assignments` when the group's live assignments are not
     exactly the seat's profiles at the room (no `profileRooms`, no mask; `missing` the profiles it
     lacks, `extra` `[{profile, room, profileRooms?, mask?}]` the ones beyond); `room` when the

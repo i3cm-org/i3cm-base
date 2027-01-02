@@ -780,7 +780,7 @@ pub const HINTS: &[(&str, &str)] = &[
     ("room.kind_needs_folder", "create a room of a folder kind with base:Room and base:Folder in one create"),
     (
         "room.kind_fixed",
-        "a room keeps its kind; a room without a kind takes one in a lifecycle hook of the kind's module, or from the module's carrier that created it",
+        "a room keeps its kind; a room without a kind takes one in a lifecycle hook of the kind's module, or from the carrier of that module that created the room",
     ),
     ("seat.unknown", "GET /v1/rooms/{id}/seats lists the seats of the room's kind"),
     ("seat.operation_only", "run the operation the seat names (params.operation); the room kind's module seats it"),
