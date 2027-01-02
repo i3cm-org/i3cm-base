@@ -19,6 +19,10 @@ export const profiles: ProfileDef[] = [
     { sign: "+", art: ["grant"], types: ["base:GroupMembership"], room: "root" },
     { sign: "+", art: ["read", "write", "create"], types: ["base:Room"], room: "root" },
     { sign: "+", art: ["read"], types: ["example:Note", "base:Account", "base:Group"], room: "root" } ] },
+  /** The carrier `usher`: seats keepers of desk rooms like `desk`, but reads no account or group. */
+  { name: "usherAdmin", assign: "account", rights: [
+    { sign: "+", art: ["grant"], types: ["base:GroupMembership"], room: "root" },
+    { sign: "+", art: ["read"], types: ["base:Room", "example:Note"], room: "root" } ] },
 ];
 /** 0.13 (kernel feature `seats`): a desk room has a single keeper, seated only by the module's
  * operation `seats` (which asks the caller's rights with `may-caller` first), and helpers anyone
@@ -37,6 +41,7 @@ export const carriers: CarrierDef[] = [
   { name: "system", profiles: ["writer"] },
   { name: "routine", profiles: ["writer"], forTenantGenerators: true },
   { name: "desk", profiles: ["deskAdmin"] },
+  { name: "usher", profiles: ["usherAdmin"] },
 ];
 export const operations: OperationDef[] = [
   { name: "greet" },
@@ -144,7 +149,7 @@ export const operations: OperationDef[] = [
   { name: "releaseChildren", hookOnly: true },
   /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call (the
    * notes of the upgrade hook read and deleted as `system`). */
-  { name: "seats", impersonates: ["desk", "system"] },
+  { name: "seats", impersonates: ["desk", "system", "usher"] },
   /** The `seat` hook of desk rooms: a note for every change of seating; refuses helpers. */
   { name: "onSeat", hookOnly: true, impersonates: ["system"] },
   /** Only the kernel starts it (as it will for the folder routes): no request runs it. */
