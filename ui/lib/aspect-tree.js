@@ -52,14 +52,27 @@ export const treeSwitch = (value) => (value === "tabs" ? "tabs" : "select");
  * list mirrors to the attribute only later), the one tab stop and `focusgroupstart` on it (the
  * list sets both only when it is built), and the focus on it if it stood on another tab of the
  * list, so that focusing a tab never names another aspect than the one shown. Returns whether
- * the focus moved. `tabs` are the list's tabs, `focused` the element with the focus.
+ * the focus moved. `tabs` are the list's tabs, `focused` the element with the focus; `native`
+ * whether the browser has its own `focusgroup` (the tab stops are then left to it).
  */
-export function markTab(list, tabs, id, focused) {
+/**
+ * The aspect a `change` of the tab list switches to, or null: only a change of the list itself
+ * (not one bubbling from inside), after an aspect is shown, to a tab of another aspect. The list
+ * reports its own start and every tab the frame marks as a change too.
+ */
+export function tabSwitch(ev, list, shown) {
+  if (!ev || ev.target !== list || !shown) return null;
+  const name = ev.detail?.dataset?.aspect ?? null;
+  return name && name !== shown ? name : null;
+}
+
+export function markTab(list, tabs, id, focused, { native = false } = {}) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return false;
   if (list.activeid !== id) list.activeid = id;
   for (const t of tabs) {
-    t.tabIndex = t === tab ? 0 : -1;
+    // a browser's own focusgroup keeps the tab stops itself (from focusgroupstart)
+    if (!native) t.tabIndex = t === tab ? 0 : -1;
     t.toggleAttribute("focusgroupstart", t === tab);
   }
   if (!focused || focused === tab || !tabs.includes(focused)) return false;

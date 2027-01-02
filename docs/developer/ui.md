@@ -2851,11 +2851,14 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   aspect shows its tree as it was left with its root marked as selected, sets `context` to null,
   dispatches `select` with null and adds a history entry `&a=<aspect>` without `n`.
 * **Tabs:** with `switch="tabs"` the selector is a `fluent-tablist` named "View", one tab per
-  aspect in the order of the attribute, and the tree below it is the tab panel. Choosing a tab
-  does what choosing in the `<select>` does; the address, Back and Forward, `select()` and the
-  start mark the tab of the aspect shown without switching again, and make it the tab the
-  keyboard reaches (a focus on another tab of the list moves to it). The focus stays on the tab
-  chosen. The arrow keys, Home and End choose the tab they move to at once, as a click does.
+  aspect in the order of the aspects shown (see above), and the tree below it is the tab panel.
+  Choosing a tab does what choosing in the `<select>` does; the address, Back and Forward,
+  `select()` and the start mark the tab of the aspect shown without switching again, and make it
+  the list's single tab stop; if the focus is on another tab, it moves to the tab of the aspect
+  shown. The focus stays on the tab chosen. The arrow keys, Home and End choose the tab they move
+  to at once, as a click does, and the arrows wrap around at the ends; Alt with an arrow is left
+  to the browser (Back and Forward). Changes of the list that switch nothing do not bubble out of
+  the building block. Tabs suit a few aspects: a narrow column scrolls the list sideways.
   With one aspect there are no tabs, as there is no `<select>`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every

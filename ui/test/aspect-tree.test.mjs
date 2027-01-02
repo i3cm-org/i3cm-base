@@ -3,7 +3,7 @@
 // context of folders and the root, Back and Forward, select() from code.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeAspects, treeDetail, treeSwitch, markTab, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
+import { treeAspects, treeDetail, treeSwitch, tabSwitch, markTab, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
 import { placeContext, readNodeContext, placeNode, isFolderNode } from "../lib/pagenav.js";
 import { fakeApi } from "../lib/testing.js";
 
@@ -93,6 +93,26 @@ test("markTab: activeid as property, one tab stop with focusgroupstart, the focu
   const watched = { get activeid() { return "c"; }, set activeid(v) { writes++; } };
   markTab(watched, tabs, "c", null);
   assert.equal(writes, 0);
+});
+
+test("markTab native: the browser's focusgroup keeps the tab stops, focusgroupstart moves", () => {
+  const tabs = ["a", "b"].map(fakeTab);
+  const list = { activeid: "a" };
+  markTab(list, tabs, "b", null, { native: true });
+  assert.deepEqual(tabs.map((t) => t.tabIndex), [0, 0]);
+  assert.deepEqual(tabs.map((t) => t.attrs.has("focusgroupstart")), [false, true]);
+});
+
+test("tabSwitch: only a change of the list itself, after an aspect is shown, to another aspect", () => {
+  const list = {};
+  const tab = (aspect) => ({ dataset: { aspect } });
+  assert.equal(tabSwitch({ target: list, detail: tab("b") }, list, "a"), "b");
+  assert.equal(tabSwitch({ target: list, detail: tab("a") }, list, "a"), null, "the aspect shown: the frame's own marking");
+  assert.equal(tabSwitch({ target: list, detail: tab("b") }, list, null), null, "the list's start before the address is read");
+  assert.equal(tabSwitch({ target: {}, detail: tab("b") }, list, "a"), null, "a change from inside");
+  assert.equal(tabSwitch({ target: list, detail: null }, list, "a"), null);
+  assert.equal(tabSwitch({ target: list, detail: {} }, list, "a"), null);
+  assert.equal(tabSwitch(null, list, "a"), null);
 });
 
 test("nodeAddress: a different node drops v, q, filter and all; the same node keeps them; other parameters stay", () => {

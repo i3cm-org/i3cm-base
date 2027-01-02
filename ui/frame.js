@@ -47,7 +47,7 @@ import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter, forgetListSearch } from "./lib/search-slot.js";
 import { serverFeatures, forgetFeatures, hasFeature } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
-import { aspectTreeNav, treeAspects, treeDetail, treeSwitch, markTab, buildFocus } from "./lib/aspect-tree.js";
+import { aspectTreeNav, treeAspects, treeDetail, treeSwitch, tabSwitch, markTab, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon, typesOfObject } from "./lib/seats.js";
 import { ProtectionCache, RoomMarks, roomTypes, ROOM_ONLY, PROTECT_FEATURE, ProtectedLineGate } from "./lib/room-protect.js";
 import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
@@ -1349,14 +1349,17 @@ function hidePage() {
 }
 
 // ---- building block <base-aspect-tree> for the templates of pages ------------------------------
+// a browser's own focusgroup (the tab list's polyfill then stays out, and keeps no tab stops)
+const nativeFocusgroup = "focusgroup" in HTMLElement.prototype || "focusGroup" in HTMLElement.prototype;
 /** The building block of the page shown that drives the address (the first on the page), or null. */
 const pageTree = () => ($("#page").hidden ? null : $("#page-content").querySelector("base-aspect-tree"));
 let treeSeq = 0;
 /**
- * <base-aspect-tree aspect="<ns>:<aspect> …|*" detail="pane|page|none">: the trees of aspects in a
+ * <base-aspect-tree aspect="<ns>:<aspect> …|*" detail="pane|page|none" switch="tabs">: the trees of aspects in a
  * page, made of the frame's tree code (entries, paging, "Load more", busy marks). The decisions
  * (aspects, address, context) are in lib/aspect-tree.js. A selection sets `context` on the page's
- * components and dispatches `select`; `select(aspect, node)` selects from code.
+ * components and dispatches `select`; `select(aspect, node)` selects from code. Several aspects
+ * are chosen in a <select>, with switch="tabs" in a tab list.
  */
 class BaseAspectTree extends HTMLElement {
   constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
@@ -1435,7 +1438,8 @@ class BaseAspectTree extends HTMLElement {
           if (chooser && chooser.value !== name) chooser.value = name;
           if (tablist) {
             box.setAttribute("aria-labelledby", tabId(name));
-            markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement);
+            // a list out of the document cannot mark a tab (it looks the tabs up in its document)
+            if (tablist.isConnected) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement, { native: nativeFocusgroup });
           }
         },
         clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
@@ -1464,11 +1468,22 @@ class BaseAspectTree extends HTMLElement {
     if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));
     // the tab list reports every change of its active tab, its own start and the frame's marking
     // among them: only a tab other than the aspect shown switches
-    if (tablist) tablist.addEventListener("change", (ev) => {
-      if (ev.target !== tablist || !shownName) return;
-      const name = (ev.detail ?? tablist.querySelector(`fluent-tab[aria-selected="true"]`))?.dataset?.aspect;
-      if (name && name !== shownName) this.nav.switchTo(name).catch(failed("switching the aspect"));
-    });
+    if (tablist) {
+      tablist.addEventListener("change", (ev) => {
+        if (ev.target !== tablist) return;
+        const name = tabSwitch(ev, tablist, shownName);
+        // a change the person did not make does not leave the building block
+        if (!name) { ev.stopPropagation(); return; }
+        this.nav.switchTo(name).catch(failed("switching the aspect"));
+      });
+      // Alt with an arrow is Back or Forward of the browser, not a move in the list
+      tablist.addEventListener("keydown", (ev) => { if (ev.altKey) ev.stopPropagation(); }, true);
+      // a click on a tab chooses it, also when the focus stood on it already (the list then reports nothing)
+      tablist.addEventListener("click", (ev) => {
+        const tab = ev.target?.closest?.("fluent-tab");
+        if (tab && tablist.contains(tab) && tablist.activeid !== tab.id) tablist.activeid = tab.id;
+      });
+    }
     // a component in the pane wrote: the node is read again (an operation's answer stays shown)
     // (blocks of seats and of the protection read themselves again: showing the node anew would take their focus)
     this.pane?.addEventListener("i3cm-changed", (ev) => {
