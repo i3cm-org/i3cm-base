@@ -59,7 +59,8 @@ export const operations: OperationDef[] = [
   { name: "searchAfterWrite" },
   /** 0.10: a QR code as SVG. */
   { name: "qr" },
-  { name: "setup" },
+  /** The lifecycle hook: gives desk rooms noted for it their kind as the carrier `desk`. */
+  { name: "setup", impersonates: ["desk"] },
   { name: "stampDenied" },
   { name: "callGreet" },
   // a data source: reads only, whoever calls it (writes are refused with module.read_only)
@@ -141,8 +142,9 @@ export const operations: OperationDef[] = [
   { name: "deleteLog" },
   /** After-hook on deleting a note titled "release …": its children let go of it. */
   { name: "releaseChildren", hookOnly: true },
-  /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call. */
-  { name: "seats", impersonates: ["desk"] },
+  /** 0.13, seats: desk rooms and their keeper as the carrier `desk`, one action per call (the
+   * notes of the upgrade hook read and deleted as `system`). */
+  { name: "seats", impersonates: ["desk", "system"] },
   /** The `seat` hook of desk rooms: a note for every change of seating; refuses helpers. */
   { name: "onSeat", hookOnly: true, impersonates: ["system"] },
   /** Only the kernel starts it (as it will for the folder routes): no request runs it. */

@@ -11231,6 +11231,104 @@ fn module_code_seats_and_hears_of_seating() {
     });
 }
 
+/// A room kind given later (kernel feature `room-kind-later`): the module's carrier `desk` makes
+/// rooms without a kind, and gives one of them the kind `example:desk` from its operation, once.
+/// The `upgrade` hook gives the noted rooms the kind, but asks `room-protection` first, passes over
+/// a protected room and notes it; once the protection is lifted, the operation (as a schedule
+/// would) catches up and gives that room the kind, with a version of the room.
+#[test]
+fn a_room_kind_is_given_later_after_a_protection() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let plain = |name: &'static str| {
+            let e = &e;
+            async move {
+                let (code, v) = e.op("seats", json!({"action": "plain", "name": name})).await;
+                assert_eq!(code, 200, "{v}");
+                v["r"].as_str().unwrap().to_string()
+            }
+        };
+        let kind = |room: String| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+                assert_eq!(code, 200, "{v}");
+                v["kind"].clone()
+            }
+        };
+        let versions = |room: String| {
+            let e = &e;
+            async move {
+                let (code, v) = e.get(&format!("/v1/objects/{room}/versions")).await;
+                assert_eq!(code, 200, "{v}");
+                v.as_array().cloned().unwrap_or_default()
+            }
+        };
+        // from the operation, outside a lifecycle hook: once
+        let now = plain("now").await;
+        assert_eq!(kind(now.clone()).await, Value::Null);
+        let (code, v) = e.op("seats", json!({"action": "kind", "room": now})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(kind(now.clone()).await, json!("example:desk"));
+        let (code, v) = e.op("seats", json!({"action": "kind", "room": now})).await;
+        assert_eq!(code, 200, "the kind the room has changes nothing: {v}");
+        // a room the carrier did not make: refused as before
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "room": rooms["example"], "types": {"base:Room": {"name": "theirs"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let theirs = v["created"]["r"].as_str().unwrap().to_string();
+        let (code, v) = e.op("seats", json!({"action": "kind", "room": theirs})).await;
+        assert_eq!(v["error_id"], "room.kind_fixed", "{code} {v}");
+        // two rooms noted for the upgrade hook, one of them protected
+        let (open, shut) = (plain("open").await, plain("shut").await);
+        for room in [&open, &shut] {
+            let (code, v) = e
+                .post(
+                    "/v1/orders",
+                    json!({"ops": [{"op": "create", "types": {"example:Template": {"purpose": "desk-kind", "title": room}}}]}),
+                )
+                .await;
+            assert_eq!(code, 200, "{v}");
+        }
+        let (code, v) = e.post(&format!("/v1/rooms/{shut}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "the hook does not fail on the protected room: {s:?}");
+        assert!(s.changes.iter().any(|x| x.starts_with("example: version")), "{:?}", s.changes);
+        assert_eq!(kind(open.clone()).await, json!("example:desk"), "given in the hook");
+        assert_eq!(kind(shut.clone()).await, Value::Null, "passed over");
+        let (_, noted) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=desk-kind-skipped").await;
+        assert_eq!(noted.as_array().map(Vec::len), Some(1), "noted: {noted}");
+        // still protected: nothing to catch up yet
+        let (code, v) = e.op("seats", json!({"action": "catchUp"})).await;
+        assert_eq!((code, &v["done"], &v["still"]), (200, &json!([]), &json!([shut])), "{v}");
+        // lifted: the kind now, outside the hook, a version of the room; the note goes
+        let (code, v) = e.post(&format!("/v1/rooms/{shut}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let before = versions(shut.clone()).await.len();
+        let (code, v) = e.op("seats", json!({"action": "catchUp"})).await;
+        assert_eq!((code, &v["done"], &v["still"]), (200, &json!([shut]), &json!([])), "{v}");
+        assert_eq!(kind(shut.clone()).await, json!("example:desk"));
+        let after = versions(shut.clone()).await;
+        assert_eq!(after.len(), before + 1, "{after:?}");
+        // recorded like the creation (both made in the operation the administrator called)
+        let (made, last) = (&after[0], &after[after.len() - 1]);
+        assert_eq!((&last["account"], &last["kinds"]), (&made["account"], &json!(["attributes"])), "{after:?}");
+        let (_, noted) = e.get("/v1/types/example:Template/objects?attr=purpose&eq=desk-kind-skipped").await;
+        assert_eq!(noted, json!([]), "the note is gone");
+        // fixed from then on
+        let (code, v) = e.op("seats", json!({"action": "catchUp"})).await;
+        assert_eq!((code, &v["done"]), (200, &json!([])), "{v}");
+    });
+}
+
 /// The example component built against 0.13.0 with a catalog variant, activated.
 async fn v13_env_with(cat: &Path) -> Env {
     let dir = std::env::temp_dir().join(format!("i3cm-v13-mods-{}", uuid::Uuid::new_v4()));

@@ -350,6 +350,21 @@ impl Guest for Example {
                 }) {
                     ops.push(json!({ "op": "create", "ref": "probe", "types": { "example:Label": { "code": code } } }));
                 }
+                // 0.13, a room kind given later: a template with purpose `desk-kind` names (title) a
+                // room the carrier `desk` made without a kind; the hook gives it the kind as `desk`,
+                // but passes over a protected room (asked with `room-protection` first) and notes it
+                // (purpose `desk-kind-skipped`) for `seats` with action `catchUp` to do later
+                #[cfg(feature = "v13")]
+                for t in find("desk-kind")? {
+                    let (Some(id), Some(room)) = (t["id"].as_str(), template_title(&t)) else { continue };
+                    let desk = conn.impersonate("desk")?;
+                    if desk_room_protected(&desk, &room)? {
+                        ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "purpose": "desk-kind-skipped" } } }));
+                    } else {
+                        desk.order(&desk_kind(&room).to_string())?;
+                        ops.push(json!({ "op": "delete", "id": id }));
+                    }
+                }
                 let log = format!("{on} {} -> {}", args["from"].as_str().unwrap_or("-"), args["to"].as_str().or(args["version"].as_str()).unwrap_or("-"));
                 match find("setup-log")?.first().and_then(|n| n["id"].as_str().map(str::to_string)) {
                     Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),
@@ -1083,8 +1098,31 @@ fn agent(conn: &Connection, args: &Value) -> Result<String, String> {
     }
 }
 
+/// The title of a template (its `example:Template` part), as `find` in `setup` answers it.
+#[cfg(feature = "v13")]
+fn template_title(t: &Value) -> Option<String> {
+    t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str().map(str::to_string)
+}
+
+/// Whether room `room` is protected against writing, asked with `room-protection`.
+#[cfg(feature = "v13")]
+fn desk_room_protected(h: &Connection, room: &str) -> Result<bool, String> {
+    let p: Value = serde_json::from_str(&h.room_protection(room)?).map_err(|e| e.to_string())?;
+    Ok(p["protected"] == true)
+}
+
+/// The order that gives room `room` the kind `example:desk`.
+#[cfg(feature = "v13")]
+fn desk_kind(room: &str) -> Value {
+    json!([{ "op": "update", "id": room, "types": { "base:Room": { "kind": "example:desk" } } }])
+}
+
 /// Desk rooms (0.13, seats), one `action` per call, as the carrier `desk`: `make` (`name`: a room
-/// of kind `example:desk` in the module's room `example`), `seat` / `unseat` (`room`, `holder`: the keeper; `seat`
+/// of kind `example:desk` in the module's room `example`), `plain` (`name`: a room there without a
+/// kind), `kind` (`room`: give it the kind `example:desk` now, outside a lifecycle hook),
+/// `catchUp` (the rooms the upgrade hook passed over as protected, noted as templates with purpose
+/// `desk-kind-skipped`: where the protection is gone, the kind now and the note deleted; answers
+/// `done` and `still`), `seat` / `unseat` (`room`, `holder`: the keeper; `seat`
 /// asks first whether the caller may read the room, `may-caller`), `holders` (`room`, `seat`?),
 /// `of` (`carrier`), `mayCaller` (`id`, `art`: asked on the caller's own handle).
 #[cfg(feature = "v13")]
@@ -1098,6 +1136,29 @@ fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
             let rooms: Value = serde_json::from_str(&desk.rooms()?).map_err(|e| e.to_string())?;
             let ops = json!([{ "op": "create", "ref": "r", "room": rooms["example"], "types": { "base:Room": { "name": s("name"), "kind": "example:desk" } } }]);
             desk.order(&ops.to_string())
+        }
+        "plain" => {
+            let rooms: Value = serde_json::from_str(&desk.rooms()?).map_err(|e| e.to_string())?;
+            let ops = json!([{ "op": "create", "ref": "r", "room": rooms["example"], "types": { "base:Room": { "name": s("name") } } }]);
+            desk.order(&ops.to_string())
+        }
+        "kind" => desk.order(&desk_kind(&s("room")).to_string()),
+        "catchUp" => {
+            let sys = conn.impersonate("system")?;
+            let raw = sys.query("example:Template", &json!({ "purpose": "desk-kind-skipped" }).to_string())?;
+            let noted: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let (mut done, mut still) = (vec![], vec![]);
+            for t in noted.as_array().cloned().unwrap_or_default() {
+                let (Some(id), Some(room)) = (t["id"].as_str(), template_title(&t)) else { continue };
+                if desk_room_protected(&desk, &room)? {
+                    still.push(room);
+                    continue;
+                }
+                desk.order(&desk_kind(&room).to_string())?;
+                sys.order(&json!([{ "op": "delete", "id": id }]).to_string())?;
+                done.push(room);
+            }
+            Ok(json!({ "done": done, "still": still }).to_string())
         }
         "seat" | "unseat" => {
             if !desk.may_caller(&s("room"), "read")? {

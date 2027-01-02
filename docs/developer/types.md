@@ -412,9 +412,16 @@ export const roomKinds: RoomKindDef[] = [{
 
 A room gets its kind with `base:Room.kind` (`<module>:<kind>`) when it is created, and only from
 a carrier of the module that declares the kind, not from anyone else, not even a guardian
-(`room.kind_foreign`); the kind is fixed afterwards (`room.kind_fixed`). Only the module's lifecycle hooks (`activate`, `upgrade`)
-give a room that has no kind one (an `update` of `{"base:Room": {"kind": …}}`), for rooms the
-module made before it declared the kind. An update that names the kind a room has (or no kind for
+(`room.kind_foreign`); the kind is fixed afterwards (`room.kind_fixed`). A room that has no kind
+gets one later with an `update` of `{"base:Room": {"kind": …}}`, once, for rooms the module made
+before it declared the kind: in the module's lifecycle hooks (`activate`, `upgrade`), and
+(feature `room-kind-later`) outside them from the module's code, an operation or a schedule,
+running as a carrier of the module on a room that very carrier created. Outside a hook the kind
+is one the module declares and has not retired (`room.kind_unknown`, `room.kind_retired`), the
+room's protection holds as for any write (`room.protected`), and the change is a version of the
+room like any update. Anyone else outside a hook, another carrier of the module included, and a
+room someone else created are refused with `room.kind_fixed`, as is a kind of another module.
+An update that names the kind a room has (or no kind for
 a room without one) and nothing else (empty types aside) changes nothing: it writes no version and
 needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is
 `room.kind_retired` for new rooms, a kind with `folder` needs `base:Folder` in the same create

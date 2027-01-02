@@ -1340,7 +1340,10 @@ export const filters: Record<string, FilterDef> = {
   protection the module does not set itself (also a room of its own under a protection from
   above). It notes them in an object of its own that lies outside the protection. No hook tells
   the module that a protection was lifted, so a schedule of the module asks `room-protection`
-  again for the noted rooms and does there what the hook left out. The hook does not fail on
+  again for the noted rooms and does there what the hook left out. That includes giving such a
+  room its [room kind](types.md#room-kinds-and-seats) (feature `room-kind-later`): outside the
+  hook the carrier that created the room gives it the kind with the same `update`, once the
+  protection is gone, without a new version of the module. The hook does not fail on
   such a room: a failing hook is undone as a whole and leaves the module held in the tenant
   (`module.upgrade_pending` for its operations, its schedules, orders of others that would run
   its hooks and calls of other modules to it) until its next sync. No hooks run on
@@ -1472,7 +1475,8 @@ export const filters: Record<string, FilterDef> = {
 
   `GET /v1/assignments` then lists the new one with `"movedFrom": "<old room>"`.
 * <a id="groups-become-seats"></a>**Groups become seats** (kernel feature `seat-adopt`): once a
-  room has its kind (set in the `upgrade` hook), the module turns a group that stands for a seat
+  room has its kind (set in the `upgrade` hook, or later by the carrier that created the room), the
+  module turns a group that stands for a seat
   into that seat's group with the order operation `{"op": "adopt", "room", "seat", "group"}`. The
   members stay and hold the seat with exactly the rights they had: there is no step with more
   rights. The kernel renames the group `seat:<room>:<seat>`, marks it as the seat, and writes the

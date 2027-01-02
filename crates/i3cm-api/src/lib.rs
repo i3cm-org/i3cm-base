@@ -302,8 +302,9 @@ struct Mods {
 /// `pane.keys` audit lines record the length, never the text), `query-room` (the filter key `room` of `query` in module code: only
 /// objects placed in that room), `redact` (`i3cm-server redact` and
 /// `POST /v1/operator/tenants/{id}/redact`: values replaced in every version, the object frozen),
-/// `room-kinds` (`roomKinds` in `module.ts`, `base:Room.kind`, the kind in `GET
-/// /v1/rooms/{id}/path`), `room-protect` (rooms protected against writing: the art `protect`, the
+/// `room-kind-later` (the carrier of a kind's module gives a room it created and that has no kind
+/// yet that kind also outside a lifecycle hook), `room-kinds` (`roomKinds` in `module.ts`,
+/// `base:Room.kind`, the kind in `GET /v1/rooms/{id}/path`), `room-protect` (rooms protected against writing: the art `protect`, the
 /// order operations `protect` and `unprotect`, `GET /v1/rooms/{id}`, `room.protected`), `seats` (seats of room kinds: the order operations `seat` and
 /// `unseat`, `/v1/rooms/{id}/seats`, `/v1/me/seats`, `/v1/carriers/{id}/seats`, the `seat`
 /// hook, `@seat` references, WIT `seat-holders`, `seats-of` and `may-caller`), `seat-adopt`
@@ -345,6 +346,7 @@ pub const FEATURES: &[&str] = &[
     "personal-tool-tokens",
     "query-room",
     "redact",
+    "room-kind-later",
     "room-kinds",
     "room-protect",
     "seat-adopt",
