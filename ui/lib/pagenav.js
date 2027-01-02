@@ -391,9 +391,14 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
      *
      * `live()` is false once a newer invitation took over: from then on nothing more is sent,
      * called or shown for this one, the secret is dropped, and the promise resolves
-     * `{superseded: true}`.
+     * `{superseded: true}`. `signal` (an AbortSignal) aborts when that happens: the secret is
+     * dropped at once, also while a request still runs (that request is not taken back), and
+     * the invitation counts as superseded.
      */
-    async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, offer = null, deviceName = "browser", live = () => true }) {
+    async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, offer = null, deviceName = "browser", live: current = () => true, signal = null }) {
+      const live = () => !signal?.aborted && current();
+      if (signal?.aborted) secret = null;
+      else signal?.addEventListener("abort", () => { secret = null; }, { once: true });
       history.replaceState(null, "", location.pathname + location.search);
       const gone = () => { secret = null; return { superseded: true }; };
       if (redeeming) {

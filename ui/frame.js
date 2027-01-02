@@ -26,7 +26,7 @@ import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, INVITE_DE } from "./lib/texts-de.js";
-import { inviteRunner } from "./lib/invite-run.js";
+import { inviteRunner, addressRestore } from "./lib/invite-run.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -2282,9 +2282,9 @@ const invites = inviteRunner({
   deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
 });
 function redeemInvite(secret, back = null) {
-  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
-  const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
-  return invites.redeem(secret, { restore });
+  // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it);
+  // without one, the address an older link replaced is handed on
+  return invites.redeem(secret, { restore: addressRestore(back, { location, history }) });
 }
 /**
  * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each

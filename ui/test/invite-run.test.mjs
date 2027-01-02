@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { installDom } from "../lib/testing.js";
 import { pageNav } from "../lib/pagenav.js";
 import { apiCaller } from "../lib/api-call.js";
-import { inviteRunner } from "../lib/invite-run.js";
+import { inviteRunner, addressRestore } from "../lib/invite-run.js";
 import { PEEK_FEATURE } from "../lib/invite-offer.js";
 
 installDom();
@@ -53,7 +53,8 @@ function tab({ me = { status: 401 }, version = WITH, peek = null, redeem = { bod
     ask: (q) => { t.asked.push(q); return answer; },
     clear: () => { t.clears++; },
     // the frame's runStart: a failure shows the sign-in screen with the start's error
-    start: async () => { t.starts++; if (startFails) { t.screen = "#login"; t.screens.push("#login"); t.loginError = startFails; return undefined; } t.screen = "#app"; return "started"; },
+    // (`startFails: true`: a failure without a text of its own, as a 401)
+    start: async () => { t.starts++; if (startFails) { t.screen = "#login"; t.screens.push("#login"); if (startFails !== true) t.loginError = startFails; return undefined; } t.screen = "#app"; return "started"; },
     offerBox: () => t.box,
   });
   t.redeems = () => calls.filter((c) => c.path === "/v1/invitations/redeem");
@@ -245,6 +246,81 @@ test("the address the invitation replaced comes back on the start, a refusal and
   assert.deepEqual(back, ["b"]);
 });
 
+test("signed in, look-up refused, the start fails without a text: no text of an earlier attempt stays before the refusal", async () => {
+  const t = tab({ me: { body: { displayName: "Me" } }, peek: { status: 404, body: { error_id: "invitation.unknown", description: "no open invitation" } }, startFails: true });
+  t.loginError = "The token was not accepted.";
+  await t.runner.redeem(A);
+  assert.equal(t.screen, "#login");
+  assert.ok(t.loginError, "the refusal is shown");
+  assert.ok(!t.loginError.includes("The token was not accepted."), t.loginError);
+});
+
+test("a kept refusal without a start of its own replaces an earlier sign-in error", async () => {
+  let shown = "old";
+  const nav = { invite: (_, o) => { o.refused(new Error("no"), { kept: true }); return Promise.resolve({ refused: true }); } };
+  const u = inviteRunner({ nav, show: () => {}, appShown: () => false, bar: () => {}, loginError: (text, { add = false } = {}) => { shown = add && shown ? `${shown} ${text}` : text; }, ask: () => true, clear: () => {}, start: async () => {}, offerBox: () => null });
+  await u.redeem(A);
+  assert.ok(shown && !shown.startsWith("old"), shown);
+});
+
+test("addressRestore: null without an address, else it writes the address back where the hash is empty", () => {
+  const location = { hash: "", pathname: "/x", search: "?y" };
+  const history = { replaceState(_, __, h) { location.hash = h.slice(h.indexOf("#")); this.last = h; } };
+  assert.equal(addressRestore(null, { location, history }), null);
+  assert.equal(addressRestore("", { location, history }), null);
+  const back = "#tokens/new?purpose=personal-tool";
+  const r = addressRestore(back, { location, history });
+  r();
+  assert.equal(history.last, "/x?y" + back);
+  location.hash = "#p=_/settings";
+  history.last = null;
+  r();
+  assert.equal(history.last, null, "an address opened meanwhile stays");
+});
+
+test("the frame's wiring: a newer link without a tool's address brings back the one the older link replaced", async () => {
+  const location = { hash: "", pathname: "/", search: "" };
+  const history = { replaceState(_, __, h) { location.hash = h.includes("#") ? h.slice(h.indexOf("#")) : ""; } };
+  const back = "#tokens/new?purpose=personal-tool";
+  const t = tab();
+  const p1 = t.runner.redeem(A, { restore: addressRestore(back, { location, history }) });
+  await settle();
+  const p2 = t.runner.redeem(B, { restore: addressRestore(null, { location, history }) });
+  assert.deepEqual(await p1, { superseded: true });
+  assert.equal(location.hash, "", "not while the newer one runs");
+  await settle();
+  t.click();
+  assert.deepEqual(await p2, { started: "started" });
+  assert.equal(location.hash, back);
+});
+
+test("a superseded link's signal aborts at once, also while its redeem hangs (the secret goes with it)", async () => {
+  const opts = [];
+  const nav = { invite: (_, o) => { opts.push(o); return new Promise(() => {}); } };
+  const u = inviteRunner({ nav, show: () => {}, appShown: () => false, bar: () => {}, loginError: () => {}, ask: () => true, clear: () => {}, start: async () => {}, offerBox: () => null });
+  u.redeem(A);
+  assert.equal(opts[0].signal.aborted, false);
+  u.redeem(B);
+  assert.equal(opts[0].signal.aborted, true, "the older link's signal");
+  assert.equal(opts[1].signal.aborted, false);
+});
+
+test("over the real navigation: superseded while its redeem hangs, a 409 that follows sends nothing with the older secret", async () => {
+  const h = held({ status: 409, body: { error_id: "invitation.session_active" } });
+  const t = tab({ redeemWait: 5, redeem: (body) => (body.secret === A ? h.route() : { body: {} }) });
+  const p1 = t.runner.redeem(A);
+  await settle();
+  t.click();
+  await settle();
+  const p2 = t.runner.redeem(B);
+  h.release();
+  assert.deepEqual(await p1, { superseded: true });
+  await settle();
+  t.click();
+  assert.deepEqual(await p2, { started: "started" });
+  assert.deepEqual(t.redeems().map((c) => c.body.secret), [A, B]);
+});
+
 // ---- a redeem already sent ----------------------------------------------------------------------
 
 test("a redeem already sent: a newer link waits for its answer, sees the session and asks before it switches", async () => {
@@ -368,9 +444,10 @@ test("the session ends while the offer is shown: it resolves without a redeem, i
 
 test("frame.js redeems through the runner and wires its guards", () => {
   const src = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
-  assert.match(src, /import \{ inviteRunner \} from "\.\/lib\/invite-run\.js";/);
+  assert.match(src, /import \{ inviteRunner, addressRestore \} from "\.\/lib\/invite-run\.js";/);
   assert.match(src, /const invites = inviteRunner\(\{/);
-  assert.match(src, /return invites\.redeem\(secret, \{ restore \}\);/);
+  // the address of a tool comes back through addressRestore: without one, no restore of its own
+  assert.match(src, /function redeemInvite\(secret, back = null\) \{[^}]*return invites\.redeem\(secret, \{ restore: addressRestore\(back, \{ location, history \}\) \}\);\s*\}/);
   assert.doesNotMatch(src, /nav\.invite\(/, "no second way to nav.invite");
   assert.doesNotMatch(src, /pendingOffer/);
   // the session's end empties the offer; navigation drops the bar's invitation error

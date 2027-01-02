@@ -28,7 +28,8 @@ function fakeFetch(routes, log) {
     fetch.calls.push({ method, path, headers: init.headers ?? {}, body: init.body, signal: init.signal });
     log.push(`${method} ${path}`);
     let r = routes[`${method} ${path}`] ?? { status: 404 };
-    if (typeof r === "function") r = await r();
+    if (typeof r === "function") r = await r(typeof init.body === "string" ? JSON.parse(init.body) : null);
+    if (r?.raw) return r.raw;
     if (r === "network") throw new TypeError("Failed to fetch");
     if (r === "timeout") throw new DOMException("The operation timed out.", "TimeoutError");
     const status = r.status ?? 200;
@@ -43,7 +44,7 @@ function fakeFetch(routes, log) {
  * One invitation link: routes for me, version, peek and redeem; `click` says whether the person
  * clicks the offer (true), leaves the page (false), or the test clicks itself (null: `s.click()`).
  */
-function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }, redeem = { body: {} }, confirmed = true, running = false, click = true, secret = SECRET, live = () => true } = {}) {
+function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }, redeem = { body: {} }, confirmed = true, running = false, click = true, secret = SECRET, live = () => true, signal } = {}) {
   const log = [];
   const fetch = fakeFetch({ "GET /v1/me": me, "GET /v1/version": version, "POST /v1/invitations/peek": peek, "POST /v1/invitations/redeem": redeem }, log);
   const location = { hash: `#invite=${secret}`, pathname: "/", search: "" };
@@ -73,6 +74,7 @@ function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }
     }),
     deviceName: "test",
     live,
+    ...(signal ? { signal } : {}),
   });
   s.click = () => submit(s.page);
   return s;
@@ -276,6 +278,92 @@ test("superseded while the redeem runs: nothing starts, no refusal", async () =>
   h.release();
   assert.deepEqual(await s.done, { superseded: true });
   assert.ok(!s.log.includes("start") && !s.log.some((l) => l.startsWith("refused")));
+});
+
+// ---- a 409 of the redeem and a newer link ----------------------------------------------------
+
+const ACTIVE = { status: 409, body: { error_id: "invitation.session_active" } };
+/** A 409 invitation.session_active whose body is read only when `release()` is called; `reads` counts the reads. */
+function heldBody() {
+  let release;
+  const body = new Promise((r) => (release = () => r(ACTIVE.body)));
+  const h = { reads: 0, release: () => release() };
+  h.raw = { status: 409, ok: false, headers: new Map(), json: () => { h.reads++; return body; } };
+  return h;
+}
+
+test("superseded, then the redeem answers 409 invitation.session_active: no question, no start, its body not read", async () => {
+  let on = true;
+  const b = heldBody();
+  b.release();
+  const h = held({ raw: b.raw });
+  const s = opening({ live: () => on, redeem: h.route });
+  await settle(); await settle(); await settle();
+  assert.equal(redeems(s).length, 1);
+  on = false;
+  h.release();
+  assert.deepEqual(await s.done, { superseded: true });
+  assert.equal(b.reads, 0, "the body of a superseded answer is not read");
+  assert.ok(!s.log.includes("confirm") && !s.log.includes("start") && !s.log.some((l) => l.startsWith("refused")), s.log.join(", "));
+  assert.equal(redeems(s).length, 1, "no second redeem");
+});
+
+test("superseded while the body of the 409 is read: no question, no start, no second redeem", async () => {
+  let on = true;
+  const b = heldBody();
+  const s = opening({ live: () => on, redeem: () => ({ raw: b.raw }) });
+  for (let i = 0; i < 10 && !b.reads; i++) await settle();
+  assert.equal(b.reads, 1, "the body is being read");
+  on = false;
+  b.release();
+  assert.deepEqual(await s.done, { superseded: true });
+  assert.ok(!s.log.includes("confirm") && !s.log.includes("start") && !s.log.some((l) => l.startsWith("refused")), s.log.join(", "));
+  assert.equal(redeems(s).length, 1);
+});
+
+for (const answer of [{ body: {} }, { status: 409, body: { error_id: "invitation.used" } }]) {
+  test(`superseded during the second redeem (replace) answering ${answer.status ?? 200}: nothing starts, no refusal`, async () => {
+    let on = true;
+    const h = held(answer);
+    const s = opening({ live: () => on, redeem: (body) => (body.replace ? h.route() : ACTIVE) });
+    for (let i = 0; i < 10 && redeems(s).length < 2; i++) await settle();
+    assert.deepEqual(redeems(s).map((c) => JSON.parse(c.body).replace), [false, true]);
+    assert.ok(s.log.includes("confirm"));
+    on = false;
+    h.release();
+    assert.deepEqual(await s.done, { superseded: true });
+    assert.ok(!s.log.includes("start") && !s.log.some((l) => l.startsWith("refused")), s.log.join(", "));
+  });
+}
+
+test("signed in, confirmed, and the redeem (replace) answers 409 invitation.session_active: refused, asked once", async () => {
+  const s = opening({ me: { body: { displayName: "Someone" } }, redeem: ACTIVE });
+  assert.deepEqual(await s.done, { refused: true });
+  assert.equal(s.asked.length, 1, "exactly one question");
+  assert.deepEqual(redeems(s).map((c) => JSON.parse(c.body).replace), [true]);
+  assert.equal(s.refusals[0].error_id, "invitation.session_active");
+  assert.ok(!s.log.includes("start"));
+});
+
+test("the signal aborts while the redeem hangs: the secret is dropped, a 409 that follows asks and sends nothing", async () => {
+  const ctl = new AbortController();
+  const h = held(ACTIVE);
+  const s = opening({ signal: ctl.signal, redeem: h.route });
+  await settle(); await settle(); await settle();
+  assert.equal(redeems(s).length, 1);
+  ctl.abort();
+  h.release();
+  assert.deepEqual(await s.done, { superseded: true });
+  assert.equal(redeems(s).length, 1, "no second redeem with the secret");
+  assert.ok(!s.log.includes("confirm") && !s.log.includes("start"), s.log.join(", "));
+});
+
+test("a signal aborted before the start: nothing is looked up or redeemed", async () => {
+  const ctl = new AbortController();
+  ctl.abort();
+  const s = opening({ signal: ctl.signal });
+  assert.deepEqual(await s.done, { superseded: true });
+  assert.deepEqual(s.log, ["GET /v1/me"]);
 });
 
 // ---- a browser signed in already ------------------------------------------------------------

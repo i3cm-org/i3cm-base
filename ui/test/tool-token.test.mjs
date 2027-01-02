@@ -84,7 +84,7 @@ test("an invitation opened over the page's address brings the person back to it"
   assert.match(change, /if \(inv\) \{ const back = ev\.oldURL \? new URL\(ev\.oldURL\)\.hash : ""; return redeemInvite\(inv, toolTokenRequest\(back\) \? back : null\); \}/);
   const redeem = frame.slice(frame.indexOf("function redeemInvite("), frame.indexOf("function showSettings"));
   // lib/invite-run.js calls it on the start, a refusal and a decline (test/invite-run.test.mjs)
-  assert.match(redeem, /return invites\.redeem\(secret, \{ restore \}\);/);
+  assert.match(redeem, /return invites\.redeem\(secret, \{ restore: addressRestore\(back, \{ location, history \}\) \}\);/);
   assert.match(frame, /start: \(\) => runStart\(\),/);
 });
 

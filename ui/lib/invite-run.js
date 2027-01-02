@@ -17,17 +17,21 @@ import { placeInviteOffer, switchQuestion, inviteFailure } from "./invite-offer.
  *   t            the frame's texts; deviceName: the name the redeemed device gets
  * Each link gets a generation: a newer link makes every older one still running give way, in any
  * step (GET /v1/me, the version, the look-up, the offer, the redeem). A superseded invitation shows,
- * hides and clears nothing more, its offer goes (its promise resolves), and its secret is dropped;
+ * hides and clears nothing more, its offer goes (its promise resolves), and its secret is dropped
+at once (the navigation's `signal` aborts), also while its redeem still runs (that request runs on);
  * where it had shown a screen of its own (the offer, the loading screen) the loading screen stands
  * until the newer link decides, and the address the older one replaced (`restore`) comes back with the
  * newer one unless it replaced one of its own. The error of a refusal kept in the bar goes with the
  * next invitation that is redeemed and with navigation (`navigated()`); where the app did not start
  * after all (a signed-in browser whose start failed), it stands on the sign-in screen after the
- * start's error. The navigation (lib/pagenav.js invite) calls nothing of an invitation once a newer
+ * start's error: a start clears the sign-in error first, so that no text of an earlier attempt
+ * stays before it. The navigation (lib/pagenav.js invite) calls nothing of an invitation once a newer
  * one took over, so `refused` and `start` need no check of their own.
  */
 export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear, start, offerBox, t = (s) => s, deviceName = "browser" }) {
   let generation = 0, active = false, offers = 0;
+  // aborts when a newer link takes over (lib/pagenav.js invite drops the secret then)
+  let superseding = null;
   // the address the invitation running replaced (handed on to a newer link)
   let carried = null;
   // the resolve of the offer shown (null when none waits for the click)
@@ -42,6 +46,8 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
     /** Redeem `secret` (see lib/pagenav.js invite); `restore()` brings back an address it replaced. */
     redeem(secret, { restore = null } = {}) {
       const gen = ++generation;
+      superseding?.abort();
+      const signal = (superseding = new AbortController()).signal;
       if (active) {
         // the older link gives way; a running app stays as it is
         dropOffer();
@@ -52,18 +58,21 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
       restore ??= () => {};
       active = true;
       const live = () => gen === generation;
+      // whether this link started the app (only then the sign-in error is the start's own)
+      let started = false;
       const end = (r) => { if (!live()) return { superseded: true }; active = false; return r; };
       const refused = (e, { kept = false } = {}) => {
         restore();
         const text = inviteFailure(e, t);
         if (appShown()) return bar("invite", text);
         // kept: the start failed and shows its error; the refusal follows it
-        if (kept) return loginError(text, { add: true });
+        if (kept) return loginError(text, { add: started });
         show("#login");
         loginError(text);
       };
       const running = nav.invite(secret, {
         live,
+        signal,
         confirm: (who) => live() && ask(switchQuestion(who, t)),
         running: () => appShown(),
         clear: () => { if (live()) clear(); },
@@ -86,6 +95,8 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
         start: () => {
           restore();
           bar("invite", null);
+          loginError("");
+          started = true;
           return start();
         },
         refused,
@@ -108,4 +119,14 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
     /** Another address was opened: the error of an invitation in the bar goes. */
     navigated() { bar("invite", null); },
   };
+}
+
+/**
+ * The `restore` of a link opened over a tool's address (`back`, a hash such as `#tokens/new?…`):
+ * a function that writes `back` again where the address has no hash, or null without `back`, so
+ * that a newer link hands on the address an older one replaced (see inviteRunner).
+ */
+export function addressRestore(back, { location, history }) {
+  if (!back) return null;
+  return () => { if (!location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
 }
