@@ -322,6 +322,10 @@ pub enum Filter {
     Freezable(bool),
     /// The object is among the first `n` of its group in a named filter with `first`.
     First(Box<Window>),
+    /// The caller may write the (qualified) type at the object (`_writable('ns:Type')`): where
+    /// it is attached, `write` on it; where not, the right to attach it. Not frozen, and not
+    /// write-protected for the caller, as writing itself checks.
+    Writable(String),
     And(Box<Filter>, Box<Filter>),
     Or(Box<Filter>, Box<Filter>),
     Not(Box<Filter>),
@@ -385,6 +389,8 @@ impl Filter {
             Filter::First(_) => Some("first"),
             Filter::RefMe(_) | Filter::Me(_) | Filter::CreatedByOver(_) => Some("%me"),
             Filter::RefExists(..) => Some("path"),
+            // depends on the caller's rights
+            Filter::Writable(_) => Some("writable"),
             // depends on the parts, other objects
             Filter::Freezable(_) => Some("path"),
             Filter::Cmp(a, _, b) if timed(a) || timed(b) => Some("time"),
@@ -400,6 +406,17 @@ impl Filter {
             Filter::Not(a) => a.uses_hidden(),
             Filter::First(w) => w.base.uses_hidden(),
             Filter::Hidden(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Does the filter ask what the caller may write (`_writable`)?
+    pub fn uses_writable(&self) -> bool {
+        match self {
+            Filter::And(a, b) | Filter::Or(a, b) => a.uses_writable() || b.uses_writable(),
+            Filter::Not(a) => a.uses_writable(),
+            Filter::First(w) => w.base.uses_writable(),
+            Filter::Writable(_) => true,
             _ => false,
         }
     }
@@ -777,6 +794,12 @@ impl Lower<'_> {
                 "the `where` of a filter with `first` may not use `_hidden`: the window is the same for every caller",
             ));
         }
+        if base.uses_writable() {
+            return Err(first_bad(
+                &def.name,
+                "the `where` of a filter with `first` may not use `_writable`: the window is the same for every caller",
+            ));
+        }
         if first.n == 0 || first.n > MAX_FIRST_N {
             return Err(first_bad(&def.name, "`first.n` is a whole number from 1 to 1000").with("n", first.n.to_string()));
         }
@@ -848,6 +871,12 @@ impl Lower<'_> {
             Expr::Bin("or", a, b) => Ok(Filter::Or(Box::new(self.lower(t, a)?), Box::new(self.lower(t, b)?))),
             Expr::Call(Some(x), f, a) if f == "not" && a.is_empty() => Ok(Filter::Not(Box::new(self.lower(t, x)?))),
             Expr::Call(None, f, a) if f == "not" && a.len() == 1 => Ok(Filter::Not(Box::new(self.lower(t, &a[0])?))),
+            Expr::Call(None, f, a) if f == "_writable" => {
+                let [Expr::Lit(serde_json::Value::String(name))] = a.as_slice() else {
+                    return Err(self.bad("path.bad_filter", "_writable() takes one type name as a text literal"));
+                };
+                Ok(Filter::Writable(self.writable_type(t, name)?))
+            }
             Expr::Call(Some(x), f, a) if f == "startsWith" => {
                 let [Expr::Lit(serde_json::Value::String(p))] = a.as_slice() else {
                     return Err(self.bad("path.bad_filter", "startsWith() takes one text literal"));
@@ -1035,6 +1064,24 @@ impl Lower<'_> {
     }
 
     /// Qualified name of the text type `name` (local or qualified) owned by `t` or a type it shares objects with.
+    /// The type `_writable` names: one the entry type carries (itself, a supertype) or one that
+    /// can be attached to it, qualified or by its local name.
+    fn writable_type(&self, t: &str, name: &str) -> Result<String> {
+        let fits = |d: &&&crate::catalog::TypeDef| d.name == name || d.name.split_once(':').map(|x| x.1) == Some(name);
+        let own = self.m.path_types(t);
+        let att = self.attachable(t);
+        own.iter()
+            .find(fits)
+            .or_else(|| att.iter().find(fits))
+            .filter(|d| !self.inactive.contains(Model::module_of(&d.name)))
+            .map(|d| d.name.clone())
+            .ok_or_else(|| {
+                self.bad("path.unknown_writable", "_writable() names a type the entry type carries or that can be attached to it")
+                    .with("type", t)
+                    .with("name", name)
+            })
+    }
+
     fn text_type(&self, t: &str, name: &str) -> Result<String> {
         let owners: Vec<String> =
             self.m.path_types(t).iter().map(|d| d.name.clone()).chain(self.attachable(t).iter().map(|d| d.name.clone())).collect();
@@ -1083,6 +1130,20 @@ mod host_type_tests {
         assert_eq!(super::view_filter(&m, "m:Task", "_freezable = 1").unwrap_err().error_id, "path.bad_filter");
         let q = super::filter(&m, "m:Task", "_freezable = true", super::Origin::Query).unwrap_err();
         assert_eq!(q.error_id, "path.freezable_in_query");
+    }
+
+    #[test]
+    fn writable_names_a_type_of_the_object_and_binds_nowhere() {
+        let m = model();
+        let f = super::view_filter(&m, "m:Task", "_writable('m:Task')").unwrap();
+        assert_eq!(f, super::Filter::Writable("m:Task".into()));
+        assert_eq!(super::view_filter(&m, "m:Task", "_writable('Task')").unwrap(), f, "the local name");
+        assert_eq!(f.not_bindable(), Some("writable"));
+        assert!(f.uses_writable() && !f.uses_me());
+        let bad = |src: &str| super::view_filter(&m, "m:Task", src).unwrap_err().error_id;
+        assert_eq!(bad("_writable('m:Nothing')"), "path.unknown_writable");
+        assert_eq!(bad("_writable(1)"), "path.bad_filter");
+        assert_eq!(bad("_writable()"), "path.bad_filter");
     }
 
     #[test]

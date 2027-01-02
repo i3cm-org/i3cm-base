@@ -119,7 +119,9 @@ fn model() -> Model {
             {"name": "w:roomDrone", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["w:Doc", "w:Unpack"]}]},
             {"name": "w:docDrone", "rights": [plus(&["read", "write"], &["w:Doc"]), plus(&["read"], &["w:Unpack"])]},
             {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
-            {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
+            {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]},
+            {"name": "w:renderWriter", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"]), plus(&["read", "write"], &["w:Render"])]},
+            {"name": "w:unpackWriter", "rights": [plus(&["read"], &["w:Doc"]), plus(&["read", "write"], &["w:Unpack"])]}
         ]}))
         .unwrap(),
     );
@@ -786,4 +788,25 @@ async fn fail_refusals_under_a_protection() {
         }
         e => panic!("{e}"),
     }
+}
+
+/// A lock by filter takes what the caller may write for the filter's type: `write` on it, or on
+/// the type it requires (the document it hangs on); write on another type of the object does not
+/// count.
+#[tokio::test]
+async fn a_lock_by_filter_needs_write_on_the_filters_type() {
+    let env = env().await;
+    let d = env.doc().await;
+    let mut o = Order::new();
+    o.attach(d, "w:Render", json!({}));
+    env.admin.order(&o).await.unwrap();
+    let (_, render) = env.user("w:renderWriter").await;
+    let (_, unpack) = env.user("w:unpackWriter").await;
+    let (_, doc) = env.user("w:docDrone").await;
+    assert!(locked(&lock_filter(&render).await).is_empty(), "write on another type of the object does not count");
+    // write on the document the processing type requires
+    assert_eq!(locked(&lock_filter(&doc).await), vec![d.to_string()]);
+    // write on the filter's type; `d` is held by the other drone now
+    let d2 = env.doc().await;
+    assert_eq!(locked(&lock_filter(&unpack).await), vec![d2.to_string()]);
 }
