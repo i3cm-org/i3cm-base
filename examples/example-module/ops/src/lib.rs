@@ -1044,10 +1044,21 @@ impl Guest for Example {
             }
             // 0.13: a room's protection, after the order `first` when given (in the same run); with
             // `"as": "system"` both as the module's carrier, and then with `reads`, whether the
-            // carrier reads the room object (`get`); `roomProtectionData` is the same as a data source
+            // carrier reads the room object (`get`); with `"readAs": "desk"` the caller's handle
+            // runs `first`, then the carrier `desk`, impersonated before, the order `then` and
+            // reads the protection;
+            // `roomProtectionData` is the same as a data source
             #[cfg(feature = "v13")]
             "roomProtection" | "roomProtectionData" => {
                 let room = args["room"].as_str().unwrap_or_default();
+                if args["readAs"] == "desk" {
+                    let desk = conn.impersonate("desk")?;
+                    conn.order(&args["first"].to_string())?;
+                    if args["then"].is_array() {
+                        desk.order(&args["then"].to_string())?;
+                    }
+                    return desk.room_protection(room);
+                }
                 let sys;
                 let h = if args["as"] == "system" {
                     sys = conn.impersonate("system")?;

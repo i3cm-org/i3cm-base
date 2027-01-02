@@ -270,6 +270,11 @@ struct Shared {
     /// What the order changed, per object, for transaction hooks (recorded only when an active
     /// module declares one).
     changes: std::sync::Mutex<transaction::Changes>,
+    /// The tenant's protected rooms as the `protect` and `unprotect` of this order left them so
+    /// far, from the request, module code or hooks (`None`: none ran, so every loaded list is
+    /// current): set where operations are applied, undone with a skipped operation, and taken by
+    /// every handle and every operation of the order, also handles made before.
+    protected: std::sync::Mutex<Option<Vec<Uuid>>>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
     /// The types of objects when the order first changed them (whose hooks a `leave` reaches).
@@ -1280,6 +1285,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
         changes: std::sync::Mutex::new(BTreeMap::new()),
+        protected: std::sync::Mutex::new(None),
         old: std::sync::Mutex::new(BTreeMap::new()),
         types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
@@ -1309,11 +1315,13 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
                 return Err(e.with("op_index", i));
             }
         }
+        protected_into(&shared, ctx);
         // a request of an explicit transaction leaves the filter hooks to its end: a drone must not
         // find work in a state that is still pending
         if !(ctx.order.transaction.is_some() && !ctx.order.tx_end) {
             settle(inner, &shared, ctx).await.map_err(first)?;
         }
+        protected_into(&shared, ctx);
         if let Some(e) = shared.failure() {
             return Err(e);
         }
@@ -1406,6 +1414,7 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
             }
             shared.kernel_check("apply")?;
             settle(inner, &shared, ctx).await.map_err(first)?;
+            protected_into(&shared, ctx);
             if let Some(e) = shared.failure() {
                 return Err(e);
             }
@@ -2652,12 +2661,20 @@ fn hook_op_json(op: &Op) -> Value {
     }
 }
 
+/// The protected rooms as this order left them so far, into `ctx` (see [`Shared::protected`]).
+fn protected_into(shared: &Shared, ctx: &mut Ctx) {
+    if let Some(p) = shared.protected.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ctx.subject.protected = p.clone();
+    }
+}
+
 /// Apply one operation of an order, with the hooks around it, in the identity of the order.
 /// Before hooks get read-only handles and may reject the order; after hooks may write in the
 /// same order. Any failing hook aborts the order. In an order of an `activate` or `upgrade` hook
 /// an operation that fails at a frozen object is left out with its hooks: what its `before`
 /// hooks wrote and noted is undone as well, and it counts as skipped.
 async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
+    protected_into(shared, ctx);
     let g = {
         let mut gs = shared.session.lock().await;
         let s = gs.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
@@ -2670,6 +2687,8 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             shared.old.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).len(),
             shared.changes.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            shared.protected.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            ctx.subject.protected.clone(),
         ))
     } else {
         None
@@ -2682,11 +2701,13 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         s.frozen_guard_end(g, ctx, op, r.as_ref().err()).await?
     };
     if skipped {
-        if let Some((trans, old, commits, changes)) = mem {
+        if let Some((trans, old, commits, changes, protected, own)) = mem {
             *shared.trans.lock().unwrap_or_else(|e| e.into_inner()) = trans;
             *shared.old.lock().unwrap_or_else(|e| e.into_inner()) = old;
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).truncate(commits);
             *shared.changes.lock().unwrap_or_else(|e| e.into_inner()) = changes;
+            *shared.protected.lock().unwrap_or_else(|e| e.into_inner()) = protected;
+            ctx.subject.protected = own;
         }
         return Ok(None);
     }
@@ -2834,7 +2855,13 @@ async fn apply_hooked(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: 
         let s = g.as_mut().ok_or_else(|| BaseError::internal("order lost its session"))?;
         // also after a failed operation: what it did stays in the open transaction (or, at a
         // frozen object in a lifecycle hook, is undone with the guard in `apply_with_hooks`)
+        protected_into(shared, ctx);
         let created = s.apply(&shared.store, ctx, op).await?;
+        // a protection set or lifted acts at once for the whole order: every handle and hook
+        // after it reads and writes with the new state
+        if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
+            *shared.protected.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.subject.protected.clone());
+        }
         (created, s.take_seat_changes())
     };
     if let Some(c) = created {
@@ -3599,11 +3626,6 @@ impl HostState {
                     return Ok(Err(err(e.with("op_index", i))));
                 }
             }
-            // a protection set or lifted acts at once for the frame: its later reads and orders
-            // see the new state (each order() starts from the frame's context)
-            if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
-                self.table.get_mut(&s)?.ctx.subject.protected = ctx.subject.protected.clone();
-            }
             let mut g = self.order.session.lock().await;
             if let Some(sess) = g.as_mut() {
                 let target = serde_json::to_value(op).ok().and_then(|v| v.get("op").and_then(|x| x.as_str()).map(String::from));
@@ -3913,13 +3935,18 @@ impl HostState {
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
         self.raw.clear();
         *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(self.table.get(r)?.clone())
+        self.read_conn(r)
     }
 
     /// The handle, for `get`, `ends`, `query` and `blockers`, which change nothing: what the
-    /// frame's reads kept stays.
+    /// frame's reads kept stays. Either way with the protections as this order's module code
+    /// left them.
     fn read_conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
-        Ok(self.table.get(r)?.clone())
+        let mut c = self.table.get(r)?.clone();
+        if let Some(p) = self.order.protected.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.ctx.subject.protected = p.clone();
+        }
+        Ok(c)
     }
 
     /// `blockers` asked anew (see [`HostConnection::blockers`]).

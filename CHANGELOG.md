@@ -18,6 +18,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   the link uses nothing up. Every other secret, a claim included, answers alike (404
   `invitation.unknown`); it counts against the redeem limit. The bundled web interface still
   redeems on opening for now.
+- **Fixed: a protection module code set or lifted held only for the handle that sent it.** After
+  an `order()` with `protect` or `unprotect`, the other handles of the same run (the caller's, or
+  a carrier impersonated before) still read and wrote with the old state, so writing through
+  them after a lift was refused with `room.protected`. Every handle of the run now acts with the
+  new state, as the documentation says.
 
 ## 0.13.0-beta.7 (2027-01-02)
 
