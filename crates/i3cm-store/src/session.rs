@@ -78,6 +78,8 @@ struct State {
     seat_changes: Vec<crate::order::SeatChange>,
     /// Rooms whose protection the order lifted, for the objects rules passed over there.
     released: Vec<Uuid>,
+    /// Rooms the order protected (see [`crate::order::Exec::protected_new`]).
+    protected_new: Vec<Uuid>,
     /// Assignments a carrier created as moves, paired at the end of the order.
     pending_moves: Vec<crate::order::PendingMove>,
 }
@@ -779,6 +781,7 @@ impl Session {
             seat_changes: st.seat_changes,
             reserved,
             released: st.released,
+            protected_new: st.protected_new,
             pending_moves: st.pending_moves,
         };
         // boxed: the operation's future is large, and module code runs on a stack of its own
@@ -834,6 +837,7 @@ impl Session {
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
             released: ex.released,
+            protected_new: ex.protected_new,
             pending_moves: ex.pending_moves,
         };
         res?;
@@ -1282,6 +1286,7 @@ impl Session {
             seat_changes: st.seat_changes,
             reserved: None,
             released: st.released,
+            protected_new: st.protected_new,
             pending_moves: st.pending_moves,
         };
         let res = match task {
@@ -1341,6 +1346,7 @@ impl Session {
             leaves: ex.leaves,
             seat_changes: ex.seat_changes,
             released: ex.released,
+            protected_new: ex.protected_new,
             pending_moves: ex.pending_moves,
         };
         res
@@ -1406,6 +1412,7 @@ impl Session {
         let wrote = st.marked || !st.touched.is_empty() || !st.links.is_empty() || !st.new_objects.is_empty();
         let searched = st.searched;
         let pruned = st.detached.clone();
+        let mut protected_new: Vec<Uuid> = vec![];
         let (res, created, links, written) = {
             let mut ex = Exec {
                 store,
@@ -1445,6 +1452,7 @@ impl Session {
                 seat_changes: st.seat_changes,
                 reserved: None,
                 released: st.released,
+                protected_new: st.protected_new,
                 pending_moves: st.pending_moves,
             };
             // the rights the order leaves (assignments it wrote), then the last administrator: its
@@ -1482,6 +1490,7 @@ impl Session {
                 Err(e) => Err(e),
             };
             let written: BTreeSet<Uuid> = ex.touched.iter().chain(ex.new_objects.iter()).copied().collect();
+            protected_new = std::mem::take(&mut ex.protected_new);
             // what each clone of the order reports, under its `ref`
             let cloned: BTreeMap<String, serde_json::Value> =
                 ex.local.iter().filter_map(|(name, id)| ex.clones.get(id).map(|r| (name.clone(), r.clone()))).collect();
@@ -1553,6 +1562,7 @@ impl Session {
                 if let Err(e) = match indexed {
                     Ok(()) => {
                         self.before_commit(
+                            store,
                             &client,
                             ctx,
                             wrote && !tx_step,
@@ -1561,6 +1571,7 @@ impl Session {
                             if tx_step { &[] } else { &events },
                             answer.as_ref(),
                             &written,
+                            &protected_new,
                         )
                         .await
                     }
@@ -1621,6 +1632,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     async fn before_commit(
         &self,
+        store: &Store,
         c: &tokio_postgres::Client,
         ctx: &Ctx,
         wrote: bool,
@@ -1629,6 +1641,7 @@ impl Session {
         events: &[PendingEvent],
         answer: Option<&serde_json::Value>,
         written: &BTreeSet<Uuid>,
+        protected_new: &[Uuid],
     ) -> Result<()> {
         if ctx.order.release && !ctx.order.locks.is_empty() {
             // only the objects this order wrote leave a lock that covers more
@@ -1661,6 +1674,11 @@ impl Session {
         }
         if wrote || !events.is_empty() {
             let seq = commit_seq(c, ctx.tenant, self.txn).await?;
+            // under the tenant's clock row (held until the commit that follows): no protection and
+            // no open work committed by another order meanwhile slips past this one
+            if wrote {
+                store.open_work_at_commit(c, ctx, protected_new, written).await?;
+            }
             // under the tenant's clock row: event numbers follow commit order within the tenant
             if events.len() as i64 >= EVENTS_PER_ORDER {
                 return Err(i3cm_core::BaseError::invalid("order.too_many_events", "the order causes too many filter events")

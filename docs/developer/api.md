@@ -444,9 +444,9 @@ personal room, its place in the tree; a park room keeps `park.write_reserved`). 
 ### Events of a named filter
 
 `GET /v1/filters` lists the named filters of the active modules whose type the caller may read:
-`{"filters": [{"name", "type", "where", "events", "first"?}]}` (`events: false` for filters with `%me`, time,
+`{"filters": [{"name", "type", "where", "events", "first"?, "openWork"?}]}` (`events: false` for filters with `%me`, time,
 reference paths or `first`, which work in queries, views and locks only; `first` as the catalog
-declares it).
+declares it; `openWork: true` for a filter of [open work](#open-work), absent otherwise).
 
 `GET /v1/filters/{ns:name}/events` reports objects that entered or left a named filter (the same
 detection as filter hooks of modules: only filters without `%me`, time, reference paths or `first`;
@@ -1002,7 +1002,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets; `current` marks the token of the request, `purpose` a personal tool's), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `agents-keep-running`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `hook-report`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `invitation-peek`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `object-protected-by`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kind-later`, `room-kinds`, `room-protect`, `seat-adopt`, `seat-requester`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`, `writable-filter`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `object-protected-by`: `protectedBy` on an object's answer, the protected room that keeps it from being written ([Protected rooms](#protected-rooms)); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `seat-requester`: module code acting as a carrier seats and unseats the person whose request started the operation without reading their account ([Seats](#seats)); `room-kind-later`: the carrier of a kind's module gives a room it created itself, and that has no kind yet, that kind also outside a lifecycle hook, from an operation or a schedule ([types](types.md#room-kinds-and-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `hook-report`: the answer of a module's `activate` or `upgrade` hook may carry a `report`, which the kernel logs and puts into the sync report at the module's entry, see [Lifecycle hooks](modules.md#hook-reports); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `invitation-peek`: `POST /v1/invitations/peek` names whom an invitation signs in without redeeming it ([Sessions in the browser](#invitation-peek)); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion); `writable-filter`: the filter criterion `_writable('<type>')` and locks by filter that ask for the filter's type, see [Filters](#writable) and [Locks](#locks)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `agents-keep-running`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `hook-report`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `invitation-peek`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `object-protected-by`, `open-work`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kind-later`, `room-kinds`, `room-protect`, `seat-adopt`, `seat-requester`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`, `writable-filter`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `object-protected-by`: `protectedBy` on an object's answer, the protected room that keeps it from being written ([Protected rooms](#protected-rooms)); `open-work`: named filters marked `openWork` keep the objects they find from becoming write-protected (`room.open_processing`) or frozen (`object.open_work`), see [Open work](#open-work); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `seat-requester`: module code acting as a carrier seats and unseats the person whose request started the operation without reading their account ([Seats](#seats)); `room-kind-later`: the carrier of a kind's module gives a room it created itself, and that has no kind yet, that kind also outside a lifecycle hook, from an operation or a schedule ([types](types.md#room-kinds-and-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `hook-report`: the answer of a module's `activate` or `upgrade` hook may carry a `report`, which the kernel logs and puts into the sync report at the module's entry, see [Lifecycle hooks](modules.md#hook-reports); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `invitation-peek`: `POST /v1/invitations/peek` names whom an invitation signs in without redeeming it ([Sessions in the browser](#invitation-peek)); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion); `writable-filter`: the filter criterion `_writable('<type>')` and locks by filter that ask for the filter's type, see [Filters](#writable) and [Locks](#locks)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1728,6 +1728,18 @@ the caller neither reads nor may protect is `room.unknown`.
   a room may still commit its writes there, the same as an order whose right was withdrawn while
   it ran.
 * Freezing is refused; frozen objects stay frozen; lifting the protection changes no object.
+* Objects still being worked on (found by a filter of [open work](#open-work)) do not become
+  write-protected: a `protect` that would make one of them write-protected is refused with **409
+  `room.open_processing`**, and so is a `remove` (or the `remove` of a `move`) that takes away the
+  last own placement outside every protected area of such an object. `params.count` is the
+  number of open objects, `params.ids` names at most ten of them that the caller may read
+  (comma-separated, absent when it reads none), `params.filters` the filters of open work that
+  find them (comma-separated, `ns:name`). Objects that are write-protected already (an open
+  object inside a protected room protected anew, inside or around it) do not refuse it. Unlike
+  the rights, this check sees orders that commit while the protecting order runs: an order that
+  wrote an object that is open and that a room another order protected meanwhile makes
+  write-protected is refused at its commit with the same error, and a `protect` is refused at its
+  commit when another order left work open in the room meanwhile. The kernel's own orders are not bound.
 * Protecting and lifting are not possible inside a transaction (`tx.unsupported`).
 * Locks for writing (`POST /v1/locks`) and online office calls that need the right to write answer
   `room.protected` where the protection takes the right away. Only a save of the
@@ -1738,6 +1750,28 @@ the caller neither reads nor may protect is `room.unknown`.
   `_may.protect` (whether the caller may protect the room or lift its protection; never at the
   root). Nothing is written per object: the protected rooms of a tenant are read with the rights,
   and each check looks for a protected room on the path.
+
+### Open work
+
+A module marks a named filter `openWork: true` (feature `open-work`, see
+[modules](modules.md), named filters): the objects it finds are work in progress, such as documents
+still being unpacked or recognised. Such an object does not become write-protected
+([Protected rooms](#protected-rooms), `room.open_processing`) and is not frozen, neither on its
+own nor as a part ([Freezing](#freezing), `object.open_work`).
+
+* An object is open when it matches the `where` of a filter of open work (and its `first` window,
+  if it has one) of a module active in the tenant. The kernel evaluates the filter for itself,
+  without the rights of the caller, at the time of the check: a filter with `now()` or `today()`
+  counts as it stands then. Such a filter cannot use `%me` (typecat and the catalog load refuse it
+  with `filter.open_work_me`).
+* An object that carries a failure type (its work failed for good, see
+  [Failures of processing work](#failures-of-processing-work)) is not open: finally failed work
+  blocks nothing; resolving the failure makes it open again where the filter still finds it.
+* Each check is one statement over the objects concerned (all objects in the room and below it
+  for `protect`), however many there are.
+* The kernel's own orders are not bound, as for protection. An open object that lies in a
+  protected area already (it was there before the module's filter was marked, say) stays as it
+  is; nothing lists such objects yet.
 
 ### Parts
 
@@ -2391,6 +2425,14 @@ same order still write. Freezing is a version (`kinds: ["frozen"]`); it cannot b
   [Filters](#filters)); a schedule or a drone freezes what it finds. Nothing is attached to a
   frozen object, so such work cannot come later: a later result is an object of its own that
   links to the frozen one.
+* **Work still open** (found by a filter of [open work](#open-work)) at the object or at one of
+  its parts, at any depth, refuses the freeze with 409 `object.open_work`, also for an object
+  created with a type marked `@autoFreeze` (the order is refused). It is checked on the end state
+  of the order: work finished in the same order (the filter no longer finds the object) lets the
+  freeze pass. `params.whole` is the object frozen, `params.id` the open object or part (left out
+  for a part the caller cannot read), `params.filter` the filters of open work that find it
+  (comma-separated). A part frozen already does not stop it; an object whose work failed for good
+  is refused with `object.no_freeze` as above.
 * An object created with a type marked `@autoFreeze` is frozen at the end of the order that
   creates it, without the right `freeze`. Attaching an object that existed before the order as a
   part of a whole that is frozen in this order needs `freeze` on the object's types.

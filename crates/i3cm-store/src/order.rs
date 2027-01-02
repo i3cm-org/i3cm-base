@@ -680,6 +680,9 @@ pub(crate) struct Exec<'a> {
     /// Rooms whose protection this order lifted: the objects placement rules passed over there
     /// get the rules again after the order's own rules, each in a savepoint of its own.
     pub(crate) released: Vec<Uuid>,
+    /// Rooms this order protected (and did not lift again): the end of the order looks again
+    /// for open work there (see [`crate::open_work`]).
+    pub(crate) protected_new: Vec<Uuid>,
     /// Assignments a carrier of the profile's module created beyond its own rights as a move
     /// (see [`Exec::check_new_grant`]), each with the refusal it gets unless the end of the order
     /// pairs it with an assignment the order ended (see [`Exec::settle_moves`]).
@@ -2778,6 +2781,7 @@ impl Exec<'_> {
             }
         }
         self.lock_freezing(&all.iter().map(|(x, ..)| *x).collect::<Vec<_>>()).await?;
+        self.not_open_work(&all).await?;
         for (x, explicit, marked) in all {
             if self.is_frozen(x).await? {
                 continue;
@@ -2822,6 +2826,33 @@ impl Exec<'_> {
             }
             self.new_state(x, false, true).await?;
             self.touched.insert(x);
+        }
+        Ok(())
+    }
+
+    /// Nothing to freeze (objects and parts, with the object marked each is frozen with) is work
+    /// still open at the end state of the order: 409 `object.open_work`, naming the open object
+    /// where the caller reads it, the object frozen (`whole`) and the filters that find it.
+    /// Objects frozen already stay as they are; the kernel is not bound.
+    async fn not_open_work(&self, all: &[(Uuid, bool, Uuid)]) -> Result<()> {
+        if self.ctx.subject.account.is_nil() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = all.iter().map(|(x, ..)| *x).collect();
+        for o in self.store.open_among(self.tx, self.ctx, crate::open_work::Among::Ids(&ids), None).await? {
+            if self.is_frozen(o.id).await? {
+                continue;
+            }
+            let marked = all.iter().find(|(x, ..)| *x == o.id).map_or(o.id, |e| e.2);
+            let readable = o.id == marked || self.new_objects.contains(&o.id) || self.store.readable_on(self.tx, self.ctx, o.id).await?;
+            let mut e =
+                BaseError::conflict("object.open_work", "the object or one of its parts is still being worked on: it is not frozen yet")
+                    .with("whole", marked.to_string())
+                    .with("filter", o.filters.join(","));
+            if readable {
+                e = e.with("id", o.id.to_string());
+            }
+            return Err(e);
         }
         Ok(())
     }
@@ -2955,9 +2986,23 @@ impl Exec<'_> {
         } else {
             self.tx.execute("DELETE FROM room_protect WHERE tenant_id=$1 AND room_id=$2", &[&tenant, &id]).await.map_err(db)?
         };
+        // objects still being worked on do not become write-protected (the kernel is not bound);
+        // the end of the order looks again, under the tenant's commit lock (see
+        // `Store::open_work_at_commit`)
+        if on && n > 0 && !self.ctx.subject.account.is_nil() {
+            let before = self.ctx.subject.protected.clone();
+            let open = self.store.open_under_protection(self.tx, self.ctx, &[id], &before).await?;
+            if !open.is_empty() {
+                return Err(self.store.open_processing_error(self.tx, self.ctx, &open).await?);
+            }
+        }
         if n > 0 {
             let action = if on { "protect" } else { "unprotect" };
             crate::session::audit_line(self.tx, tenant, self.txn, 0, None, None, me, action, Some(&id.to_string())).await?;
+        }
+        self.protected_new.retain(|r| *r != id);
+        if on && n > 0 {
+            self.protected_new.push(id);
         }
         // the objects placement rules passed over at this room: the rules look at them again
         // after the order's own rules, each on its own (see `Session::settle_rules`); their notes
@@ -5703,7 +5748,27 @@ impl Exec<'_> {
                 .with("id", id.to_string())
                 .hint("place it in another room first, or use `move`"));
         }
+        // its last own placement outside a protection: an object still being worked on does not
+        // become write-protected (the kernel is not bound)
+        let binds = !self.ctx.subject.protected.is_empty() && !self.ctx.subject.account.is_nil();
+        let was_protected = if binds {
+            state_of(self.tx, tenant, id, None)
+                .await?
+                .is_some_and(|st| crate::protect::protected_by(&self.ctx.subject.protected, id, &st).is_some())
+        } else {
+            true
+        };
         self.close_placement(id, room, "").await?;
+        if !was_protected
+            && state_of(self.tx, tenant, id, None)
+                .await?
+                .is_some_and(|st| crate::protect::protected_by(&self.ctx.subject.protected, id, &st).is_some())
+        {
+            let open = self.store.open_among(self.tx, self.ctx, crate::open_work::Among::Ids(&[id]), None).await?;
+            if !open.is_empty() {
+                return Err(self.store.open_processing_error(self.tx, self.ctx, &open).await?);
+            }
+        }
         self.touched.insert(id);
         for p in self.parts_of(id).await? {
             self.sync_whole(p).await?;

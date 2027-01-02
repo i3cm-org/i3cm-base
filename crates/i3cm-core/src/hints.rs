@@ -215,6 +215,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "give first an n from 1 to 1000 and at most 3 keys each in per and order: attributes or _createdAt, in per also _room or a reference end reaching one object; no %me or _hidden in where",
     ),
     ("filter.not_bindable", "bind only filters the module declares as bindable"),
+    (
+        "filter.open_work_me",
+        "write the filter of open work without %me, also in the named filters it uses: whether work is open does not depend on who asks",
+    ),
     ("filter.too_complex", "split the filter into simpler named filters"),
     ("filter.too_deep", "nest the filter less deeply"),
     ("filter.unknown", "use a named filter of an active module whose type you may read"),
@@ -869,6 +873,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "clone.too_many_links",
         "a clone takes over at most `max` links of the object and its parts together: clone a smaller whole, or mark references the copy need not keep @noClone",
     ),
+    (
+        "object.open_work",
+        "finish the work first: the filter named in `filter` still finds the object or its part (`id`); once it no longer does (or the work failed for good), freeze again, also in the same order after the work is done",
+    ),
     ("object.office_session", "wait until the office session ends, then take its autosave over or drop it, and freeze again"),
     (
         "placement.owned",
@@ -878,6 +886,10 @@ pub const HINTS: &[(&str, &str)] = &[
     (
         "room.protected",
         "reading still works; the protection is set on the room itself or on a room above it, and someone who may protect that room can remove it in the room's details",
+    ),
+    (
+        "room.open_processing",
+        "wait until the work on the objects in `ids` is done (the filters in `filters` no longer find them) or has failed for good, then protect the room or take the object out again",
     ),
     ("room.root_fixed", "the root room has no parent; move other rooms instead"),
     ("room.unknown", "use a room you may see; GET /v1/rooms lists them"),

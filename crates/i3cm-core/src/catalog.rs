@@ -473,6 +473,11 @@ pub struct FilterDef {
     /// `where`, see [`FirstDef`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<FirstDef>,
+    /// `openWork`: an object the filter finds is work still in progress. It keeps its room from
+    /// being protected and itself from being frozen (finally failed objects excepted). Evaluated
+    /// by the kernel without a caller, so the filter may not use `%me`.
+    #[serde(rename = "openWork", default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_work: bool,
 }
 
 /// `first: { n, per, order }` of a named filter: of the objects matching its `where`, only the

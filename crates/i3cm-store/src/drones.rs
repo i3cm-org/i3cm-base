@@ -1706,7 +1706,8 @@ impl Store {
 
     /// The named filters of the catalog the caller can use: module active, type readable. Each with
     /// its type, filter text and whether it serves events (`events: false` for filters with %me,
-    /// now(), today() or paths, which work in queries and rights only).
+    /// now(), today() or paths, which work in queries and rights only), and `openWork: true` for
+    /// a filter of open work.
     pub fn named_filters_for(&self, ctx: &Ctx) -> Vec<serde_json::Value> {
         let mut out = vec![];
         for f in self.model.catalog.modules.iter().flat_map(|m| m.filters.iter()) {
@@ -1724,6 +1725,9 @@ impl Store {
                     let mut v = serde_json::json!({"name": f.name, "type": f.type_name, "where": f.filter, "events": self.event_filter(&f.name).is_ok()});
                     if let Some(first) = &f.first {
                         v["first"] = serde_json::json!(first);
+                    }
+                    if f.open_work {
+                        v["openWork"] = serde_json::json!(true);
                     }
                     v
                 },

@@ -908,6 +908,20 @@ export const filters: Record<string, FilterDef> = {
   `@pending`) and then locks by the window (`POST /v1/locks {"filter": "@mail:readyToSend"}`).
   "At most `n` per hour" is no window: that needs a count over time, which belongs to a mark on the
   job or to the drone.
+* A named filter marked `openWork: true` (kernel feature `open-work`) finds work in progress: an
+  object it finds does not become write-protected (a `protect` of its room, or taking away its
+  last own placement outside a protection, answers `room.open_processing`) and is not frozen,
+  neither on its own nor as a part, also not by `@autoFreeze` (`object.open_work`). The kernel
+  evaluates the filter itself, without the rights of a caller, when it checks; an object that
+  carries a failure type does not count (its work failed for good). The filter may use `now()`,
+  but not `%me` (`filter.open_work_me` in typecat and when the catalog is loaded), also not
+  through a named filter it refers to. See [open work](api.md#open-work).
+
+  ```typescript
+  export const filters: Record<string, FilterDef> = {
+    unpacking: { type: "dms:Unpack", where: "_frozen = false", openWork: true },
+  };
+  ```
 
 * A carrier is an agent account of the module, created on activation with the given profiles.
   In an order with `impersonate` it creates and deletes assignments (`base:Assignment` with the

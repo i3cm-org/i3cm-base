@@ -26,6 +26,7 @@ pub mod installs;
 pub mod invitations;
 pub mod leases;
 pub mod module_agents;
+pub(crate) mod open_work;
 pub mod operator;
 pub mod order;
 pub mod pages;
