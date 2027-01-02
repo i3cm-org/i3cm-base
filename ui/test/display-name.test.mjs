@@ -58,12 +58,13 @@ test("names from parts: structure, person, group, carrier; an object only with p
   assert.equal(partsName({ id: A }), "");
 });
 
-test("displayNameOf: the list's text unless it is a type text; the object's parts then; never the id", () => {
+test("displayNameOf: the object names the entry before the list's text; a room by its structure's name; never the id", () => {
   // the list of base:PersonAccount says "Zugang": the object gives the type "Zugang anna", so the list lacked the login
   assert.equal(displayNameOf({ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: anna }), "Anna Arendt");
   assert.equal(displayNameOf({ displayName: "Login", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: anna }), "Anna Arendt", "in English too");
-  // the object gives the room "Raum Raum P" (the rule `Raum { $name }` with the name): that is its name
-  assert.equal(displayNameOf({ displayName: "Raum", id: R, types: ["base:Room"] }, { type: "base:Room", object: room }), "Raum Raum P");
+  // asked by base:Room: the name of base:Structure, before the type's "Raum Raum P" (the rule `Raum { $name }`)
+  assert.equal(displayNameOf({ displayName: "Raum", id: R, types: ["base:Room"] }, { type: "base:Room", object: room }), "Raum P");
+  assert.equal(displayNameOf(room, { type: "base:Structure" }), "Raum P");
   assert.equal(displayNameOf({ displayName: "base:Carrier", id: C, types: ["base:Carrier"] }, { type: "base:Carrier", object: carrier }), "tasks:system");
   // a name the list gives as the object does stays
   assert.equal(displayNameOf({ displayName: "Gruppe Gruppe G", id: G, types: ["base:Group"] }, { type: "base:Group", object: group }), "Gruppe Gruppe G");
@@ -97,7 +98,7 @@ const sales = { id: G, types: [{ type: "base:Group", implied: false, displayName
 const acme = { id: X, types: [{ type: "base:Company", implied: false, displayName: "Acme GmbH" }, { type: "crm:Customer", implied: false, displayName: "Kunde Acme GmbH" }],
   parts: [{ attributes: { name: "Acme GmbH" }, type: "base:Company" }, { attributes: { number: "K-1" }, type: "crm:Customer" }] };
 
-test("displayNameOf: an entry has one name in a search, as a preset id and in the holders' picker", () => {
+test("displayNameOf: an entry has one name in a search, as a preset id and in the holder picker", () => {
   const search = displayNameOf({ displayName: "Gruppe Vertrieb", id: G, types: ["base:Group"] }, { type: "base:Group", object: sales });
   assert.equal(search, "Gruppe Vertrieb");
   assert.equal(displayNameOf(sales, { type: ["base:PersonAccount", "base:Group"] }), search, "a preset id of a picker of people and groups");
@@ -111,15 +112,13 @@ test("displayNameOf: an entry has one name in a search, as a preset id and in th
   assert.equal(displayNameOf(anna, { type: ["base:PersonAccount", "base:Group"] }), "Anna Arendt");
 });
 
-test("displayNameOf: a rule rendered without its attributes is a type text, also where the object gives the same", () => {
+test("displayNameOf: a principal type's rule rendered without its attribute is a type text, also where the object gives the same", () => {
   // base:Account not readable: the list and the object both say "Zugang"; the person's names are readable
   const hidden = { id: A, types: [{ type: "base:Person", implied: false, displayName: "Anna Arendt" }, { type: "base:PersonAccount", implied: false, displayName: "Zugang" }],
     parts: annaParts.filter((p) => p.type !== "base:Account") };
   assert.equal(displayNameOf({ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: hidden }), "Anna Arendt");
-  // a module's type at a person whose rule names attributes the caller cannot read, and no base:Person in `types`
-  const contact = { id: A, types: [{ type: "crm:Contact", implied: false, displayName: "Kontakt" }], parts: [{ type: "base:Person", attributes: { firstName: "Anna", lastName: "Arendt" } }, { type: "crm:Contact", attributes: {} }] };
-  assert.equal(displayNameOf({ displayName: "Kontakt", id: A, types: ["crm:Contact"] }, { type: "crm:Contact", object: contact }), "Anna Arendt");
-  assert.equal(displayNameOf(contact, { type: "crm:Contact" }), "Anna Arendt", "a preset id alike");
+  // asked by base:Carrier, a principal type: the one-word text of base:PersonAccount is a type text too
+  assert.equal(displayNameOf({ displayName: "base:Carrier", id: A, types: ["base:Carrier"] }, { type: "base:Carrier", object: hidden }), "Anna Arendt");
   // one word that the parts name too is a name
   const one = { id: G, types: [{ type: "base:Group", implied: false, displayName: "Vertrieb" }], parts: [{ type: "base:Group", attributes: { name: "Vertrieb" } }] };
   assert.equal(displayNameOf({ displayName: "Vertrieb", id: G, types: ["base:Group"] }, { type: "base:Group", object: one }), "Vertrieb");
@@ -140,4 +139,35 @@ test("namedCandidates: the batch read takes the signal of the list", async () =>
   const gone = async (path, init = {}) => { if (init.signal?.aborted) throw new DOMException("aborted", "AbortError"); return { json: async () => ({ objects: [] }) }; };
   ctl.abort();
   await assert.rejects(namedCandidates(gone, [{ displayName: "Zugang", id: A }], "base:PersonAccount", { signal: ctl.signal }), { name: "AbortError" });
+});
+
+test("displayNameOf: a module's type keeps its display name; a single word is no type text there", () => {
+  // one word the parts do not name: a module's rule is not known to have the form "word { $attribute }"
+  const apollo = { id: X, types: [{ type: "crm:Project", implied: false, displayName: "Apollo" }], parts: [{ type: "base:Company", attributes: { name: "Acme GmbH" } }, { type: "crm:Project", attributes: { code: "Apollo" } }] };
+  assert.equal(displayNameOf(apollo, { type: "crm:Project" }), "Apollo");
+  assert.equal(displayNameOf({ displayName: "Apollo", id: X, types: ["crm:Project"] }, { type: "crm:Project", object: apollo }), "Apollo");
+  const k1 = { id: X, types: [{ type: "base:Company", implied: false, displayName: "Acme GmbH" }, { type: "crm:Customer", implied: false, displayName: "K-1" }], parts: [{ type: "base:Company", attributes: { name: "Acme GmbH" } }, { type: "crm:Customer", attributes: { number: "K-1" } }] };
+  assert.equal(displayNameOf(k1, { type: "crm:Customer" }), "K-1");
+  const contact = { id: A, types: [{ type: "crm:Contact", implied: false, displayName: "Kontakt" }], parts: [{ type: "base:Person", attributes: { firstName: "Anna", lastName: "Arendt" } }, { type: "crm:Contact", attributes: {} }] };
+  assert.equal(displayNameOf(contact, { type: "crm:Contact" }), "Kontakt", "the module's text as it renders it");
+});
+
+test("displayNameOf: a module's type at a person shows its rule; the person first only for no type or a principal type", () => {
+  const contact = { id: A, parts: [...annaParts, { type: "crm:Contact", attributes: { number: "C-7" } }],
+    types: [...anna.types, { type: "crm:Contact", implied: false, displayName: "Kontakt C-7" }] };
+  assert.equal(displayNameOf(contact, { type: "crm:Contact" }), "Kontakt C-7");
+  assert.equal(displayNameOf({ displayName: "Kontakt C-7", id: A, types: ["crm:Contact"] }, { type: "crm:Contact", object: contact }), "Kontakt C-7");
+  assert.equal(displayNameOf(contact), "Anna Arendt", "no type asked");
+  assert.equal(displayNameOf(contact, { type: "base:PersonAccount" }), "Anna Arendt");
+  assert.equal(displayNameOf(contact, { type: "base:Carrier" }), "Anna Arendt");
+  assert.equal(displayNameOf(contact, { type: "base:Account" }), "Anna Arendt");
+});
+
+test("displayNameOf: a module's room type keeps the name of its own rule", () => {
+  const lab = { id: R, parts: [...room.parts, { type: "lab:Lab", attributes: { code: "L2" } }],
+    types: [...room.types, { type: "lab:Lab", implied: false, displayName: "Labor L2" }] };
+  assert.equal(displayNameOf(lab, { type: "lab:Lab" }), "Labor L2");
+  assert.equal(displayNameOf({ displayName: "Labor L2", id: R, types: ["lab:Lab"] }, { type: "lab:Lab", object: lab }), "Labor L2");
+  assert.equal(displayNameOf(lab, { type: "base:Room" }), "Raum P", "asked by base:Room: the structure's name");
+  assert.equal(displayNameOf(lab), "Raum P", "no type asked: the parts");
 });

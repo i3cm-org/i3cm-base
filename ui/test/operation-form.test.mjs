@@ -1206,12 +1206,12 @@ test("the picker: a preset id whose object answers only parts is named from them
   assert.equal(p.chosen[0].label, "Anna Arendt");
 });
 
-test("the picker: a ref search for base:Room names each room as the object names base:Room, not by the list's type text", async () => {
+test("the picker: a ref search for base:Room names each room by the name of its structure, not by the list's type text", async () => {
   const room = { id: R, types: [{ type: "base:Room", implied: false, displayName: "Raum Raum P", displayDescription: "Raum" }],
     parts: [{ attributes: {}, type: "base:Room" }, { attributes: { name: "Raum P" }, type: "base:Structure" }] };
   const p = picker({ "/v1/types/base%3ARoom/objects?limit=50&seats=false&q=Raum&prefix=true": { body: [{ displayName: "Raum", id: R, types: ["base:Room"] }] }, ...batchOf({ [R]: room }) }, { "ref-type": "base:Room" });
   const hits = await p.search("Raum");
-  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[R, "Raum Raum P"]], "the rule `Raum { $name }` with the name");
+  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[R, "Raum P"]], "base:Structure's name, not the rule `Raum { $name }` rendered with it");
 });
 
 test("the picker: Escape before the first answer drops the search; the late answer opens no list", async () => {
