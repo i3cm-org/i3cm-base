@@ -36,7 +36,9 @@ fn db_named(name: &str) -> String {
                 std::thread::spawn(|| {
                     let rt = tokio::runtime::Runtime::new().unwrap();
                     rt.block_on(async {
-                        let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                        // every test keeps the idle pool of each store it starts until the binary
+                        // ends: this file needs more than the default limit of the embedded server
+                        let db = EmbeddedDb::start_with(None, &[("max_connections", "800")]).await.expect("embedded postgres");
                         let st = db.pg.settings();
                         *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                         unsafe { atexit(stop_pg) };
