@@ -10,6 +10,11 @@ fn err(id: &str, d: &str) -> BaseError {
     BaseError::invalid(id, d)
 }
 
+/// A filter marked `openWork` uses `%me`: the kernel evaluates it without a caller.
+fn open_work_me(filter: &str) -> BaseError {
+    err("filter.open_work_me", "a filter of open work is evaluated without a caller: it cannot use %me").with("filter", filter)
+}
+
 /// Processing types and their failure types (`@retries`): a failure type is the one generated
 /// for a processing type of its own module, and nothing else derives from `base:Failure`.
 fn check_failure_type(m: &Model, t: &crate::catalog::TypeDef) -> Result<()> {
@@ -523,9 +528,10 @@ pub fn check(m: &Model) -> Result<()> {
         for f in &module.filters {
             crate::paths::filter_in(m, &f.type_name, &f.filter, crate::paths::Origin::Catalog, &module.name, &BTreeSet::new())
                 .map_err(|e| e.with("filter", f.name.clone()))?;
-            // the window of `first`: its keys and limits
-            if f.first.is_some() {
-                crate::paths::filter_in(
+            // the window of `first`: its keys and limits; a filter of open work (with the named
+            // filters it uses) is evaluated by the kernel without a caller: no `%me`
+            if f.first.is_some() || f.open_work {
+                let whole = crate::paths::filter_in(
                     m,
                     &f.type_name,
                     &format!("@{}", f.name),
@@ -533,6 +539,9 @@ pub fn check(m: &Model) -> Result<()> {
                     &module.name,
                     &BTreeSet::new(),
                 )?;
+                if f.open_work && whole.uses_me() {
+                    return Err(open_work_me(&f.name));
+                }
             }
         }
     }

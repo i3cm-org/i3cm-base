@@ -1256,6 +1256,12 @@ impl Store {
         self.fsql(&mut FilterSql { t, ctx, guard: true, readable: BTreeMap::new() }, f, params)
     }
 
+    /// A catalog filter as the kernel evaluates it (`ctx` the kernel's view): paths run over all
+    /// objects, no rights guard the first step (filters of open work).
+    pub(crate) fn kernel_filter_sql(&self, f: &Filter, t: &str, ctx: &Ctx, params: &mut Vec<Param>) -> Result<String> {
+        self.fsql(&mut FilterSql { t, ctx, guard: false, readable: BTreeMap::new() }, f, params)
+    }
+
     /// Condition: the caller may read type part `owner` of the entry object `x` (built once per
     /// filter and owner).
     ///

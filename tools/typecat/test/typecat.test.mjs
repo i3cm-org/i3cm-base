@@ -388,6 +388,23 @@ test("named filters with first: shape checked and normalised, no hooks on them",
   buildCatalog(base(`{ n: 1 }`, `[{ filter: "@open", on: "enter", op: "h" }]`));
 });
 
+test("named filters of open work: openWork passed through, no %me in them or in the filters they use", () => {
+  const base = (filters) => tmpTypes({
+    "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[] };\nexport const rooms: string[] = [];\nexport const profiles = [];\nexport const filters = ${filters};\n`,
+    "modules/m/t.ts": `import { ns } from "../../lib";\n@ns("m") export class A { s?: string; }\n`,
+  });
+  const cat = buildCatalog(base(`{ busy: { type: "m:A", where: "s = 'busy' and _createdAt < now()", openWork: true }, open: { type: "m:A", where: "s = 'open'", openWork: false }, mine: { type: "m:A", where: "_createdBy = %me" } }`));
+  const fs_ = cat.modules.find((m) => m.name === "m").filters;
+  assert.equal(fs_.find((x) => x.name === "m:busy").openWork, true);
+  assert.ok(!("openWork" in fs_.find((x) => x.name === "m:open")), "false is left out");
+  assert.ok(!("openWork" in fs_.find((x) => x.name === "m:mine")), "%me stays allowed without openWork");
+  // %me in the filter itself, through a named filter it uses; '%me' inside a text literal is no %me
+  assert.throws(() => buildCatalog(base(`{ w: { type: "m:A", where: "_createdBy = %me", openWork: true } }`)), (e) => e.id === "filter.open_work_me" && e.params.filter === "m:w");
+  assert.throws(() => buildCatalog(base(`{ mine: { type: "m:A", where: "_createdBy = %me" }, w: { type: "m:A", where: "@mine and s = 'x'", openWork: true } }`)), (e) => e.id === "filter.open_work_me");
+  buildCatalog(base(`{ w: { type: "m:A", where: "s = '%me'", openWork: true } }`));
+  assert.throws(() => buildCatalog(base(`{ w: { type: "m:A", where: "s = 'x'", openWork: "yes" } }`)), (e) => e.id === "filter.bad_open_work");
+});
+
 test("lifecycle hooks need a semantic version of the module", () => {
   const base = (version) => tmpTypes({
     "modules/m/module.ts": `export const module = { name: "m", requires: [] as string[]${version} };\nexport const rooms: string[] = [];\nexport const profiles = [{ name: "w", rights: [] }];\nexport const carriers = [{ name: "system", profiles: ["w"] }];\nexport const operations = [{ name: "h" }];\nexport const hooks = [{ on: "upgrade", op: "h" }];\n`,

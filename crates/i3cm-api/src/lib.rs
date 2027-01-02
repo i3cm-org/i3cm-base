@@ -346,6 +346,7 @@ pub const FEATURES: &[&str] = &[
     "module-list",
     "module-transactions",
     "object-protected-by",
+    "open-work",
     "operator-tenant",
     "pane-typed",
     "personal-tool-tokens",

@@ -307,8 +307,9 @@ export interface PageRequires { profiles?: string[]; may?: { art: Art; type: str
  *  sidebar, `page.no_icon` otherwise). */
 export interface PageDef { name: string; level: PageLevel; title: string; titleKey?: string; icon?: string; requires?: PageRequires }
 /** A named filter on objects of `type` (and its subtypes), referenced as `@name` (own module) or
- *  `@ns:name` in `when` and `where`. */
-export interface FilterDef { type: string; where: string; first?: FirstDef }
+ *  `@ns:name` in `when` and `where`. `openWork: true`: the objects it finds are work in progress;
+ *  their room is not protected and they are not frozen while the filter finds them (no `%me`). */
+export interface FilterDef { type: string; where: string; first?: FirstDef; openWork?: boolean }
 /** Only the first `n` (1 to 1000) objects per group of a named filter: groups by the keys `per`
  *  (none: one group), ranked by the keys `order` (none: creation time), ties by id. A key is an
  *  attribute (also of a host or attached type) or `_createdAt`, in `per` also a reference end

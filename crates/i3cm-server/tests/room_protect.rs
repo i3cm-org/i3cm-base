@@ -50,6 +50,24 @@ fn db_url() -> String {
         .clone()
 }
 
+/// The fields typecat gives every generated failure type.
+fn failure_attributes() -> Value {
+    let f = |name: &str, kind: &str, required: bool| json!({"name": name, "vt": {"kind": kind}, "required": required, "list": false, "indexed": false, "unique": false});
+    json!([
+        f("message", "string", true),
+        f("tool", "string", false),
+        f("toolVersion", "string", false),
+        f("failedAt", "datetime", true),
+        f("attempts", "int", true),
+        f("final", "boolean", false),
+        f("processingType", "string", true),
+        f("context", "string", true),
+        f("resolution", "string", false),
+        f("resolvedAt", "datetime", false),
+        f("resolvedBy", "string", false)
+    ])
+}
+
 /// The kernel catalog plus a module `rp` with a room `desk`: documents with content, a text and
 /// a derived text, parts of other documents (`whole`) and pointing to others (`see`, both ends
 /// data), a type `rp:Tag` without attributes, cards (`rp:Card`) that a placement rule puts into
@@ -58,7 +76,11 @@ fn db_url() -> String {
 /// (`protect` on rooms), `rp:reader` (reading), `rp:editor` (reading and writing, no
 /// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:docMaker`
 /// (documents only, not rooms) at the root, `rp:all` (`*` on `*`) at the root; the carrier
-/// `rp:system` writes documents, rooms and cards in `desk`.
+/// `rp:system` writes documents, rooms and cards in `desk`. Open work: documents with the
+/// processing type `rp:Work` attached (filter `rp:working`), receipts (`rp:Receipt`,
+/// `@autoFreeze`) in the state `draft` (filter `rp:drafting`) and the first card titled `queued`
+/// (filter `rp:queued`, with `first`); the module `rq`, not active, marks documents titled
+/// `rq-open`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
     let mut c: Catalog = serde_json::from_str(&json).unwrap();
@@ -116,9 +138,32 @@ fn model() -> Model {
                 .unwrap(),
         );
     }
+    // open work: the processing type `rp:Work` on documents (one attempt, with its generated
+    // failure type) and receipts (`rp:Receipt`, `@autoFreeze`) while they are drafts
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Work", "ns": "rp", "local": "Work", "abstract": false, "extends": null,
+            "attributes": [], "requires": {"mode": "any", "types": ["rp:Doc"]}, "imprintsOn": [], "brings": [], "content": null, "textTypes": [],
+            "retries": 1, "failureType": "rp:WorkFailure", "failureContext": "rp:Work"}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:WorkFailure", "ns": "rp", "local": "WorkFailure", "abstract": false, "extends": "base:Failure",
+            "attributes": failure_attributes(), "requires": {"mode": "any", "types": ["rp:Work"]}, "imprintsOn": [], "brings": [], "content": null,
+            "textTypes": [], "failureOf": "rp:Work"}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Receipt", "ns": "rp", "local": "Receipt", "abstract": false, "extends": null, "autoFreeze": true,
+            "attributes": [{"name": "state", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
     let all = ["read", "write", "create", "place", "remove", "delete", "freeze", "history", "derive", "hide"];
     c.modules.push(
         serde_json::from_value(json!({"name": "rp", "requires": ["base"], "rooms": ["desk"], "mandatory": true,
+            "filters": [{"name": "rp:working", "type": "rp:Work", "where": "_frozen = false", "openWork": true},
+                        {"name": "rp:drafting", "type": "rp:Receipt", "where": "state = 'draft'", "openWork": true},
+                        {"name": "rp:queued", "type": "rp:Card", "where": "title = 'queued'", "first": {"n": 1}, "openWork": true}],
             "i18n": {"en": "rp-Doc-name = { $title }\n"},
             "roomKinds": [{"name": "box", "title": {"en": "Box"},
                 "seats": [{"name": "member", "title": {"en": "Member"}, "profiles": ["rp:reader"], "fill": "grant"}]}],
@@ -139,6 +184,12 @@ fn model() -> Model {
             "carriers": [{"name": "rp:system", "profiles": ["rp:sys"]}]}))
         .unwrap(),
     );
+    // a module not active in the test tenants, with a filter of open work on documents
+    c.modules.push(
+        serde_json::from_value(json!({"name": "rq", "requires": ["rp"], "rooms": [], "i18n": {}, "mandatory": false, "profiles": [],
+            "filters": [{"name": "rq:titled", "type": "rp:Doc", "where": "title = 'rq-open'", "openWork": true}]}))
+        .unwrap(),
+    );
     Model::new(c).unwrap()
 }
 
@@ -149,6 +200,7 @@ struct Env {
     http: reqwest::Client,
     store: Store,
     tenant: Uuid,
+    admin_id: Uuid,
 }
 
 async fn env() -> Env {
@@ -162,7 +214,7 @@ async fn env() -> Env {
     let base = format!("http://{addr}");
     let admin = Client::new(&base, &init.token);
     let root = admin.rooms().await.unwrap()["root"];
-    Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant }
+    Env { admin, base, root, http: reqwest::Client::new(), store, tenant: init.tenant, admin_id: init.admin_account }
 }
 
 fn one(f: impl FnOnce(&mut Order) -> &mut Order) -> Order {
@@ -1116,6 +1168,356 @@ async fn writable_through_wholes_subtypes_and_grant_types() {
     assert_eq!(env.ids_where(&gw, "base:Group", w).await, Vec::<Uuid>::new(), "write without grant");
     assert!(gw.order(&one(|o| o.update(g, json!({"base:Group": {"name": "x"}})))).await.is_err(), "as the order answers");
     assert_eq!(env.ids_where(&env.admin, "base:Group", w).await, vec![g]);
+}
+
+/// `(status, error id, params)` of a raw answer.
+fn answered(code: u16, v: &Value) -> (u16, &str, Value) {
+    (code, v["error_id"].as_str().unwrap_or(""), v["params"].clone())
+}
+
+impl Env {
+    /// Attach the processing type `rp:Work` to `id`: work still open.
+    async fn start_work(&self, id: Uuid) {
+        self.admin.order(&one(|o| o.attach(id, "rp:Work", json!({})))).await.unwrap();
+    }
+
+    async fn finish_work(&self, id: Uuid) {
+        self.admin.order(&one(|o| o.detach(id, "rp:Work"))).await.unwrap();
+    }
+}
+
+/// A `protect` that would make an object still being worked on write-protected (in the room or
+/// a room below it) is refused with `room.open_processing`; an object with an own placement
+/// outside, and one whose work failed for good, do not stop it; once the work is done it passes.
+#[tokio::test]
+async fn open_work_keeps_a_room_from_being_protected() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let sub = env.room(a, "sub").await;
+    let other = env.room(env.root, "other").await;
+    let deep = env.doc(sub, "deep").await;
+    let both = env.doc(a, "both").await;
+    env.admin.order(&one(|o| o.place(both, other))).await.unwrap();
+    let failed = env.doc(a, "failed").await;
+    env.doc(a, "idle").await;
+    for d in [deep, both, failed] {
+        env.start_work(d).await;
+    }
+    // the work on `failed` fails for good: it carries the failure type and blocks nothing
+    let v = env
+        .admin
+        .post_value(&format!("/objects/{failed}/fail"), &json!({"type": "rp:Work", "message": "broken", "final": true}))
+        .await
+        .unwrap();
+    assert_eq!(v["failed"], true, "{v}");
+    let (code, v) = env.protect(&env.admin, a).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!((code, id), (409, "room.open_processing"), "{v}");
+    assert_eq!(params["count"], json!("1"), "only the object below without an own placement outside: {v}");
+    assert_eq!(params["ids"], json!(deep.to_string()), "{v}");
+    assert_eq!(params["filters"], json!("rp:working"), "{v}");
+    assert!(v["hint"].as_str().is_some_and(|h| !h.is_empty()), "{v}");
+    assert_eq!(env.room_get(&env.admin, a).await["protected"], false, "nothing protected");
+    // a caller who reads none of the open objects gets the count, no ids
+    let (_, keeper) = env.person("k", &[("rp:keeper", a)]).await;
+    let (code, v) = env.protect(&keeper, a).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!((code, id, params["count"].clone(), params.get("ids").cloned()), (409, "room.open_processing", json!("1"), None), "{v}");
+    // the filter shows that it marks open work
+    let f = env.admin.get_q_value("/filters", &[]).await.unwrap();
+    let w = f["filters"].as_array().unwrap().iter().find(|x| x["name"] == "rp:working").cloned().unwrap();
+    assert_eq!(w["openWork"], true, "{f}");
+    // the work done: the room is protected, with open work outside it untouched
+    env.finish_work(deep).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.protected_by(&env.admin, both).await, None);
+}
+
+/// Taking away the last own placement outside a protection of an object still being worked on
+/// is refused (`remove`, and the `remove` of a `move`); done, it passes. A room holding open work
+/// is not moved under a protected room either (that needs `place` inside the protection).
+#[tokio::test]
+async fn open_work_keeps_its_last_placement_outside_a_protection() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let x = env.doc(a, "x").await;
+    env.admin.order(&one(|o| o.place(x, other))).await.unwrap();
+    env.start_work(x).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200, "an own placement outside: not made write-protected");
+    let (code, v) = env.raw(&env.admin, json!([{"op": "remove", "id": x, "room": other}])).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!(
+        (code, id, params["count"].clone(), params["ids"].clone()),
+        (409, "room.open_processing", json!("1"), json!(x.to_string())),
+        "{v}"
+    );
+    assert_eq!(params["filters"], json!("rp:working"), "{v}");
+    // moved elsewhere it keeps an own placement outside: fine
+    let third = env.room(env.root, "third").await;
+    let (code, v) = env.raw(&env.admin, json!([{"op": "move", "id": x, "room": third, "from": other}])).await;
+    assert_eq!(code, 200, "{v}");
+    env.finish_work(x).await;
+    let (code, v) = env.raw(&env.admin, json!([{"op": "remove", "id": x, "room": third}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.protected_by(&env.admin, x).await, Some(a.to_string()));
+    // a room with open work is not hung under the protected room
+    let r = env.room(env.root, "r").await;
+    let inner = env.doc(r, "inner").await;
+    env.start_work(inner).await;
+    let (code, v) = env.raw(&env.admin, json!([{"op": "move", "id": r, "room": a}])).await;
+    assert_eq!((code, v["error_id"].as_str()), (403, Some("room.protected")), "{v}");
+}
+
+/// Freezing an object still being worked on, or a whole with such a part, is refused with
+/// `object.open_work` on the end state of the order: work finished in the same order lets it pass.
+#[tokio::test]
+async fn open_work_is_not_frozen() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let d = env.doc(a, "d").await;
+    env.start_work(d).await;
+    let (code, v) = env.raw(&env.admin, json!([{"op": "freeze", "id": d}])).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!((code, id), (409, "object.open_work"), "{v}");
+    assert_eq!(
+        (params["id"].clone(), params["whole"].clone(), params["filter"].clone()),
+        (json!(d.to_string()), json!(d.to_string()), json!("rp:working")),
+        "{v}"
+    );
+    // a whole with an open part
+    let whole = env.doc(a, "whole").await;
+    let part = env.doc(a, "part").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", part, whole))).await.unwrap();
+    env.start_work(part).await;
+    let (code, v) = env.raw(&env.admin, json!([{"op": "freeze", "id": whole}])).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!(
+        (code, id, params["id"].clone(), params["whole"].clone()),
+        (409, "object.open_work", json!(part.to_string()), json!(whole.to_string())),
+        "{v}"
+    );
+    // the work finished after the freeze in the same order: frozen
+    let (code, v) = env.raw(&env.admin, json!([{"op": "freeze", "id": whole}, {"op": "detach", "id": part, "type": "rp:Work"}])).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(env.admin.get_object(part, None).await.unwrap().frozen);
+    env.admin.order(&one(|o| o.detach(d, "rp:Work").freeze(d))).await.unwrap();
+    assert!(env.admin.get_object(d, None).await.unwrap().frozen);
+}
+
+/// An `@autoFreeze` object created as open work refuses its order, as a failed freeze does.
+#[tokio::test]
+async fn open_work_refuses_an_auto_freeze() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let (code, v) =
+        env.raw(&env.admin, json!([{"op": "create", "ref": "r", "room": a, "types": {"rp:Receipt": {"state": "draft"}}}])).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!((code, id, params["filter"].clone()), (409, "object.open_work", json!("rp:drafting")), "{v}");
+    let (code, v) = env.raw(&env.admin, json!([{"op": "create", "ref": "r", "room": a, "types": {"rp:Receipt": {"state": "done"}}}])).await;
+    assert_eq!(code, 200, "{v}");
+    let id: Uuid = serde_json::from_value(v["created"]["r"].clone()).unwrap();
+    assert!(env.admin.get_object(id, None).await.unwrap().frozen);
+}
+
+/// The check on `protect` is one statement over the room's objects: a room with 2000 documents,
+/// one of them open.
+#[tokio::test]
+async fn open_work_check_on_a_large_room() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    for batch in 0..4 {
+        let mut o = Order::new();
+        for i in 0..500 {
+            o.create(&format!("d{i}"), Some(a), json!({"rp:Doc": {"title": format!("d{batch}-{i}")}}));
+        }
+        env.admin.order(&o).await.unwrap();
+    }
+    let open = env.doc(a, "open").await;
+    env.start_work(open).await;
+    let t = std::time::Instant::now();
+    let (code, v) = env.protect(&env.admin, a).await;
+    let refused = t.elapsed();
+    assert_eq!((code, v["params"]["count"].clone()), (409, json!("1")), "{v}");
+    env.finish_work(open).await;
+    let t = std::time::Instant::now();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let passed = t.elapsed();
+    eprintln!("protect of a room with 2001 objects: refused in {refused:?}, passed in {passed:?}");
+}
+
+/// A filter of open work is evaluated without a caller: the catalog load refuses `%me` in it,
+/// also through a named filter it uses.
+#[test]
+fn a_filter_of_open_work_cannot_use_me() {
+    for (filters, what) in [
+        (json!([{"name": "rp:mine", "type": "rp:Doc", "where": "_createdBy = %me", "openWork": true}]), "itself"),
+        (
+            json!([{"name": "rp:own", "type": "rp:Doc", "where": "_createdBy = %me"},
+                   {"name": "rp:mine", "type": "rp:Doc", "where": "@own and title = 'x'", "openWork": true}]),
+            "through a named filter",
+        ),
+    ] {
+        let mut c = model().catalog.clone();
+        let m = c.modules.iter_mut().find(|m| m.name == "rp").unwrap();
+        m.filters = serde_json::from_value(filters).unwrap();
+        let Err(e) = Model::new(c) else { panic!("{what}: loaded") };
+        assert_eq!((e.error_id.as_str(), e.params["filter"].clone()), ("filter.open_work_me", json!("rp:mine")), "{what}: {e:?}");
+    }
+    // without openWork, %me stays allowed
+    let mut c = model().catalog.clone();
+    c.modules.iter_mut().find(|m| m.name == "rp").unwrap().filters =
+        serde_json::from_value(json!([{"name": "rp:mine", "type": "rp:Doc", "where": "_createdBy = %me"}])).unwrap();
+    Model::new(c).unwrap();
+}
+
+/// Only the first card of the window of `rp:queued` is open; a filter of a module not active in
+/// the tenant marks nothing.
+#[tokio::test]
+async fn open_work_by_a_window_and_not_by_an_inactive_module() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let mut ids = vec![];
+    for _ in 0..2 {
+        ids.push(env.admin.order(&one(|o| o.create("c", Some(a), json!({"rp:Card": {"title": "queued"}})))).await.unwrap().created["c"]);
+    }
+    env.doc(a, "rq-open").await;
+    let (code, v) = env.protect(&env.admin, a).await;
+    let (code, id, params) = answered(code, &v);
+    assert_eq!(
+        (code, id, params["count"].clone(), params["ids"].clone()),
+        (409, "room.open_processing", json!("1"), json!(ids[0].to_string())),
+        "{v}"
+    );
+    assert_eq!(params["filters"], json!("rp:queued"), "the inactive module's filter counts nothing: {v}");
+    env.admin
+        .order(&one(|o| o.update(ids[0], json!({"rp:Card": {"title": "sent"}})).update(ids[1], json!({"rp:Card": {"title": "sent"}}))))
+        .await
+        .unwrap();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+}
+
+impl Env {
+    /// An order as the administrator, kept open: apply `op`, finish later.
+    async fn open_order(&self, op: Value) -> (i3cm_store::session::Session, i3cm_store::context::Ctx) {
+        let mut ctx = self.store.ctx(self.tenant, self.admin_id).await.unwrap();
+        let mut s = self.store.begin(&ctx, &i3cm_store::session::Audit::default()).await.unwrap();
+        let op: i3cm_store::Op = serde_json::from_value(op).unwrap();
+        s.apply(&self.store, &mut ctx, &op).await.unwrap();
+        (s, ctx)
+    }
+}
+
+/// Orders that run at the same time: a `protect` that passed its check is refused at its commit
+/// when another order committed open work in the room meanwhile; an order that leaves work open
+/// is refused at its commit when another order protected the room meanwhile.
+#[tokio::test]
+async fn open_work_and_a_protection_committed_meanwhile() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let x = env.doc(a, "x").await;
+    let (s, mut ctx) = env.open_order(json!({"op": "protect", "room": a})).await;
+    env.start_work(x).await;
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!((e.error_id.as_str(), e.params["count"].clone()), ("room.open_processing", json!("1")), "{e:?}");
+    assert!(e.params.get("ids").is_none(), "no ids at commit: {e:?}");
+    assert_eq!(env.room_get(&env.admin, a).await["protected"], false);
+    // the other way round, in a room below the protected one
+    let b = env.room(env.root, "b").await;
+    let sub = env.room(b, "sub").await;
+    let y = env.doc(sub, "y").await;
+    let (s, mut ctx) = env.open_order(json!({"op": "attach", "id": y, "type": "rp:Work", "values": {}})).await;
+    assert_eq!(env.protect(&env.admin, b).await.0, 200, "the work is not committed yet");
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!(e.error_id, "room.open_processing", "{e:?}");
+    assert!(!env.admin.get_object(y, None).await.unwrap().has_type("rp:Work"));
+    // a room with open work moved under a room below one protected meanwhile (the move holds
+    // only its new parent)
+    let c = env.room(env.root, "c").await;
+    let cs = env.room(c, "cs").await;
+    let r = env.room(env.root, "r").await;
+    let z = env.doc(r, "z").await;
+    env.start_work(z).await;
+    let (s, mut ctx) = env.open_order(json!({"op": "move", "id": r, "room": cs})).await;
+    assert_eq!(env.protect(&env.admin, c).await.0, 200, "r does not lie below c yet");
+    let e = s.finish(&env.store, &mut ctx, true).await.unwrap_err();
+    assert_eq!(e.error_id, "room.open_processing", "{e:?}");
+}
+
+/// What the requests of an explicit transaction wrote is pending, unseen by a `protect` in the
+/// meantime: its end is refused when it would leave open work write-protected.
+#[tokio::test]
+async fn open_work_of_an_explicit_transaction_and_a_protection_meanwhile() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let x = env.doc(a, "x").await;
+    let t = env.admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().to_string();
+    let (code, v) = env
+        .post(&env.admin, "/orders", json!({"transaction": t, "ops": [{"op": "attach", "id": x, "type": "rp:Work", "values": {}}]}))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200, "the work is pending");
+    let (code, v) = env.post(&env.admin, &format!("/transactions/{t}/end"), json!({})).await;
+    assert_eq!((code, v["error_id"].as_str()), (409, Some("room.open_processing")), "{v}");
+    assert!(!env.admin.get_object(x, None).await.unwrap().has_type("rp:Work"));
+}
+
+/// An unresolved failure keeps its object from counting as open work; once the failure is
+/// resolved and kept on the object, the filter decides again.
+#[tokio::test]
+async fn a_resolved_failure_no_longer_shields_open_work() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let d = env.doc(a, "d").await;
+    env.start_work(d).await;
+    let v =
+        env.admin.post_value(&format!("/objects/{d}/fail"), &json!({"type": "rp:Work", "message": "broken", "final": true})).await.unwrap();
+    assert_eq!(v["failed"], true, "{v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200, "unresolved: no open work");
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE t_rp_workfailure SET \"resolution\"='discarded', \"resolvedAt\"=now(), \"resolvedBy\"='x' WHERE tenant_id=$1 AND object_id=$2",
+            &[&env.tenant, &d],
+        )
+        .await
+        .unwrap();
+    let (code, v) = env.protect(&env.admin, a).await;
+    assert_eq!(
+        (code, v["error_id"].as_str(), v["params"]["ids"].clone()),
+        (409, Some("room.open_processing"), json!(d.to_string())),
+        "{v}"
+    );
+}
+
+/// Open work already write-protected (old stock) does not refuse a write of a room above it,
+/// neither in a plain order nor at the end of an explicit transaction.
+#[tokio::test]
+async fn old_open_work_under_protection_does_not_refuse_a_rename_above() {
+    let env = env().await;
+    let p = env.room(env.root, "p").await;
+    let a = env.room(p, "a").await;
+    let x = env.doc(a, "x").await;
+    env.start_work(x).await;
+    // protected as the kernel could have before the filter was marked
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute("INSERT INTO room_protect (tenant_id, room_id, by_account) VALUES ($1, $2, $3)", &[&env.tenant, &a, &env.admin_id])
+        .await
+        .unwrap();
+    env.admin.order(&one(|o| o.update(p, json!({"base:Room": {"name": "p2"}})))).await.unwrap();
+    let t = env.admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().to_string();
+    let (code, v) = env
+        .post(&env.admin, "/orders", json!({"transaction": t, "ops": [{"op": "update", "id": p, "types": {"base:Room": {"name": "p3"}}}]}))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = env.post(&env.admin, &format!("/transactions/{t}/end"), json!({})).await;
+    assert_eq!(code, 200, "{v}");
 }
 
 /// A caller refused by a protection in a room it does not read is told `room.protected`, as a

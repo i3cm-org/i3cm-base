@@ -12,6 +12,19 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `replace: true` in a protected room answered `rights.denied` where module hooks run; it now
   answers `room.protected`.
 - **Changed: the image bundles `colors` 0.18.0.**
+- **Added: open work keeps rooms from being protected and objects from being frozen.** A module
+  marks a named filter `openWork: true`; an object it finds is work in progress. A `protect` that
+  would make such an object write-protected, and a `remove` that takes away its last own
+  placement outside a protection, answer 409 `room.open_processing` (`count`, `ids`, `filters`);
+  freezing it, or a whole with such a part, also by `@autoFreeze`, answers 409
+  `object.open_work`, on the end state of the order. The kernel evaluates the filter without the
+  caller's rights; an object whose work failed for good does not count, and the kernel's own
+  orders are not bound. The check is repeated at the commit, so it also covers an order that
+  writes open work (or moves a room holding it) into a room another order protects at the same
+  time, and the end of an explicit transaction; work that becomes open only through other
+  objects (reference paths, `first`) is found by the next `protect` or freeze. A filter of open work cannot use `%me`
+  (`filter.open_work_me`). `GET /v1/filters` shows `openWork`. Feature `open-work` in
+  `GET /v1/version`.
 - **Added: `_writable('<type>')`, what the caller may write, as a filter criterion.** It holds where
   the caller may write the type at the object as an order would: `write` on it where it is
   attached, the right to attach it where not, not frozen, and with room protection as writing

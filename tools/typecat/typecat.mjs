@@ -576,7 +576,13 @@ export function buildCatalog(typesDir, opts = {}) {
     mod.carriers = mod.carriers.map((c) => ({ name: q(c.name), profiles: (c.profiles ?? []).map(q), ...(c.forTenantGenerators === true ? { forTenantGenerators: true } : {}) }));
     // named filters: `{ name: { type, where } }` (or a list with `name`), qualified with the module
     const flist = Array.isArray(mod.filters) ? mod.filters : Object.entries(mod.filters ?? {}).map(([name, f]) => ({ name, ...f }));
-    mod.filters = flist.map((f) => ({ name: q(f.name), type: f.type, where: f.where, ...(f.first !== undefined ? { first: firstOf(mod.name, q(f.name), f.first) } : {}) }));
+    mod.filters = flist.map((f) => {
+      // `openWork: true`: objects the filter finds are work in progress (no protect of their
+      // room, no freeze); a boolean, written only when true
+      if (f.openWork !== undefined && typeof f.openWork !== "boolean")
+        throw new CatError("filter.bad_open_work", "openWork is true or false", { module: mod.name, filter: q(f.name) });
+      return { name: q(f.name), type: f.type, where: f.where, ...(f.first !== undefined ? { first: firstOf(mod.name, q(f.name), f.first) } : {}), ...(f.openWork === true ? { openWork: true } : {}) };
+    });
     for (const f of mod.filters)
       if (f.name.split(":")[0] !== mod.name)
         throw new CatError("typecat.foreign_filter_name", "a named filter belongs to the namespace of its module", { module: mod.name, filter: f.name });
@@ -747,6 +753,29 @@ export function buildCatalog(typesDir, opts = {}) {
             throw new CatError("filter.not_bindable", "a hook may not bind a filter with first: an object moves into it when another one leaves",
               { module: m.name, filter: name, uses: "first" },
               "bind the hook to a named filter for the condition without first");
+        });
+  }
+  // a filter of open work is evaluated by the kernel without a caller: no %me in it or in the
+  // named filters it uses (the kernel refuses the same when it loads the catalog)
+  {
+    const all = new Map(modules.flatMap((m) => m.filters).map((f) => [f.name, f]));
+    const usesMe = (ns, src, depth) => {
+      const text = String(src ?? "").replace(/'(?:[^'\\]|\\.)*'/g, "''");
+      if (/%me\b/.test(text)) return true;
+      if (depth >= 8) return false;
+      for (const m of text.matchAll(/@([A-Za-z_][\w-]*(?::[A-Za-z_][\w-]*)?)/g)) {
+        const name = m[1].includes(":") ? m[1] : `${ns}:${m[1]}`;
+        const f = all.get(name);
+        if (f && usesMe(name.split(":")[0], f.where, depth + 1)) return true;
+      }
+      return false;
+    };
+    for (const m of modules)
+      for (const f of m.filters.filter((x) => x.openWork))
+        guarded(issues, null, () => {
+          if (usesMe(m.name, f.where, 0))
+            throw new CatError("filter.open_work_me", "a filter of open work is evaluated without a caller: it cannot use %me",
+              { module: m.name, filter: f.name }, "write the condition without %me; who works on the object does not decide whether the work is open");
         });
   }
   // a module declares at most one subtype of base:PersonSettings and one of base:ModuleConfig
