@@ -1647,6 +1647,88 @@ The frame takes a module's texts from `GET /v1/modules` (`i18n`); the server cur
 only for modules with browser code, so for a module with templates only, `confirm` is what is asked
 (the same holds for `data-label` in pages and `data-title-key`).
 
+### Operation form
+
+`<base-operation-form>` runs one operation of a module with parameters typed in by the person. It
+is registered by the frame for every page and snippet; module code also gets the class
+`BaseOperationForm` (and `BasePrincipalPicker`, see below) from `@i3cm/ui`.
+
+```html
+<base-operation-form operation="mail:createMailbox" submit-label-key="mail-create" submit-label="Create"
+  confirm="Create this mailbox?" dry-run-param="dryRun" schema='[
+    {"name": "name", "labelKey": "mail-name", "label": "Name", "kind": "text", "required": true},
+    {"name": "access", "label": "Access", "kind": "enum", "default": "imap",
+     "options": [{"value": "imap", "label": "IMAP"}, {"value": "deposit", "label": "Deposit"}]},
+    {"name": "server", "label": "Server", "kind": "text", "hint": "host or host:port"},
+    {"name": "password", "label": "Password", "kind": "secret"},
+    {"name": "readers", "label": "Readers", "kind": "principals", "multiple": true},
+    {"name": "fetch", "label": "Fetch mail", "kind": "boolean", "default": true}
+  ]'></base-operation-form>
+```
+
+Until the kernel declares parameters of operations, the page sets the schema.
+
+Attributes:
+
+- `operation`: `<ns>:<op>` (`<ns>/<op>` is accepted too). The form sends
+  `POST /v1/modules/{module}/ops/{op}` with the parameters as JSON and `X-I3cm-Request: 1`.
+- `schema`: the fields as JSON. The property `schema` (a list) goes before the attribute; setting it
+  to null goes back to the attribute. A schema that is not JSON shows an error instead of fields.
+- `submit-label-key` (a key of the module's texts) or `submit-label`; default "Run".
+- `confirm` and `data-confirm-label`: a question before sending, as for `<base-action>`.
+- `dry-run-param`: the name of a boolean parameter of the operation. A second button "Dry run" sends
+  it as `true`, asks no question, keeps the fields and shows the answer; the normal button sends it
+  as `false`.
+- `keep`: the fields keep their values after success.
+
+A field is `{name, label | labelKey, kind, required?, default?, hint? | hintKey?, options?,
+multiple?, refType?, include?}`; `labelKey`, `hintKey` and the `labelKey` of an option are keys of
+the module's texts (the module of `operation`), with `label` and `hint` as fallbacks. Kinds:
+
+| kind | input | sent as |
+|---|---|---|
+| `text`, `textarea` | a line, several lines | the text |
+| `number` | a line (`,` or `.` as decimal separator) | a number |
+| `boolean` | a checkbox | `true` or `false`, always sent |
+| `enum` | a list of `options` `[{value, label \| labelKey}]`; with `multiple` checkboxes | the value, with `multiple` a list of values |
+| `date` | a date | `YYYY-MM-DD` |
+| `secret` | a password field | the text; emptied after the server answered, never in `values` |
+| `principals` | a search of people and groups (`include`: `"person"`, `"group"`, `"drone"`; default person and group) | an account or group id, with `multiple` a list |
+| `ref` | a search of objects of the type `refType` | an object id, with `multiple` a list |
+
+Only fields that are set are sent: an empty optional field is left out, a boolean always goes.
+A required field that is empty, a number that is none or a value outside the options stop the
+sending; the message stands at the field, which gets `aria-invalid`, and the focus moves to the first
+such field. Each field has a label, and its hint and its message describe it (`aria-describedby`).
+The form is one column and fits a width of 390 px.
+
+Every sending carries a new `Idempotency-Key`. When a request got no answer (a network failure),
+sending the same values again repeats it with the same key, and a secret stays filled for that;
+after any answer of the server the secret is emptied. After success the form empties its fields
+(back to `values` as set last and the defaults) unless `keep` is set, and shows the answer under the
+buttons as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)).
+
+Errors are shown by the form: the core's text with its hint above the fields; a message at the field
+named by `params.field`, which takes the focus; for a refusal `room.protected` the link to the
+protecting room beside it. The server checks the rights; the form checks nothing beforehand.
+
+Properties: `api`, `t` and `mt` (the frame sets them: the authenticated fetch, the frame's texts and
+the texts of the module of `operation`), `schema`, `values` (read: the values of the fields without
+secrets, picked fields as ids; set: fills the form, missing fields take their default, secrets are
+not taken). Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before
+sending (`window.confirm` by default). Events, all bubbling: `done` with `{result}`, `failed` with
+`{error: {id, params, hint}}` (and `dryRun: true` for a failed dry run), `dry-run` with `{result}`.
+
+`<base-principal-picker>` is the search the `principals` and `ref` fields use, also on its own: a
+labelled text field (`role="combobox"`) that searches as one types
+(`GET /v1/types/{t}/objects?q=…&seats=false`, one request per type: `base:PersonAccount`,
+`base:Group`, `base:DroneAccount`; on a server whose lists do not take `q`, the first page filtered
+in the browser), hits in a `listbox`, each shown by its display name and never by an id, and the
+choices as chips whose button (or Delete and Backspace) removes them. Attributes `multiple`,
+`include`, `ref-type`, `field-id` (the id of the text field, for a `<label for>`) and `label`;
+property `value` (ids; preset ids are shown with the name read from `GET /v1/objects/{id}`); event
+`change` with `{value}`.
+
 ### Answer of an operation
 
 An operation answers any JSON, and the server passes it through unchanged. The fields below are a
