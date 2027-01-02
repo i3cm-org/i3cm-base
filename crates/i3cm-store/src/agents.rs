@@ -188,6 +188,10 @@ fn row(r: &tokio_postgres::Row) -> Row {
     }
 }
 
+/// What an order confirms (`"confirm": ["agents"]`, `I3cm-Confirm: agents`) to deactivate the
+/// agents a person invited together with the person.
+pub const CONFIRM_AGENTS: &str = "agents";
+
 impl Store {
     /// The profile and every profile it includes, directly or further down.
     pub(crate) async fn profile_closure<C: GenericClient>(c: &C, tenant: Uuid, profile: &str) -> Result<Vec<String>> {
@@ -905,8 +909,10 @@ impl Store {
     }
 
     /// Inside an order that deactivated or deleted the accounts `freed`: the agents those people
-    /// invited are deactivated with them; for a deleted person their copied assignments
-    /// (`agentCopy`) end and the record says `personDeleted`.
+    /// invited go on working when their person is deactivated, unless the order confirms
+    /// [`CONFIRM_AGENTS`] (then they are deactivated with them); with a deleted person they are
+    /// deactivated, their copied assignments (`agentCopy`) end and the record says
+    /// `personDeleted`.
     pub(crate) async fn settle_agents(&self, sess: &mut Session, ctx: &Ctx, freed: &[Uuid]) -> Result<()> {
         // the agent accounts of modules these people sponsor
         self.settle_module_agents(sess, ctx, freed).await?;
@@ -944,6 +950,10 @@ impl Store {
                 continue;
             }
             let deleted = crate::read::state_of(sess.client(), ctx.tenant, person, None).await?.is_none_or(|s| s.deleted.is_some());
+            // a deactivated person's agents go on, unless the order switches them off as well
+            if !deleted && !ctx.order.confirm.contains(CONFIRM_AGENTS) {
+                continue;
+            }
             let agent_live = crate::read::state_of(sess.client(), ctx.tenant, agent, None).await?.is_some_and(|s| s.deleted.is_none());
             if agent_live && self.account_active(sess.client(), ctx.tenant, agent).await? {
                 sess.apply(

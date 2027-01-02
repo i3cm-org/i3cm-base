@@ -36,7 +36,9 @@ fn db_named(name: &str) -> String {
                 std::thread::spawn(|| {
                     let rt = tokio::runtime::Runtime::new().unwrap();
                     rt.block_on(async {
-                        let db = EmbeddedDb::start(None).await.expect("embedded postgres");
+                        // every test keeps the idle pool of each store it starts until the binary
+                        // ends: this file needs more than the default limit of the embedded server
+                        let db = EmbeddedDb::start_with(None, &[("max_connections", "800")]).await.expect("embedded postgres");
                         let st = db.pg.settings();
                         *PG_STOP.lock().unwrap() = Some((st.binary_dir().join("pg_ctl"), st.data_dir.clone()));
                         unsafe { atexit(stop_pg) };
@@ -12226,5 +12228,48 @@ fn a_protection_set_by_module_code_acts_in_its_next_order() {
         assert_eq!((code, v["error_id"].as_str(), v["params"]["room"].as_str()), (403, Some("room.protected"), Some(r.as_str())), "{v}");
         let (_, s) = e.get(&format!("/v1/rooms/{r}")).await;
         assert_eq!(s["protected"], false, "the refused order took its protect back: {s}");
+    });
+}
+
+/// Module code lifts a protection and freezes a whole with parts in the same run: the end of the
+/// run checks the parts against the protection the run left, not the one it began with; a
+/// protection set again after the freeze holds as before.
+#[test]
+fn a_run_lifts_a_protection_and_freezes_a_whole_with_parts() {
+    rt().block_on(async {
+        let cat = catalog_variant("freeze-after-unprotect", |cat| {
+            cat["references"].as_array_mut().unwrap().push(json!({"name": "example:Note.folder",
+                "holder": {"type": "example:Note", "end": "folder", "min": 0, "max": 1},
+                "target": {"type": "example:Doc", "end": "notes", "min": 0, "max": null}, "partOf": true, "ordered": false}));
+        });
+        let e = v13_env_with(&cat).await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "room": rooms["root"], "types": {"base:Room": {"name": "archive"}}},
+                               {"op": "create", "ref": "d", "room": "r", "types": {"example:Doc": {"name": "project"}}},
+                               {"op": "create", "ref": "n", "room": "r", "types": {"example:Note": {"title": "part"}}},
+                               {"op": "link", "reference": "example:Note.folder", "from": "n", "to": "d"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (room, doc, note) = (id("r"), id("d"), id("n"));
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .op(
+                "roomProtection",
+                json!({"room": room, "first": [{"op": "unprotect", "room": room}, {"op": "freeze", "id": doc},
+                                                {"op": "protect", "room": room}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "lifted, frozen with its part, protected again: {v}");
+        assert_eq!(v["protected"], json!(true), "{v}");
+        for x in [&doc, &note] {
+            let (_, o) = e.get(&format!("/v1/objects/{x}")).await;
+            assert_eq!(o["frozen"], json!(true), "{o}");
+        }
     });
 }

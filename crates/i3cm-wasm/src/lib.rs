@@ -1272,6 +1272,9 @@ fn shared_with(inner: &Inner, store: &Store, session: Session) -> Arc<Shared> {
 /// shorter time of a view provider).
 fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duration, memory: Option<usize>) -> Arc<Shared> {
     let now = inner.ticks.load(Ordering::SeqCst);
+    // a run of several module calls in one order (lifecycle hooks): the protection an earlier
+    // call left
+    let protected = session.protected().cloned();
     Arc::new(Shared {
         store: store.clone(),
         session: Mutex::new(Some(session)),
@@ -1285,7 +1288,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
         changes: std::sync::Mutex::new(BTreeMap::new()),
-        protected: std::sync::Mutex::new(None),
+        protected: std::sync::Mutex::new(protected),
         old: std::sync::Mutex::new(BTreeMap::new()),
         types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
@@ -1717,6 +1720,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                         session.mark_wrote();
                         let mut c = ctx.clone();
                         let skipped = session.frozen_skipped().clone();
+                        let protected = session.protected().cloned();
                         session.finish(store, &mut c, true).await?;
                         let mut s = store
                             .begin(
@@ -1731,6 +1735,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                         s.mark_lifecycle();
                         s.skip_frozen();
                         s.add_frozen_skipped(skipped);
+                        s.carry_protected(protected);
                         if let Err(e) = store.mark_sections(s.client(), tenant, module, None).await {
                             s.abort().await;
                             return Err(e);

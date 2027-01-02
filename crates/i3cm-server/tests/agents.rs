@@ -1223,17 +1223,31 @@ fn the_life_of_an_agent_invitation() {
         assert_eq!(held, 0);
         assert_eq!(e.entry(&pt, inv).await["delegation"], json!("revoked"));
 
-        // the person deactivated: the agents too, their assignments stay; an open invitation fails
+        // the person deactivated: the agents go on, an open invitation fails
         let (inv2, agent2, at2) = e.invited(&pt, "own").await;
         let (code, open) = e.invite(&pt, json!({"label": "open", "mode": "own"})).await;
         assert_eq!(code, 200, "{open}");
         e.deactivate(person, true).await;
+        let (code, v) = e.call("GET", &at2, "/v1/me", None).await;
+        assert_eq!(code, 200, "the agent goes on without its person: {v}");
+        let (code, v) = e.redeem(open["secret"].as_str().unwrap()).await;
+        assert_eq!((code, v["error_id"].as_str()), (401, Some("invitation.inactive")), "{v}");
+        e.deactivate(person, false).await;
+        // confirmed (the header of the shortcut, as `confirm` of an order): the agents are
+        // deactivated with the person, their assignments stay
+        let r = reqwest::Client::new()
+            .patch(format!("{}/v1/objects/{person}", e.base))
+            .bearer_auth(&e.token)
+            .header("I3cm-Confirm", "agents")
+            .json(&json!({"types": {"base:Account": {"deactivated": true}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
         let (code, _) = e.call("GET", &at2, "/v1/me", None).await;
         assert_eq!(code, 401, "the agent is deactivated with its person");
         let held: i64 = e.sql_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &agent2]).await;
         assert!(held > 0, "its assignments stay");
-        let (code, v) = e.redeem(open["secret"].as_str().unwrap()).await;
-        assert_eq!((code, v["error_id"].as_str()), (401, Some("invitation.inactive")), "{v}");
         e.deactivate(person, false).await;
         let (code, _) = e.call("GET", &at2, "/v1/me", None).await;
         assert_eq!(code, 401, "reactivating the person does not reactivate the agent");
@@ -1253,9 +1267,12 @@ fn the_life_of_an_agent_invitation() {
         let (code, v) = e.invite(&pt, json!({"label": "x", "mode": "own"})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
 
-        // the person deleted: copied assignments go, the record says so
+        // the person deleted (the agent active): the agent is deactivated without a confirmation,
+        // copied assignments go, the record says so
         let (code, v) = e.admin("DELETE", &format!("/v1/objects/{person}"), None).await;
         assert_eq!(code, 200, "{v}");
+        let (code, _) = e.call("GET", &at2, "/v1/me", None).await;
+        assert_eq!(code, 401, "deleting the person stops the agent");
         let copied: i64 = e.sql_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &agent2]).await;
         assert_eq!(copied, 0);
         let state: String = e.sql_one("SELECT d.\"state\" FROM t_base_delegation d JOIN r_base_delegation_agent a ON a.a_id=d.object_id AND a.tenant_id=d.tenant_id WHERE d.tenant_id=$1 AND a.b_id=$2 AND d.valid_to IS NULL LIMIT 1", &[&e.tenant, &agent2]).await;
