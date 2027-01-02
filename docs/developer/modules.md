@@ -1941,7 +1941,9 @@ named replaces a bundled module of its name. In the kernel image both are set, s
 against exactly the catalog and bundled modules it starts with. The check runs:
 
 * the checks of each package, as an installation makes them: one module, never `base`, its
-  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places;
+  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places, its
+  version (declared in `module.json`, else `install.no_version`; a file named
+  `<name>-<version>.tar.gz` for another version fails with `install.version_mismatch`);
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
   start would leave out (`module.bad_part`, `module.kernel_too_old`, `module.kernel_feature_missing`,
   `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,

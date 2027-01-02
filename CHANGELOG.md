@@ -43,10 +43,11 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `POST /v1/operator/modules/install`, its dry run). A package whose `module.json` declares no
   version is refused with `install.no_version`; a file named `<module>-<version>.tar.gz` for
   another version than its `module.json`, or a registry entry naming another version than its
-  package, is refused with `install.version_mismatch`. An entry recorded as `0.0.0` is corrected by
-  installing the same package again. `pack --version` now writes that version into `module.json`
-  as well, with the warning `pack.version_differs` when `module.ts` declares another one, so file
-  name, registry entry and `module.json` always agree.
+  package, is refused with `install.version_mismatch`; `i3cm-server module check` reports both the
+  same way. An entry recorded as `0.0.0` is corrected by installing the same package again.
+  `pack --version` now writes that version into `module.json` as well, with the warning
+  `pack.version_differs` when `module.ts` declares another one, so file name, registry entry and
+  `module.json` always agree.
 - **Changed: the hint of `room.protected` speaks to people.** It no longer names a route and a
   parameter but says that reading still works, that the protection may come from a room above,
   and that someone who may protect that room can remove it in the room's details.

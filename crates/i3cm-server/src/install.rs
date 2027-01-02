@@ -2506,6 +2506,12 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
                     continue;
                 }
             };
+            // the version as an installation takes it: declared in module.json, a file name for
+            // another version refused
+            if let Err(e) = package_version(&name, &part, &label) {
+                errors.push(CheckIssue::from_text(&label, Some(name), "package.refused", format!("{e:#}")));
+                continue;
+            }
             // as an installation writes it
             (name, serde_json::to_vec_pretty(&part)?, files.get("module.wasm").cloned())
         } else if label.ends_with(".json") {

@@ -135,6 +135,34 @@ fn a_package_the_kernel_loads_passes_with_its_code_compiled_and_linked() {
     assert_eq!(r.modules.iter().find(|m| m.name == "example").unwrap().code, "not checked");
 }
 
+/// The version as an installation takes it: a part without one, or a file named for another
+/// version, fails the check as the install would be refused; a file named otherwise passes.
+#[test]
+fn a_package_an_install_would_refuse_for_its_version_fails_the_check() {
+    let dir = work("version");
+    let files = files_of(example_package());
+    let odd = dir.join("j35-a5.tar.gz");
+    package(&odd, &files);
+    let r = check(&[odd]);
+    assert!(r.ok, "{:?}", r.errors);
+    assert_eq!(r.modules.iter().find(|m| m.name == "example").and_then(|m| m.version.as_deref()), Some("0.6.0"));
+    let other = dir.join("example-0.6.1.tar.gz");
+    package(&other, &files);
+    let r = check(std::slice::from_ref(&other));
+    assert_eq!(ids(&r), vec!["install.version_mismatch"], "{:?}", r.errors);
+    assert_eq!(r.errors[0].module.as_deref(), Some("example"));
+    assert!(r.errors[0].description.contains("0.6.1") && r.errors[0].description.contains("0.6.0"), "{:?}", r.errors);
+    let none = example_with(
+        &dir,
+        |v| {
+            v["modules"][0].as_object_mut().unwrap().remove("version");
+        },
+        None,
+    );
+    let r = check(&[none]);
+    assert_eq!(ids(&r), vec!["install.no_version"], "{:?}", r.errors);
+}
+
 #[test]
 fn a_model_error_of_the_start_fails_the_check() {
     // a path naming what the type does not have (as `cutStatus` on mail:Mail did)
