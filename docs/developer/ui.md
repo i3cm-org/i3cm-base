@@ -1189,7 +1189,7 @@ the profiles (their rights behind a button with `aria-expanded`; each right as t
 it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
 right" or "all types"), the holders (person, account or
 group, with a symbol and the kind as text for a screen reader; a holder without a name, or whose
-name is only its id, shows "(no name)"), "at most one holder" for `single`,
+name is only its id or contains a UUID, shows "(no name)"), "at most one holder" for `single`,
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
 is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
 a region of its own (`.rs-scroll`, focusable, named "{heading}: table, scrolls sideways"), so the Actions column stays
@@ -1812,9 +1812,9 @@ entry (`displayNameOf` in `lib/display-name.js`), taking the first of these that
    rule `Room { $name }` rendered with it; a module's room type asked for goes on to step 2 and
    keeps its own rule;
 2. the display name the object's answer gives a type, tried in this order: when no type or a
-   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`,
-   `base:AgentAccount`, `base:Account`, `base:Carrier`) is listed or asked for, `base:Person` first (a person is named as a person,
-   whatever it was listed by) and then that type; when any other type is asked for, that type
+   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`, `base:AgentAccount`,
+   `base:Account`, `base:Carrier`) is listed or asked for, `base:Person` first (a person is named
+   as a person, whatever it was listed by) and then that type; when any other type is asked for, that type
    first (its own rule, also at a person) and then `base:Person`; after both the types of the
    principals' kinds (`base:PersonAccount`, `base:Group`, `base:DroneAccount`; the holder picker
    lists `base:Carrier`). A type name is never taken. For a principal type, whose rule has the form
@@ -1837,9 +1837,9 @@ Thus a group "Sales" with the rule `Group { $name }` is "Group Sales" in the sea
 and in the holder picker, and a person is "Anna Arendt" also where the account's login cannot be
 read. A type name is one the entry names: the listed or asked type, the types of the entry and of
 its object, the types of the parts; a text such as `acme:Main` that is none of them is a name. The
-entry's id or any UUID is never a name; without one the entry shows "(no name)". An entry whose
-object was not read (the batch answer names it `missing`, or the batch read fails) keeps the text
-of the list. People are still listed as `base:PersonAccount`: the account is the principal that
+entry's id, and any text containing a UUID ("Login <uuid>"), is never a name; without one the entry
+shows "(no name)". An entry whose object was not read (the batch answer names it `missing`, or the
+batch read fails) keeps the text of the list. People are still listed as `base:PersonAccount`: the account is the principal that
 holds rights and seats (`base:Account` extends `base:Carrier`), and it is attached to the person
 object itself, so it has the person's id; a `base:Person` without an account is no principal.
 

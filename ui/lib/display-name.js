@@ -44,11 +44,12 @@ export function isTypeName(s, types = []) {
   return !!k && Array.isArray(types) && types.includes(k);
 }
 
-/** A text that may be shown as a name: not empty, not a type name, and containing neither an id
- *  (`ids`) nor any UUID ("Room <uuid>" is no name). */
+/** A text that may be shown as a name: not empty, not a type name, not one of the ids (`ids`) and
+ *  containing no UUID ("Room <uuid>" is no name). An id that is no UUID only rules out the text
+ *  that is exactly it, so a short id ("1") does not rule out "Room 1". */
 function nameText(v, types, ids) {
   const s = str(v).trim(), low = s.toLowerCase();
-  if (!s || UUID.test(s) || ids.some((id) => low.includes(id)) || isTypeName(s, types)) return "";
+  if (!s || UUID.test(s) || ids.includes(low) || isTypeName(s, types)) return "";
   return s;
 }
 

@@ -181,11 +181,12 @@ test("displayNameOf: base:AgentAccount is a principal type; its rule without the
   assert.equal(displayNameOf({ id: C }, { type: "base:AgentAccount", object: read }), "Agent system", "with the login readable the rule is the name");
 });
 
-test("displayNameOf and partsName: a text containing a UUID or the own id is no name", () => {
+test("displayNameOf and partsName: a text containing a UUID, or the own id, is no name", () => {
   assert.equal(partsName({ id: R, parts: [{ type: "base:Structure", attributes: { name: `Raum ${R}` } }] }), "");
   assert.equal(partsName({ id: R, parts: [{ type: "base:Structure", attributes: { name: `Raum ${FOREIGN}` } }] }), "", "any UUID");
   assert.equal(displayNameOf({ id: A, displayName: `Zugang ${A}` }), "");
-  assert.equal(displayNameOf({ id: "c-1", displayName: "Zugang c-1" }), "", "the own id, also when it is no UUID");
+  assert.equal(displayNameOf({ id: "c-1", displayName: "c-1" }), "", "the own id, also when it is no UUID");
+  assert.equal(displayNameOf({ id: "1", displayName: "Raum 1" }), "Raum 1", "a short id that is no UUID rules out only itself");
   assert.equal(displayNameOf({ id: A, types: [{ type: "base:PersonAccount", implied: false, displayName: `Zugang ${A.toUpperCase()}` }], parts: annaParts }), "Anna Arendt");
 });
 

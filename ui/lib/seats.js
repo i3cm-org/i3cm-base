@@ -32,10 +32,11 @@ export const may = (m, key) => !(m && typeof m === "object" && m[key] === false)
 const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
 const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-/** The name a holder is shown by: its display name, title or name; never its own id or a UUID
- *  (null without one: the block shows a text for that). */
+/** The name a holder is shown by: its display name, title or name; never its own id nor a text
+ *  containing a UUID ("Login <uuid>"), as the picker names entries (null without one: the block
+ *  shows a text for that). */
 export function holderName(h) {
   const own = str(h?.id).trim().toLowerCase();
   for (const v of [h?.displayName, h?.title, h?.name]) {

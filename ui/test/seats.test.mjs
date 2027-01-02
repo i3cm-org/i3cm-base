@@ -90,6 +90,8 @@ test("holders: names, the hidden-holders line with singular, vacant only without
   assert.equal(holderName({ id: A, title: B.toUpperCase() }), null, "a UUID is no name");
   assert.equal(holderName({ id: "h-1", name: "h-1" }), null, "the own id, also when it is no UUID");
   assert.equal(holderName({ id: A, displayName: A, title: "Ada" }), "Ada", "the next text that is a name");
+  assert.equal(holderName({ id: A, displayName: `Login ${A}` }), null, "a text containing a UUID is no name, as in the picker");
+  assert.equal(holderName({ id: "1", name: "Room 1" }), "Room 1", "a short id rules out only itself");
 });
 
 test("fill grant: Fill seat… by _may.seat, Remove per holder by its _may.unseat, Leave seat for myself", () => {
