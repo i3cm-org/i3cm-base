@@ -31,9 +31,10 @@ const formError = (id, message) => Object.assign(new Error(message), { error_id:
  * refType?, include?}`, kinds text, textarea, number, boolean, enum, date, secret, principals, ref;
  * an unknown kind is an error of the schema (no fields are shown).
  * Only fields that are set are sent, booleans always. A secret is emptied after each answer of the
- * server to a real sending (not after a request that got no answer, not after a dry run) and never
- * read back in `values`. Each sending has its own Idempotency-Key; sending the same again after a
- * request that got no answer repeats it with the same key (dry runs keep keys of their own).
+ * server to a real sending (not after a request that got no answer or `idempotency.in_progress`,
+ * not after a dry run) and never read back in `values`. Each sending has its own Idempotency-Key;
+ * sending the same again after a request that got no answer, or `idempotency.in_progress`, repeats
+ * it with the same key (dry runs keep keys of their own).
  * Properties: `api`, `t` (the frame's texts), `mt` (the module's texts), `open` (id => void, for
  * "Open" in the answer), `save` (the download of the answer), `schema`, `values`; methods
  * `submit()`, `dryRun()`, `reset()`, `ask(question)` (boolean or Promise<boolean>). The body is
@@ -214,9 +215,11 @@ export class BaseOperationForm extends Base {
       const r = await this.#api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-I3cm-Request": "1", "Idempotency-Key": key }, body });
       answer = answerOf(await r.text().catch(() => null));
     } catch (e) {
-      // no answer: the same sending may be repeated (same key, the secret kept); an answer: it was
-      // refused (the secret of a real sending is emptied; a dry run keeps it)
-      if (!(e instanceof NetworkError)) { this.#idem[slot] = null; if (!dryRun) this.#clearSecrets(); }
+      // no answer, or the same sending still running at the server (`idempotency.in_progress`): it
+      // may be repeated (same key, the secret kept); any other answer refused it (the secret of a
+      // real sending is emptied; a dry run keeps it)
+      const pending = e instanceof NetworkError || e?.error_id === "idempotency.in_progress";
+      if (!pending) { this.#idem[slot] = null; if (!dryRun) this.#clearSecrets(); }
       this.#busy = false;
       await this.#fail(e, dryRun);
       return false;

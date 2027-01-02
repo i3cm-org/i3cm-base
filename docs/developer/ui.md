@@ -1712,11 +1712,13 @@ such field. Each field has a label, and its hint and its message describe it (`a
 The form is one column and fits a width of 390 px.
 
 Every sending carries a new `Idempotency-Key`. When a request got no answer (a network failure),
-sending the same values again repeats it with the same key. A dry run has keys of its own, so a dry
-run in between does not change the key of the repeat. `reset()` drops a key kept for a repeat: the
-next sending is a new one, even with the same values. A secret is emptied after every answer of the
-server to a real sending, success or refusal; it stays filled after a network failure (for the
-repeat) and after a dry run, whatever the dry run answered. After success the form goes back to
+or the server answered `409 idempotency.in_progress` (the same sending still runs there), sending
+the same values again repeats it with the same key, so it cannot run twice. A dry run has keys of
+its own, so a dry run in between does not change the key of the repeat. `reset()` drops a key kept
+for a repeat: the next sending is a new one, even with the same values. A secret is emptied after
+every other answer of the server to a real sending, success or refusal; it stays filled after a
+network failure or `idempotency.in_progress` (for the repeat) and after a dry run, whatever the dry
+run answered. After success the form goes back to
 `values` as set last and the defaults unless `keep` is set, and shows the answer under the buttons
 as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)): downloads through the
 frame, and "Open" goes to the object. The form loads `<base-action-result>` itself, so it shows

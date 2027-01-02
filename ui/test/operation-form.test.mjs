@@ -280,6 +280,28 @@ test("values preset the form; reset goes back to them", async () => {
   assert.deepEqual(f.values.readers, [A]);
 });
 
+test("the Idempotency-Key: idempotency.in_progress keeps the key and the secret for the repeat; another refusal does not", async () => {
+  let refuse = null;
+  const f = form({ [OP]: () => { if (refuse) { const id = refuse; refuse = null; throw new ApiError(409, { error_id: id }); } return { body: {} }; } }, { keep: "" });
+  type(field(f, "name"), "Info");
+  type(field(f, "password"), "pw");
+  refuse = "idempotency.in_progress";
+  assert.equal(await f.submit(), false);
+  assert.equal(field(f, "password").value, "pw", "still running: the secret stays for the repeat");
+  assert.equal(await f.submit(), true);
+  const [k1, k2] = posts(f).map((c) => c.headers["Idempotency-Key"]);
+  assert.equal(k1, k2, "the repeat after idempotency.in_progress has the same key");
+  type(field(f, "name"), "Info");
+  type(field(f, "password"), "pw");
+  refuse = "idempotency.conflict";
+  assert.equal(await f.submit(), false);
+  assert.equal(field(f, "password").value, "", "another refusal empties the secret");
+  type(field(f, "password"), "pw");
+  await f.submit();
+  const [, , k3, k4] = posts(f).map((c) => c.headers["Idempotency-Key"]);
+  assert.notEqual(k3, k4, "after another refusal the next sending is a new one");
+});
+
 test("the Idempotency-Key: new for each sending, the same for sending again after no answer", async () => {
   let fail = 0;
   const f = form({ [OP]: () => { if (fail > 0) { fail--; throw new NetworkError(new TypeError("offline")); } return { body: {} }; } }, { keep: "" });
