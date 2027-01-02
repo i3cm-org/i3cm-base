@@ -81,6 +81,11 @@ async fn people_sign_in_over_local_http_from_this_machine_only() {
     let secret = invite("localhost:8480").await;
     let (st, _, v) = call(&base, "POST", "/v1/invitations/redeem", "example.org", Some(json!({"secret": secret})), None, None).await;
     assert_eq!((st, err(&v)), (403, "signin.not_local"), "{v}");
+    // looking an invitation up counts only from this machine as well
+    let (st, _, v) = call(&base, "POST", "/v1/invitations/peek", "example.org", Some(json!({"secret": secret})), None, None).await;
+    assert_eq!((st, err(&v)), (403, "signin.not_local"), "{v}");
+    let (st, _, v) = call(&base, "POST", "/v1/invitations/peek", "localhost:8480", Some(json!({"secret": secret})), None, None).await;
+    assert_eq!(st, 200, "{v}");
     // a bearer header of any kind does not take redeeming past the check
     let (st, _, v) =
         call(&base, "POST", "/v1/invitations/redeem", "example.org", Some(json!({"secret": secret})), Some("bogus"), None).await;
