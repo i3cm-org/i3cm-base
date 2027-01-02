@@ -153,8 +153,9 @@ impl Store {
                 if ctx.inactive.contains(i3cm_core::Model::module_of(&a.name)) || types.contains_key(&a.name) {
                     continue;
                 }
+                // attaching changes the object: not where it is write-protected
                 if ctx.subject.may(Art::Create, &a.name, &path) {
-                    return Ok(true);
+                    return self.unless_protected(c, ctx, Art::Create, id, true).await;
                 }
             }
         }

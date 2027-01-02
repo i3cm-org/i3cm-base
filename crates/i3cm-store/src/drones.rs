@@ -902,6 +902,13 @@ impl Store {
         if !self.hidden_seen(c, ctx, id, &path).await? {
             return Ok(false);
         }
+        // a write-protected object: every art but those free under protection is refused,
+        // whatever a path outside says (attach, hide, place and remove included; `hide` is free
+        // under protection only for seeing hidden objects)
+        let guarded = if art == Art::Hide { Art::Write } else { art };
+        if self.object_protection(c, ctx, guarded, id).await?.is_some() {
+            return Ok(false);
+        }
         // hide: reading the object, and the right on one of its types in one of its rooms
         if art == Art::Hide {
             if !self.readable_on(c, ctx, id).await? {
@@ -1208,6 +1215,18 @@ impl Store {
                 ctx.subject.note_protect_hit(room, art);
             }
             return Ok(Some(i3cm_core::catalog::ROOM.to_string()));
+        }
+        // an object none of whose own placements lies outside a protection (rule and whole
+        // placements do not lift it): the answer without protection, noted as the protection's
+        if let Some(room) = self.object_protection(c, ctx, art, id).await? {
+            let mut free = ctx.clone();
+            free.subject.protected.clear();
+            let r = Box::pin(self.whole_right(c, &free, art, id, fresh, except_own)).await?;
+            if r.is_some() {
+                return Ok(r);
+            }
+            ctx.subject.note_protect_hit(room, art);
+            return Ok(Some(ANY.to_string()));
         }
         // every live placement counts: modules place objects by rule and parts through their
         // whole only

@@ -6,6 +6,27 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Behaviour change: placement rules and wholes no longer lift a protection.** Until now an object
+  that lay in an unprotected room as well was written through the rights there, whatever put it
+  there. Now only the object's own placements (created, placed or moved there) count: an object none
+  of whose own placements lies outside a protected area, and that lies in one, is refused with
+  `room.protected` for every writing art, also when a module's placement rule or its whole puts it
+  into an unprotected room. Deleting a whole elsewhere is refused as before for a part lying inside
+  by a placement of its own; a rule's placement outside no longer lets that delete through.
+- **Behaviour change: a write-protected object is not placed elsewhere.** `place` and `move` of an
+  object protected by the rule above into any other room, an unprotected one included, are refused
+  with `room.protected` (`art` `place`), as are attaching a type, hiding or showing it again, a
+  write lock through an attachable type and reporting a failed attempt without a lock; module code's
+  `may()` answers `false` for them. Freezing, hiding or showing again a whole outside is refused
+  when one of its parts is such an object and lies in the protected area by a placement of its own
+  or of a rule, as deleting it already was. Placement rules act as before.
+- **Behaviour change: `params.room` of `room.protected` names the nearest protected room.** Where
+  protected rooms lie inside each other, a refusal named the outermost one; it now names the nearest
+  one on the path, the same room `protectedBy` of rooms and objects names.
+- **Added: `protectedBy` on objects.** `GET /v1/objects/{id}`, `POST /v1/objects/batch` and the
+  object module code reads with `get` name the protected room that keeps a write-protected object
+  from being written, the same for every caller and the same room a refusal names in `params.room`;
+  absent when the object is not write-protected. Feature `object-protected-by` in `GET /v1/version`.
 - **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
   an operation of a module made, and that the module passed on, answered 400 instead of 403.
   It now keeps 403 like the same refusal of an order sent directly.

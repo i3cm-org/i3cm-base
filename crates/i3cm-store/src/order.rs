@@ -1323,31 +1323,46 @@ impl Exec<'_> {
         }
     }
 
-    /// A delete takes no part out of a protected area: a part that lies in a protected room (or
-    /// below one) by a placement of its own, not only through a whole, and has no placement of
-    /// its own outside a protection is refused (`room.protected`, the room named where the caller
-    /// reads it).
-    async fn part_not_protected(&self, x: Uuid) -> Result<()> {
-        if self.ctx.subject.protected.is_empty() || self.ctx.subject.kernel() {
+    /// A delete, freeze or hide (`art`) of a whole takes no part along out of a protected area:
+    /// a part that lies in a protected room (or below one) by a placement of its own or of a
+    /// placement rule, not only through a whole, and has no placement of its own outside a
+    /// protection (a rule's placement there does not lift it) is refused (`room.protected`, the
+    /// room its `protectedBy` names, named where the caller reads it).
+    async fn part_not_protected(&self, x: Uuid, art: Art) -> Result<()> {
+        // write-protected (the room named as `protectedBy` names it; asked as for writing, as
+        // `hide` is free under protection for seeing hidden objects) ...
+        let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Write, x).await? else { return Ok(()) };
+        // ... and lying in a protected area by more than its whole
+        let Some(st) = crate::read::state_of(self.tx, self.tenant(), x, None).await? else { return Ok(()) };
+        let beyond_whole = st.places.iter().enumerate().any(|(i, path)| {
+            self.ctx.subject.on_protected(path) && st.origins.get(i).is_some_and(|os| os.iter().any(|o| !o.starts_with("whole:")))
+        });
+        if !beyond_whole {
             return Ok(());
         }
-        let mut hit = None;
-        for (room, origin) in self.placements(x).await? {
-            if origin.starts_with("whole:") {
-                continue;
-            }
-            let path = anc_path(self.tx, self.tenant(), room).await?;
-            match self.ctx.subject.protecting(Art::Delete, &one(&path)) {
-                Some(p) => hit = hit.or(Some(p)),
-                None => return Ok(()),
-            }
-        }
-        let Some(room) = hit else { return Ok(()) };
-        let mut e = protected_error(room, Art::Delete.as_str());
+        let mut e = protected_error(room, art.as_str());
         if !self.store.readable_on(self.tx, self.ctx, room).await? {
             e.params.remove("room");
         }
         Err(e)
+    }
+
+    /// A write-protected object (a protected room itself, or an object none of whose own
+    /// placements lies outside a protection, see [`Store::object_protection`]) is changed by
+    /// nobody but the kernel: `room.protected` for `art` on object `id`, naming the room its
+    /// `protectedBy` names. For the checks that look at paths or types only.
+    async fn not_protected(&self, art: Art, id: Uuid) -> Result<()> {
+        if self.kernel_folders {
+            return Ok(());
+        }
+        let room = match self.store.protected_itself(self.ctx, art, id) {
+            Some(r) => Some(r),
+            None => self.store.object_protection(self.tx, self.ctx, art, id).await?,
+        };
+        match room {
+            Some(room) => Err(protected_error(room, art.as_str())),
+            None => Ok(()),
+        }
     }
 
     /// A protected room itself is changed by nobody but the kernel: `room.protected` for `art` on
@@ -1377,6 +1392,11 @@ impl Exec<'_> {
         let fresh = if new { crate::drones::Fresh::Own } else { crate::drones::Fresh::No };
         if let Some(t) = self.placing_right(self.ctx, art, x, &places, &types, fresh).await? {
             return Err(denied(art, &t));
+        }
+        // a write-protected object gets no placement of its own outside the protection (which
+        // would lift it): placing it anywhere is refused like writing it
+        if art == Art::Place && !new {
+            self.not_protected(art, x).await?;
         }
         Ok(())
     }
@@ -2750,6 +2770,11 @@ impl Exec<'_> {
             if self.is_frozen(x).await? {
                 continue;
             }
+            // a part write-protected on its own (also one linked after the `freeze`) is not
+            // frozen with its whole
+            if x != marked {
+                self.part_not_protected(x, Art::Freeze).await?;
+            }
             // checked again on the end state: types attached, parts linked or created after the
             // `freeze` (or before it, in any order) count as well; a resolved failure does not
             let set = self.store.freeze_types(self.tx, self.tenant(), x).await?;
@@ -2789,6 +2814,20 @@ impl Exec<'_> {
         let types = types_of(self.tx, self.tenant(), id, None).await?;
         if !self.store.may_hide(self.tx, self.ctx, id, &path, &types).await? {
             return Err(denied(Art::Hide, ANY));
+        }
+        // a write-protected object is neither hidden nor shown again (a rule's or a whole's
+        // placement outside does not lift it); `hide` itself is free under protection, for
+        // seeing hidden objects, so the protection is asked as for writing
+        if !self.new_objects.contains(&id)
+            && let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Write, id).await?
+        {
+            return Err(protected_error(room, Art::Hide.as_str()));
+        }
+        // parts take the hidden state of their whole: one write-protected on its own refuses
+        for x in self.with_parts(id).await? {
+            if x != id && !self.new_objects.contains(&x) {
+                self.part_not_protected(x, Art::Hide).await?;
+            }
         }
         // seeing hidden objects stays under a protection, hiding and showing again do not: the
         // right has to come from a room no protection lies on
@@ -4408,9 +4447,26 @@ impl Exec<'_> {
                 let mut need: BTreeSet<&String> = [type_name].into();
                 need.extend(vals.keys());
                 for t in need {
+                    // a write-protected object (the protected room itself included, whose path
+                    // lies above it) takes no new part. A caller who lacks the right anyway gets
+                    // that refusal; otherwise the object's protection answers, so that the
+                    // refusal names the room its `protectedBy` names (a refusal the protection
+                    // of one of its paths caused is no lack of the right)
                     let r = self.check_part(create_art(t), t, &closure, &path);
-                    // the protected room itself takes no new part (its path lies above it)
-                    let r = r.and_then(|()| self.not_protected_itself(create_art(t), id));
+                    let by_protection = |e: &BaseError| {
+                        e.error_id == "room.protected"
+                            || e.error_id == "rights.denied" && {
+                                let hit = self.ctx.subject.take_protect_hit();
+                                let some = hit.is_some();
+                                self.ctx.subject.restore_protect_hit(hit);
+                                some
+                            }
+                    };
+                    let r = match r {
+                        Err(e) if !by_protection(&e) => Err(e),
+                        r if self.new_objects.contains(&id) => r,
+                        r => self.not_protected(create_art(t), id).await.and(r),
+                    };
                     self.hidden(id, r).await?;
                 }
                 // settings of a person only in the person's own room, never on an object elsewhere
@@ -4735,7 +4791,7 @@ impl Exec<'_> {
                     if let Some(t) = self.blocked_types(Art::Delete, x, &p).await? {
                         return Err(denied(Art::Delete, &t));
                     }
-                    self.part_not_protected(x).await?;
+                    self.part_not_protected(x, Art::Delete).await?;
                 }
                 // open save conflicts end with the account only when the order confirms it; asked
                 // after every right and block, so that the refusal names cases only to a caller
@@ -4851,6 +4907,10 @@ impl Exec<'_> {
                     let (_, p) = self.live(x).await?;
                     if let Some(t) = self.blocked_types(Art::Freeze, x, &p).await? {
                         return Err(denied(Art::Freeze, &t));
+                    }
+                    // a part write-protected on its own is not frozen with its whole
+                    if x != id {
+                        self.part_not_protected(x, Art::Freeze).await?;
                     }
                     let set = self.store.freeze_types(self.tx, tenant, x).await?;
                     if let Some(t) = self.m.no_freeze(set.keys()) {

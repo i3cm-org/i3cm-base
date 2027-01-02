@@ -202,7 +202,11 @@ impl Store {
         }
         // `write` on the processing type, or a valid lock by filter the caller holds on the object
         // for that work (a drone that found the object through its filter)
-        if !ctx.subject.kernel() && !ctx.subject.may(Art::Write, &def.name, &places) {
+        // a write-protected object is written under a lock only (a rule's or a whole's placement
+        // outside does not lift the protection)
+        let write = ctx.subject.may(Art::Write, &def.name, &places);
+        let shielded = if write { self.object_protection(&**c, ctx, Art::Write, id).await? } else { None };
+        if !ctx.subject.kernel() && (!write || shielded.is_some()) {
             let leased: bool = c
                 .query_one(
                     &format!(
@@ -215,6 +219,9 @@ impl Store {
                 .map_err(db)?
                 .get(0);
             if !leased {
+                if let Some(room) = shielded {
+                    return Err(crate::order::protected_error(room, "write").with("type", def.name.clone()).with("id", id.to_string()));
+                }
                 return Err(denied().with("art", "write").with("type", def.name.clone()).with("id", id.to_string()));
             }
         }

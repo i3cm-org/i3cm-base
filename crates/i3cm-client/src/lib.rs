@@ -326,6 +326,10 @@ pub struct ObjectView {
     /// none from older kernels and in lists, where it is unknown.
     #[serde(rename = "_may", default)]
     pub may: Option<May>,
+    /// The protected room that keeps the object from being written, whoever reads it (current
+    /// state only; 0.13, feature `object-protected-by`): none when it is not write-protected.
+    #[serde(rename = "protectedBy", default)]
+    pub protected_by: Option<Uuid>,
 }
 
 /// `_may` of an object: whether the reader may write, delete and freeze it now, and write its

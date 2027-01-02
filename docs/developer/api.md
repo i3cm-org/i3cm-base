@@ -554,7 +554,10 @@ object at the same time, one per processing type.
   and `write` on the processing type at it, or instead a valid lock by filter the caller holds on
   the object for that processing type (a drone that found the work through a filter on the type,
   with `write` only on the object's other types); otherwise 404 `rights.denied`, before anything
-  about the object's state. The report claims the work of the caller's lock by filter: a repeat of
+  about the object's state. For a write-protected object `write` does not count, only the lock:
+  a caller who holds `write` but no lock gets 403 `room.protected` (see
+  [Protected rooms](#protected-rooms)). The report claims the work of the caller's lock by
+  filter: a repeat of
   the report while that lock is valid (an answer that got lost) is the same attempt and answers
   `"counted": false` with the attempts as they are: one lock by filter covers one counted attempt;
   to report another attempt, take the lock anew. With an `Idempotency-Key` a repeat gets the
@@ -748,7 +751,12 @@ The single-operation shortcuts take the same fields as the operations of an orde
 
 `frozen` tells whether the object is frozen and `frozenVersion` the version that froze it (see
 [Freezing](#freezing)); read with `?at=`, both describe the object at that version. A hidden
-object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)).
+object, read by a caller who may hide it, carries `hidden` (see [Hiding](#hiding)). A
+write-protected object carries `protectedBy`, the protected room that keeps it from being
+written, the same for every caller (see [Protected rooms](#protected-rooms); current state only,
+also in `POST /v1/objects/batch` and in the object module code reads with `get`, not in lists
+and summaries; kernels without the feature
+`object-protected-by` do not send it).
 
 `_may` tells what the caller may do with the object now, with the caller's own rights, so a
 client offers only what will work:
@@ -980,7 +988,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets; `current` marks the token of the request, `purpose` a personal tool's), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kinds`, `room-protect`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `object-protected-by`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kinds`, `room-protect`, `seat-adopt`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `object-protected-by`: `protectedBy` on an object's answer, the protected room that keeps it from being written ([Protected rooms](#protected-rooms)); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1619,13 +1627,42 @@ the caller neither reads nor may protect is `room.unknown`.
 * **A protected room on the path of a placement** (the room itself or a room above it) makes that
   placement count for `read`, `history` and `derive` only (and for `protect`, so the protection can
   be lifted). Every other art, `write`, `create`, `place`, `remove`, `delete`, `grant`, `freeze`
-  and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room,
-  `params.art` the art, further params of the refusal (`type`, `op_index`) as they come. A caller
-  who would lack the right anyway gets the usual refusal. Seeing hidden objects stays.
+  and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room
+  (the nearest protected room on the path, the room itself first; the same room `protectedBy`
+  names), `params.art` the art, further params of the refusal (`type`, `op_index`) as they come.
+  A caller who would lack the right anyway gets the usual refusal. Seeing hidden objects stays.
 * The protected room itself is neither renamed, written, moved nor deleted; a room below it is not
   created, moved or deleted. A room above it may be moved, and the protection goes with the room.
-* An object that lies in an unprotected room as well is written through the rights there: the
-  check runs per placement.
+* Only an object's own placements lift a protection. An object is **write-protected** when none
+  of its own placements (created, placed or moved there, also a rule's fallback room; `origin`
+  `own` in `placements`) lies outside every protected area and at least one of its placements
+  lies in one; every art but those free under protection is then refused with `room.protected`,
+  whatever rights the caller holds elsewhere: writing, attaching a type (`create`), deleting,
+  freezing, hiding and showing again (`hide`), `grant`, `remove`, a write lock (also one through
+  an attachable type), reporting a failed attempt without a lock (`POST /v1/objects/{id}/fail`,
+  art `write`), and placing or moving it into any other room (`place`, also an unprotected one:
+  an own placement there would lift the protection). Module code's `may()` answers `false` for
+  these arts. What stays: reading, earlier versions (`history`), derived texts (`derive`),
+  reporting a failed attempt under a lock the caller holds, releasing or refreshing a lock. A
+  placement a module's placement rule made (`rule`) or one the object has through its whole
+  (`whole`, see [Parts](#parts)) lies outside a protection without lifting it: it is no way
+  around the protection. An object with an own placement outside every protected
+  area is not write-protected; it is written through the rights of its placements outside the
+  protected areas (the rights inside one do not count), the check runs per placement as before.
+  Placement rules still pass over what would take an object into or out of a protected area (see
+  below); a rule's placement outside leaves the protection as it is.
+* `GET /v1/objects/{id}` answers `protectedBy` (feature `object-protected-by`): the protected room
+  that keeps the object from being written by the rule above, absent when it is not
+  write-protected. It is the same for every caller (whether the caller may write is `_may`) and
+  names the room also to a caller who does not read it (the id only). It comes from the same rule
+  the write check applies, so a refusal names it as `params.room`. A protected room names itself,
+  a room below it the protected room above. It names the nearest protected room (a protected room
+  inside a protected room names the inner one) on the path of one placement: of the object's own
+  placements (all of them lie in protected areas then) the one in the room with the lowest id;
+  with no own placement at all, of its rule and whole placements lying in a protected area the
+  one in the room with the lowest id.
+* An object that is not write-protected can still answer `room.protected` to a caller whose
+  rights lie only inside a protected area; `protectedBy` is then absent, and `_may` tells.
 * It binds every caller, the guardian role, agents, drones, modules' carriers and module code
   (an operation of a hook that writes inside a protection fails with `room.protected`), but not
   the kernel itself (tenant setup, module sync, the kernel's scheduled work).
@@ -1635,9 +1672,12 @@ the caller neither reads nor may protect is `room.unknown`.
   when an account (or group) is deleted, its assignments, memberships and seats end with it, also
   in a protected area. Deactivating an account ends none of them, here or anywhere.
 * Attaching or detaching a type on the protected room itself is refused like writing it; ending
-  its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting a whole
-  elsewhere does not take its parts out of a protected area: a part that lies there by a placement
-  of its own (not only through its whole), and nowhere unprotected by one, refuses the delete.
+  its parent link (`unlink` of `base:Room.parent`) is refused like moving it. Deleting, freezing,
+  hiding or showing again a whole elsewhere does not take its parts along out of a protected
+  area: a part that lies there by a placement of its own or of a placement rule (not only through
+  its whole), and nowhere unprotected by one of its own, refuses it (`art` `delete`, `freeze` or
+  `hide`, `params.room` the part's `protectedBy`, left out when the caller does not read that
+  room; a part linked later in the same order counts when the whole is frozen).
 * Placement rules neither put an object into a protected area nor take one out of it, nor move a
   protected room or a room below it (rule `parent`): the rule passes the object over (logged at
   info with rule, room and object) and the order or rules run goes on; so does a module version
