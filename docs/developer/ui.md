@@ -314,12 +314,13 @@ A module may bring its own web components and further code for the browser:
   cursor comes twice, and cap the pages one user action reads. The frame reads the header from
   its own origin; with an `apiBase` on another origin the server has to expose it
   (`Access-Control-Expose-Headers: I3cm-Next`), or the frame cannot see it and pages by offset.
-* **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
+* **Many objects:** `loadBatches(api, ids, { size = 200, signal } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
   order of the ids. Ids are compared in lower case: an id given twice is read once, at its first
   place. Ids that do not exist
-  or that the caller cannot read (`missing`) are left out; no ids, no request. Example:
+  or that the caller cannot read (`missing`) are left out; no ids, no request. `signal` (an
+  `AbortSignal`) goes with every request, so an abort ends the reading. Example:
   `const objects = await loadBatches(this.api, items.map((s) => s.id));`
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
@@ -1760,8 +1761,10 @@ one `POST /v1/objects/batch`) and never by an id, and the
 choices as chips whose button (or Delete and Backspace) removes them. The list is expanded only
 while it shows hits. When the focus leaves the picker, or on Escape in the text field, the list
 closes, and a search that waits for the pause after typing or is on its way is dropped, whether the
-list was open or not (Escape with nothing open or pending goes on to what is around); so is an
-answer that comes after a choice was made. Enter in the text field never sends a surrounding
+list was open or not (Escape with nothing open or pending goes on to what is around, so also while
+the text is shorter than a search needs: nothing waits then, and the list closes at once); so is an
+answer that comes after a choice was made, and a search overtaken before its objects were read
+reads none. Enter in the text field never sends a surrounding
 form: with the list open it chooses the first hit (the active option), else it does nothing. Once
 the person types on, the hits shown are stale until the new search answers: the list stays visible
 but dimmed (`aria-busy="true"`), it has no active option (`aria-activedescendant` is removed), and
@@ -1790,28 +1793,40 @@ connected to the server." instead of an empty list; the message goes when `api` 
 ### Names of entries and objects
 
 A list of a type (`GET /v1/types/{t}/objects`) names each entry by the name rule of the listed
-type, rendered with the attributes of that type only. For the kernel's own types this is often not
-a name: `base:PersonAccount` says "Login" (its rule names `login`, an attribute of
-`base:Account`), `base:Room` says "Room" (the name belongs to `base:Structure`), and a type without
-a rule, such as `base:Carrier` or `base:Account`, says its type name. `GET /v1/objects/{id}` and
-`POST /v1/objects/batch` carry no name at the top, only `types` (each with the display name of that
-type, rendered with all readable attributes) and the readable `parts`. The pickers therefore read
-the objects of each page in one batch and name an entry (`displayNameOf` in `lib/display-name.js`):
+type, rendered with the attributes of that type and of its guaranteed hosts (`@requires`,
+`@imprintsOn`), not with those of its supertypes or of other types attached to the object. For
+the kernel's own types this is often not a name: `base:PersonAccount` says "Login" (its rule names
+`login`, an attribute of `base:Account`, a supertype), `base:Room` says "Room" (the name belongs
+to `base:Structure`), and a type without a rule, such as `base:Carrier` or `base:Account`, says
+its type name. `GET /v1/objects/{id}` and `POST /v1/objects/batch` carry no name at the top, only
+`types` (each with the display name of that type, rendered with all readable attributes) and the
+readable `parts`. The pickers therefore read the objects of each page in one batch and name an
+entry (`displayNameOf` in `lib/display-name.js`). Where the object was read, the name comes from
+the object alone, so an entry has the same name in a search, as a preset id and in the holders'
+picker:
 
-1. by the list's `displayName`, unless it is a type text: a type name (`ns:Type`), or a text other
-   than the one the object's answer gives the listed type (the list lacked the attributes its rule
-   names);
+1. by the display name the object's answer gives a type, unless it is a type text: `base:Person`
+   first (a person is named as a person, whatever it was listed by), then the type listed or
+   asked for (a picker's `ref-type`), then the type of a principal's kind (`base:PersonAccount`,
+   `base:Group`, `base:DroneAccount`; the holders' picker lists `base:Carrier`). A type text is a
+   type name, or the rule rendered without its attributes: a single word that is not among the
+   words of the name the parts give (the frame does not know the rules themselves);
 2. else by the parts: `name` of `base:Structure` (a room or folder), first and last name of
    `base:Person`, `name` of `base:Company` or `base:Group`, `key` of `base:Registered` (a module's
    carrier, `<module>:<name>`), the `login` of an account;
-3. else by a `title`, `name` or `login` of the entry itself;
-4. else by the display name the object's answer gives a type (the listed type first).
+3. else by the list's `displayName`, unless it is a type name;
+4. else by a `title`, `name` or `login` of the entry itself;
+5. else by the display name the object's answer gives any type (one of its own first).
 
-A type name, the entry's id or any UUID is never a name; without one the entry shows "(no name)".
-When the batch read fails, the entries keep the names of the list. People are still listed as
-`base:PersonAccount`: the account is the principal that holds rights and seats (`base:Account`
-extends `base:Carrier`), and it is attached to the person object itself, so it has the person's
-id; a `base:Person` without an account is no principal.
+So a group "Sales" with the rule `Group { $name }` is "Group Sales" in the search, as a preset id
+and among the holders, and a person is "Anna Arendt" also where the account's login cannot be
+read. A type name is one the entry names: the listed or asked type, the types of the entry and of
+its object, the types of the parts; a text such as `acme:Main` that is none of them is a name. The
+entry's id or any UUID is never a name; without one the entry shows "(no name)". An entry whose
+object was not read (the batch answer names it `missing`, or the batch read fails) keeps the text
+of the list. People are still listed as `base:PersonAccount`: the account is the principal that
+holds rights and seats (`base:Account` extends `base:Carrier`), and it is attached to the person
+object itself, so it has the person's id; a `base:Person` without an account is no principal.
 
 ### Answer of an operation
 
