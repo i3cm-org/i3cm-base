@@ -4,6 +4,15 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+- **Added: module code seats the person who asked without reading their account.** Module code
+  acting as a module's carrier may now seat the person whose request started the operation, and
+  take them off a seat, also where the carrier does not read that person's account. Until now
+  `seat` and `unseat` answered `object.not_found` then, so a carrier had to read every account of
+  the tenant to seat the person it was acting for. Other holders still need a read right, and
+  seats filled by `grant` are unchanged. Feature `seat-requester` in `GET /v1/version`.
+
 ## 0.13.0-beta.7 (2027-01-02)
 
 Pre-release of milestone 0.13, the seventh beta. The latest stable release stays 0.12.10. It makes

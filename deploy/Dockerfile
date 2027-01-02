@@ -100,7 +100,7 @@ LABEL org.opencontainers.image.title="i3cm-kernel" \
       org.opencontainers.image.description="i3cm kernel: i3cm-server, the i3cm agent program, catalog and bundled modules" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.i3cm.role="kernel" \
-      org.i3cm.kernel.features="agent-invitations,agent-panes,assignment-move,audit-token,blockers,cli-audit,cli-json,cli-out,clone,db-url-file,events,failures,folder-supertype,folders,get-with,hook-report,host-objects,host-room-protection,host-trust-audit,install-dry-run,install-objects,keys-by-prefix,keys-reload,link-replace,list-search,module-agents,module-list,module-transactions,object-protected-by,operator-tenant,pane-typed,personal-tool-tokens,query-room,redact,room-kind-later,room-kinds,room-protect,seat-adopt,seats,solo-http,tenant-time,ui-pages,weak-references"
+      org.i3cm.kernel.features="agent-invitations,agent-panes,assignment-move,audit-token,blockers,cli-audit,cli-json,cli-out,clone,db-url-file,events,failures,folder-supertype,folders,get-with,hook-report,host-objects,host-room-protection,host-trust-audit,install-dry-run,install-objects,keys-by-prefix,keys-reload,link-replace,list-search,module-agents,module-list,module-transactions,object-protected-by,operator-tenant,pane-typed,personal-tool-tokens,query-room,redact,room-kind-later,room-kinds,room-protect,seat-adopt,seat-requester,seats,solo-http,tenant-time,ui-pages,weak-references"
 USER 10001:10001
 EXPOSE 8480
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 CMD ["i3cm-server", "health"]
