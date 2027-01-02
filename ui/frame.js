@@ -26,7 +26,7 @@ import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
 import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, INVITE_DE } from "./lib/texts-de.js";
-import { placeInviteOffer, switchQuestion, inviteFailure } from "./lib/invite-offer.js";
+import { inviteRunner } from "./lib/invite-run.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -290,7 +290,7 @@ async function signOut() {
  */
 function clearSession() {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api);
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api); invites.leave();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer); roomMarks.reset(); roomTypesRead = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
@@ -2146,9 +2146,10 @@ const moduleNames = (aspects) => new Set([...aspects.map((a) => aspectModule(a.n
  * Start the app for the signed-in account (lib/pagenav.js decides the requests; every failure stops
  * the start). A start overtaken by a clearing of the session or by a newer start renders nothing.
  */
-async function start() {
+async function start(still = () => true) {
   const r = await nav.start({ modules: async (mods, aspects) => { applyModules(mods); await Promise.all([...moduleNames(aspects)].map(loadModule)); } });
-  if (!r) return;
+  // overtaken, or an invitation shown its offer meanwhile: that offer stays
+  if (!r || !still()) return;
   $("#user").textContent = r.me.displayName || r.me.types?.[0]?.displayName || T("Account");
   aspectList = r.aspects;
   roomMarks.reset();
@@ -2167,7 +2168,10 @@ async function start() {
   else if (h.a) select(h.a, { node: h.n || "", file: !!h.f, name: h.f || undefined, displayName: h.f || h.a }, "");
 }
 /** A start whose failure is shown on the sign-in screen (no silent fallback; a 401 shows it without text). */
-const runStart = () => start().catch((e) => { show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
+const runStart = () => {
+  const still = invites.startGuard();
+  return start(still).catch((e) => { if (!still()) return; show("#login"); if (e?.status !== 401) $("#login-error").textContent = startError(e, T); });
+};
 /**
  * Leaving the page shown while a <base-folder> on it uploads files (lib/folders.js leaveRefused):
  * asked first; confirmed, the uploads are cancelled; declined, the page stays, and after Back or
@@ -2185,6 +2189,8 @@ window.addEventListener("hashchange", (ev) => {
   const inv = inviteFromHash(location.hash);
   // a tool's address open when the invitation came: opened again after the sign-in
   if (inv) { const back = ev.oldURL ? new URL(ev.oldURL).hash : ""; return redeemInvite(inv, toolTokenRequest(back) ? back : null); }
+  // another address: the error of an earlier invitation goes from the bar
+  invites.navigated();
   // before the app runs the start opens the address
   if ($("#app").hidden) return;
   // Back or Forward between the nodes of a building block: it selects the node itself (popstate)
@@ -2253,34 +2259,23 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
  * A server that names whom an invitation signs in gets it looked up first: a browser not signed
  * in shows "Sign in this browser as <name>" and redeems only on the click; a refusal of the
- * look-up leaves a running app as it is, with the error in the bar.
+ * look-up leaves a running or signed-in app as it is, with the error in the bar. A newer link
+ * takes over from one still running (lib/invite-run.js).
  */
-let pendingOffer = null;
+const invites = inviteRunner({
+  nav, t: T, show, bar: barMessage,
+  appShown: () => !$("#app").hidden,
+  loginError: (text) => { $("#login-error").textContent = text; },
+  ask: (text) => confirm(text),
+  clear: () => clearSession(),
+  start: () => runStart(),
+  offerBox: () => $("#invite-offer"),
+  deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
+});
 function redeemInvite(secret, back = null) {
   // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
   const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
-  const refused = (e) => { restore();
-    // a look-up refused before anything was cleared: the running app stays, the error in its bar
-    const text = inviteFailure(e, T);
-    if (!$("#app").hidden) return barMessage("invite", text);
-    show("#login"); $("#login-error").textContent = text;
-  };
-  // an offer still shown for an earlier link gives way: that secret is gone with it
-  pendingOffer?.(false); pendingOffer = null;
-  return nav.invite(secret, {
-    confirm: (who) => confirm(switchQuestion(who, T)),
-    running: () => !$("#app").hidden,
-    clear: () => clearSession(),
-    loading: () => show("#loading"),
-    offer: (who) => new Promise((resolve) => {
-      pendingOffer = resolve;
-      show("#invite-offer");
-      placeInviteOffer($("#invite-offer"), who, { t: T, accept: () => { pendingOffer = null; resolve(true); } });
-    }),
-    start: () => { restore(); return runStart(); },
-    refused,
-    deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),
-  }).then((r) => { if (r?.declined) restore(); return r; }, refused);
+  return invites.redeem(secret, { restore });
 }
 /**
  * "My settings" (`#p=_/settings`): one tab per tab the frame has (lib/pages.js settingsTabs), each
@@ -2665,8 +2660,9 @@ document.addEventListener("keydown", (ev) => {
   $("#search").focus();
 });
 
-const invite = inviteFromHash(location.hash);
-if (invite) redeemInvite(invite);
+let invite = inviteFromHash(location.hash);
+// handed over: the secret is not held here any longer
+if (invite) { redeemInvite(invite); invite = null; }
 // signed in by the device cookie, or not
 // a start that fails for another reason than a missing session says why (no silent fallback)
 else runStart();

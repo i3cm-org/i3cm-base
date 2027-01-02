@@ -6,7 +6,7 @@
 import { ApiError } from "./api-error.js";
 import { describeFailure, NetworkError } from "./failure.js";
 import { pageListLoader } from "./pagelist.js";
-import { featuresOf } from "./features.js";
+import { serverFeatures } from "./features.js";
 import { PEEK_FEATURE, INVITATION_PREFIX, whoOf } from "./invite-offer.js";
 import { MODULE_NAME } from "./names.js";
 import { parsePageKey, pageKey, templateOf, ADMIN_LEVELS } from "./pages.js";
@@ -133,8 +133,8 @@ export function moduleLoads(loadNow) {
 /**
  * The navigation of one tab.
  *   api          the frame's api() (lib/api-call.js): GET /v1/me, /v1/aspects, /v1/modules, a node
- *   fetch        the browser's fetch: the list of pages (its own loader), the invitation and the
- *                version the invitation asks for
+ *   fetch        the browser's fetch: the list of pages (its own loader) and the invitation (the
+ *                version it asks for is read over `api`, lib/features.js)
  *   base         the API base; headers: () => headers of the list request
  *   now          clock; history, location: where addresses are written and read
  *   loadModule   (ns) => promise of the module's files (moduleLoads().load)
@@ -157,12 +157,11 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
   let pages = [], session = 0, opens = 0, starts = 0, shown = null, hiddenAt = null, startAspects = [];
   // the modules of the pages of the last list that changed: an answer is applied once they are loaded
   let ready = Promise.resolve();
-  // whether the server can name whom an invitation signs in (GET /v1/version, asked per link
-  // without a token); a version that cannot be read counts as without
-  const peekable = () => Promise.resolve()
-    .then(() => fetch(`${base}/v1/version`, { credentials: "same-origin", headers: headers() }))
-    .then(async (r) => r.ok && featuresOf(await r.json()).includes(PEEK_FEATURE))
-    .catch(() => false);
+  // whether the server can name whom an invitation signs in: the features of GET /v1/version, read
+  // by the one reader of the frame (lib/features.js, with its time limit) over `api`, so with the
+  // headers of every call. "no" only for a version read that lacks the feature; "unknown" when the
+  // version could not be read (no answer, an error answer, no JSON, the time limit)
+  const peekable = () => serverFeatures(api).then((f) => (f.has(PEEK_FEATURE) ? "yes" : "no"), () => "unknown");
 
   // the server's list first; "My settings" (not listed today) when the frame has a tab for it
   const listed = (k) => (k.frame && !k.module && k.name === "admin" ? (pages.some((p) => ADMIN_LEVELS.includes(p.level)) ? ADMIN_PAGE : null)
@@ -356,55 +355,83 @@ export function pageNav({ api, fetch, base = "", headers = () => ({}), now = () 
     },
     /**
      * An invitation link `#invite=<secret>`: the fragment goes at once; the secret stays in memory
-     * only. GET /v1/me, with the headers of every call (a pasted token counts as much as the device
-     * cookie), tells whether the browser is signed in: only a 401 says it is not; any other failure
-     * (no answer, 503) leaves it open. A browser signed in already asks (`confirm(who)`), and so
-     * does a running app (`running()`) whose check failed. Declined: nothing is redeemed or cleared;
-     * a running app stays as it is, else the ordinary start follows. Confirmed (or not signed in):
-     * `clear()` (the frame's clearSession) and `loading()` before the redeem request, which is sent
-     * once (`replace` when the person confirmed); its failure goes to `refused(e)` and nothing
-     * starts; its success runs `start()`.
+     * only, and only until the redeem request is sent or the invitation ends. GET /v1/me, with the
+     * headers of every call (a pasted token counts as much as the device cookie), tells whether the
+     * browser is signed in: only a 401 says it is not; any other failure (no answer, 503) leaves it
+     * open. A browser signed in already asks (`confirm(who)`), and so does a running app
+     * (`running()`) whose check failed. Declined: nothing is redeemed or cleared; a running app
+     * stays as it is, else the ordinary start follows. Confirmed (or not signed in): `clear()` (the
+     * frame's clearSession) and `loading()` before the redeem request, which is sent once
+     * (`replace` when the person confirmed); its failure goes to `refused(e)` and nothing starts;
+     * its success runs `start()`.
      *
-     * With `offer` (the frame can show the page) and a server naming the feature `invitation-peek`
-     * in GET /v1/version, the invitation is looked up first (`POST /v1/invitations/peek`; a secret
-     * that is no device invitation, a claim, is not looked up and has no name): a refusal goes to
-     * `refused(e)` before anything is cleared; `who` ({account, name, tenant}) goes to `confirm`,
-     * and a browser not signed in gets `offer(who)`, a promise that resolves true on the person's
-     * click: only then is the invitation redeemed. A link opened by a mail scanner so uses nothing
-     * up. A server without the feature, or whose version cannot be read, redeems as before.
+     * With `offer` (the frame can show the page) the version is read (lib/features.js). A server
+     * naming the feature `invitation-peek` gets the invitation looked up first
+     * (`POST /v1/invitations/peek`; a secret that is no device invitation, a claim, is not looked
+     * up and has no name); a version that cannot be read is not looked up either and has no name.
+     * `who` ({account, name, tenant}) goes to `confirm`, and a browser not signed in gets
+     * `offer(who)`, a promise that resolves true on the person's click: only then is the invitation
+     * redeemed. A link opened by a mail scanner so uses nothing up. Only a version read without the
+     * feature redeems at once, as before. A refused look-up goes to `refused(e, {kept})` before
+     * anything is cleared: `kept` when the browser is signed in or an app runs; a browser signed
+     * in whose app does not run yet starts first (`start()`), then hears of the refusal.
+     *
+     * `live()` is false once a newer invitation took over: from then on nothing more is sent,
+     * called or shown for this one, the secret is dropped, and the promise resolves
+     * `{superseded: true}`.
      */
-    async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, offer = null, deviceName = "browser" }) {
+    async invite(secret, { confirm, running = () => false, clear = () => {}, loading = () => {}, start, refused, offer = null, deviceName = "browser", live = () => true }) {
       history.replaceState(null, "", location.pathname + location.search);
+      const gone = () => { secret = null; return { superseded: true }; };
       const probe = await Promise.resolve().then(() => fetch(`${base}/v1/me`, { credentials: "same-origin", headers: headers() }))
         .then((r) => (r.ok ? "in" : r.status === 401 ? "out" : "unknown"), () => "unknown");
+      if (!live()) return gone();
       const signedIn = probe === "in" || (probe === "unknown" && running());
       const post = (path, body) => fetch(`${base}${path}`, {
         method: "POST", credentials: "same-origin",
         headers: { ...headers(), "Content-Type": "application/json", "X-I3cm-Request": "1" },
         body: JSON.stringify(body),
       });
+      // a refused look-up: nothing was cleared; a signed-in browser starts as it would without the link
+      const lookUpRefused = async (e) => {
+        secret = null;
+        if (probe === "in" && !running()) { const started = await start(); if (!live()) return { superseded: true }; refused(e, { kept: true }); return { refused: true, started }; }
+        refused(e, { kept: signedIn || running() });
+        return { refused: true };
+      };
       let who = null;
-      if (offer && await peekable()) {
-        who = { account: null, name: null, tenant: null };
-        if (secret.startsWith(INVITATION_PREFIX)) {
-          let r;
+      if (offer) {
+        const peek = await peekable();
+        if (!live()) return gone();
+        if (peek !== "no") who = { account: null, name: null, tenant: null };
+        if (peek === "yes" && secret.startsWith(INVITATION_PREFIX)) {
+          let r, answer;
           try { r = await post("/v1/invitations/peek", { secret }); }
-          catch (e) { refused(new NetworkError(e)); return { refused: true }; }
-          if (!r.ok) { refused(await ApiError.from(r)); return { refused: true }; }
-          let answer;
-          try { answer = await r.json(); } catch (e) { refused(e); return { refused: true }; }
+          catch (e) { if (!live()) return gone(); return lookUpRefused(new NetworkError(e)); }
+          if (!live()) return gone();
+          if (!r.ok) { const e = await ApiError.from(r); if (!live()) return gone(); return lookUpRefused(e); }
+          try { answer = await r.json(); } catch (e) { if (!live()) return gone(); return lookUpRefused(e); }
+          if (!live()) return gone();
           who = whoOf(answer);
         }
       }
-      if (signedIn && !confirm(who)) return running() ? { declined: true } : { declined: true, started: await start() };
+      if (signedIn && !confirm(who)) { secret = null; return running() ? { declined: true } : { declined: true, started: await start() }; }
       if (signedIn || running()) clear();
       // not signed in: redeemed only on the person's click; a page left without it keeps nothing
-      if (who && !signedIn && !(await offer(who))) return { left: true };
+      if (who && !signedIn) {
+        const clicked = await offer(who);
+        if (!live()) return gone();
+        if (!clicked) { secret = null; return { left: true }; }
+      }
       loading();
-      let r;
-      try { r = await post("/v1/invitations/redeem", { secret, deviceName, replace: signedIn }); }
-      catch (e) { refused(new NetworkError(e)); return { refused: true }; }
-      if (!r.ok) { refused(await ApiError.from(r)); return { refused: true }; }
+      let r, sent;
+      // the body is written now; the secret is held no longer than that
+      try { sent = post("/v1/invitations/redeem", { secret, deviceName, replace: signedIn }); } catch (e) { sent = Promise.reject(e); }
+      secret = null;
+      try { r = await sent; }
+      catch (e) { if (!live()) return gone(); refused(new NetworkError(e)); return { refused: true }; }
+      if (!live()) return gone();
+      if (!r.ok) { const e = await ApiError.from(r); if (!live()) return gone(); refused(e); return { refused: true }; }
       return { started: await start() };
     },
   };
