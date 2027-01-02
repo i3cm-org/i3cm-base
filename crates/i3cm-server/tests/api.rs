@@ -4386,6 +4386,76 @@ async fn redeem_attempts_are_limited() {
     assert_eq!(redeem(&env, "inv_wrong", &ip).await.0, 401);
 }
 
+async fn peek(env: &Env, secret: &str, ip: &str) -> (u16, Value) {
+    let (st, _, v) = raw(env, "POST", "/v1/invitations/peek", Some(json!({"secret": secret})), None, None, true, ip).await;
+    (st, v)
+}
+
+#[tokio::test]
+async fn an_invitation_is_looked_up_without_redeeming_it() {
+    let env = env().await;
+    let ip = some_ip();
+    let (lea_id, lea) = env.person("lea-peek", &[]).await;
+    let lea_token = lea.issue_token(None, None, None).await.unwrap().token;
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    let secret = inv["secret"].as_str().unwrap().to_string();
+    // without the request header: refused
+    let (st, _, v) = raw(&env, "POST", "/v1/invitations/peek", Some(json!({"secret": secret})), None, None, false, &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (400, Some("auth.request_header_missing")));
+    // whom it signs in, twice: nothing is used up, no cookie is set
+    for _ in 0..2 {
+        let (st, h, v) = raw(&env, "POST", "/v1/invitations/peek", Some(json!({"secret": secret})), None, None, true, &ip).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(h.get("set-cookie").is_none(), "no cookie");
+        assert_eq!(v["account"], json!(lea_id), "{v}");
+        assert_eq!(v["displayName"], json!("Lea lea-peek"), "{v}");
+        assert_eq!(v["tenant"]["id"], json!(env.init.tenant), "{v}");
+        assert!(v["tenant"]["name"].as_str().is_some_and(|n| !n.is_empty()), "{v}");
+        assert!(!v.to_string().contains("bt_") && v.get("device").is_none(), "{v}");
+    }
+    // the invitation still redeems once
+    let (st, _, v) = redeem(&env, &secret, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    // used, expired, revoked, unknown, a claim and an agent's invitation answer alike
+    let mut gone = vec![secret.clone(), "inv_nothing".to_string(), "claim_nothing".to_string()];
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE t_base_invitation SET \"expiresAt\" = now() - interval '1 second' WHERE object_id=$1 AND valid_to IS NULL",
+            &[&Uuid::parse_str(inv["id"].as_str().unwrap()).unwrap()],
+        )
+        .await
+        .unwrap();
+    gone.push(inv["secret"].as_str().unwrap().to_string());
+    let (_, inv) = invite(&env, &lea_token, None).await;
+    let (st, _, _) =
+        raw(&env, "DELETE", &format!("/v1/invitations/{}", inv["id"].as_str().unwrap()), None, Some(&lea_token), None, false, &ip).await;
+    assert_eq!(st, 200);
+    gone.push(inv["secret"].as_str().unwrap().to_string());
+    env.admin.assign("base:agentInviter", lea_id).await.unwrap();
+    let (st, _, agent) =
+        raw(&env, "POST", "/v1/agent-invitations", Some(json!({"label": "peek agent", "mode": "own"})), Some(&lea_token), None, false, &ip)
+            .await;
+    assert_eq!(st, 200, "{agent}");
+    gone.push(agent["secret"].as_str().unwrap().to_string());
+    for g in &gone {
+        let (st, v) = peek(&env, g, &some_ip()).await;
+        assert_eq!((st, v["error_id"].as_str()), (404, Some("invitation.unknown")), "{g}: {v}");
+        assert_eq!(v.as_object().map(|o| o.contains_key("account")), Some(false), "{v}");
+    }
+    // peek and redeem count against one limit per address
+    let ip = some_ip();
+    for _ in 0..5 {
+        assert_eq!(peek(&env, "inv_wrong", &ip).await.0, 404);
+        assert_eq!(redeem(&env, "inv_wrong", &ip).await.0, 401);
+    }
+    let (st, v) = peek(&env, "inv_wrong", &ip).await;
+    assert_eq!((st, v["error_id"].as_str()), (429, Some("invitation.rate_limited")), "{v}");
+}
+
 #[tokio::test]
 async fn device_names_and_numbers_are_limited() {
     let env = env().await;

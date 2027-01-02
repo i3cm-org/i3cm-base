@@ -336,6 +336,7 @@ pub const FEATURES: &[&str] = &[
     "host-trust-audit",
     "install-dry-run",
     "install-objects",
+    "invitation-peek",
     "keys-by-prefix",
     "keys-reload",
     "link-replace",
@@ -659,6 +660,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/agent-invitations/{id}/assignments/{a}", delete(agents::remove))
         .route("/v1/invitations", post(session::invite).get(session::invitations))
         .route("/v1/invitations/redeem", post(session::redeem))
+        .route("/v1/invitations/peek", post(session::peek))
         .route("/v1/invitations/{id}", delete(session::revoke_invitation))
         .route("/v1/devices", get(session::devices))
         .route("/v1/devices/{id}", delete(session::revoke_device))

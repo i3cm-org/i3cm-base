@@ -4,6 +4,16 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
+## Unreleased
+
+### Added
+
+- `POST /v1/invitations/peek {"secret"}` (kernel feature `invitation-peek`) names whom an open
+  device invitation signs in (account, display name, tenant) without redeeming it, so a user
+  interface can redeem only on a click and a mail scanner opening the link uses nothing up. Every
+  secret that would not redeem answers alike (404 `invitation.unknown`); it counts against the
+  redeem limit.
+
 ## 0.13.0-beta.7 (2027-01-02)
 
 Pre-release of milestone 0.13, the seventh beta. The latest stable release stays 0.12.10. It makes

@@ -57,6 +57,15 @@ pub struct InvitationInfo {
     pub state: String,
 }
 
+/// Whom an open invitation signs in ([`Store::peek_invitation`]).
+#[derive(Debug, Clone)]
+pub struct Peeked {
+    pub account: Uuid,
+    pub display_name: String,
+    pub tenant: Uuid,
+    pub tenant_name: String,
+}
+
 /// A redeemed invitation: the new device and its token (the token goes into the cookie only).
 #[derive(Debug, Clone)]
 pub struct Redeemed {
@@ -286,6 +295,44 @@ impl Store {
             }
             _ => Err(BaseError::not_found("invitation.not_found", "not allowed or not found").with("id", id.to_string())),
         }
+    }
+
+    /// Whom an open device invitation signs in, without redeeming it: the account, a name to show
+    /// (first and last name of its person, else its login) and the tenant. Any secret that would
+    /// not redeem to a device (unknown, used, revoked, expired, a claim, an agent's invitation)
+    /// answers alike, `invitation.unknown`, with one statement either way.
+    pub async fn peek_invitation(&self, secret: &str) -> Result<Peeked> {
+        let hash = hash_token(secret.trim());
+        let account = crate::schema::type_table(self.model.require_type("base:Account")?);
+        let person = crate::schema::type_table(self.model.require_type("base:Person")?);
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                &format!(
+                    "SELECT i.account, i.tenant_id, t.name, p.\"firstName\", p.\"lastName\", a.\"login\" \
+                     FROM token_hash h JOIN {INVITATIONS} i ON i.tenant_id=h.tenant_id AND i.id=h.object_id AND i.hash=h.hash \
+                     JOIN tenant t ON t.id=i.tenant_id \
+                     LEFT JOIN {account} a ON a.tenant_id=i.tenant_id AND a.object_id=i.account AND a.valid_to IS NULL \
+                     LEFT JOIN {person} p ON p.tenant_id=i.tenant_id AND p.object_id=i.account AND p.valid_to IS NULL \
+                     WHERE h.hash=$1 AND h.kind='invitation' AND i.used_at IS NULL AND i.revoked_at IS NULL \
+                     AND i.expires_at > now() AND NOT i.claim AND i.kind='device'"
+                ),
+                &[&hash],
+            )
+            .await
+            .map_err(db)?;
+        let Some(r) = row.filter(|_| secret.trim().starts_with(INVITATION_PREFIX)) else {
+            return Err(BaseError::not_found("invitation.unknown", "no open invitation with this secret"));
+        };
+        let (first, last, login): (Option<String>, Option<String>, Option<String>) = (r.get(3), r.get(4), r.get(5));
+        let name =
+            [first, last].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        Ok(Peeked {
+            account: r.get(0),
+            display_name: if name.is_empty() { login.unwrap_or_default() } else { name },
+            tenant: r.get(1),
+            tenant_name: r.get(2),
+        })
     }
 
     /// Redeem an invitation for a new device: exactly once, also under concurrent attempts.

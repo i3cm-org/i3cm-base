@@ -156,6 +156,12 @@ token cannot be revoked (`tenant.last_admin`). A deactivated or deleted account 
 (`invitation.inactive`: activate it first); agent and drone accounts get tokens instead
 (`invitation.not_human`).
 
+A link is used up by the first browser that redeems it. Some mail filters open every link of a mail
+in a real browser before the person sees it. The web interface therefore shows whom a link signs in
+and redeems it only on a click (kernel feature `invitation-peek`). If a link is reported as already
+used although the person never clicked it, look at the person's devices (`GET /v1/devices?account=<id>`),
+revoke the one they do not know (`DELETE /v1/devices/{id}`), and send a new invitation.
+
 ### A tenant the operator created for you
 
 When the operator of the instance creates your tenant through the operator routes, no start token
