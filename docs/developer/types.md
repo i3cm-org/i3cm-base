@@ -420,7 +420,8 @@ running as a carrier of the module on a room that very carrier created. Outside 
 is one the module declares and has not retired (`room.kind_unknown`, `room.kind_retired`), the
 room's protection holds as for any write (`room.protected`), and the change is a version of the
 room like any update. Anyone else outside a hook, another carrier of the module included, and a
-room someone else created are refused with `room.kind_fixed`, as is a kind of another module.
+room someone else created are refused with `room.kind_fixed`; a kind of another module is
+`room.kind_foreign` for module code, as in a hook.
 An update that names the kind a room has (or no kind for
 a room without one) and nothing else (empty types aside) changes nothing: it writes no version and
 needs no right beyond reading the room. An unknown kind is `room.kind_unknown`, a retired one (`retired: true`) is

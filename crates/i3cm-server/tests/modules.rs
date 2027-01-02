@@ -11231,6 +11231,44 @@ fn module_code_seats_and_hears_of_seating() {
     });
 }
 
+/// A lifecycle hook that gives a room its kind where the room itself is protected fails with
+/// `room.protected`: the sync reports it and the room keeps no kind; lifted, the next sync gives it.
+#[test]
+fn a_lifecycle_hook_gives_no_kind_to_a_protected_room() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, v) = e.op("seats", json!({"action": "plain", "name": "shut"})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["r"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "types": {"example:Template": {"purpose": "desk-kind-force", "title": room}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        let upgrade = || async {
+            c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+            e.store.sync_modules(e.tenant).await.unwrap()
+        };
+        let s = upgrade().await;
+        let err = s.failed.iter().find(|x| x.params.get("module") == Some(&json!("example"))).unwrap_or_else(|| panic!("{s:?}"));
+        assert_eq!((err.error_id.as_str(), err.params.get("room")), ("room.protected", Some(&json!(room))), "{err:?}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["kind"], Value::Null, "{v}");
+        // lifted: the next sync runs the hook again and gives the kind
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/unprotect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = upgrade().await;
+        assert!(s.failed.is_empty(), "{s:?}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["kind"], "example:desk", "{v}");
+    });
+}
+
 /// A room kind given later (kernel feature `room-kind-later`): the module's carrier `desk` makes
 /// rooms without a kind, and gives one of them the kind `example:desk` from its operation, once.
 /// The `upgrade` hook gives the noted rooms the kind, but asks `room-protection` first, passes over

@@ -365,6 +365,13 @@ impl Guest for Example {
                         ops.push(json!({ "op": "delete", "id": id }));
                     }
                 }
+                // one with purpose `desk-kind-force` without asking first (tests: the protection
+                // refuses the hook)
+                #[cfg(feature = "v13")]
+                for t in find("desk-kind-force")? {
+                    let Some(room) = template_title(&t) else { continue };
+                    conn.impersonate("desk")?.order(&desk_kind(&room).to_string())?;
+                }
                 let log = format!("{on} {} -> {}", args["from"].as_str().unwrap_or("-"), args["to"].as_str().or(args["version"].as_str()).unwrap_or("-"));
                 match find("setup-log")?.first().and_then(|n| n["id"].as_str().map(str::to_string)) {
                     Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),

@@ -455,7 +455,8 @@ impl Env {
 /// Outside a lifecycle hook (`room-kind-later`) the carrier of the kind's module gives a room it
 /// created itself, and that has no kind yet, the kind: from its own code, with a version like any
 /// update, under the room's protection. The kind stays fixed then; a room someone else created,
-/// a retired, unknown or other module's kind, and anyone but that carrier are refused.
+/// a retired, unknown or other module's kind (`room.kind_foreign`), and anyone but that carrier
+/// are refused.
 #[tokio::test]
 async fn the_carrier_gives_its_own_room_a_kind_later() {
     let env = env().await;
@@ -489,7 +490,7 @@ async fn the_carrier_gives_its_own_room_a_kind_later() {
     let own = plain("sx:desk").await;
     assert_eq!(env.as_module(vec![set(own, "sx:old")]).await.err(), Some("room.kind_retired".into()));
     assert_eq!(env.as_module(vec![set(own, "sx:nothing")]).await.err(), Some("room.kind_unknown".into()));
-    assert_eq!(env.as_module(vec![set(own, "sy:tray")]).await.err(), Some("room.kind_fixed".into()));
+    assert_eq!(env.as_module(vec![set(own, "sy:tray")]).await.err(), Some("room.kind_foreign".into()), "as in a hook");
     // anyone but the carrier that created it: another carrier, the guardian
     assert_eq!(env.as_carrier("sx:mover", vec![set(own, "sx:mailbox")]).await.err(), Some("room.kind_fixed".into()));
     let mut o = Order::new();

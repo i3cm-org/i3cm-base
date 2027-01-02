@@ -1146,24 +1146,34 @@ impl Exec<'_> {
     /// coincident structure where the kind has `folder` (`room.kind_needs_folder`). `created`: the
     /// room is created now; else the kind is set later, once, in a lifecycle hook of the kind's
     /// module or, outside one, by a carrier of that module on a room that carrier created itself
-    /// (`room.kind_fixed` for anyone else), and for a kind with `folder` the room becomes a
-    /// coincident structure.
+    /// (`room.kind_fixed` for anyone else, `room.kind_foreign` for module code of another
+    /// module), and for a kind with `folder` the room becomes a coincident structure.
     pub(super) async fn check_room_kind(&self, room: Uuid, kind: &str, folder: bool, created: bool) -> Result<()> {
         let unknown = || BaseError::invalid("room.kind_unknown", "no active module declares this room kind").with("kind", kind);
         let (module, def): (String, RoomKindDef) = match self.m.room_kind(kind) {
             Some((m, k)) if !self.ctx.inactive.contains(&m.name) => (m.name.clone(), k.clone()),
             _ => return Err(unknown()),
         };
-        if !created && !self.lifecycle && !self.ctx.subject.kernel() && !self.own_room_of_carrier(room, &module).await? {
-            return Err(room_kind_fixed(room).hint(
-                "an existing room without a kind takes one in a lifecycle hook of the kind's module, \
-                 or from the module's carrier that created the room",
-            ));
-        }
-        if !self.ctx.subject.kernel() && !self.carrier_of(&module).await? {
-            return Err(BaseError::conflict("room.kind_foreign", "only a carrier of the kind's module gives a room its kind")
+        let foreign = || {
+            BaseError::conflict("room.kind_foreign", "only a carrier of the kind's module gives a room its kind")
                 .with("kind", kind)
-                .with("room", room.to_string()));
+                .with("room", room.to_string())
+        };
+        let carrier = self.ctx.subject.kernel() || self.carrier_of(&module).await?;
+        if !created && !self.lifecycle && !self.ctx.subject.kernel() {
+            // module code of another module: the kind is foreign to it, as in a hook
+            if !carrier && (self.ctx.module_code.is_some() || self.ctx.order.module.is_some()) {
+                return Err(foreign());
+            }
+            if !carrier || !self.created_by_caller(room).await? {
+                return Err(room_kind_fixed(room).hint(
+                    "an existing room without a kind takes one in a lifecycle hook of the kind's module, \
+                     or from the module's carrier that created the room",
+                ));
+            }
+        }
+        if !carrier {
+            return Err(foreign());
         }
         if def.retired {
             return Err(BaseError::conflict("room.kind_retired", "the room kind is retired: no room takes it any more").with("kind", kind));
@@ -1176,12 +1186,8 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Whether the caller is a carrier of `module` running that module's code and created room
-    /// `room` itself (the room's creator is the caller's account).
-    async fn own_room_of_carrier(&self, room: Uuid, module: &str) -> Result<bool> {
-        if !self.carrier_of(module).await? {
-            return Ok(false);
-        }
+    /// Whether the caller created room `room` itself (the room's creator is the caller's account).
+    async fn created_by_caller(&self, room: Uuid) -> Result<bool> {
         let by: Option<Uuid> = self
             .tx
             .query_opt("SELECT created_by FROM object WHERE tenant_id=$1 AND id=$2", &[&self.tenant(), &room])

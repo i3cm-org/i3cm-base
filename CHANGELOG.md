@@ -13,7 +13,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   protection is lifted, without a new version. Only a declared kind that is not retired; the room's
   protection holds (`room.protected`), the kind stays fixed once set, and the change is a version
   like any update. Anyone else outside a hook, and a room someone else created, are refused with
-  `room.kind_fixed` as before. Feature `room-kind-later` in `GET /v1/version`.
+  `room.kind_fixed` as before; module code giving a kind of another module gets
+  `room.kind_foreign`, as in a hook. Feature `room-kind-later` in `GET /v1/version`.
 - **Fixed: giving a room its kind passed over the room's own protection.** An `update` that gave a
   protected room without a kind its kind (in a lifecycle hook) went through where only the room
   itself, not a room above it, was protected. It is now refused with `room.protected` (`art`
