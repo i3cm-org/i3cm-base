@@ -269,7 +269,9 @@ struct Mods {
 
 /// What this kernel offers, for tools that start or drive it (`GET /v1/version`): `solo-http`
 /// (sign-in over local HTTP on a single-user installation), `cli-out` (`--out` of the command
-/// line), `host-objects` (hosts, deployments and the bridge for drone tokens), `install-objects`
+/// line), `hook-report` (the `report` of a lifecycle hook's last answer, logged and in the
+/// module's entry `modules` of the sync report), `host-objects` (hosts, deployments and the
+/// bridge for drone tokens), `install-objects`
 /// (the catalog and installs through objects), `install-dry-run` (`?dry_run=true` on
 /// `POST /v1/installs` and `POST /v1/operator/modules/install`: every check, nothing kept, per
 /// tenant a report `{changes, withdraws, warnings}`), `operator-tenant` (operator tenant,
@@ -328,6 +330,7 @@ pub const FEATURES: &[&str] = &[
     "folder-supertype",
     "folders",
     "get-with",
+    "hook-report",
     "host-objects",
     "host-room-protection",
     "host-trust-audit",

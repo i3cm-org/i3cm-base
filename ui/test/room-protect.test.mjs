@@ -96,6 +96,10 @@ test("roomTitle, roomTypes and isRoomEntry: module types that are rooms count, a
   assert.equal(roomTitle({ id: "x", displayName: R }), null, "any UUID is no title");
   assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "Archiv" } }] }), "Archiv", "the room's name, not its display name");
   assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "" } }] }), "Raum Archiv", "no name: the display name");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { kind: null } }, { type: "base:Structure", attributes: { name: "Archiv" } }] }), "Archiv", "the name as the kernel sends it: in the part base:Structure");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Structure", attributes: { name: "" } }] }), "Raum Archiv", "an empty name there: the display name");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "Alt" } }, { type: "base:Structure", attributes: { name: "Archiv" } }] }), "Archiv", "both carry a name: base:Structure first");
+  assert.equal(roomTitle({ id: "x", displayName: "Raum Archiv", parts: [{ type: "base:Structure", attributes: { name: "X" } }, { type: "base:Room", attributes: { name: "Archiv" } }] }), "Archiv", "the id there: the name of base:Room");
   assert.equal(roomTitle({ id: TOP, displayName: TOP, types: [{ type: "p:Project", implied: false, displayName: "Project" }] }), "Project", "then the type's name");
   assert.equal(roomTitle({ id: TOP, displayName: "Top room" }), "Top room");
   const rooms = roomTypes({ types: [
@@ -864,11 +868,11 @@ test("<base-room-protect>: German texts through t", async () => {
 
 test("the frame: the block in the Details of a room, the marks in the trees, no new showing of the node after a change", () => {
   const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
-  assert.match(frame, /return el\("div", \{\}, box, protection\.box, seats\.box\);/);
+  assert.match(frame, /return el\("div", \{\}, guarded\.box, box, protection\.box, seats\.box\);/);
   assert.match(frame, /typesOfObject\(o\)\.some\(\(t\) => rooms\.has\(t\)\)/, "module room types count in the Details");
   assert.match(frame, /catalogOnce\(\)\.then\(roomTypes/);
   assert.match(frame, /roomMarks\.mark\(item, entry\);/);
-  assert.match(frame, /querySelectorAll\("base-room-seats, base-room-protect"\)/);
+  assert.match(frame, /querySelectorAll\("base-room-seats, base-room-protect, base-protected-by"\)/);
   assert.match(frame, /protection\.disabled\(true\)/, "no change of the protection while a form is open");
   // the frame's listener: the protection is handled before the early returns, and the tree is not read again
   const h = frame.slice(frame.indexOf('document.addEventListener("i3cm-changed"'));

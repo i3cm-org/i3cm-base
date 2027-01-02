@@ -424,6 +424,12 @@ pub const HINTS: &[(&str, &str)] = &[
         "install.supertype_changed",
         "keep the supertypes (extends) of a type that has objects (only base:Folder may be added on top); for data the existing objects need, declare a new type with @requires and attach it in the module's upgrade hook",
     ),
+    ("install.no_version", "pack the module again with a version (module.version in module.ts, or the version given to pack)"),
+    (
+        "install.version_mismatch",
+        "name the package file <module>-<version>.tar.gz with the version its module.json declares, or pack it again with that version; for a registry entry, ask the registry's publisher to correct it",
+    ),
+    ("install.name_mismatch", "ask the registry's publisher to correct the entry: it names another module than its package holds"),
     (
         "install.rate",
         "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",

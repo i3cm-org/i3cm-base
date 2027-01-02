@@ -1385,7 +1385,7 @@ customElements.define("test-picker", TestPicker);
   assert.deepEqual(compileUi("test", dir).issues.map((i) => [i.error_id, i.line]), [["ui.compile_error", 2], ["ui.compile_error", 3]]);
 });
 
-test("pack: module.json names the version module.ts declares, else the package's", () => {
+test("pack: module.json names the package's version, else the one module.ts declares", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pver-"));
   fs.cpSync(uiRepo, repo, { recursive: true });
   const ts = path.join(repo, "i3cm/module.ts");
@@ -1393,6 +1393,15 @@ test("pack: module.json names the version module.ts declares, else the package's
   const out = fs.mkdtempSync(path.join(os.tmpdir(), "typecat-pverout-"));
   pack({ typesDir, repo, out });
   assert.ok(fs.existsSync(path.join(out, "test-0.2.0.tar.gz")), "without --version the declared one");
+  const partOf = (file) => JSON.parse(new Map(untar(zlib.gunzipSync(fs.readFileSync(path.join(out, file))))).get("module.json").toString("utf8"));
+  assert.equal(partOf("test-0.2.0.tar.gz").modules[0].version, "0.2.0");
+  // another --version: file name, registry entry and module.json name it, with a warning
+  const e = pack({ typesDir, repo, version: "0.3.0", out });
+  assert.equal(partOf("test-0.3.0.tar.gz").modules[0].version, "0.3.0", "the kernel reads the version from module.json");
+  assert.equal(e.version, "0.3.0");
+  assert.deepEqual(e.warnings.map((w) => [w.error_id, w.params.declared, w.params.version]), [["pack.version_differs", "0.2.0", "0.3.0"]]);
+  // the same version: no warning
+  assert.deepEqual(pack({ typesDir, repo, version: "0.2.0", out }).warnings, []);
 });
 
 // ---- default views and icons ----

@@ -468,6 +468,218 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
     });
 }
 
+/// A lifecycle hook's `report` (feature `hook-report`): the report of the hook's last answer is
+/// the module's entry in the sync report, with hook and versions; reports of earlier sections are
+/// ignored; a report above 16 KiB is kept as a marker. A hook without a report leaves no entry.
+#[test]
+fn lifecycle_hook_report_reaches_the_sync_report() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        let upgrade = || {
+            let (e, c) = (&e, &c);
+            async move {
+                c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+                let s = e.store.sync_modules(e.tenant).await.unwrap();
+                assert!(s.failed.is_empty(), "{s:?}");
+                assert!(s.changes.iter().any(|x| x == "example: version 1.1.0 after 0.9.0"), "{:?}", s.changes);
+                s
+            }
+        };
+        // no report: no entry, and no `modules` in the report
+        let s = upgrade().await;
+        assert!(s.modules.is_empty(), "{s:?}");
+        assert!(s.report().get("modules").is_none(), "{}", s.report());
+        assert!(serde_json::to_value(&s).unwrap().get("modules").is_none());
+        // a run in sections resumed after a restart: the reports its marker carries (of the hooks
+        // that ended before) reach the entry
+        let marker = json!({"op": "setup", "on": "upgrade", "state": 1, "section": 1,
+            "params": {"on": "upgrade", "module": "example", "from": "0.9.0", "to": "1.1.0"},
+            "reports": [{"op": "earlier", "report": {"n": 1}}]});
+        e.store.mark_sections(&**c, e.tenant, "example", Some(&marker)).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(s.changes.iter().any(|x| x == "example: lifecycle hook continued in sections"), "{:?}", s.changes);
+        assert_eq!(
+            s.modules.get("example"),
+            Some(&json!({"hook": "upgrade", "from": "0.9.0", "to": "1.1.0", "report": {"n": 1}})),
+            "{s:?}"
+        );
+        // the hook reports: the module's entry names hook, versions and the report
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "types": {"example:Template": {"title": "small", "purpose": "report"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let report_id = v["created"]["r"].as_str().unwrap().to_string();
+        let s = upgrade().await;
+        let entry = json!({"hook": "upgrade", "from": "0.9.0", "to": "1.1.0", "report": {"on": "upgrade", "created": 0, "section": 0}});
+        assert_eq!(s.modules.get("example"), Some(&entry), "{s:?}");
+        assert_eq!(s.report()["modules"]["example"], entry, "{}", s.report());
+        assert_eq!(serde_json::to_value(&s).unwrap()["modules"]["example"], entry);
+        // in sections: only the last answer's report counts
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Template": {"title": "3", "purpose": "sections"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let sections_id = v["created"]["s"].as_str().unwrap().to_string();
+        let s = upgrade().await;
+        assert_eq!(s.modules["example"]["report"], json!({"on": "upgrade", "created": 0, "section": 2}), "{s:?}");
+        // reports in the earlier sections only, none in the last answer: no entry
+        let title = |t: &'static str| {
+            let (e, id) = (&e, report_id.clone());
+            async move {
+                let (code, v) =
+                    e.post("/v1/orders", json!({"ops": [{"op": "update", "id": id, "types": {"example:Template": {"title": t}}}]})).await;
+                assert_eq!(code, 200, "{v}");
+            }
+        };
+        title("early").await;
+        let s = upgrade().await;
+        assert!(s.modules.is_empty(), "{s:?}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": sections_id}]})).await;
+        assert_eq!(code, 200, "{v}");
+        // a failed sync has no entry, and nothing of it reaches the next one
+        title("small").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "x", "types": {"example:Template": {"title": "stop", "purpose": "refuse"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let refuse_id = v["created"]["x"].as_str().unwrap().to_string();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.iter().any(|x| x.error_id == "example.setup_refused"), "{s:?}");
+        assert!(s.modules.is_empty() && s.report().get("modules").is_none(), "{s:?}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": refuse_id}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = upgrade().await;
+        assert_eq!(s.modules.get("example"), Some(&entry), "{s:?}");
+        assert_eq!(s.modules.len(), 1, "{s:?}");
+        // too large: the marker with the size instead
+        title("big").await;
+        let s = upgrade().await;
+        let r = &s.modules["example"]["report"];
+        assert_eq!(r["truncated"], json!(true), "{r}");
+        let bytes = r["bytes"].as_u64().unwrap();
+        assert!(bytes > i3cm_store::tenant::MAX_HOOK_REPORT as u64 && bytes > 20 * 1024, "{r}");
+        assert_eq!(r.as_object().unwrap().len(), 2, "nothing of the report itself: {r}");
+        assert_eq!(s.modules["example"]["hook"], "upgrade");
+        // the same version again: no hook, no entry
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.modules.is_empty(), "{s:?}");
+    });
+}
+
+/// The example's catalog with its module changed by `edit`, written as `file` beside it.
+fn example_variant(file: &str, edit: &dyn Fn(&mut Value)) -> PathBuf {
+    let (model, _) = example();
+    let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+    let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+    edit(ex);
+    let p = model.with_file_name(file);
+    std::fs::write(&p, cat.to_string()).unwrap();
+    p
+}
+
+/// Two `upgrade` hooks, the second in sections: the first one's report rides in the marker the
+/// kernel writes at the second one's section; when the second section fails, the retry resumes
+/// and the entry still has the first hook's report. Module code never gets the carried reports
+/// (the example's hooks fail when they see them).
+#[test]
+fn a_report_before_a_hook_in_sections_survives_its_failure() {
+    rt().block_on(async {
+        let p = example_variant("catalog-hook-report-sections.json", &|ex| {
+            let ops = ex["operations"].as_array_mut().unwrap();
+            let mut op = ops.iter().find(|o| o["name"] == "setup").unwrap().clone();
+            op["name"] = json!("sectionsThenFail");
+            ops.push(op);
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            let mut h = hooks.iter().find(|h| h["on"] == "upgrade" && h["op"] == "setup").unwrap().clone();
+            h["op"] = json!("sectionsThenFail");
+            hooks.push(h);
+        });
+        let e = Env::with_catalog(&p, &db_named("hook_report_sections")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "types": {"example:Template": {"title": "small", "purpose": "report"}}},
+                    {"op": "create", "ref": "f", "types": {"example:Template": {"title": "fail", "purpose": "fail-section"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let fail = v["created"]["f"].as_str().unwrap().to_string();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        // the second hook's second section fails: no entry; its first section is committed
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.iter().any(|x| x.error_id == "example.section_failed"), "{s:?}");
+        assert!(s.modules.is_empty(), "{s:?}");
+        let marker: Option<Value> =
+            c.query_one("SELECT sections FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
+        let marker = marker.expect("the marker of the section that was committed");
+        assert_eq!(marker["op"], "sectionsThenFail", "{marker}");
+        assert_eq!(marker["reports"][0]["op"], "setup", "the kernel wrote the first hook's report into it: {marker}");
+        // the cause gone, the retry resumes the second hook and reports the first one's report
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": fail}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "module code got no reports: {s:?}");
+        assert!(s.changes.iter().any(|x| x == "example: lifecycle hook continued in sections"), "{:?}", s.changes);
+        let entry = json!({"hook": "upgrade", "from": "0.9.0", "to": "1.1.0", "report": {"on": "upgrade", "created": 0, "section": 0}});
+        assert_eq!(s.modules.get("example"), Some(&entry), "{s:?}");
+    });
+}
+
+/// The report of an `activate` hook is in the activation's answer (`hookReport`, `from` null);
+/// a hook whose operation is marked `secretResult` gives no report.
+#[test]
+fn activation_answers_the_hook_report_and_a_secret_result_gives_none() {
+    rt().block_on(async {
+        let variant = example_variant;
+        // a version with `report` in it asks the example's setup for a report at activation
+        let p = variant("catalog-hook-report.json", &|ex| ex["version"] = json!("1.1.0-report"));
+        let e = Env::with_catalog(&p, &db_named("hook_report_activate")).await;
+        let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let r = &v["hookReport"];
+        assert_eq!((&r["hook"], &r["from"], &r["to"]), (&json!("activate"), &Value::Null, &json!("1.1.0-report")), "{v}");
+        assert_eq!(r["report"]["on"], "activate", "{v}");
+        assert!(r["report"]["created"].as_u64().unwrap() >= 1, "{v}");
+        // marked `secretResult`: neither the activation nor a sync names a report
+        let p = variant("catalog-hook-secret.json", &|ex| {
+            ex["version"] = json!("1.1.0-report");
+            let op = ex["operations"].as_array_mut().unwrap().iter_mut().find(|o| o["name"] == "setup").unwrap();
+            op["secretResult"] = json!(true);
+        });
+        let e = Env::with_catalog(&p, &db_named("hook_report_secret")).await;
+        let (code, v) = e.post("/v1/modules/example/activate", json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("hookReport").is_none(), "{v}");
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "create", "types": {"example:Template": {"title": "small", "purpose": "report"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert!(s.changes.iter().any(|x| x.starts_with("example: version 1.1.0-report after 0.9.0")), "{:?}", s.changes);
+        assert!(s.modules.is_empty(), "{s:?}");
+    });
+}
+
 /// `_written` of an operation names only what the caller may read: objects and links the module
 /// wrote as its carrier count in `hidden` for a caller who cannot read them.
 #[test]
@@ -951,6 +1163,29 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
             assert_eq!((code_dry, &dry["error_id"]), (code, &real["error_id"]), "{b}: {dry} / {real}");
             assert_ne!(code, 200, "{real}");
         }
+        // a registry entry naming another version than the package's module.json: refused with its id
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "example", "version": "0.6.1", "requires": ["base"], "sha256": entry["sha256"],
+            "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
+        }]}).to_string()).unwrap();
+        for q in ["?dry_run=true", ""] {
+            let (code, v) = install(q, json!({"name": "example", "version": "0.6.1"})).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("install.version_mismatch")), "{q}: {v}");
+            assert!(v["description"].as_str().is_some_and(|d| d.contains("registry entry example@0.6.1") && d.contains("declares 0.6.0")), "{v}");
+        }
+        // a registry entry naming another module than its package holds: refused
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "other", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
+        }]}).to_string()).unwrap();
+        for q in ["?dry_run=true", ""] {
+            let (code, v) = install(q, json!({"name": "other", "version": "0.6.0"})).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("install.name_mismatch")), "{q}: {v}");
+        }
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
+        }]}).to_string()).unwrap();
         let (code, v) = install("?dry_run=maybe", json!({"name": "example"})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("install.bad_dry_run")), "{v}");
         let r = http.post(format!("http://{addr}/v1/operator/modules/install")).bearer_auth("x".repeat(40)).json(&json!({"name": "example", "version": "0.6.0"})).send().await.unwrap();
@@ -5866,38 +6101,91 @@ fn a_container_keeps_an_earlier_installed_package() {
             "{b}"
         );
         // the history row of A's package deleted by hand (A started before): the version the
-        // loaded module declares, never an empty one
+        // loaded module declares (its module.json names the package's version), never an empty one
         c.execute("DELETE FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha(&v1)]).await.unwrap();
         let a = served(mods_a.clone()).await;
-        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("1.1.0"), Some(sha(&v1).as_str())), "declared version: {a}");
+        assert_eq!((a["version"].as_str(), a["sha256"].as_str()), (Some("0.9.0"), Some(sha(&v1).as_str())), "declared version: {a}");
     });
 }
 
-/// The same package installed again under another version name: the history takes the new name.
+/// A module's version comes from its package's `module.json`, never from the file name: a file
+/// named otherwise installs with the declared version, a file named for another version and a
+/// part without a version are refused (dry run too), and an entry an earlier kernel recorded as
+/// 0.0.0 is corrected by installing the same package again.
 #[test]
-fn a_reinstall_under_another_version_updates_the_history() {
-    use i3cm_server::install::{Trust, install_with};
+fn the_version_of_an_install_comes_from_the_package_not_its_file_name() {
+    use i3cm_server::install::{Trust, dry_install_with, install_with};
     use sha2::Digest;
     rt().block_on(async {
         let (_, _) = example();
-        let db = db_named("mhrename_test");
-        let work = std::env::temp_dir().join(format!("i3cm-mhrename-test-{}", uuid::Uuid::new_v4()));
+        let db = db_named("mhversion_test");
+        let work = std::env::temp_dir().join(format!("i3cm-mhversion-test-{}", uuid::Uuid::new_v4()));
         let (v1, key) = example_package(&work.join("v1"), "0.9.0");
         let base = i3cm_server::default_catalog();
         let prod = Trust { keys: vec![key], bound: vec![], allow_unsigned: false };
+        let dev = Trust { allow_unsigned: true, ..Default::default() };
         let mods = work.join("modules");
         std::fs::create_dir_all(&mods).unwrap();
-        install_with(&db, &base, &mods, &v1, &prod).await.unwrap();
-        let renamed = work.join("v1/dist/example-0.9.0-r.tar.gz");
-        std::fs::copy(&v1, &renamed).unwrap();
-        std::fs::copy(v1.with_extension("gz.sig"), renamed.with_extension("gz.sig")).unwrap();
-        install_with(&db, &base, &mods, &renamed, &prod).await.unwrap();
         let (c, conn) = tokio_postgres::connect(&db, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(conn);
         let sha = hex::encode(sha2::Sha256::digest(std::fs::read(&v1).unwrap()));
-        let hv: String =
-            c.query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha]).await.unwrap().get(0);
-        assert_eq!(hv, "0.9.0-r", "a reinstall under another version updates the history");
+        let versions = || {
+            let (c, sha) = (&c, sha.clone());
+            async move {
+                let i: String = c.query_one("SELECT version FROM module_install WHERE name='example'", &[]).await.unwrap().get(0);
+                let h: String = c
+                    .query_one("SELECT version FROM module_install_history WHERE name='example' AND sha256=$1", &[&sha])
+                    .await
+                    .unwrap()
+                    .get(0);
+                (i, h)
+            }
+        };
+        let copy_as = |name: &str| {
+            let p = work.join("v1/dist").join(name);
+            std::fs::copy(&v1, &p).unwrap();
+            std::fs::copy(v1.with_extension("gz.sig"), p.with_extension("gz.sig")).unwrap();
+            p
+        };
+        // a file name that names no version: the version module.json declares
+        let odd = copy_as("build.tar.gz");
+        let r = install_with(&db, &base, &mods, &odd, &prod).await.unwrap();
+        assert!(!r.unchanged, "{r:?}");
+        assert_eq!(versions().await, ("0.9.0".into(), "0.9.0".into()), "stored with the declared version");
+        // the same package under its own name: unchanged
+        assert!(install_with(&db, &base, &mods, &v1, &prod).await.unwrap().unchanged);
+        // a rest after the module's name that is no version names none
+        let latest = copy_as("example-latest.tar.gz");
+        assert!(install_with(&db, &base, &mods, &latest, &prod).await.unwrap().unchanged, "example-latest names no version");
+        // a file name naming another version: refused, nothing changes; a dry run refuses it too
+        let renamed = copy_as("example-0.9.0-r.tar.gz");
+        let e = format!("{:#}", install_with(&db, &base, &mods, &renamed, &prod).await.unwrap_err());
+        assert!(e.starts_with("install.version_mismatch:") && e.contains("0.9.0-r") && e.contains("declares 0.9.0"), "{e}");
+        let sig = std::fs::read_to_string(v1.with_extension("gz.sig")).unwrap();
+        let e = dry_install_with(&db, &base, &mods, &std::fs::read(&v1).unwrap(), Some(sig), "example-1.0.0.tar.gz", &prod)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{e:#}").starts_with("install.version_mismatch:"), "{e:#}");
+        assert_eq!(versions().await, ("0.9.0".into(), "0.9.0".into()), "nothing changed");
+        // an entry an earlier kernel stored as 0.0.0 (package named otherwise): installing the
+        // same package again is no "unchanged" and corrects both the entry and its history
+        c.execute("UPDATE module_install SET version='0.0.0' WHERE name='example'", &[]).await.unwrap();
+        c.execute("UPDATE module_install_history SET version='0.0.0' WHERE name='example'", &[]).await.unwrap();
+        let r = install_with(&db, &base, &mods, &odd, &prod).await.unwrap();
+        assert!(!r.unchanged, "a stored version other than the declared one is written again: {r:?}");
+        assert_eq!(versions().await, ("0.9.0".into(), "0.9.0".into()), "corrected");
+        assert!(install_with(&db, &base, &mods, &odd, &prod).await.unwrap().unchanged);
+        // a module.json without a version: refused (unsigned on development, so the repacked
+        // package is read at all)
+        let files = i3cm_server::install::verify_with(&std::fs::read(&v1).unwrap(), None, &dev).unwrap().0;
+        let mut part: Value = serde_json::from_slice(&files["module.json"]).unwrap();
+        part["modules"][0].as_object_mut().unwrap().remove("version");
+        let none = work.join("none.tar.gz");
+        std::fs::write(&none, repack_with(&std::fs::read(&v1).unwrap(), "module.json", part.to_string().as_bytes())).unwrap();
+        let e = format!("{:#}", install_with(&db, &base, &mods, &none, &dev).await.unwrap_err());
+        assert!(e.starts_with("install.no_version:"), "{e}");
+        assert_eq!(versions().await, ("0.9.0".into(), "0.9.0".into()), "nothing changed");
     });
 }
 
@@ -10600,6 +10888,7 @@ fn module_code_that_does_not_fit_the_kernel_is_refused_at_install_and_left_out_a
         let mut fits: Value = serde_json::from_slice(&files["module.json"]).unwrap();
         fits["modules"][0]["minKernel"] = json!(i3cm_server::install::KERNEL_VERSION);
         fits["modules"][0]["kernelFeatures"] = json!(["module-transactions"]);
+        fits["modules"][0]["version"] = json!("0.9.4");
         let fp = work.join("dist/example-0.9.4.tar.gz");
         std::fs::write(&fp, repack_with(&std::fs::read(&pkg).unwrap(), "module.json", fits.to_string().as_bytes())).unwrap();
         install_with(&db, &base, &mods, &fp, &dev).await.unwrap();

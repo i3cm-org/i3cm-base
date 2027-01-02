@@ -1333,10 +1333,23 @@ pub async fn install(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, key
 /// the transaction; the whole install is tried again after a pause without locks, at most
 /// `ATTEMPTS` times in all, then it fails with `database.schema_busy` and installs nothing.
 pub async fn install_with(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<Installed> {
+    Box::pin(install_path(db_url, base, dir, pkg_path, trust, None)).await
+}
+
+/// [`install_with`], the package's version checked against the file name or, for a package
+/// fetched from the registry, against the registry entry (`entry`: its name and version).
+async fn install_path(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg_path: &Path,
+    trust: &Trust,
+    entry: Option<(&str, &str)>,
+) -> Result<Installed> {
     use i3cm_store::schema_ensure::{ATTEMPTS, is_retryable};
     let mut attempt = 1;
     loop {
-        match Box::pin(install_once(db_url, base, dir, pkg_path, trust)).await {
+        match Box::pin(install_once(db_url, base, dir, pkg_path, trust, entry)).await {
             Err(e) if attempt < ATTEMPTS && e.downcast_ref::<i3cm_core::BaseError>().is_some_and(is_retryable) => {
                 tracing::warn!(attempt, of = ATTEMPTS, error = %e, "the install waited too long for a table lock; trying again");
                 tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
@@ -1389,7 +1402,14 @@ pub fn package_part(files: &Files) -> Result<(String, Catalog)> {
     Ok((module, part))
 }
 
-async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, trust: &Trust) -> Result<Installed> {
+async fn install_once(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg_path: &Path,
+    trust: &Trust,
+    entry: Option<(&str, &str)>,
+) -> Result<Installed> {
     let pkg = std::fs::read(pkg_path).with_context(|| format!("cannot read {}", pkg_path.display()))?;
     let sig_path = PathBuf::from(format!("{}.sig", pkg_path.display()));
     let sig = match std::fs::read_to_string(&sig_path) {
@@ -1398,7 +1418,11 @@ async fn install_once(db_url: &str, base: &Path, dir: &Path, pkg_path: &Path, tr
         Err(e) => return Err(anyhow::anyhow!("signature {} missing: {e}; {UNSIGNED_HINT}", sig_path.display())),
     };
     let file_name = pkg_path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
-    Ok(Box::pin(install_bytes(db_url, base, dir, &pkg, sig, file_name, trust, false)).await?.0)
+    let origin = match entry {
+        Some((name, version)) => Origin::Registry { name, version },
+        None => Origin::File(file_name),
+    };
+    Ok(Box::pin(install_bytes(db_url, base, dir, &pkg, sig, origin, trust, false)).await?.0)
 }
 
 /// What a dry run of an installation found: what the installation would do (`files` it would
@@ -1409,8 +1433,8 @@ pub struct DryInstall {
 }
 
 /// A dry run of [`install_with`] for a package given as bytes (`file_name` as the package file
-/// would be named, `<module>-<version>.tar.gz`): every check of the installation, the tables
-/// created in a transaction that is rolled back; no file is written but the lock of the modules
+/// would be named, see [`package_version`]): every check of the installation, the tables created
+/// in a transaction that is rolled back; no file is written but the lock of the modules
 /// directory. Retried as the installation is when a table lock is not had in time.
 pub async fn dry_install_with(
     db_url: &str,
@@ -1421,10 +1445,23 @@ pub async fn dry_install_with(
     file_name: &str,
     trust: &Trust,
 ) -> Result<DryInstall> {
+    Box::pin(dry_install_from(db_url, base, dir, pkg, sig, Origin::File(file_name), trust)).await
+}
+
+/// [`dry_install_with`] for a package named by `origin`.
+async fn dry_install_from(
+    db_url: &str,
+    base: &Path,
+    dir: &Path,
+    pkg: &[u8],
+    sig: Option<String>,
+    origin: Origin<'_>,
+    trust: &Trust,
+) -> Result<DryInstall> {
     use i3cm_store::schema_ensure::{ATTEMPTS, is_retryable};
     let mut attempt = 1;
     loop {
-        match Box::pin(install_bytes(db_url, base, dir, pkg, sig.clone(), file_name, trust, true)).await {
+        match Box::pin(install_bytes(db_url, base, dir, pkg, sig.clone(), origin, trust, true)).await {
             Err(e) if attempt < ATTEMPTS && e.downcast_ref::<i3cm_core::BaseError>().is_some_and(is_retryable) => {
                 tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt))).await;
                 attempt += 1;
@@ -1459,6 +1496,67 @@ fn folder_added(old: &[String], new: &[String]) -> bool {
         && !old.iter().any(|t| t == FOLDER || t == STRUCTURE)
 }
 
+/// The version of the package of `module` with the part `part`, named `file_name`: the version
+/// its part (`module.json`) declares. A part that declares none is refused (`install.no_version`);
+/// a file named `<module>-<version>.tar.gz` (the version starting with a digit and holding a dot)
+/// for another version than the part's is refused (`install.version_mismatch`). A file named
+/// otherwise (`build.tar.gz`, `<module>-latest.tar.gz`) names no version.
+pub fn package_version(module: &str, part: &Catalog, file_name: &str) -> Result<String> {
+    let declared = part.modules.iter().find(|m| m.name == module).and_then(|m| m.version.as_deref()).map(str::trim).unwrap_or_default();
+    if declared.is_empty() {
+        bail!(
+            "{NO_VERSION}: the package of the module {module} declares no version in its module.json (module.version); pack it again with a version"
+        );
+    }
+    let named = file_name
+        .strip_prefix(&format!("{module}-"))
+        .and_then(|f| f.strip_suffix(".tar.gz"))
+        .filter(|n| n.starts_with(|c: char| c.is_ascii_digit()) && n.contains('.'));
+    if let Some(named) = named.filter(|n| *n != declared) {
+        bail!(
+            "{VERSION_MISMATCH}: the package file {file_name} names the version {named}, its module.json declares {declared}; rename the file to {module}-{declared}.tar.gz or pack it again"
+        );
+    }
+    Ok(declared.to_string())
+}
+
+/// The error id of a package whose part declares no version.
+pub const NO_VERSION: &str = "install.no_version";
+/// The error id of a package file or registry entry that names another version than its part.
+pub const VERSION_MISMATCH: &str = "install.version_mismatch";
+/// The error id of a registry entry whose package holds another module than the entry names.
+pub const NAME_MISMATCH: &str = "install.name_mismatch";
+
+/// Where the name of a package to install comes from: its file, or the registry entry it was
+/// fetched by (name and version).
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    File(&'a str),
+    Registry { name: &'a str, version: &'a str },
+}
+
+/// The version of a package as [`package_version`] takes it; for a package fetched from the
+/// registry, the entry's name and version must be the module's and the version its part declares.
+fn origin_version(module: &str, part: &Catalog, origin: Origin<'_>) -> Result<String> {
+    match origin {
+        Origin::File(file_name) => package_version(module, part, file_name),
+        Origin::Registry { name, version } => {
+            if name != module {
+                bail!(
+                    "{NAME_MISMATCH}: the registry entry {name}@{version} holds a package of the module {module}; the entry must name the module its package holds (ask the registry's publisher to correct it)"
+                );
+            }
+            let declared = package_version(module, part, "")?;
+            if declared != version.trim() {
+                bail!(
+                    "{VERSION_MISMATCH}: the registry entry {name}@{version} names the version {version}, the package's module.json declares {declared}; the entry must name the version of its package (ask the registry's publisher to correct it)"
+                );
+            }
+            Ok(declared)
+        }
+    }
+}
+
 /// Install a package given as bytes; with `dry` check everything and keep nothing, and give
 /// back the catalog with the package as well.
 #[allow(clippy::too_many_arguments)]
@@ -1468,7 +1566,7 @@ async fn install_bytes(
     dir: &Path,
     pkg: &[u8],
     sig: Option<String>,
-    file_name: &str,
+    origin: Origin<'_>,
     trust: &Trust,
     dry: bool,
 ) -> Result<(Installed, Option<Model>)> {
@@ -1483,6 +1581,8 @@ async fn install_bytes(
     if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(&part, &[&cat]) {
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
     }
+    // the version is the one the package's part declares; a file name that names another is refused
+    let version = origin_version(&module, &part, origin)?;
     // the catalog as it was installed before, to take over a database an earlier version set up
     let before = Model::new(cat.clone()).ok();
     add_part(&mut cat, part.clone());
@@ -1515,12 +1615,9 @@ async fn install_bytes(
     }
     Box::pin(ensure::ensure(&tx, &system, Mode::Transaction)).await.map_err(be)?;
     let sha = hex_sha(&pkg);
-    // the same package installed already, with every file in place: nothing to do
-    let version = Some(file_name)
-        .and_then(|f| f.strip_prefix(&format!("{module}-")))
-        .and_then(|f| f.strip_suffix(".tar.gz"))
-        .unwrap_or("0.0.0")
-        .to_string();
+    // the same package installed already under the same version, with every file in place:
+    // nothing to do (an entry recorded under another version, such as the 0.0.0 earlier kernels
+    // wrote for a package named otherwise, is written again)
     if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
         return Ok((Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true }, dry.then_some(model)));
     }
@@ -1720,7 +1817,8 @@ async fn same_install(
     files: &BTreeMap<String, Vec<u8>>,
     sig: Option<&str>,
 ) -> Result<bool> {
-    // the same package under another version name is installed again: the history takes the name
+    // the same package recorded under another version (the 0.0.0 earlier kernels wrote for a
+    // package file named otherwise) is installed again: entry and history take the declared one
     let row = tx.query_opt("SELECT sha256, version FROM module_install WHERE name=$1", &[&module]).await?;
     if row.map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))) != Some((sha.to_string(), version.to_string())) {
         return Ok(false);
@@ -2062,7 +2160,7 @@ pub async fn install_from_registry_with(
     let file = dl.join(format!("{}-{}.tar.gz", e.name, e.version));
     std::fs::write(&file, &pkg)?;
     std::fs::write(PathBuf::from(format!("{}.sig", file.display())), &sig)?;
-    install_with(db_url, base, dir, &file, trust).await
+    Box::pin(install_path(db_url, base, dir, &file, trust, Some((&e.name, &e.version)))).await
 }
 
 /// A dry run of [`install_from_registry_with`]: the same entry, fetched and checked the same way,
@@ -2085,8 +2183,8 @@ pub async fn dry_install_from_registry_with(
     let sig = fetch_from(&e.signature, registry_src).await?;
     // the signature as the installation reads it from its file
     let sig = String::from_utf8(sig).context("the signature is not text")?;
-    let file_name = format!("{}-{}.tar.gz", e.name, e.version);
-    let dry = dry_install_with(db_url, base, dir, &pkg, Some(sig), &file_name, trust).await?;
+    let origin = Origin::Registry { name: &e.name, version: &e.version };
+    let dry = Box::pin(dry_install_from(db_url, base, dir, &pkg, Some(sig), origin, trust)).await?;
     Ok((e.version, dry))
 }
 
@@ -2481,6 +2579,12 @@ pub fn check_modules(base: &Path, bundled: Option<&Path>, files: &[PathBuf]) -> 
                     continue;
                 }
             };
+            // the version as an installation takes it: declared in module.json, a file name for
+            // another version refused
+            if let Err(e) = package_version(&name, &part, &label) {
+                errors.push(CheckIssue::from_text(&label, Some(name), "package.refused", format!("{e:#}")));
+                continue;
+            }
             // as an installation writes it
             (name, serde_json::to_vec_pretty(&part)?, files.get("module.wasm").cloned())
         } else if label.ends_with(".json") {

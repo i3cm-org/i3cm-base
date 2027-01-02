@@ -109,7 +109,7 @@
   base-folder .bf-menu [role="menuitem"] { padding: 2px 8px; cursor: pointer; }
   base-folder .bf-menu [role="separator"] { border-top: 1px solid var(--colorNeutralStroke2); margin: 4px 0; }
   base-folder .bf-input { display: block; width: 100%; box-sizing: border-box; margin: 4px 0; }
-  base-folder .bf-result { display: flex; gap: 8px; align-items: center; min-height: 1.5em; }
+  base-folder .bf-result { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 1.5em; }
   base-folder .bf-uploads ul { list-style: none; padding: 0; }
   @media (max-width: 720px) { base-folder .bf-body, base-folder[data-detail="pane"] .bf-body { grid-template-columns: 1fr; } }
   .more { color: var(--colorBrandForeground1); font-style: italic; }
@@ -123,6 +123,9 @@
   base-room-protect .rp-line { margin: 0 0 6px; }
   base-room-protect .rp-note { margin: 4px 0 0; color: var(--colorNeutralForeground3); }
   base-room-protect .rp-panel { margin-top: 6px; padding: 6px 8px; border: 1px solid var(--colorNeutralStroke2); border-radius: var(--borderRadiusMedium, 4px); }
+  base-protected-by { display: block; margin: 0 0 8px; }
+  base-protected-by .rp-line { overflow-wrap: anywhere; }
+  base-protected-by[refusal] { margin: 4px 0 0; }
   section#detail { overflow: auto; padding: 16px 24px; min-width: 0; }
   #detail h2 { margin: 0 0 4px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
   #detail .meta { color: var(--colorNeutralForeground3); margin-bottom: 12px; word-break: break-all; }

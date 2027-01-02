@@ -179,5 +179,11 @@ export const PROTECT_DE = {
   "The room is no longer write-protected.": "Der Raum ist nicht mehr schreibgeschützt.",
   "The change was made, but the room could not be read again.": "Die Änderung ist erfolgt, aber der Raum konnte nicht erneut gelesen werden.",
   "Try again": "Erneut versuchen",
+  "Write-protected by the room {room} since {time}.": "Schreibgeschützt durch den Raum {room} seit {time}.",
+  "Write-protected by the room {room}.": "Schreibgeschützt durch den Raum {room}.",
+  "Write-protected by a room since {time}.": "Schreibgeschützt durch einen Raum seit {time}.",
+  "Write-protected by a room.": "Schreibgeschützt durch einen Raum.",
+  "Write-protected by a room you cannot read, since {time}.": "Schreibgeschützt durch einen Raum, den du nicht lesen kannst, seit {time}.",
+  "Write-protected by a room you cannot read.": "Schreibgeschützt durch einen Raum, den du nicht lesen kannst.",
   "write-protected": "schreibgeschützt", "Write-protected": "Schreibgeschützt", "Cancel": "Abbrechen", "Write protection": "Schreibschutz",
 };
