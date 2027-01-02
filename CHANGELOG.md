@@ -31,6 +31,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
   an operation of a module made, and that the module passed on, answered 400 instead of 403.
   It now keeps 403 like the same refusal of an order sent directly.
+- **Fixed: a failed attempt reported without a lock under a protection answered 404.**
+  `POST /v1/objects/{id}/fail` answered 404 `rights.denied` where only a protected room kept the
+  caller from writing: for an object lying only in protected rooms, and for a caller whose `write`
+  lies only inside a protected area. It now answers 403 `room.protected` naming the room (`art`
+  `write`), like other writes there. A caller without `write` keeps 404 `rights.denied`, and under
+  the caller's own lock the report goes through as before.
 - **Fixed: `object.second_whole` stayed English.** Its hint differed from the hint table, so it was
   never translated, and it had no German description; both now follow `Accept-Language`.
 - **Fixed: names of objects of a module without the caller's language.** A module that brings
