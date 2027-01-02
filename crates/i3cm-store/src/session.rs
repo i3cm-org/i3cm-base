@@ -221,7 +221,7 @@ pub struct Session {
 /// What an operation that may be left out at a frozen object needs to be undone: the state of
 /// the order before it (none when the operation cannot fail at a frozen object).
 pub struct FrozenGuard {
-    saved: Option<(Box<State>, i64)>,
+    saved: Option<(Box<State>, i64, Option<Vec<Uuid>>)>,
 }
 
 impl FrozenGuard {
@@ -625,14 +625,10 @@ impl Session {
         if !self.skip_frozen || self.guards > 0 {
             return self.apply_op(store, ctx, op).await;
         }
-        let protected = self.protected.clone();
         let g = self.frozen_guard(ctx, op).await?;
         let r = self.apply_op(store, ctx, op).await;
         match self.frozen_guard_end(g, ctx, op, r.as_ref().err()).await? {
-            true => {
-                self.protected = protected;
-                Ok(None)
-            }
+            true => Ok(None),
             false => r,
         }
     }
@@ -685,7 +681,7 @@ impl Session {
             }
         }
         self.client().batch_execute("SAVEPOINT frozen_skip").await.map_err(db)?;
-        Ok(FrozenGuard { saved: Some((Box::new(self.state.clone()), self.txn)) })
+        Ok(FrozenGuard { saved: Some((Box::new(self.state.clone()), self.txn, self.protected.clone())) })
     }
 
     /// End a [`Session::frozen_guard`] with the error the operation ended in, if any. Answers
@@ -693,12 +689,13 @@ impl Session {
     /// counted per type of the object; otherwise the savepoint is released.
     pub async fn frozen_guard_end(&mut self, g: FrozenGuard, ctx: &Ctx, op: &Op, err: Option<&i3cm_core::BaseError>) -> Result<bool> {
         self.guards = self.guards.saturating_sub(1);
-        let Some((state, txn)) = g.saved else { return Ok(false) };
+        let Some((state, txn, protected)) = g.saved else { return Ok(false) };
         match err {
             Some(e) if e.error_id == "object.frozen" => {
                 self.client().batch_execute("ROLLBACK TO SAVEPOINT frozen_skip; RELEASE SAVEPOINT frozen_skip").await.map_err(db)?;
                 self.state = *state;
                 self.txn = txn;
+                self.protected = protected;
                 let id = e
                     .params
                     .get("id")
@@ -1349,7 +1346,6 @@ impl Session {
         res
     }
 
-    /// Check the end state, then commit (or roll back for a dry run).
     /// The protected rooms as this order left them, if it protected or lifted any.
     pub fn protected(&self) -> Option<&Vec<Uuid>> {
         self.protected.as_ref()
@@ -1363,6 +1359,7 @@ impl Session {
         }
     }
 
+    /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
         // the end state is checked (freezing, hiding, deleting parts) against the protection
         // the order left

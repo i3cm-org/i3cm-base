@@ -9,8 +9,10 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: module code could not lift a protection and freeze a whole with parts in one run.**
   The checks at the end of a module operation or lifecycle hook used the protection the run began
   with, so the parts of a whole frozen after an `unprotect` were refused with `room.protected`.
-  The end of the run now uses the protection the run left, and a `freeze` checks the parts of its
-  whole against the protection it saw, so a run may also protect again after the freeze.
+  The end of the run now uses the protection the run left. A part of a frozen whole counts as
+  protected at the end only through a room protected both when the `freeze` marked it and at the
+  end, so a run may also protect again after the freeze. This holds for every order: a `freeze`
+  followed by a `protect` of a part's room in the same order, refused before, now freezes.
 - **Added: module code seats the person who asked without reading their account.** Module code
   acting as a module's carrier may now seat the person whose request started the operation, and
   take them off a seat, also where the carrier does not read that person's account. Until now

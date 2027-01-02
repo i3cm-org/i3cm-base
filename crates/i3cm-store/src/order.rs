@@ -787,9 +787,9 @@ pub(crate) struct Freezing {
     pub(crate) marked: BTreeSet<Uuid>,
     /// Those of them marked by `freeze` (blocks on `freeze` count for their parts).
     pub(crate) explicit: BTreeSet<Uuid>,
-    /// The protected rooms as the `freeze` that marked an object saw them: its parts are checked
-    /// against these at the end, so module code may lift a protection, freeze and protect again
-    /// in one run.
+    /// The protected rooms as the `freeze` (or the create with `@autoFreeze`) that marked an
+    /// object saw them: at the end its parts count as protected only by a room protected then and
+    /// at the end, so a run may lift a protection, freeze and protect again, or freeze and lift.
     protected_at: BTreeMap<Uuid, Vec<Uuid>>,
     /// Objects that existed before the order and were attached as parts in it, with their own
     /// placements then: frozen with a whole they need `freeze` on their own types.
@@ -2783,11 +2783,14 @@ impl Exec<'_> {
                 continue;
             }
             // a part write-protected on its own (also one linked after the `freeze`) is not
-            // frozen with its whole: by the protection the `freeze` saw
+            // frozen with its whole: by the protection the `freeze` (or the create) saw and the end
             if x != marked {
                 match self.to_freeze.protected_at.get(&marked).cloned() {
                     Some(at) => {
-                        let now = std::mem::replace(&mut self.ctx.subject.protected, at);
+                        // protected both when the `freeze` saw it and at the end: a protection
+                        // lifted before or after the freeze lets the part go
+                        let both: Vec<Uuid> = at.into_iter().filter(|r| self.ctx.subject.protected.contains(r)).collect();
+                        let now = std::mem::replace(&mut self.ctx.subject.protected, both);
                         let r = self.part_not_protected(x, Art::Freeze).await;
                         self.ctx.subject.protected = now;
                         r?;
@@ -4189,6 +4192,7 @@ impl Exec<'_> {
         // right `freeze` (not a clone: it is frozen only by an explicit `freeze`)
         if !clone && self.m.auto_freezes(closure.iter()) {
             self.to_freeze.marked.insert(id);
+            self.to_freeze.protected_at.insert(id, self.ctx.subject.protected.clone());
         }
         // a room lies in its parent: the room it is created in
         if closure.contains(ROOM) {
