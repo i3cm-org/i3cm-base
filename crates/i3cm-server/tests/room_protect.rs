@@ -56,8 +56,8 @@ fn db_url() -> String {
 /// `desk` when their title is `pinned`, notes (`rp:Note`) attached to cards, and a room kind `rp:box` with a seat `member` filled
 /// by grant. Profiles: `rp:writer` (every art on documents and rooms but `grant`), `rp:keeper`
 /// (`protect` on rooms), `rp:reader` (reading), `rp:editor` (reading and writing, no
-/// `derive`) and `rp:annotator` (reading cards, attaching notes) and `rp:docMaker` (documents only, not
-/// rooms) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
+/// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:docMaker`
+/// (documents only, not rooms) at the root, `rp:all` (`*` on `*`) at the root; the carrier
 /// `rp:system` writes documents, rooms and cards in `desk`.
 fn model() -> Model {
     let json = std::fs::read_to_string(i3cm_server::test_catalog()).expect("run typecat first: catalog.json missing");
@@ -129,7 +129,7 @@ fn model() -> Model {
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
                 {"name": "rp:annotator", "rights": [{"sign": "+", "art": ["read", "create"], "types": ["rp:Card", "rp:Note", "base:Room"], "room": "root"}]},
                 {"name": "rp:groupWriter", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["base:Group"], "room": "root"}]},
-                {"name": "rp:docMaker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["rp:Doc"]}]},
+                {"name": "rp:docMaker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["rp:Doc"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
                     {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"},
@@ -1102,7 +1102,7 @@ async fn a_caller_who_cannot_read_a_protected_room_is_told_it_is_protected() {
         assert_eq!(params.get("room"), None, "{what}: the caller does not read the room: {params}");
         assert_eq!(params["art"], json!("create"), "{what}: {params}");
     }
-    let (_, reader) = env.person("maker-reader", &[("rp:docMaker", env.root), ("rp:reader", env.root)]).await;
+    let (_, reader) = env.person("maker-reader", &[("rp:all", env.root)]).await;
     assert_protected(reader.order(&create(s)).await.unwrap_err(), a, "create", "a caller who reads the rooms");
     assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
     maker.order(&create(s)).await.unwrap();
