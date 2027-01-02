@@ -285,6 +285,11 @@ impl Subject {
         }
     }
 
+    /// The protected room (with the art) that caused the last refused check, left in place.
+    pub fn protect_hit(&self) -> Option<(Uuid, Art)> {
+        self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).hit
+    }
+
     /// The protected room (with the art) that caused the last refused check, taken out.
     pub fn take_protect_hit(&self) -> Option<(Uuid, Art)> {
         self.protect_hit.lock().unwrap_or_else(|e| e.into_inner()).hit.take()

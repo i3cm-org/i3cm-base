@@ -62,9 +62,10 @@ export async function fetchAll(api, path, { pageSize = 1000, maxPages = 5 } = {}
  * batches of `size` (1 to 200, the server's limit): the `objects` of each answer, concatenated in
  * the order of the ids. Ids are compared in lower case: an id given twice is read once (its first
  * place counts). Ids the
- * caller cannot read or that do not exist (the answer's `missing`) are left out.
+ * caller cannot read or that do not exist (the answer's `missing`) are left out. `signal` (an
+ * AbortSignal) is passed on to every request: an abort rejects as the request does.
  */
-export async function loadBatches(api, ids, { size = 200 } = {}) {
+export async function loadBatches(api, ids, { size = 200, signal = null } = {}) {
   if (typeof api !== "function") throw new TypeError("loadBatches(api, ids): api is the frame's api function");
   if (!Array.isArray(ids)) throw new TypeError("loadBatches(api, ids): ids is a list");
   if (!(Number.isInteger(size) && size >= 1 && size <= MAX_BATCH)) throw new TypeError(`loadBatches: size is an integer from 1 to ${MAX_BATCH}`);
@@ -73,6 +74,7 @@ export async function loadBatches(api, ids, { size = 200 } = {}) {
   for (let i = 0; i < ids.length; i += size) {
     const r = await api("/v1/objects/batch", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ids: ids.slice(i, i + size) }),
+      ...(signal ? { signal } : {}),
     });
     const body = await r.json();
     out.push(...(body?.objects ?? []));

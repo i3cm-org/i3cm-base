@@ -328,6 +328,18 @@
   .of-options { list-style: none; margin: 4px 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--colorNeutralStroke2); border-radius: 4px; max-width: 520px; }
   .of-options li { padding: 4px 8px; cursor: pointer; } .of-options li:hover, .of-options li:focus { background: var(--colorNeutralBackground1Hover); outline: none; }
   .of-options li[aria-selected="true"] { font-weight: var(--fontWeightSemibold); }
+  .of-options[aria-busy="true"] { opacity: .6; }
+  /* ---- the form of an operation and the choice of people and groups: one column, label above
+     the field, so that it fits a phone (390 px) without scrolling sideways ---- */
+  base-operation-form, base-principal-picker { display: block; min-width: 0; max-width: 100%; }
+  .opf-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 6px 0; max-width: 520px; min-width: 0; }
+  .opf .opf-group { border: 0; margin: 0; padding: 6px 0; min-width: 0; } .opf .opf-group legend { padding: 0; margin-bottom: 4px; }
+  .opf-check { display: flex; gap: 6px; align-items: baseline; overflow-wrap: anywhere; }
+  .opf-choices { display: grid; gap: 4px; }
+  .opf-field select.of-input { max-width: 100%; }
+  .opf-out:empty, .opf-field > .error:empty { display: none; }
+  .pp-chip { display: inline-flex; align-items: center; max-width: 100%; overflow-wrap: anywhere; }
+  .pp-name { min-width: 0; }
   /* ---- search: field in the header, hits on the frame's page ---- */
   base-search { display: block; flex: 0 1 320px; min-width: 140px; }
   .sb { margin: 0; }

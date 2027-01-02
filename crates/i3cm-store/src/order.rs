@@ -2586,7 +2586,9 @@ impl Exec<'_> {
     }
 
     /// A refusal at room `room` (rights there, a personal room, the room's place in the tree)
-    /// for a caller who cannot read the room: the answer for an unknown room.
+    /// for a caller who cannot read the room: the answer for an unknown room. A `rights.denied`
+    /// that a protection caused stays `room.protected`, as for a caller who reads the room; it
+    /// names the protecting room only to a caller who reads it.
     async fn at_room<T>(&self, room: Uuid, r: Result<T>) -> Result<T> {
         // a park room keeps its own answers (`park.write_reserved`, `room.park_boundary`): every
         // module's park room is known by its name
@@ -2600,7 +2602,16 @@ impl Exec<'_> {
                     && !self.new_objects.contains(&room)
                     && !self.store.readable_on(self.tx, self.ctx, room).await? =>
             {
-                Err(room_unknown(room))
+                match self.ctx.subject.protect_hit() {
+                    Some((by, art)) if e.error_id == "rights.denied" => {
+                        let mut out = protected_refusal(e, Some((by, art)));
+                        if by == room || !self.store.readable_on(self.tx, self.ctx, by).await? {
+                            out.params.remove("room");
+                        }
+                        Err(out)
+                    }
+                    _ => Err(room_unknown(room)),
+                }
             }
             r => r,
         }
@@ -3829,6 +3840,8 @@ impl Exec<'_> {
             let ta = types_of(self.tx, tenant, *ha, None).await?;
             let tb = types_of(self.tx, tenant, *hb, None).await?;
             if let Err(e) = self.check_link_rights(def, (*ha, &pa, &ta), (*hb, &pb, &tb), true).await {
+                // a refusal the protection caused is `room.protected`, as for `unlink`
+                let e = protected_refusal(e, self.ctx.subject.take_protect_hit());
                 let other = if *ha == a { *hb } else { *ha };
                 return Err(self.at_other_end(other, e, replace_refused()).await);
             }

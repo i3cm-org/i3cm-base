@@ -74,7 +74,8 @@ fn failure_attributes() -> Value {
 /// `desk` when their title is `pinned`, notes (`rp:Note`) attached to cards, and a room kind `rp:box` with a seat `member` filled
 /// by grant. Profiles: `rp:writer` (every art on documents and rooms but `grant`), `rp:keeper`
 /// (`protect` on rooms), `rp:reader` (reading), `rp:editor` (reading and writing, no
-/// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:all` (`*` on `*`) at the root; the carrier
+/// `derive`) and `rp:annotator` (reading cards, attaching notes) act where they are assigned, `rp:docMaker`
+/// (documents only, not rooms) at the root, `rp:all` (`*` on `*`) at the root; the carrier
 /// `rp:system` writes documents, rooms and cards in `desk`. Open work: documents with the
 /// processing type `rp:Work` attached (filter `rp:working`), receipts (`rp:Receipt`,
 /// `@autoFreeze`) in the state `draft` (filter `rp:drafting`) and the first card titled `queued`
@@ -173,6 +174,7 @@ fn model() -> Model {
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
                 {"name": "rp:annotator", "rights": [{"sign": "+", "art": ["read", "create"], "types": ["rp:Card", "rp:Note", "base:Room"], "room": "root"}]},
                 {"name": "rp:groupWriter", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["base:Group"], "room": "root"}]},
+                {"name": "rp:docMaker", "rights": [{"sign": "+", "art": ["read", "write", "create"], "types": ["rp:Doc"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
                     {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"},
@@ -1516,4 +1518,27 @@ async fn old_open_work_under_protection_does_not_refuse_a_rename_above() {
     assert_eq!(code, 200, "{v}");
     let (code, v) = env.post(&env.admin, &format!("/transactions/{t}/end"), json!({})).await;
     assert_eq!(code, 200, "{v}");
+}
+
+/// A caller refused by a protection in a room it does not read is told `room.protected`, as a
+/// caller who reads the room; the protecting room is named only to a caller who reads it. Lifted,
+/// the same caller creates there.
+#[tokio::test]
+async fn a_caller_who_cannot_read_a_protected_room_is_told_it_is_protected() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let s = env.room(a, "s").await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let create = |room: Uuid| one(move |o| o.create("d", Some(room), json!({"rp:Doc": {"title": "made"}})));
+    let (_, maker) = env.person("maker", &[("rp:docMaker", env.root)]).await;
+    for (room, what) in [(a, "the protected room"), (s, "a room below it")] {
+        let (status, id, params) = refusal(maker.order(&create(room)).await.unwrap_err());
+        assert_eq!((status, id.as_str()), (403, "room.protected"), "{what}: {params}");
+        assert_eq!(params.get("room"), None, "{what}: the caller does not read the room: {params}");
+        assert_eq!(params["art"], json!("create"), "{what}: {params}");
+    }
+    let (_, reader) = env.person("maker-reader", &[("rp:all", env.root)]).await;
+    assert_protected(reader.order(&create(s)).await.unwrap_err(), a, "create", "a caller who reads the rooms");
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    maker.order(&create(s)).await.unwrap();
 }

@@ -351,12 +351,13 @@ A module may bring its own web components and further code for the browser:
   cursor comes twice, and cap the pages one user action reads. The frame reads the header from
   its own origin; with an `apiBase` on another origin the server has to expose it
   (`Access-Control-Expose-Headers: I3cm-Next`), or the frame cannot see it and pages by offset.
-* **Many objects:** `loadBatches(api, ids, { size = 200 } = {})` resolves to the objects with the
+* **Many objects:** `loadBatches(api, ids, { size = 200, signal } = {})` resolves to the objects with the
   given object ids (UUIDs), read with `POST /v1/objects/batch` (`{ "ids": [...] }`) in batches of
   `size`, 1 to 200 (the server's limit; else `TypeError`): the `objects` of the answers, in the
   order of the ids. Ids are compared in lower case: an id given twice is read once, at its first
   place. Ids that do not exist
-  or that the caller cannot read (`missing`) are left out; no ids, no request. Example:
+  or that the caller cannot read (`missing`) are left out; no ids, no request. `signal` (an
+  `AbortSignal`) goes with every request, so an abort ends the reading. Example:
   `const objects = await loadBatches(this.api, items.map((s) => s.id));`
 * **Same API, same rights:** module code talks to the server only through `api`; the server checks
   every order: logic in the client never has the last word.
@@ -1225,7 +1226,8 @@ part of the header's name),
 the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
 it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
 right" or "all types"), the holders (person, account or
-group, with a symbol and the kind as text for a screen reader), "at most one holder" for `single`,
+group, with a symbol and the kind as text for a screen reader; a holder without a name, or whose
+name is only its id or contains a UUID, shows "(no name)"), "at most one holder" for `single`,
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
 is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
 a region of its own (`.rs-scroll`, focusable, named "{heading}: table, scrolls sideways"), so the Actions column stays
@@ -1258,13 +1260,16 @@ with `{room, seat, holder, change}`, `change` `"seat"` to seat the holder and `"
 it off, the form the kernel documents for a seat's operation (not the `seat` hook, which says
 `add` and `remove`).
 
-The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
+The holder picker lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
 groups are not offered. A module's carrier account may be listed: the kernel has announced that
 it will refuse such accounts as holders and leave them out of this list; until then the frame
-offers them like any account, and any refusal shows its text at the row. An option is named by its `displayName`;
-where that is missing or only a type name (the listed type or one of its `types`), by its title,
-name or login, else its id; with a search slot where the server's lists take one (Arrow Down moves
+offers them like any account, and any refusal shows its text at the row. An option is named as
+described in [Names of entries and objects](#names-of-entries-and-objects): the list names every
+carrier by the type name, so the frame reads the objects of the page and shows a person's name, a
+group by the display name its object gives `base:Group` (with the rule `Group { $name }`: "Group
+Sales", as the holder rows show it) or a module carrier's key; an entry without a readable name
+shows "(no name)", never its id; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in
 it; a text still being composed by an input method is filtered once it is done). Escape anywhere
 in the picker closes it. When "Load more" brings the end of the list, the button goes and its
@@ -1684,6 +1689,200 @@ key has no text. If neither gives a text, the key itself is asked: a confirmatio
 The frame takes a module's texts from `GET /v1/modules` (`i18n`); the server currently sends them
 only for modules with browser code, so for a module with templates only, `confirm` is what is asked
 (the same holds for `data-label` in pages and `data-title-key`).
+
+### Operation form
+
+`<base-operation-form>` runs one operation of a module with parameters typed in by the person. It
+is registered by the frame for every page and snippet; module code also gets the class
+`BaseOperationForm` (and `BasePrincipalPicker`, see below) from `@i3cm/ui`.
+
+```html
+<base-operation-form operation="mail:createMailbox" submit-label-key="mail-create" submit-label="Create"
+  confirm="Create this mailbox?" dry-run-param="dryRun" schema='[
+    {"name": "name", "labelKey": "mail-name", "label": "Name", "kind": "text", "required": true},
+    {"name": "access", "label": "Access", "kind": "enum", "default": "imap",
+     "options": [{"value": "imap", "label": "IMAP"}, {"value": "deposit", "label": "Deposit"}]},
+    {"name": "server", "label": "Server", "kind": "text", "hint": "host or host:port"},
+    {"name": "password", "label": "Password", "kind": "secret"},
+    {"name": "readers", "label": "Readers", "kind": "principals", "multiple": true},
+    {"name": "fetch", "label": "Fetch mail", "kind": "boolean", "default": true}
+  ]'></base-operation-form>
+```
+
+Until the kernel declares parameters of operations, the page sets the schema.
+
+Attributes:
+
+- `operation`: `<ns>:<op>` (`<ns>/<op>` is accepted too). The form sends
+  `POST /v1/modules/{module}/ops/{op}` with the parameters as JSON and `X-I3cm-Request: 1`.
+- `schema`: the fields as JSON. The property `schema` (a list) goes before the attribute; setting it
+  to null goes back to the attribute. A schema that is not JSON, or that names a kind not listed
+  below, shows an error instead of fields and offers no button; `submit()` then fails with the
+  error id `form.bad_schema`. A field without `kind` is `text`.
+- `submit-label-key` (a key of the module's texts) or `submit-label`; default "Run".
+- `confirm` and `data-confirm-label`: a question before sending, as for `<base-action>`.
+- `dry-run-param`: the name of a boolean parameter of the operation. A second button "Dry run" sends
+  it as `true` (also when the schema has a field of that name: the dry run overrides it), asks no
+  question, keeps the fields and shows the answer. The normal button sends the value of that field
+  when the schema has one, else `false`.
+- `keep`: the fields keep their values after success. Without it they go back to `values` as set
+  last and the defaults, which is also what `reset()` does.
+
+A field is `{name, label | labelKey, kind, required?, default?, hint? | hintKey?, options?,
+multiple?, refType?, include?}`; `labelKey`, `hintKey` and the `labelKey` of an option are keys of
+the module's texts (the module of `operation`), with `label` and `hint` as fallbacks. Kinds:
+
+| kind | input | sent as |
+|---|---|---|
+| `text`, `textarea` | a line, several lines | the text |
+| `number` | a line: decimal digits, an optional sign and one decimal separator (`,` or `.`); no exponent, no hex, no thousands separators | a number |
+| `boolean` | a checkbox | `true` or `false`, always sent |
+| `enum` | a list of `options` `[{value, label \| labelKey}]`; with `multiple` checkboxes | the value, with `multiple` a list of values |
+| `date` | a date; a preset value is checked too | `YYYY-MM-DD` |
+| `secret` | a password field | the text; never preset, never in `values` |
+| `principals` | a search of people and groups (`include`: `"person"`, `"group"`, `"drone"`; default person and group) | an account or group id, with `multiple` a list |
+| `ref` | a search of objects of the type `refType` | an object id, with `multiple` a list |
+
+Only fields that are set are sent: an empty optional field is left out, a boolean always goes.
+A required field that is empty, a number that is none, a date that is not `YYYY-MM-DD` or a value
+outside the options stop the sending; the message stands at the field, which gets `aria-invalid`, and the focus moves to the first
+such field. Each field has a label, and its hint and its message describe it (`aria-describedby`).
+The form is one column and fits a width of 390 px.
+
+Every sending carries a new `Idempotency-Key`. When the end of a request is unknown (no answer, a
+network failure; `409 idempotency.in_progress`, the same sending still runs there; or a 502, 503
+or 504 without an error id, from a gateway behind which it may have run), sending the same values
+again repeats it with the same key, so it cannot run twice. A dry run has keys of its own, so a
+dry run in between does not change the key of the repeat. Changed values are a new sending with a
+new key. `reset()` drops a key kept for a repeat: the next sending is a new one, even with the
+same values. A secret is emptied after every other answer of the server to a real sending,
+success or refusal; it stays filled after a request whose end is unknown (for the repeat) and
+after a dry run, whatever the dry run answered. After success the form goes back to
+`values` as set last and the defaults unless `keep` is set, and shows the answer under the buttons
+as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)): downloads through the
+frame, and "Open" goes to the object. The form loads `<base-action-result>` itself, so it shows
+the answer outside the frame too. Unlike `<base-action>`, the frame does not show the node or the
+tree anew after `done`; a page that shows what the operation changed reads it again itself.
+
+Errors are shown by the form: the core's text with its hint above the fields; a message at the field
+named by `params.field`, which takes the focus; for a refusal `room.protected` the link to the
+protecting room beside it. The server checks the rights; the form checks nothing beforehand.
+
+Properties: `api`, `t`, `mt`, `open` and `save` (the authenticated fetch, the frame's texts, the
+texts of the module of `operation`, "Open" of the answer with an object id, the download of a file
+of the answer), `schema`, `values` (read: the values of the fields without secrets, picked fields
+as ids; set: fills the form, missing fields take their default, secrets are not taken). A form
+asks the frame for `api`, `t`, `mt`, `open` and `save` when it is connected without `api`, in a
+page, a node's snippet or put in later by module code: it fires the bubbling, composed event
+`i3cm-operation-form`, and the frame answers by setting them, once per request. When the attribute
+`operation` changes, the form asks again, and the frame sets `mt` to the texts of the new module;
+a form whose `api` module code set itself keeps it, with `t`, `open` and `save`, and gets only
+`mt`. Forms already in a static page when the frame starts are wired once at its start (shadow roots
+are not searched then: a form connected in one before the frame starts is wired by its module code). Module code
+outside the frame sets the properties itself (a form that has `api` asks nothing). The frame
+cannot reach a form inside a closed shadow root: module code that puts one there sets its
+properties itself.
+Without `api`, `submit()` fails with the error id `form.no_api` and says so in the form.
+Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before sending
+(`window.confirm` by default) and may answer `true` or `false` or a Promise of it, which the form
+awaits. The body is fixed before the question is asked, and exactly that body is sent after a yes.
+While the question is open nothing else is sent, the fields and buttons are disabled, and setting
+`values` or calling `reset()` waits: both take effect when the question is answered (before a yes
+sends the body fixed earlier, so a form without `keep` goes back to the new `values` after
+success). Events, all bubbling and composed: `done`
+with `{result}`, `failed` with `{error: {id, params, hint}}` (and `dryRun: true` for a failed dry
+run), `dry-run` with `{result}`. The message above the fields and the answer are live regions that
+change only when what they say changed, so the same message is not announced twice.
+
+`<base-principal-picker>` is the search the `principals` and `ref` fields use, also on its own: a
+labelled text field (`role="combobox"`) that searches as one types
+(`GET /v1/types/{t}/objects?q=…&seats=false`, one request per type: `base:PersonAccount`,
+`base:Group`, `base:DroneAccount`; on a server whose lists do not take `q`, the first page filtered
+in the browser), hits in a `listbox`, each shown by its name (see
+[Names of entries and objects](#names-of-entries-and-objects): the objects of each page are read in
+one `POST /v1/objects/batch`) and never by an id, and the
+choices as chips whose button (or Delete and Backspace) removes them. The list is expanded only
+while it shows hits. When the focus leaves the picker, or on Escape in the text field, the list
+closes, and a search that waits for the pause after typing or is on its way is dropped, whether the
+list was open or not (Escape with nothing open or pending goes on to what is around, so also while
+the text is shorter than a search needs: nothing waits then, and the list closes at once); so is an
+answer that comes after a choice was made, and a search overtaken before its objects were read
+reads none. Enter in the text field never sends a surrounding
+form: with the list open it chooses the first hit (the active option), else it does nothing. Once
+the person types on, the hits shown are stale until the new search answers: the list stays visible
+but dimmed (`aria-busy="true"`), it has no active option (`aria-activedescendant` is removed), and
+Enter chooses nothing. Drawing the picker again keeps the chips and options of entries that stay,
+so a focused chip button or hit keeps the focus; when its entry is gone, the focus goes back to
+the text field. While the picker is disabled (a surrounding form sending or asking), a search
+opens no list.
+
+Attributes `multiple`, `include` (`"person group drone"`, default person and group), `ref-type`,
+`field-id` (the id of the text field, for a `<label for>`) and `label`. Properties `api` and `t`;
+`include` (a list of kinds; it goes before the attribute, null goes back to it); `value` (ids, each once; preset ids are shown
+with the name `GET /v1/objects/{id}` gives them, in the order of [Names of entries and
+objects](#names-of-entries-and-objects), an id without a readable name as "(no name)" or
+"(not readable)", never as the id; the picker remembers this per id until `api` changes, so the
+same ids set again are not read again); `chosen` (`[{id, label, kind}]`, `label` null without a name,
+read only); `invalid`, `describedBy` (the ids that describe the text field) and `disabled`, which
+a surrounding form sets (setting the same value again draws nothing). Events, bubbling: `change`
+with `{value}` after each choice or removal (the text field's own `change` does not leave the
+picker); `resolved` with `{chosen}` when names of preset ids were read (the value is unchanged; the
+form keeps the names, so it does not read them again when it is built anew). A picker of its own,
+connected without `api` and not inside a `<base-operation-form>`, fires the bubbling, composed event
+`i3cm-principal-picker`, and the frame answers by setting `api` and `t` (not over an `api` module
+code set itself); such pickers already in a static page are wired once at the frame's start, and
+the pickers of a form get them from the form. Without `api` a search shows "This search is not
+connected to the server." instead of an empty list; the message goes when `api` is set.
+
+### Names of entries and objects
+
+A list of a type (`GET /v1/types/{t}/objects`) names each entry by the name rule of the listed
+type, rendered with the attributes of that type and of its guaranteed hosts (`@requires`,
+`@imprintsOn`), not with those of its supertypes or of other types attached to the object. For
+the kernel's own types this is often not a name: `base:PersonAccount` says "Login" (its rule names
+`login`, an attribute of `base:Account`, a supertype), `base:Room` says "Room" (the name belongs
+to `base:Structure`), and a type without a rule, such as `base:Carrier` or `base:Account`, says
+its type name. `GET /v1/objects/{id}` and `POST /v1/objects/batch` carry no name at the top, only
+`types` (each with the display name of that type, rendered with all readable attributes) and the
+readable `parts`. The pickers therefore read the objects of each page in one batch and name an
+entry (`displayNameOf` in `lib/display-name.js`), taking the first of these that gives a name:
+
+1. asked for a structure type of the kernel (`base:Room`, `base:Folder`, `base:Structure`, a
+   picker's `ref-type`): the readable `name` of `base:Structure` (or of `base:Room` or
+   `base:Folder` where `base:Structure` carries none), so a room is "Room P", not the
+   rule `Room { $name }` rendered with it; a module's room type asked for goes on to step 2 and
+   keeps its own rule;
+2. the display name the object's answer gives a type, tried in this order: when no type or a
+   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`, `base:AgentAccount`,
+   `base:Account`, `base:Carrier`) is listed or asked for, `base:Person` first (a person is named
+   as a person, whatever it was listed by) and then that type; when any other type is asked for, that type
+   first (its own rule, also at a person) and then `base:Person`; after both the types of the
+   principals' kinds (`base:PersonAccount`, `base:Group`, `base:DroneAccount`; the holder picker
+   lists `base:Carrier`). A type name is never taken. For a principal type, whose rule has the form
+   "word { $attribute }", a single word that is not among the words of the name the parts give is
+   the rule rendered without its attribute and is skipped too; a module's type keeps its display
+   name whatever its form ("Apollo", "K-1");
+3. the name from the parts: `name` of `base:Structure` (a room or folder), first and last name of
+   `base:Person`, `name` of `base:Company` or `base:Group`, `key` of `base:Registered` (a module's
+   carrier, `<module>:<name>`), the `login` of an account;
+4. the entry's own `displayName` (the list's text), unless it is a type name;
+5. a `title`, `name` or `login` of the entry itself;
+6. the display name the object's answer gives any type (one of its own first).
+
+Steps 1 to 3 and 6 use the object; steps 4 and 5 use the entry itself. So where the object was
+read and names the entry, an entry has the same name in a search, as a preset id and in the holder
+picker, as long as the same type is asked for; an object not read, or one that names nothing, is
+named by the entry.
+
+Thus a group "Sales" with the rule `Group { $name }` is "Group Sales" in the search, as a preset id
+and in the holder picker, and a person is "Anna Arendt" also where the account's login cannot be
+read. A type name is one the entry names: the listed or asked type, the types of the entry and of
+its object, the types of the parts; a text such as `acme:Main` that is none of them is a name. The
+entry's id, and any text containing a UUID ("Login <uuid>"), is never a name; without one the entry
+shows "(no name)". An entry whose object was not read (the batch answer names it `missing`, or the
+batch read fails) keeps the text of the list. People are still listed as `base:PersonAccount`: the account is the principal that
+holds rights and seats (`base:Account` extends `base:Carrier`), and it is attached to the person
+object itself, so it has the person's id; a `base:Person` without an account is no principal.
 
 ### Answer of an operation
 

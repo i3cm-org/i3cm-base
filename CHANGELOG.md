@@ -6,6 +6,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Fixed: refusals in protected rooms say `room.protected`.** A caller who does not read the
+  protected room (a module's acting account, say) was told `room.unknown`; it now gets
+  `room.protected` like a caller who reads the room, without naming the room. A `link` with
+  `replace: true` in a protected room answered `rights.denied` where module hooks run; it now
+  answers `room.protected`.
+- **Changed: the image bundles `colors` 0.18.0.**
 - **Added: open work keeps rooms from being protected and objects from being frozen.** A module
   marks a named filter `openWork: true`; an object it finds is work in progress. A `protect` that
   would make such an object write-protected, and a `remove` that takes away its last own
