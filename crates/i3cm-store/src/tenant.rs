@@ -778,6 +778,10 @@ pub struct Activation {
     /// What did not happen beside the activation (no deployment requested for a drone form).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The module's `activate` hook answered a `report`: `{"hook", "from", "to", "report"}` as
+    /// in [`ModuleSync::modules`].
+    #[serde(rename = "hookReport", default, skip_serializing_if = "Option::is_none")]
+    pub hook_report: Option<Value>,
 }
 
 impl Store {
@@ -1063,8 +1067,8 @@ impl Store {
                 let txn = sess.txn;
                 // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
-                let sess = if dry_run {
-                    sess
+                let (sess, hook_report) = if dry_run {
+                    (sess, None)
                 } else {
                     self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version }))
                         .await?
@@ -1119,6 +1123,7 @@ impl Store {
                     requires_unmet,
                     dry_run,
                     warnings,
+                    hook_report,
                 })
             }
             Err(e) => {
@@ -1135,7 +1140,9 @@ impl Store {
         self.model.catalog.modules.iter().any(|m| m.name == module && m.hooks.iter().any(|h| h.on == on))
     }
 
-    /// Run a module's lifecycle hooks inside the open order (through the module runtime).
+    /// Run a module's lifecycle hooks inside the open order (through the module runtime). Comes
+    /// back with the module's entry for the sync report when a hook answered a `report` (see
+    /// [`hook_report_entry`]); each such report is logged.
     async fn run_lifecycle(
         &self,
         sess: crate::session::Session,
@@ -1143,12 +1150,15 @@ impl Store {
         module: &str,
         on: &str,
         params: Value,
-    ) -> Result<crate::session::Session> {
+    ) -> Result<(crate::session::Session, Option<Value>)> {
         if !self.has_lifecycle(module, on) {
-            return Ok(sess);
+            return Ok((sess, None));
         }
         match self.order_runner() {
-            Some(r) => r.lifecycle(self, sess, tenant, module, on, params).await,
+            Some(r) => {
+                let (sess, reports) = r.lifecycle(self, sess, tenant, module, on, params.clone()).await?;
+                Ok((sess, hook_report_entry(tenant, module, on, &params, reports)))
+            }
             None => {
                 sess.abort().await;
                 Err(BaseError::not_found("module.no_runtime", "this server runs without module code").with("module", module))
@@ -1522,6 +1532,39 @@ impl Store {
     }
 }
 
+/// The largest `report` of a lifecycle hook kept (serialized); a larger one is replaced by
+/// `{"truncated": true, "bytes": n}`.
+pub const MAX_HOOK_REPORT: usize = 16 * 1024;
+
+/// A hook's `report` as the kernel keeps it: as given, or the truncation marker when larger than
+/// [`MAX_HOOK_REPORT`] serialized.
+pub fn hook_report_kept(report: Value) -> std::result::Result<Value, usize> {
+    let bytes = report.to_string().len();
+    if bytes > MAX_HOOK_REPORT { Err(bytes) } else { Ok(report) }
+}
+
+/// The reports of a module's lifecycle hooks (`(op, report)`, the last answer of each hook that
+/// carried one), each logged at info (a too large one replaced by the truncation marker, with a
+/// warning), as the module's entry in the sync report: `{"hook", "from", "to", "report"}` with
+/// the report of the last hook that gave one; `None` when none did.
+fn hook_report_entry(tenant: Uuid, module: &str, on: &str, params: &Value, reports: crate::HookReports) -> Option<Value> {
+    let from = params.get("from").cloned().unwrap_or(Value::Null);
+    let to = params.get("to").or_else(|| params.get("version")).cloned().unwrap_or(Value::Null);
+    let mut last = None;
+    for (op, report) in reports {
+        let report = match hook_report_kept(report) {
+            Ok(r) => r,
+            Err(bytes) => {
+                tracing::warn!(%module, %tenant, hook = %on, %op, bytes, max = MAX_HOOK_REPORT, "the report of a lifecycle hook is too large; kept as truncated");
+                json!({"truncated": true, "bytes": bytes})
+            }
+        };
+        tracing::info!(%module, %tenant, hook = %on, %op, from = %from, to = %to, report = %report, "lifecycle hook report");
+        last = Some(report);
+    }
+    last.map(|report| json!({"hook": on, "from": from, "to": to, "report": report}))
+}
+
 /// What `sync_modules` changed or noticed in one tenant.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ModuleSync {
@@ -1561,6 +1604,12 @@ pub struct ModuleSync {
     /// part, their items and name moved). Each is also named in `changes`.
     #[serde(rename = "changeEntries", default, skip_serializing_if = "Vec::is_empty")]
     pub change_entries: Vec<Value>,
+    /// Per module whose `activate` or `upgrade` hook answered a `report` in this sync:
+    /// `{"hook", "from", "to", "report"}` (the report of the hook's last answer, at most
+    /// [`MAX_HOOK_REPORT`] serialized, else `{"truncated": true, "bytes": n}`). A module whose
+    /// hooks gave none has no entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub modules: BTreeMap<String, Value>,
 }
 
 /// The tables of a catalog the running server has not loaded, brought about inside a transaction
@@ -1617,6 +1666,7 @@ pub fn activation_sync(tenant: Uuid, a: &Activation, version: Option<&str>) -> M
         warnings: a.warnings.clone(),
         frozen_skipped: a.frozen_skipped.clone(),
         requires_unmet: a.requires_unmet.clone(),
+        modules: a.hook_report.iter().map(|r| (m.clone(), r.clone())).collect(),
         ..Default::default()
     }
 }
@@ -1624,7 +1674,8 @@ pub fn activation_sync(tenant: Uuid, a: &Activation, version: Option<&str>) -> M
 impl ModuleSync {
     /// The sync as a report of the fixed form `{"changes", "withdraws", "warnings"}`: changes and
     /// warnings as texts (a warning that a withdrawal names already is left out), the modules
-    /// that failed as entries `{"id", "params", "description", "hint"}` among the warnings.
+    /// that failed as entries `{"id", "params", "description", "hint"}` among the warnings; with
+    /// `modules` (see [`ModuleSync::modules`]) when a lifecycle hook answered a `report`.
     pub fn report(&self) -> Value {
         let named: std::collections::BTreeSet<&str> =
             self.withdraws.iter().filter_map(|w| w.get("description").and_then(Value::as_str)).collect();
@@ -1641,7 +1692,12 @@ impl ModuleSync {
             self.change_entries.iter().filter_map(|w| w.get("description").and_then(Value::as_str)).collect();
         let mut changes: Vec<Value> = self.change_entries.clone();
         changes.extend(self.changes.iter().filter(|c| !entered.contains(c.as_str())).map(|c| json!(c)));
-        json!({"changes": changes, "withdraws": self.withdraws, "warnings": warnings})
+        let mut r = json!({"changes": changes, "withdraws": self.withdraws, "warnings": warnings});
+        // the modules whose lifecycle hooks reported something: only when there are any
+        if !self.modules.is_empty() {
+            r["modules"] = json!(self.modules);
+        }
+        r
     }
 }
 
@@ -2179,12 +2235,12 @@ impl Store {
                         if self.has_lifecycle(&name, on) {
                             out.warnings.push(format!("{name}: {on} hooks are not run in a dry run"));
                         }
-                        Ok(sess)
+                        Ok((sess, None))
                     }
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
-                    None => Ok(sess),
+                    None => Ok((sess, None)),
                 };
-                let mut sess = sess?;
+                let (mut sess, hook_report) = sess?;
                 sess.mark_wrote();
                 let skipped = sess.frozen_skipped().clone();
                 let unmet = match requires_unmet(sess.client(), &self.model, tenant, &name).await {
@@ -2201,6 +2257,9 @@ impl Store {
                 out.requires_unmet.extend(unmet);
                 out.parts_widened.extend(widened);
                 out.changes.extend(changes);
+                if let Some(r) = hook_report {
+                    out.modules.insert(name.clone(), r);
+                }
                 // searchable attributes, display names or imprinted types may have changed
                 if dry.is_none() {
                     self.reindex_module(tenant, &name).await;

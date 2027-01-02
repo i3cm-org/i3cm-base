@@ -355,21 +355,41 @@ impl Guest for Example {
                     Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),
                     None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
                 }
-                conn.order(&Value::Array(ops).to_string())?;
                 // in sections: a template with purpose `sections` asks for as many calls as its
                 // title says; each call notes its section and hands the next one on in `state`
                 let sections = find("sections")?.first().and_then(|t| {
                     t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str()?.parse::<u64>().ok()
                 });
+                // a template with purpose `report` asks for a `report` in the answer: what this call
+                // set up and the section it ran as; with title `big` one larger than the kernel keeps
+                let report = find("report")?.first().map(|t| {
+                    let title = t["parts"]
+                        .as_array()
+                        .and_then(|p| p.iter().find(|p| p["type"] == "example:Template"))
+                        .and_then(|p| p["attributes"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let created = ops.iter().filter(|o| o["op"] == "create").count();
+                    let section = args["state"].as_u64().unwrap_or(0);
+                    if title == "big" {
+                        json!({ "on": on, "pad": "x".repeat(20 * 1024) })
+                    } else {
+                        json!({ "on": on, "created": created, "section": section })
+                    }
+                });
+                conn.order(&Value::Array(ops).to_string())?;
                 if let Some(n) = sections {
                     let state = args["state"].as_u64().unwrap_or(0);
                     let note = json!([{ "op": "create", "types": { "example:Template": { "purpose": "section-log", "title": format!("section {state} of {n}") } } }]);
                     conn.order(&note.to_string())?;
                     if state + 1 < n {
-                        return Ok(json!({ "more": true, "state": state + 1 }).to_string());
+                        return Ok(json!({ "more": true, "state": state + 1, "report": report }).to_string());
                     }
                 }
-                Ok("{}".into())
+                Ok(match report {
+                    Some(r) => json!({ "report": r }).to_string(),
+                    None => "{}".into(),
+                })
             }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;

@@ -27,6 +27,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   object module code reads with `get` name the protected room that keeps a write-protected object
   from being written, the same for every caller and the same room a refusal names in `params.room`;
   absent when the object is not write-protected. Feature `object-protected-by` in `GET /v1/version`.
+- **Added: a lifecycle hook's `report` reaches the log and the sync report.** The last answer of an
+  `activate` or `upgrade` hook (the one without `more`) may carry `report`, any JSON value that
+  says what the hook did; reports of earlier sections are ignored. The kernel logs it at `info`
+  (`lifecycle hook report`) and puts it into the tenant's sync report under `modules`, per module
+  as `{"hook", "from", "to", "report"}`; an activation answers it as `hookReport`. A report above
+  16 KiB serialized (`MAX_HOOK_REPORT`) is kept as `{"truncated": true, "bytes": n}` with a
+  warning. Feature `hook-report` in `GET /v1/version`.
 - **Fixed: `room.protected` through module code answered 400.** A write into a protected room that
   an operation of a module made, and that the module passed on, answered 400 instead of 403.
   It now keeps 403 like the same refusal of an order sent directly.

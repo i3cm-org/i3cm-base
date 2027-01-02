@@ -68,6 +68,12 @@ pub use context::Ctx;
 pub use drones::{CreateOn, May};
 pub use order::{Op, Order, OrderResult};
 
+/// The `report` of each lifecycle hook's last answer that carried one: `(op, report)`.
+pub type HookReports = Vec<(String, serde_json::Value)>;
+
+/// What [`OrderRunner::lifecycle`] comes back with: the open session and the hooks' reports.
+pub type Lifecycle = (session::Session, HookReports);
+
 /// Runs a generic order with the hooks of module code. Registered by the module runtime, so that
 /// every write path of the base (single-operation shortcuts, files of aspects, tools) runs the same
 /// hooks as `POST /v1/orders`.
@@ -79,9 +85,6 @@ pub trait OrderRunner: Send + Sync {
         order: &'a Order,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<OrderResult>> + Send + 'a>>;
 
-    /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
-    /// of its activation or sync, as the module's carrier. The session comes back still open; on
-    /// an error it is aborted and the activation or sync fails as a whole.
     /// Run an order with the hooks of module code inside an already open session (which it
     /// commits or aborts).
     fn run_in<'a>(
@@ -109,6 +112,11 @@ pub trait OrderRunner: Send + Sync {
         Box::pin(transactions::end_plain(store, session, ctx))
     }
 
+    /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
+    /// of its activation or sync, as the module's carrier. The session comes back still open,
+    /// with the `report` of each hook's last answer (the one without `more`) that carried one, as
+    /// `(op, report)` in the order the hooks ran; on an error it is aborted and the activation or
+    /// sync fails as a whole.
     fn lifecycle<'a>(
         &'a self,
         store: &'a Store,
@@ -117,9 +125,9 @@ pub trait OrderRunner: Send + Sync {
         module: &'a str,
         on: &'a str,
         params: serde_json::Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<session::Session>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Lifecycle>> + Send + 'a>> {
         let _ = (store, tenant, module, on, params);
-        Box::pin(async move { Ok(session) })
+        Box::pin(async move { Ok((session, vec![])) })
     }
 
     /// Run the view provider `op` (`ns:op`, a data source) of a default view in the caller's

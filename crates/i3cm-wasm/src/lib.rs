@@ -1586,12 +1586,12 @@ impl i3cm_store::OrderRunner for HookRunner {
         module: &'a str,
         on: &'a str,
         params: Value,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<Session>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IResult<i3cm_store::Lifecycle>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok(session) };
+            let Some(m) = self.inner.model.catalog.modules.iter().find(|m| m.name == module) else { return Ok((session, vec![])) };
             let hooks: Vec<&HookDef> = m.hooks.iter().filter(|h| h.on == on).collect();
             if hooks.is_empty() {
-                return Ok(session);
+                return Ok((session, vec![]));
             }
             if self.inner.changed.contains(module) || !self.inner.pres.contains_key(module) {
                 session.abort().await;
@@ -1635,6 +1635,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                 o.remove("resume");
             }
             let mut skipping = resume.is_some();
+            let mut reports: i3cm_store::HookReports = vec![];
             for h in hooks {
                 let mut params = fresh.clone();
                 if skipping {
@@ -1654,6 +1655,10 @@ impl i3cm_store::OrderRunner for HookRunner {
                     let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle", on).await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
+                        // only the last answer's report counts; earlier sections' are ignored
+                        if let Some(r) = answer.get("report").filter(|r| !r.is_null()) {
+                            reports.push((h.op.clone(), r.clone()));
+                        }
                         break;
                     }
                     // a section: what the hook did so far commits, with the state it hands on;
@@ -1734,7 +1739,7 @@ impl i3cm_store::OrderRunner for HookRunner {
                 .with("op", resume.unwrap_or_default())
                 .with("on", on));
             }
-            Ok(session)
+            Ok((session, reports))
         })
     }
 }

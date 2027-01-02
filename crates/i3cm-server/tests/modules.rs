@@ -468,6 +468,75 @@ fn lifecycle_hooks_set_up_by_purpose_once_per_version() {
     });
 }
 
+/// A lifecycle hook's `report` (feature `hook-report`): the report of the hook's last answer is
+/// the module's entry in the sync report, with hook and versions; reports of earlier sections are
+/// ignored; a report above 16 KiB is kept as a marker. A hook without a report leaves no entry.
+#[test]
+fn lifecycle_hook_report_reaches_the_sync_report() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let c = e.store.client().await.unwrap();
+        let upgrade = || {
+            let (e, c) = (&e, &c);
+            async move {
+                c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+                let s = e.store.sync_modules(e.tenant).await.unwrap();
+                assert!(s.failed.is_empty(), "{s:?}");
+                assert!(s.changes.iter().any(|x| x == "example: version 1.1.0 after 0.9.0"), "{:?}", s.changes);
+                s
+            }
+        };
+        // no report: no entry, and no `modules` in the report
+        let s = upgrade().await;
+        assert!(s.modules.is_empty(), "{s:?}");
+        assert!(s.report().get("modules").is_none(), "{}", s.report());
+        assert!(serde_json::to_value(&s).unwrap().get("modules").is_none());
+        // the hook reports: the module's entry names hook, versions and the report
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "types": {"example:Template": {"title": "small", "purpose": "report"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let report_id = v["created"]["r"].as_str().unwrap().to_string();
+        let s = upgrade().await;
+        let entry = json!({"hook": "upgrade", "from": "0.9.0", "to": "1.1.0", "report": {"on": "upgrade", "created": 0, "section": 0}});
+        assert_eq!(s.modules.get("example"), Some(&entry), "{s:?}");
+        assert_eq!(s.report()["modules"]["example"], entry, "{}", s.report());
+        assert_eq!(serde_json::to_value(&s).unwrap()["modules"]["example"], entry);
+        // in sections: only the last answer's report counts
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "s", "types": {"example:Template": {"title": "3", "purpose": "sections"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let sections_id = v["created"]["s"].as_str().unwrap().to_string();
+        let s = upgrade().await;
+        assert_eq!(s.modules["example"]["report"], json!({"on": "upgrade", "created": 0, "section": 2}), "{s:?}");
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": sections_id}]})).await;
+        assert_eq!(code, 200, "{v}");
+        // too large: the marker with the size instead
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "update", "id": report_id, "types": {"example:Template": {"title": "big"}}}]}))
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let s = upgrade().await;
+        let r = &s.modules["example"]["report"];
+        assert_eq!(r["truncated"], json!(true), "{r}");
+        let bytes = r["bytes"].as_u64().unwrap();
+        assert!(bytes > i3cm_store::tenant::MAX_HOOK_REPORT as u64 && bytes > 20 * 1024, "{r}");
+        assert_eq!(r.as_object().unwrap().len(), 2, "nothing of the report itself: {r}");
+        assert_eq!(s.modules["example"]["hook"], "upgrade");
+        // the same version again: no hook, no entry
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.modules.is_empty(), "{s:?}");
+    });
+}
+
 /// `_written` of an operation names only what the caller may read: objects and links the module
 /// wrote as its carrier count in `hidden` for a caller who cannot read them.
 #[test]
