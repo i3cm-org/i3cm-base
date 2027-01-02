@@ -11,7 +11,7 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `room.protected` like a caller who reads the room, without naming the room. A `link` with
   `replace: true` in a protected room answered `rights.denied` where module hooks run; it now
   answers `room.protected`.
-- **Changed: the image bundles `colors` 0.18.0.** The upgrade changes no data.
+- **Changed: the image bundles `colors` 0.18.0.**
 - **Added: `_writable('<type>')`, what the caller may write, as a filter criterion.** It holds where
   the caller may write the type at the object as an order would: `write` on it where it is
   attached, the right to attach it where not, not frozen, and with room protection as writing
