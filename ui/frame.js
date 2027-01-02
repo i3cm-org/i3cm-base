@@ -1360,12 +1360,13 @@ let treeSeq = 0;
  * are chosen in a <select>, with switch="tabs" in a tab list.
  */
 class BaseAspectTree extends HTMLElement {
+  #renew = null;
   constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
   connectedCallback() {
     window.addEventListener("popstate", this.onPop);
     // connected again: the tab list is built anew (its own start resets the tab stops, and its
     // arrow keys stay dead once it was out of the document)
-    if (!this.nav) this.build(); else this.renew?.();
+    if (!this.nav) this.build(); else this.#renew?.();
   }
   disconnectedCallback() { window.removeEventListener("popstate", this.onPop); }
   /** The context last given to the page's components (undefined before the first selection). */
@@ -1388,9 +1389,10 @@ class BaseAspectTree extends HTMLElement {
     const chooser = several && !asTabs ? el("select", { id, class: "of-input" }, aspects.map((a) => el("option", { value: a.name }, a.displayName || a.name))) : null;
     // the aspect whose tree is shown (none before the address is read)
     let shownName = null;
-    // a tab list, its tab `active` marked from its start (the list reports that start as a change)
     const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
+    // lists replaced by a new one: they switch nothing
     const retired = new WeakSet();
+    // a tab list, its tab `active` marked from its start (the list reports that start as a change)
     const makeTabs = (active) => {
       const l = el("fluent-tablist", { class: "at-tabs", "aria-label": T("View"), ...(active ? { activeid: tabId(active) } : {}) },
         aspects.map((a) => el("fluent-tab", { id: tabId(a.name), "data-aspect": a.name }, a.displayName || a.name)));
@@ -1451,20 +1453,26 @@ class BaseAspectTree extends HTMLElement {
     };
     // only the first building block of the page drives its address; another is shown on its own
     const drives = () => pageTree() === this;
-    this.remark = () => {
-      if (tablist && shownName) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(shownName), document.activeElement);
+    // the list on the document only: it looks its tabs up there
+    const remark = () => {
+      if (tablist?.isConnected && shownName) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(shownName), document.activeElement);
     };
     // connected again: the old list starts once more and is then replaced by a new one that starts
     // on the aspect shown; the tab stop is set after that start
-    this.renew = () => {
+    // (a tab focused meanwhile keeps the focus, on the tab of the aspect shown)
+    this.#renew = () => {
       if (!tablist) return;
       const old = tablist;
       retired.add(old);
       queueMicrotask(() => {
         if (tablist !== old) return;
+        const focused = old.contains(document.activeElement);
         tablist = makeTabs(shownName);
         old.replaceWith(tablist);
-        queueMicrotask(() => this.remark());
+        queueMicrotask(() => {
+          remark();
+          if (focused && tablist.isConnected && shownName) document.getElementById(tabId(shownName))?.focus();
+        });
       });
     };
     if (!drives()) console.warn("i3cm: a further <base-aspect-tree> on this page writes and reads no address and sets no context of the page");
@@ -1479,7 +1487,7 @@ class BaseAspectTree extends HTMLElement {
           if (tablist) {
             box.setAttribute("aria-labelledby", tabId(name));
             // a list out of the document cannot mark a tab (it looks the tabs up in its document)
-            if (tablist.isConnected) this.remark();
+            remark();
           }
         },
         clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
