@@ -101,6 +101,10 @@ in the same order, `"confirm": ["agents"]` (on `PATCH /v1/objects/{id}` the head
  "confirm": ["agents"]}
 ```
 
+The confirmation counts in the order that switches the person off; for a person switched off
+already, revoke the agents (`DELETE /v1/agent-invitations/{id}`). If the account may be
+compromised, confirm `agents` right away: agents invited with it keep working otherwise.
+
 Switching the person on again does not switch such agents on: you or the person reactivate each one
 (`POST /v1/agent-invitations/{id}/reactivate`). An agent a person invited lies in the park room of
 `base`, so this update does not reach it; revoke it instead (`DELETE /v1/agent-invitations/{id}`).

@@ -180,8 +180,10 @@ short: an operation holds what it locked until its order ends.
 
 `"confirm": ["save-conflicts"]` confirms in advance that deleting an account in this order ends
 its open save conflicts; without it such a delete answers 409 `account.open_save_conflicts` (see
-[Save conflicts](#save-conflicts)). `"confirm": ["agents"]` deactivates the agents a person invited
-together with the person the order deactivates (see [Agents a person invites](#agents-a-person-invites)). The hooks the order runs do not confirm with it.
+[Save conflicts](#save-conflicts)). The hooks the order runs do not confirm with it.
+
+`"confirm": ["agents"]` deactivates the agents a person invited together with a person the order
+deactivates, also one its hooks deactivate (see [Agents a person invites](#agents-a-person-invites)).
 
 `{"op": "hold", "id": "<id>"}` locks an object until the order ends without writing it: no
 version, no `_changedAt`, the object does not count as written, and no hook runs. Orders that

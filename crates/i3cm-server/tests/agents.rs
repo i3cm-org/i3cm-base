@@ -1267,9 +1267,12 @@ fn the_life_of_an_agent_invitation() {
         let (code, v) = e.invite(&pt, json!({"label": "x", "mode": "own"})).await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
 
-        // the person deleted: copied assignments go, the record says so
+        // the person deleted (the agent active): the agent is deactivated without a confirmation,
+        // copied assignments go, the record says so
         let (code, v) = e.admin("DELETE", &format!("/v1/objects/{person}"), None).await;
         assert_eq!(code, 200, "{v}");
+        let (code, _) = e.call("GET", &at2, "/v1/me", None).await;
+        assert_eq!(code, 401, "deleting the person stops the agent");
         let copied: i64 = e.sql_one("SELECT count(*) FROM room_grant WHERE tenant_id=$1 AND holder=$2", &[&e.tenant, &agent2]).await;
         assert_eq!(copied, 0);
         let state: String = e.sql_one("SELECT d.\"state\" FROM t_base_delegation d JOIN r_base_delegation_agent a ON a.a_id=d.object_id AND a.tenant_id=d.tenant_id WHERE d.tenant_id=$1 AND a.b_id=$2 AND d.valid_to IS NULL LIMIT 1", &[&e.tenant, &agent2]).await;
