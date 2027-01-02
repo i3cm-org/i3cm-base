@@ -1189,7 +1189,8 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   object with a placement in a protected area and no own placement outside them (see
   [Protected rooms](#protected-rooms)). An object carrying a subtype carries the type. Attaching
   counts only where an attach would take the type (not abstract, no room or assignment, the hosts
-  it requires there); types the module sync manages are writable for nobody else. The type is one
+  it requires there); types the module sync manages, failure types and save-conflict cases are
+  writable for nobody but the kernel. The type is one
   the entry type carries (itself, a supertype) or one that can be attached to it, qualified or by
   its local name (`path.unknown_writable` otherwise). It works in every search (queries, lists,
   module code's `query`, named filters) and combines with `and`, `or` and `not()`. It depends on

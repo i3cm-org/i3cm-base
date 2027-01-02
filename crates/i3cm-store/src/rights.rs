@@ -323,24 +323,23 @@ impl Store {
     fn parent_sql(a: &Access, p: &ParentGrant, params: &mut Vec<Param>) -> String {
         params.push(Box::new(p.ft.clone()));
         let t = params.len();
-        let below = |n: usize| {
+        let below = |n: usize, free: &str| {
             format!(
                 "EXISTS (SELECT 1 FROM object_room pr WHERE pr.tenant_id=pl.tenant_id AND pr.object_id=pl.b_id AND pr.valid_to IS NULL \
-                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))))"
+                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))){free})"
             )
         };
         params.push(Box::new(if p.all { vec![a.root] } else { p.grant.clone() }));
-        let mut cond = below(params.len());
+        let g = params.len();
+        // a parent placement in a protected room passes no write on (as [`placed_below_free`]):
+        // the grant counts through a placement outside them
+        let free = unprotected_param(a, params)
+            .map(|k| format!(" AND NOT pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${k})))"))
+            .unwrap_or_default();
+        let mut cond = below(g, &free);
         if !p.block.is_empty() {
             params.push(Box::new(p.block.clone()));
-            cond = format!("{cond} AND NOT {}", below(params.len()));
-        }
-        // a parent lying in a protected room passes no write on (as [`placed_below_free`])
-        if let Some(k) = unprotected_param(a, params) {
-            cond = format!(
-                "{cond} AND EXISTS (SELECT 1 FROM object_room pf WHERE pf.tenant_id=pl.tenant_id AND pf.object_id=pl.b_id AND pf.valid_to IS NULL \
-                 AND NOT pf.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${k}))))"
-            );
+            cond = format!("{cond} AND NOT {}", below(params.len(), ""));
         }
         format!(
             "EXISTS (SELECT 1 FROM {} pl JOIN object_type pt ON pt.tenant_id=pl.tenant_id AND pt.object_id=pl.b_id AND pt.type_name=${t} \
@@ -1641,9 +1640,16 @@ impl Store {
         let s = &ctx.subject;
         let m = &self.model;
         let def = m.require_type(tn)?;
-        // written and attached by the module sync alone
+        // written and attached by the module sync alone, or by the kernel alone
         let implied = m.implied_closure_in(&[tn.to_string()].into(), &ctx.inactive);
-        if !s.kernel() && implied.iter().any(|t| i3cm_core::rights::MANAGED.contains(&t.as_str())) {
+        // written and attached by the kernel alone: failure types, save-conflict cases
+        let kernel_only = |t: &String| {
+            i3cm_core::rights::MANAGED.contains(&t.as_str())
+                || t.as_str() == i3cm_core::catalog::FAILURE
+                || m.is_failure_type(t)
+                || crate::save_conflicts::is_case_type(t)
+        };
+        if !s.kernel() && implied.iter().any(kernel_only) {
             return Ok("false".to_string());
         }
         let protected = (!s.protected.is_empty() && !s.account.is_nil()).then(|| s.protected.clone());

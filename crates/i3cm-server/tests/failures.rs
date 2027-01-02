@@ -809,4 +809,8 @@ async fn a_lock_by_filter_needs_write_on_the_filters_type() {
     // write on the filter's type; `d` is held by the other drone now
     let d2 = env.doc().await;
     assert_eq!(locked(&lock_filter(&unpack).await), vec![d2.to_string()]);
+    // a failure type is the kernel's alone: writable for nobody else, the administrator included
+    let q = |w: &str| i3cm_client::ListQuery { where_: Some(w.into()), ..Default::default() };
+    assert!(env.admin.list("w:Unpack", &q("_writable('w:UnpackFailure')")).await.unwrap().is_empty());
+    assert!(!env.admin.list("w:Unpack", &q("_writable('w:Unpack')")).await.unwrap().is_empty());
 }
