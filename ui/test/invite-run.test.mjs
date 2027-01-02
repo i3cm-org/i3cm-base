@@ -21,7 +21,7 @@ const WITH = { body: { features: [PEEK_FEATURE] } };
  * A tab: the fake network answers per route ({status, body}, "network", or a function returning a
  * promise of one); the screens, the bar and the sign-in error are recorded.
  */
-function tab({ me = { status: 401 }, version = WITH, peek = null, redeem = { body: {} }, app = false, answer = true } = {}) {
+function tab({ me = { status: 401 }, version = WITH, peek = null, redeem = { body: {} }, app = false, answer = true, startFails = null, redeemWait } = {}) {
   const log = [];
   const calls = [];
   const routes = { "GET /v1/me": me, "GET /v1/version": version, "POST /v1/invitations/redeem": redeem };
@@ -39,7 +39,7 @@ function tab({ me = { status: 401 }, version = WITH, peek = null, redeem = { bod
   };
   const location = { hash: "", pathname: "/", search: "" };
   const history = { replaceState(_, __, h) { location.hash = h.includes("#") ? h.slice(h.indexOf("#")) : ""; } };
-  const nav = pageNav({ api: apiCaller({ fetch }), fetch, history, location });
+  const nav = pageNav({ api: apiCaller({ fetch }), fetch, history, location, ...(redeemWait != null ? { redeemWait } : {}) });
   const t = {
     log, calls, screen: app ? "#app" : "#loading", screens: [], bar: new Map(), loginError: "", asked: [], starts: 0, clears: 0,
     box: document.createElement("div"),
@@ -49,10 +49,11 @@ function tab({ me = { status: 401 }, version = WITH, peek = null, redeem = { bod
     show: (id) => { t.screen = id; t.screens.push(id); },
     appShown: () => t.screen === "#app",
     bar: (kind, text) => { if (text) t.bar.set(kind, text); else t.bar.delete(kind); },
-    loginError: (text) => { t.loginError = text; },
+    loginError: (text, { add = false } = {}) => { t.loginError = add && t.loginError ? `${t.loginError} ${text}` : text; },
     ask: (q) => { t.asked.push(q); return answer; },
     clear: () => { t.clears++; },
-    start: async () => { t.starts++; t.screen = "#app"; return "started"; },
+    // the frame's runStart: a failure shows the sign-in screen with the start's error
+    start: async () => { t.starts++; if (startFails) { t.screen = "#login"; t.screens.push("#login"); t.loginError = startFails; return undefined; } t.screen = "#app"; return "started"; },
     offerBox: () => t.box,
   });
   t.redeems = () => calls.filter((c) => c.path === "/v1/invitations/redeem");
@@ -169,6 +170,15 @@ for (const [what, peek] of [["404", { status: 404, body: { error_id: "invitation
   });
 }
 
+test("signed in, look-up refused, the start fails: the refusal stands on the sign-in screen after the start's error", async () => {
+  const t = tab({ me: { body: { displayName: "Me" } }, peek: { status: 404, body: { error_id: "invitation.unknown", description: "no open invitation" } }, startFails: "The server could not be reached." });
+  await t.runner.redeem(A);
+  assert.equal(t.screen, "#login");
+  assert.ok(t.loginError.startsWith("The server could not be reached. "), t.loginError);
+  assert.ok(t.loginError.length > "The server could not be reached. ".length, "the refusal follows");
+  assert.equal(t.bar.size, 0);
+});
+
 test("a running app whose session ended (401), look-up refused: the app stays, the error in its bar", async () => {
   const t = tab({ app: true, peek: { status: 404, body: { error_id: "invitation.unknown" } } });
   await t.runner.redeem(A);
@@ -208,9 +218,110 @@ test("the address the invitation replaced comes back on the start, a refusal and
   let restored = 0;
   const p = t.runner.redeem(A, { restore: () => restored++ });
   await settle();
-  t.runner.redeem(B);
+  const p2 = t.runner.redeem(B);
   await p;
   assert.equal(restored, 0, "superseded");
+  // the newer link replaced no address of its own: the one the older replaced comes back with it
+  await settle();
+  t.click();
+  assert.deepEqual(await p2, { started: "started" });
+  assert.equal(restored, 1, "handed on to the newer link");
+  // a newer link with an address of its own brings back that one
+  const u = tab();
+  const back = [];
+  const q1 = u.runner.redeem(A, { restore: () => back.push("a") });
+  await settle();
+  const q2 = u.runner.redeem(B, { restore: () => back.push("b") });
+  await q1;
+  await settle();
+  u.click();
+  await q2;
+  assert.deepEqual(back, ["b"]);
+  // handed on once only: a later link starts without it
+  const q3 = u.runner.redeem(A);
+  await settle();
+  u.click();
+  await q3;
+  assert.deepEqual(back, ["b"]);
+});
+
+// ---- a redeem already sent ----------------------------------------------------------------------
+
+test("a redeem already sent: a newer link waits for its answer, sees the session and asks before it switches", async () => {
+  let signed = false;
+  const h = held({ body: {} });
+  const t = tab({
+    me: () => (signed ? { body: { displayName: "Me" } } : { status: 401 }),
+    redeem: (body) => (body.secret === A ? h.route().then((r) => { signed = true; return r; }) : { body: {} }),
+  });
+  const p1 = t.runner.redeem(A);
+  await settle();
+  t.click();
+  await settle();
+  assert.equal(t.redeems().length, 1, "the first is sent");
+  const p2 = t.runner.redeem(B);
+  await settle();
+  assert.equal(t.calls.filter((c) => c.path === "/v1/me").length, 1, "the newer link waits before GET /v1/me");
+  h.release();
+  assert.deepEqual(await p1, { superseded: true });
+  assert.deepEqual(await p2, { started: "started" });
+  assert.deepEqual(t.asked, ["This browser is signed in already. Switch it to \u2068Bo Brant\u2069 in \u2068Beta\u2069?"]);
+  assert.equal(t.screens.filter((x) => x === "#invite-offer").length, 1, "no offer for the newer link");
+  assert.deepEqual(t.redeems().map((c) => [c.body.secret, c.body.replace]), [[A, false], [B, true]]);
+  assert.equal(t.clears, 1);
+  assert.equal(t.starts, 1);
+});
+
+test("a redeem already sent that does not answer: the newer link waits only so long", async () => {
+  const t = tab({ redeemWait: 5, redeem: (body) => (body.secret === A ? new Promise(() => {}) : { body: {} }) });
+  t.runner.redeem(A);
+  await settle();
+  t.click();
+  await settle();
+  const p2 = t.runner.redeem(B);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(t.screen, "#invite-offer");
+  assert.equal(t.box.querySelector("h1").textContent, "Sign in this browser as Bo Brant");
+  t.click();
+  assert.deepEqual(await p2, { started: "started" });
+});
+
+for (const answer of [true, false]) {
+  test(`409 invitation.session_active after the click: asked like a signed-in browser (${answer ? "confirmed" : "declined"}), no sign-in screen`, async () => {
+    const t = tab({
+      answer,
+      redeem: (body) => (body.replace ? { body: {} } : { status: 409, body: { error_id: "invitation.session_active" } }),
+    });
+    const p = t.runner.redeem(A);
+    await settle();
+    t.click();
+    const r = await p;
+    assert.deepEqual(t.asked, ["This browser is signed in already. Switch it to \u2068Ada Lovelace\u2069 in \u2068Acme\u2069?"]);
+    assert.ok(!t.screens.includes("#login"), t.screens.join(", "));
+    assert.equal(t.loginError, "");
+    assert.equal(t.starts, 1, "the app starts");
+    assert.equal(t.screen, "#app");
+    if (answer) {
+      assert.deepEqual(r, { started: "started" });
+      assert.deepEqual(t.redeems().map((c) => [c.body.secret, c.body.replace]), [[A, false], [A, true]]);
+      assert.equal(t.clears, 1);
+    } else {
+      assert.deepEqual(r, { declined: true, started: "started" });
+      assert.equal(t.redeems().length, 1);
+      assert.equal(t.clears, 0);
+    }
+  });
+}
+
+test("another 409 of the redeem is refused as before", async () => {
+  const t = tab({ redeem: { status: 409, body: { error_id: "invitation.used" } } });
+  const p = t.runner.redeem(A);
+  await settle();
+  t.click();
+  assert.deepEqual(await p, { refused: true });
+  assert.equal(t.screen, "#login");
+  assert.equal(t.asked.length, 0);
+  assert.equal(t.redeems().length, 1);
 });
 
 // ---- a browser signed in already --------------------------------------------------------------
@@ -263,7 +374,15 @@ test("frame.js redeems through the runner and wires its guards", () => {
   assert.doesNotMatch(src, /nav\.invite\(/, "no second way to nav.invite");
   assert.doesNotMatch(src, /pendingOffer/);
   // the session's end empties the offer; navigation drops the bar's invitation error
-  assert.match(src, /function clearSession\(\) \{[^}]*invites\.leave\(\);/);
+  assert.match(src, /function clearSession\(\{ keepOffer = false \} = \{\}\) \{[^}]*if \(!keepOffer\) invites\.leave\(\);/);
+  // a 401 (of a start still running) clears the session but leaves an offer shown standing
+  assert.match(src, /function resetSession\(\) \{\s*const keepOffer = invites\.offering\(\);\s*clearSession\(\{ keepOffer \}\);\s*if \(!keepOffer\) show\("#login"\);/);
+  // every view opened drops the invitation's error too (page buttons, the tree, the search, a tool's form)
+  assert.match(src, /function viewChanged\(\) \{ barMessage\("open", null\); invites\.navigated\(\); \}/);
+  assert.equal(src.match(/barMessage\("open", null\)/g).length, 1, "no view opened around viewChanged");
+  assert.equal(src.match(/viewChanged\(\);/g).length, 4);
+  // the start's error stays on the sign-in screen, the refusal after it
+  assert.match(src, /loginError: \(text, \{ add = false \} = \{\}\) =>/);
   assert.match(src, /return redeemInvite\(inv, [^\n]*\n[^\n]*\n\s*invites\.navigated\(\);/);
   // a start still running does not cover an offer
   assert.match(src, /const still = invites\.startGuard\(\);\s*return start\(still\)\.catch\(\(e\) => \{ if \(!still\(\)\) return;/);

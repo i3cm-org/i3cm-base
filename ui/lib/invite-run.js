@@ -9,7 +9,7 @@ import { placeInviteOffer, switchQuestion, inviteFailure } from "./invite-offer.
  *   show(id)     show one screen ("#loading", "#login", "#invite-offer", "#app")
  *   appShown()   whether the app runs (its screen is shown)
  *   bar(kind, text)  the frame's error bar (barMessage); without text the message goes
- *   loginError(text) the error on the sign-in screen
+ *   loginError(text, {add}) the error on the sign-in screen (`add`: after the text it has)
  *   ask(text)    the browser's confirm()
  *   clear()      the frame's clearSession
  *   start()      the frame's start whose failure shows the sign-in screen (runStart)
@@ -19,11 +19,17 @@ import { placeInviteOffer, switchQuestion, inviteFailure } from "./invite-offer.
  * step (GET /v1/me, the version, the look-up, the offer, the redeem). A superseded invitation shows,
  * hides and clears nothing more, its offer goes (its promise resolves), and its secret is dropped;
  * where it had shown a screen of its own (the offer, the loading screen) the loading screen stands
- * until the newer link decides. The error of a refusal kept in the bar goes with the next
- * invitation that is redeemed and with navigation (`navigated()`).
+ * until the newer link decides, and the address the older one replaced (`restore`) comes back with the
+ * newer one unless it replaced one of its own. The error of a refusal kept in the bar goes with the
+ * next invitation that is redeemed and with navigation (`navigated()`); where the app did not start
+ * after all (a signed-in browser whose start failed), it stands on the sign-in screen after the
+ * start's error. The navigation (lib/pagenav.js invite) calls nothing of an invitation once a newer
+ * one took over, so `refused` and `start` need no check of their own.
  */
 export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear, start, offerBox, t = (s) => s, deviceName = "browser" }) {
   let generation = 0, active = false, offers = 0;
+  // the address the invitation running replaced (handed on to a newer link)
+  let carried = null;
   // the resolve of the offer shown (null when none waits for the click)
   let pending = null;
   const dropOffer = () => {
@@ -34,21 +40,25 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
   };
   return {
     /** Redeem `secret` (see lib/pagenav.js invite); `restore()` brings back an address it replaced. */
-    redeem(secret, { restore = () => {} } = {}) {
+    redeem(secret, { restore = null } = {}) {
       const gen = ++generation;
       if (active) {
         // the older link gives way; a running app stays as it is
         dropOffer();
         if (!appShown()) show("#loading");
+        restore ??= carried;
       }
+      carried = restore;
+      restore ??= () => {};
       active = true;
       const live = () => gen === generation;
       const end = (r) => { if (!live()) return { superseded: true }; active = false; return r; };
       const refused = (e, { kept = false } = {}) => {
-        if (!live()) return;
         restore();
         const text = inviteFailure(e, t);
-        if (kept || appShown()) return bar("invite", text);
+        if (appShown()) return bar("invite", text);
+        // kept: the start failed and shows its error; the refusal follows it
+        if (kept) return loginError(text, { add: true });
         show("#login");
         loginError(text);
       };
@@ -74,7 +84,6 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
           });
         }),
         start: () => {
-          if (!live()) return undefined;
           restore();
           bar("invite", null);
           return start();
@@ -84,7 +93,8 @@ export function inviteRunner({ nav, show, appShown, bar, loginError, ask, clear,
       });
       secret = null;
       return running.then((r) => { r = end(r); if (r?.declined) restore(); return r; },
-        (e) => { if (!live()) return { superseded: true }; active = false; refused(e); return { refused: true }; });
+        (e) => { if (!live()) return { superseded: true }; active = false; refused(e); return { refused: true }; })
+        .finally(() => { if (live()) carried = null; });
     },
     /** Whether an offer is shown and waits for the click. */
     offering: () => pending !== null,

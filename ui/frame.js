@@ -288,9 +288,9 @@ async function signOut() {
  * with its ETag, the page or node shown, tree, header and menus, the catalog, the state and load
  * errors of modules, the notices above a page. Every request still running becomes stale.
  */
-function clearSession() {
+function clearSession({ keepOffer = false } = {}) {
   token = null; store("token"); $("#token").value = ""; savedNote = null;
-  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api); invites.leave();
+  nav.clear(); moduleFiles.clear(); forgetFeatures(api); forgetListSearch(api); if (!keepOffer) invites.leave();
   catalogPromise = null; loadedModules.clear(); wired.clear(); moduleTexts.clear(); moduleInfo = new Map(); moduleI18n = new Map(); noTemplate = new Set(); moduleTemplate = new Map(); moduleVersions = new Map(); lastAction = null; treeAfterChange.clear(); clearTimeout(treeTimer); roomMarks.reset(); roomTypesRead = null;
   $("#module-templates").replaceChildren(); $("#module-errors").replaceChildren(); $("#module-errors").hidden = true;
   current = null; $("#search").value = ""; searchResults?.abort(); $("#new").hidden = true; workButtons = []; mySettings = []; settingsRead = null; $("#pages").replaceChildren(); $("#more-pages").replaceChildren(); $("#more").hidden = true; $("#self-pages").replaceChildren();
@@ -299,10 +299,14 @@ function clearSession() {
   for (const s of ["#title", "#meta", "#summary", "#tabs", "#panels"]) $(s).replaceChildren();
   closeMenu(); hidePage();
 }
-/** Sign-out and a 401: clearSession, then the sign-in screen. */
+/**
+ * Sign-out and a 401: clearSession, then the sign-in screen. An invitation's offer shown needs no
+ * session: a 401 of a start still running clears the session but leaves the offer standing.
+ */
 function resetSession() {
-  clearSession();
-  show("#login");
+  const keepOffer = invites.offering();
+  clearSession({ keepOffer });
+  if (!keepOffer) show("#login");
 }
 $("#login form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1040,6 +1044,11 @@ function moduleSummary(aspect, type, detail) {
 // What an address shows, the start, the re-checks and the account switch are decided in
 // lib/pagenav.js; here they are rendered. A page stands in the place of the detail pane, beside the tree.
 function pageTemplates() { return [...$("#module-templates").querySelectorAll("template[data-page]")].map((t) => ({ page: t.dataset.page, name: t.dataset.name, el: t })); }
+/**
+ * Another view is opened (a page, a node, the search hits, a tool's form): the messages of the view
+ * left go from the bar, and so does the error of an earlier invitation.
+ */
+function viewChanged() { barMessage("open", null); invites.navigated(); }
 /** A message in the frame's error bar, one per kind; without text the message of that kind goes. */
 function barMessage(kind, text) {
   const bar = $("#module-errors");
@@ -1250,7 +1259,7 @@ async function openPage(key, { push = false, a = null, n = null, navigated = fal
   // uploads still running on the page shown: asked first (an address change asked already)
   if (push && leaveRefused()) { treeBack(); markCurrent(); return; }
   current = null;
-  barMessage("open", null);
+  viewChanged();
   const view = await nav.resolve({ p: key, a, n }, { push });
   if (view.stale) return;
   const p = view.page;
@@ -1587,7 +1596,7 @@ async function select(aspect, entry, parentName) {
   const note = deletedNote?.entry === entry ? deletedNote.text : null;
   deletedNote = null;
   // a page still opening gives way to the node, which takes the page's place (with its message)
-  nav.hide(); barMessage("open", null);
+  nav.hide(); viewChanged();
   // a node chosen while a page (or the search hits) is shown gets an entry of its own, so Back returns there
   const fromPage = !$("#page").hidden;
   if (fromPage) hidePage();
@@ -2265,7 +2274,7 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
 const invites = inviteRunner({
   nav, t: T, show, bar: barMessage,
   appShown: () => !$("#app").hidden,
-  loginError: (text) => { $("#login-error").textContent = text; },
+  loginError: (text, { add = false } = {}) => { const e = $("#login-error"); e.textContent = add && e.textContent ? `${e.textContent} ${text}` : text; },
   ask: (text) => confirm(text),
   clear: () => clearSession(),
   start: () => runStart(),
@@ -2496,7 +2505,7 @@ async function showAgents() {
 async function showToolToken(req) {
   current = null;
   // no page of the list is shown (menus unmarked, an open still running is overtaken), no tree entry
-  nav.hide(); pageBar = null; selectInTree(null); barMessage("open", null);
+  nav.hide(); pageBar = null; selectInTree(null); viewChanged();
   const page = pageArea();
   markCurrent();
   const heading = el("h2", { tabindex: "-1", class: "sc-heading" }, T("A token for a tool of your own"));
@@ -2643,7 +2652,7 @@ function showSearch(query, { keep = false, all = false } = {}) {
     searchResults.addEventListener("searchall", (ev) => history.replaceState(null, "", searchHref(ev.detail, true)));
   }
   // the hits take the place of the detail pane beside the tree, like a page (no page is shown then)
-  nav.hide(); pageBar = null; barMessage("open", null);
+  nav.hide(); pageBar = null; viewChanged();
   showSearchIn({ page: pageArea(), main: $("#detail"), field: $("#search"), results: searchResults, loc: location, hist: history }, query, { keep, all });
   selectInTree(null); markCurrent();
 }
