@@ -2835,6 +2835,7 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 | `aspect` (required) | `<ns>:<aspect>`, several separated by spaces, or `*` | the aspects whose trees are shown; `*` is every aspect the person may read (`GET /v1/aspects`, as the tree of all aspects) |
 | `room` | `<room id>` | not supported yet: the tree shows every room the person may read, and the frame logs a warning in the console |
 | `detail` | `pane` (default), `page` or `none` | the detail beside the tree, the object of an object node, or no detail of its own |
+| `switch` | `tabs` | the selector of several aspects as tabs instead of a `<select>`; any other value, or none, is the `<select>` |
 
 ```html
 <template data-page="wiki" data-name="main">
@@ -2849,6 +2850,11 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
 * **Several aspects:** a selector ("View", German "Sicht") above the tree, a labelled `<select>`. Choosing an
   aspect shows its tree as it was left with its root marked as selected, sets `context` to null,
   dispatches `select` with null and adds a history entry `&a=<aspect>` without `n`.
+* **Tabs:** with `switch="tabs"` the selector is a `fluent-tablist` named "View", one tab per
+  aspect in the order of the attribute, and the tree below it is the tab panel. Choosing a tab
+  does what choosing in the `<select>` does; the address, Back and Forward, `select()` and the
+  start mark the tab of the aspect shown without switching again. The focus stays on the tab.
+  With one aspect there are no tabs, as there is no `<select>`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every
   module element of the page outside the building block, and `<base-action>` its `id` and

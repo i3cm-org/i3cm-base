@@ -3,7 +3,7 @@
 // context of folders and the root, Back and Forward, select() from code.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
+import { treeAspects, treeDetail, treeSwitch, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
 import { placeContext, readNodeContext, placeNode, isFolderNode } from "../lib/pagenav.js";
 import { fakeApi } from "../lib/testing.js";
 
@@ -51,6 +51,13 @@ test("treeDetail: pane by default, page and none as given", () => {
   assert.equal(treeDetail("page"), "page");
   assert.equal(treeDetail("none"), "none");
   assert.equal(treeDetail("side"), "pane");
+});
+
+test("treeSwitch: tabs as given, otherwise the select", () => {
+  assert.equal(treeSwitch("tabs"), "tabs");
+  assert.equal(treeSwitch(null), "select");
+  assert.equal(treeSwitch("select"), "select");
+  assert.equal(treeSwitch("Tabs"), "select");
 });
 
 test("nodeAddress: a different node drops v, q, filter and all; the same node keeps them; other parameters stay", () => {

@@ -44,6 +44,9 @@ export function treeAspects(attr, readable) {
 /** The detail of a building block: `pane` (default), `page` or `none`. */
 export const treeDetail = (value) => (DETAILS.includes(value) ? value : "pane");
 
+/** The selector of several aspects: `tabs` as given, otherwise `select`. */
+export const treeSwitch = (value) => (value === "tabs" ? "tabs" : "select");
+
 /** The id of the object a tree entry stands for, or null (groups, folders, the root, files). */
 export function objectOf(target) {
   if (!target || target.file) return null;
