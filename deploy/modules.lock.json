@@ -1,5 +1,5 @@
 [
-  { "name": "colors", "version": "0.16.0", "sha256": "ac0b075591336de62f25ee9a7d4866e596cd69ea5780a34ddb9c0bf4aad80cf3", "url": "https://github.com/i3cm-org/i3cm-farben/releases/download/v0.16.0/colors-0.16.0.tar.gz" },
+  { "name": "colors", "version": "0.17.0", "sha256": "6f64d0db89582d0f7c73b71a45d9dec2ac636fa491277d1682454731dcf81a86", "url": "https://github.com/i3cm-org/i3cm-farben/releases/download/v0.17.0/colors-0.17.0.tar.gz" },
   { "name": "dms", "version": "0.5.4", "sha256": "829b81b9aaeca558526c3acb98f4caa5e28db817f51b75660c9cba6efb5360fd" },
   { "name": "mail", "version": "0.14.1", "sha256": "68fd40e12c8f2ca5af621ca17248af254b79fd9f8f73c9780a0d2ee543ed2e6f" },
   { "name": "tasks", "version": "0.8.0-alpha.8", "sha256": "d5598628ad58e10b51dc27e5a1c8d70c43b0b048aa74ba5a13368836e771dd70" }

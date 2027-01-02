@@ -4073,6 +4073,38 @@ fn a_replacing_link_fires_unlink_and_link_hooks() {
     });
 }
 
+/// A `link` with `replace: true` whose old link lies in a protected room is refused with
+/// `room.protected` (naming the room), as an explicit unlink there, before any hook hears of it.
+#[test]
+fn a_replacing_link_in_a_protected_room_is_refused_as_protected() {
+    rt().block_on(async {
+        let e = Env::new().await;
+        e.activate().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+            {"op": "create", "ref": "r", "room": rooms["root"], "types": {"base:Room": {"name": "replace vault"}}},
+            {"op": "create", "ref": "a", "room": "r", "types": {"example:Note": {"title": "protected replace a"}}},
+            {"op": "create", "ref": "b", "room": "r", "types": {"example:Note": {"title": "protected replace b"}}},
+            {"op": "create", "ref": "c", "room": "r", "types": {"example:Note": {"title": "protected replace c"}}},
+            {"op": "link", "reference": "example:Note.parent", "from": "a", "to": "b"}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let id = |k: &str| v["created"][k].as_str().unwrap().to_string();
+        let (r, a, b, c) = (id("r"), id("a"), id("b"), id("c"));
+        let (code, x) = e.post(&format!("/v1/rooms/{r}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{x}");
+        let (code, x) = e
+            .post("/v1/orders", json!({"ops": [{"op": "link", "reference": "example:Note.parent", "from": a, "to": c, "replace": true}]}))
+            .await;
+        assert_eq!((code, x["error_id"].as_str(), x["params"]["room"].as_str()), (403, Some("room.protected"), Some(r.as_str())), "{x}");
+        assert!(!e.notes().await.contains(&format!("unlink children {b} {a}")), "no hook heard of it");
+    });
+}
+
 #[test]
 fn hooks_on_links_and_at_the_end_of_the_order() {
     rt().block_on(async {
