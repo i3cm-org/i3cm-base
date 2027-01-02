@@ -1366,7 +1366,7 @@ impl Session {
         if let Some(p) = self.protected.take() {
             ctx.subject.protected = p;
         }
-        // the agents of people this order deactivated or deleted go with them
+        // the agents of people this order deactivated (when it confirms `agents`) or deleted go with them
         if !self.state.freed.is_empty() {
             let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();
             if let Err(e) = store.settle_agents(&mut self, ctx, &freed).await {
