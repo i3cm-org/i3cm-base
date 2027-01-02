@@ -323,6 +323,7 @@
   .of-options { list-style: none; margin: 4px 0; padding: 0; max-height: 240px; overflow: auto; border: 1px solid var(--colorNeutralStroke2); border-radius: 4px; max-width: 520px; }
   .of-options li { padding: 4px 8px; cursor: pointer; } .of-options li:hover, .of-options li:focus { background: var(--colorNeutralBackground1Hover); outline: none; }
   .of-options li[aria-selected="true"] { font-weight: var(--fontWeightSemibold); }
+  .of-options[aria-busy="true"] { opacity: .6; }
   /* ---- the form of an operation and the choice of people and groups: one column, label above
      the field, so that it fits a phone (390 px) without scrolling sideways ---- */
   base-operation-form, base-principal-picker { display: block; min-width: 0; max-width: 100%; }
