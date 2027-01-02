@@ -31,4 +31,5 @@ test("<base-aspect-tree switch=\"tabs\">: a tab list whose panel is the tree; on
   assert.match(body, /if \(ev\.target !== tablist \|\| !shownName\) return;/);
   assert.match(body, /if \(name && name !== shownName\) this\.nav\.switchTo\(name\)/);
   assert.match(body, /box\.setAttribute\("aria-labelledby", tabId\(name\)\)/);
+  assert.match(body, /markTab\(tablist, \[\.\.\.tablist\.querySelectorAll\("fluent-tab"\)\], tabId\(name\), document\.activeElement\)/);
 });

@@ -47,7 +47,7 @@ import { readPages, listPager, entryKey, rowKeys } from "./lib/paging.js";
 import { listSearch, slotParams, aborted, loadedFilter, forgetListSearch } from "./lib/search-slot.js";
 import { serverFeatures, forgetFeatures, hasFeature } from "./lib/features.js";
 import { iconCss } from "./lib/icons.js";
-import { aspectTreeNav, treeAspects, treeDetail, treeSwitch, buildFocus } from "./lib/aspect-tree.js";
+import { aspectTreeNav, treeAspects, treeDetail, treeSwitch, markTab, buildFocus } from "./lib/aspect-tree.js";
 import { seatGroupIcon, typesOfObject } from "./lib/seats.js";
 import { ProtectionCache, RoomMarks, roomTypes, ROOM_ONLY, PROTECT_FEATURE, ProtectedLineGate } from "./lib/room-protect.js";
 import { toolTokenRequest, toolTtl, endsEarly, TOOL_PURPOSE, TOOL_LABEL_MAX, TOOL_TTL_MAX } from "./lib/tool-token.js";
@@ -1435,7 +1435,7 @@ class BaseAspectTree extends HTMLElement {
           if (chooser && chooser.value !== name) chooser.value = name;
           if (tablist) {
             box.setAttribute("aria-labelledby", tabId(name));
-            if (tablist.getAttribute("activeid") !== tabId(name)) tablist.setAttribute("activeid", tabId(name));
+            markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement);
           }
         },
         clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },

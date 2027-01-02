@@ -47,6 +47,26 @@ export const treeDetail = (value) => (DETAILS.includes(value) ? value : "pane");
 /** The selector of several aspects: `tabs` as given, otherwise `select`. */
 export const treeSwitch = (value) => (value === "tabs" ? "tabs" : "select");
 
+/**
+ * Mark the tab `id` of a tab list as the aspect shown: its `activeid` (the property, which the
+ * list mirrors to the attribute only later), the one tab stop and `focusgroupstart` on it (the
+ * list sets both only when it is built), and the focus on it if it stood on another tab of the
+ * list, so that focusing a tab never names another aspect than the one shown. Returns whether
+ * the focus moved. `tabs` are the list's tabs, `focused` the element with the focus.
+ */
+export function markTab(list, tabs, id, focused) {
+  const tab = tabs.find((t) => t.id === id);
+  if (!tab) return false;
+  if (list.activeid !== id) list.activeid = id;
+  for (const t of tabs) {
+    t.tabIndex = t === tab ? 0 : -1;
+    t.toggleAttribute("focusgroupstart", t === tab);
+  }
+  if (!focused || focused === tab || !tabs.includes(focused)) return false;
+  tab.focus();
+  return true;
+}
+
 /** The id of the object a tree entry stands for, or null (groups, folders, the root, files). */
 export function objectOf(target) {
   if (!target || target.file) return null;
