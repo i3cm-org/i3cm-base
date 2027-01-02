@@ -440,8 +440,9 @@ installation. Tested in `ui/test/features.test.mjs`.
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
 activates them. The frame opens it as its page **Modules** (`#p=_/modules`, under
 **Administration**; see [Pages](#pages)), in the place of the detail pane. Installing further
-modules from the registry is not in the frame: the console links to the operator page (below),
-where the same component runs with `mode="operator"`.
+modules from the registry is not in the frame yet (planned for tenant administrators, see
+[The two pages Modules](#the-two-pages-modules)): the console links to the operator page
+(below), where the same component runs with `mode="operator"`.
 
 Planned from 0.12.x: the console also shows links to a module's administration views,
 documentation and changelog, and every person gets a page of their own with the modules they see
@@ -2272,12 +2273,13 @@ what is still planned or proposed. The reasons are recorded in
   settings form themselves (see [Administration and My settings](#administration-and-my-settings)).
   Until then, and for anything beyond the form, a module's page uses its own component on these
   routes. Secrets do not belong in settings.
-* **Module console** (see also [The two pages Modules](#the-two-pages-modules)): the Modules page shows, in three parts that load and fail on their own, the
-  installed modules with activation (as today, the only place of activation), the installations
-  of the tenant as objects with their state and next step (requested, fetching, waiting for a
-  restart, syncing, active, failed), and the catalog of what the operator offers, also as
-  objects. Tenant administrators install: "Install…" on the catalog is planned, not built yet;
-  until then the link to the operator page stays.
+* **Module console** (see also [The two pages Modules](#the-two-pages-modules)), planned, not
+  built beyond the first part: the Modules page shows, in three parts that load and fail on
+  their own, the installed modules with activation (built; the only place of activation), the
+  installations of the tenant as objects with their state and next step (requested, fetching,
+  waiting for a restart, syncing, active, failed), and the catalog of what the operator offers,
+  also as objects. Tenant administrators and holders of `base:installer` install modules there
+  with "Install…" on the catalog; until that is built, the link to the operator page stays.
 * **Operator pages** of modules are declared, and the server lists them for the operator; the
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
@@ -2305,12 +2307,11 @@ what is still planned or proposed. The reasons are recorded in
   from the browser, with a confirmation page code cannot give, is open. The frame has no pane
   component of its own: the module brings it
   ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
-* **Not decided yet:** the answer formats of the user administration, the installations and the
-  catalog are assumptions until the kernel fixes them; the operator page's session and pages
-  wait for the kernel.
-* **Proposed, not decided:** the
-  read-only page "<module> in this tenant"; for "Invite an agent", the validity period of an invitation, a list of the person's
-  agents and invitations with "Extend" and "Revoke", and a page around the dialog.
+* **Not decided yet:** the answer formats of the user administration are assumptions until the
+  kernel fixes them; the operator page's session and pages wait for the kernel.
+* **Proposed, not decided:** the read-only page "<module> in this tenant"; for "Invite an
+  agent", the validity period of an invitation, a list of the person's agents and invitations
+  with "Extend" and "Revoke", and a page around the dialog.
 
 ## The frame from registrations
 
