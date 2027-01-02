@@ -34,7 +34,7 @@ is no build step and no server-side rendering. Deploying is copying the director
   in (`GET /v1/me` succeeds) starts the app as usual and shows the error in its bar, as does a
   running app. Too many attempts (429 `invitation.rate_limited`) have a text of their own. The
   error in the bar goes with the next view opened (an address, a page button, a node chosen in
-  the tree, the search hits) and with an invitation redeemed later; if the start of the signed-in
+  the tree, the search hits; a node chosen in a page's own tree keeps the page and the error) and with an invitation redeemed later; if the start of the signed-in
   browser fails, the error stands on the sign-in screen after the start's error. A
   browser signed in already is asked as before, the question naming the invited person and
   tenant. Name and tenant are shown as text only: control characters (line breaks, C0 and C1,
@@ -44,9 +44,11 @@ is no build step and no server-side rendering. Deploying is copying the director
   memory, and the page is emptied when the session ends. A newer link takes over from an
   invitation still running, in any step: the older one shows and redeems nothing more, its page
   gives way to the loading screen (a running app stays), and a start still running does not
-  cover the new page, nor does its 401 (the session is cleared, the page stays). The address of a
-  tool the older link had replaced comes back after the newer one, unless that replaced one of
-  its own. A redeem already sent is not taken back: the newer link waits for its answer (at most
+  cover the new page; while that page waits for the click, a 401 of the start does not cover it
+  either (the session is cleared, the page stays), after the click it shows the sign-in screen as
+  usual. The address of a tool the older link had replaced comes back after the newer one, unless
+  that replaced one of its own. The older link's secret is dropped as soon as the newer one takes
+  over, also while its redeem still runs. A redeem already sent is not taken back: the newer link waits for its answer (at most
   ten seconds) before it asks `GET /v1/me`, so that it sees the session that answer may set and
   asks before it switches. Should the server still answer 409 `invitation.session_active` (the
   browser was signed in meanwhile, in another tab, say), the frame asks as for a browser signed in
