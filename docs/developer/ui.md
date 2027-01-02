@@ -2859,8 +2859,9 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   to at once, as a click does, and the arrows wrap around at the ends; Alt with an arrow is left
   to the browser (Back and Forward). A `change` event of the tab list that switches nothing (its
   start, the frame's marking) stops at the list; listen to `select`. Tabs suit a few aspects: tabs
-  that do not fit on one line wrap to the next.
-  With one aspect there are no tabs, as there is no `<select>`.
+  that do not fit on one line wrap to the next. A building block taken out of the document and
+  put back builds its tab list anew, on the aspect shown. With one aspect there are no tabs, as
+  there is no `<select>`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every
   module element of the page outside the building block, and `<base-action>` its `id` and

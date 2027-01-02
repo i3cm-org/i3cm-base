@@ -25,9 +25,12 @@ test("<base-aspect-tree switch=\"tabs\">: the list's changes go through tabSwitc
   const src = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("class BaseAspectTree"), src.indexOf("customElements.define(\"base-aspect-tree\""));
   assert.match(body, /treeSwitch\(this\.getAttribute\("switch"\)\)/);
-  assert.match(body, /tabSwitch\(ev, tablist, shownName\)/);
   assert.match(body, /markTab\(tablist, \[\.\.\.tablist\.querySelectorAll\("fluent-tab"\)\], tabId\(shownName\), document\.activeElement\)/);
-  assert.match(body, /if \(!this\.nav\) this\.build\(\); else this\.remark\?\.\(\);/, "connected again: the tab of the aspect shown");
+  assert.match(body, /if \(!this\.nav\) this\.build\(\); else this\.renew\?\.\(\);/, "connected again: a new tab list");
+  // a new list starts on the aspect shown; a retired list switches nothing; the tab stop after the start
+  assert.match(body, /tablist = makeTabs\(shownName\);\s+old\.replaceWith\(tablist\);\s+queueMicrotask\(\(\) => this\.remark\(\)\);/);
+  assert.match(body, /l === tablist && !retired\.has\(l\) \? tabSwitch\(ev, l, shownName\) : null/);
+  assert.ok(body.indexOf("let shownName = null;") < body.indexOf("makeTabs(null)"), "shownName exists before the first list starts");
   assert.match(body, /role: "tabpanel"/);
   assert.match(body, /if \(ev\.altKey\) ev\.stopPropagation\(\); \}, true\)/, "Alt stays with the browser, in the capture phase");
 });

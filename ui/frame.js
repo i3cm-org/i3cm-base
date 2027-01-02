@@ -1363,9 +1363,9 @@ class BaseAspectTree extends HTMLElement {
   constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
   connectedCallback() {
     window.addEventListener("popstate", this.onPop);
-    // connected again: the tab list starts again with its own active tab, which must name the
-    // aspect shown (a select() while out of the document did not reach the list)
-    if (!this.nav) this.build(); else this.remark?.();
+    // connected again: the tab list is built anew (its own start resets the tab stops, and its
+    // arrow keys stay dead once it was out of the document)
+    if (!this.nav) this.build(); else this.renew?.();
   }
   disconnectedCallback() { window.removeEventListener("popstate", this.onPop); }
   /** The context last given to the page's components (undefined before the first selection). */
@@ -1386,7 +1386,33 @@ class BaseAspectTree extends HTMLElement {
     const tabId = (name) => `${id}-tab-${aspects.findIndex((a) => a.name === name)}`;
     const box = el("div", asTabs ? { class: "at-tree", id: `${id}-panel`, role: "tabpanel" } : { class: "at-tree" });
     const chooser = several && !asTabs ? el("select", { id, class: "of-input" }, aspects.map((a) => el("option", { value: a.name }, a.displayName || a.name))) : null;
-    const tablist = asTabs ? el("fluent-tablist", { class: "at-tabs", "aria-label": T("View") }, aspects.map((a) => el("fluent-tab", { id: tabId(a.name), "data-aspect": a.name }, a.displayName || a.name))) : null;
+    // the aspect whose tree is shown (none before the address is read)
+    let shownName = null;
+    // a tab list, its tab `active` marked from its start (the list reports that start as a change)
+    const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
+    const retired = new WeakSet();
+    const makeTabs = (active) => {
+      const l = el("fluent-tablist", { class: "at-tabs", "aria-label": T("View"), ...(active ? { activeid: tabId(active) } : {}) },
+        aspects.map((a) => el("fluent-tab", { id: tabId(a.name), "data-aspect": a.name }, a.displayName || a.name)));
+      // the list reports every change of its active tab, its own start and the frame's marking
+      // among them: only a tab other than the aspect shown switches
+      l.addEventListener("change", (ev) => {
+        if (ev.target !== l) return;
+        const name = l === tablist && !retired.has(l) ? tabSwitch(ev, l, shownName) : null;
+        // a change the person did not make does not leave the building block
+        if (!name) { ev.stopPropagation(); return; }
+        this.nav.switchTo(name).catch(failed("switching the aspect"));
+      });
+      // Alt with an arrow is Back or Forward of the browser, not a move in the list
+      l.addEventListener("keydown", (ev) => { if (ev.altKey) ev.stopPropagation(); }, true);
+      // a click on a tab chooses it, also when the focus stood on it already (the list then reports nothing)
+      l.addEventListener("click", (ev) => {
+        const tab = ev.target?.closest?.("fluent-tab");
+        if (tab && l.contains(tab) && l.activeid !== tab.id) l.activeid = tab.id;
+      });
+      return l;
+    };
+    let tablist = asTabs ? makeTabs(null) : null;
     // a section with a name is a region of the page
     this.pane = detail === "pane" ? el("section", { class: "at-pane", "aria-label": T("Details") }, el("p", { class: "empty" }, T("Select an entry in the tree."))) : null;
     this.replaceChildren(el("div", { class: "at-nav" }, chooser ? el("div", { class: "at-choose" }, el("label", { for: id }, T("View")), chooser) : tablist, box), this.pane ?? "");
@@ -1425,10 +1451,21 @@ class BaseAspectTree extends HTMLElement {
     };
     // only the first building block of the page drives its address; another is shown on its own
     const drives = () => pageTree() === this;
-    // the aspect whose tree is shown (none before the address is read)
-    let shownName = null;
     this.remark = () => {
       if (tablist && shownName) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(shownName), document.activeElement);
+    };
+    // connected again: the old list starts once more and is then replaced by a new one that starts
+    // on the aspect shown; the tab stop is set after that start
+    this.renew = () => {
+      if (!tablist) return;
+      const old = tablist;
+      retired.add(old);
+      queueMicrotask(() => {
+        if (tablist !== old) return;
+        tablist = makeTabs(shownName);
+        old.replaceWith(tablist);
+        queueMicrotask(() => this.remark());
+      });
     };
     if (!drives()) console.warn("i3cm: a further <base-aspect-tree> on this page writes and reads no address and sets no context of the page");
     const page = () => this.closest(".page-body");
@@ -1467,26 +1504,7 @@ class BaseAspectTree extends HTMLElement {
       open: (oid) => { location.hash = objectHref(oid); },
       drives, given: () => page()?.i3cmContext ?? null,
     });
-    const failed = (what) => (e) => console.error(`i3cm: <base-aspect-tree> ${what} failed`, e);
     if (chooser) chooser.addEventListener("change", () => this.nav.switchTo(chooser.value).catch(failed("switching the aspect")));
-    // the tab list reports every change of its active tab, its own start and the frame's marking
-    // among them: only a tab other than the aspect shown switches
-    if (tablist) {
-      tablist.addEventListener("change", (ev) => {
-        if (ev.target !== tablist) return;
-        const name = tabSwitch(ev, tablist, shownName);
-        // a change the person did not make does not leave the building block
-        if (!name) { ev.stopPropagation(); return; }
-        this.nav.switchTo(name).catch(failed("switching the aspect"));
-      });
-      // Alt with an arrow is Back or Forward of the browser, not a move in the list
-      tablist.addEventListener("keydown", (ev) => { if (ev.altKey) ev.stopPropagation(); }, true);
-      // a click on a tab chooses it, also when the focus stood on it already (the list then reports nothing)
-      tablist.addEventListener("click", (ev) => {
-        const tab = ev.target?.closest?.("fluent-tab");
-        if (tab && tablist.contains(tab) && tablist.activeid !== tab.id) tablist.activeid = tab.id;
-      });
-    }
     // a component in the pane wrote: the node is read again (an operation's answer stays shown)
     // (blocks of seats and of the protection read themselves again: showing the node anew would take their focus)
     this.pane?.addEventListener("i3cm-changed", (ev) => {
