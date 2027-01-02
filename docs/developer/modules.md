@@ -1328,7 +1328,7 @@ export const filters: Record<string, FilterDef> = {
   at frozen stock, and new required attributes do not reach it. Imprinting at activation leaves
   frozen objects without the new type. Every other order still gets the error. A derived text is
   written as usual (it does not fail at a frozen object with `derive`).
-* Protected rooms bind the module's carrier as anyone (see
+* <a id="hooks-under-a-protection"></a>Protected rooms bind the module's carrier as anyone (see
   [Protected rooms](api.md#protected-rooms)): a hook or an operation that writes inside a protected
   room fails with `room.protected`. The carrier holds `protect` on the module's own rooms (its
   declared rooms and its park room, and what lies below them), so an `upgrade` hook that has to

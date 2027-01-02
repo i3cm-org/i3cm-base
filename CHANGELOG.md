@@ -4,7 +4,16 @@ Release notes of i3cm-base, newest first. Versions before 0.11.1 are described b
 (`git tag -n`, `git log v0.10.0..v0.11.0`). Operators: read the upgrade notes of a release before
 deploying it; the details are in [docs/operator/README.md](docs/operator/README.md#upgrades).
 
-## Unreleased
+## 0.13.0-beta.7 (2027-01-02)
+
+Pre-release of milestone 0.13, the seventh beta. The latest stable release stays 0.12.10. It makes
+room protection stricter: placement rules and wholes no longer lift it, a write-protected object is
+not placed elsewhere, and objects name the room that protects them (`protectedBy`). A module's
+version now comes from its package's `module.json`, a lifecycle hook may report what it did, and a
+module can give a room it created its kind later, outside a hook. Operators: packages whose
+`module.json` declares no version, or whose file name names another version, are refused now, and an
+`upgrade` hook that gives a protected room its kind fails now (see the [upgrade
+notes](docs/operator/README.md#upgrades)).
 
 - **Added: a room kind given later outside a lifecycle hook.** The carrier of the module that
   declares a room kind gives a room it created itself, and that has no kind yet, that kind also
@@ -20,7 +29,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   itself, not a room above it, was protected. It is now refused with `room.protected` (`art`
   `write`) like any other write there. An existing `upgrade` hook that gives such a room its kind
   without asking `room-protection` first now fails, and the module stays held in the tenant
-  (`module.upgrade_pending`) until the protection is lifted or the hook passes over the room.
+  (`module.upgrade_pending`) until a later sync runs the hook through, after the protection is
+  lifted or with a version whose hook passes over the room.
 - **Behaviour change: placement rules and wholes no longer lift a protection.** Until now an object
   that lay in an unprotected room as well was written through the rights there, whatever put it
   there. Now only the object's own placements (created, placed or moved there) count: an object none
