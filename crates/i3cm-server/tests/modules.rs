@@ -11881,6 +11881,17 @@ fn module_code_reads_a_rooms_protection() {
             .await;
         assert_eq!(code, 200, "{v}");
         assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "another handle of the run: {v}");
+        // and the other way: a protection set through the caller's handle binds the earlier one
+        let (code, v) = e
+            .op(
+                "roomProtection",
+                json!({"room": inner, "readAs": "desk", "first": [{"op": "protect", "room": inner}],
+                       "then": [{"op": "create", "ref": "n", "room": inner, "types": {"base:Room": {"name": "under the protection"}}}]}),
+            )
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (403, Some("room.protected")), "another handle of the run: {v}");
+        let (_, rest) = e.get(&format!("/v1/rooms/{inner}")).await;
+        assert_eq!(rest["protected"], json!(false), "the failed run left no protection: {rest}");
         // and so does a protection
         let (code, v) = read(&leaf, json!([{"op": "protect", "room": inner}])).await;
         assert_eq!(code, 200, "{v}");
