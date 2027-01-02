@@ -34,15 +34,17 @@ const Base = globalThis.HTMLElement ?? class {};
  * `change` does not leave the picker); `resolved` (detail: { chosen }) when the names of entries
  * set by id were read. Connected without `api` and not inside a <base-operation-form>, it fires
  * `i3cm-principal-picker` (bubbling, composed): the frame answers by setting `api` and `t`.
- * Without `api` a search says so in the picker.
+ * Without `api` a search says so in the picker, until `api` is set. Disabled, a search opens no
+ * list. Ids without a readable name are remembered by id until `api` changes.
  */
 export class BasePrincipalPicker extends Base {
   #api = null;
   #t = frameTexts;
   #include = null;
   #chosen = [];              // [{id, label, kind}]: label null while its name is being read or has none
-  #reading = new WeakSet();  // the entries whose name is being read
-  #noName = new WeakMap();   // entry → the text shown for it without a name ("(no name)", "(not readable)")
+  #reading = new Set();      // the ids whose name is being read
+  #noName = new Map();       // id → the text shown for it without a name ("(no name)", "(not readable)"):
+                             // kept while the api stays, so setting the same ids again reads nothing
   #hits = [];
   #hitsFor = "";             // the text the hits answer: typed on, they are stale until the next answer
   #text = "";
@@ -63,7 +65,16 @@ export class BasePrincipalPicker extends Base {
   #disabled = false;
 
   get api() { return this.#api; }
-  set api(fn) { const next = typeof fn === "function" ? fn : null; if (next === this.#api) return; this.#api = next; this.#resolve(); }
+  set api(fn) {
+    const next = typeof fn === "function" ? fn : null;
+    if (next === this.#api) return;
+    // another server or other rights: what had no name is read again
+    this.#api = next; this.#noName.clear();
+    // connected now: the message that the search is not connected goes
+    if (next && this.#error?.error_id === "picker.no_api") this.#error = null;
+    this.#resolve();
+    this.render();
+  }
   get t() { return this.#t; }
   set t(fn) { const next = typeof fn === "function" ? fn : frameTexts; if (next === this.#t) return; this.#t = next; this.#errorShown = undefined; this.render(); }
   get multiple() { return this.hasAttribute?.("multiple") ?? false; }
@@ -77,7 +88,12 @@ export class BasePrincipalPicker extends Base {
   get invalid() { return this.#invalid; }
   set invalid(v) { if (!!v === this.#invalid) return; this.#invalid = !!v; this.render(); }
   get disabled() { return this.#disabled; }
-  set disabled(v) { if (!!v === this.#disabled) return; this.#disabled = !!v; this.render(); }
+  set disabled(v) {
+    if (!!v === this.#disabled) return;
+    this.#disabled = !!v;
+    // disabled: the list closes, a search waiting or on its way is dropped
+    if (this.#disabled) this.#collapse(); else this.render();
+  }
   /** The types searched: `[{kind, type}]`. */
   get types() { return this.refType ? [{ kind: "object", type: this.refType }] : principalTypes(this.include); }
   /** The chosen entries: `[{id, label, kind}]`. */
@@ -89,6 +105,7 @@ export class BasePrincipalPicker extends Base {
     const seen = new Set();
     this.#chosen = list.filter((x) => !seen.has(x.id) && seen.add(x.id)).slice(0, this.multiple ? undefined : 1)
       .map((x) => ({ id: x.id, label: typeof x.label === "string" && x.label ? x.label : null, kind: x.kind ?? null }));
+    for (const x of this.#chosen) if (x.label) this.#noName.delete(x.id);
     this.#resolve();
     this.render();
   }
@@ -158,6 +175,8 @@ export class BasePrincipalPicker extends Base {
     if (this.#input && this.#input.value !== q) this.#input.value = q;
     const mine = ++this.#seq;
     const api = this.#api;
+    // disabled (a form sending or asking): no list
+    if (this.#disabled) { this.#hits = []; this.#hitsFor = q; this.#open = false; this.#busy = false; this.render(); return []; }
     if (!queryable(q, SLOT_MIN) || !api) {
       this.#hits = []; this.#hitsFor = q; this.#open = false; this.#busy = false;
       // a picker without api cannot search: it says so instead of showing nothing
@@ -177,7 +196,7 @@ export class BasePrincipalPicker extends Base {
       if (mine !== this.#seq) return null;
       hits = this.#hits = mergeHits(lists);
       this.#error = null;
-      this.#open = true;
+      this.#open = !this.#disabled;
     } catch (e) {
       if (mine !== this.#seq || aborted(e)) return null;
       hits = this.#hits = []; this.#error = e; this.#open = false;
@@ -200,7 +219,7 @@ export class BasePrincipalPicker extends Base {
     if (!x?.id || this.#disabled) return;
     const entry = { id: String(x.id), label: x.label || null, kind: x.kind ?? null };
     // a hit without a name is shown as such, not read again
-    if (!entry.label) this.#noName.set(entry, this.#T("(no name)"));
+    if (entry.label) this.#noName.delete(entry.id); else this.#noName.set(entry.id, "(no name)");
     if (this.multiple) { if (!this.#chosen.some((c) => c.id === entry.id)) this.#chosen = [...this.#chosen, entry]; }
     else this.#chosen = [entry];
     this.#text = ""; this.#hitsFor = ""; if (this.#input) this.#input.value = "";
@@ -229,7 +248,7 @@ export class BasePrincipalPicker extends Base {
 
   #changed() { this.dispatchEvent(new CustomEvent("change", { detail: { value: this.value }, bubbles: true })); }
   #say(text) { if (this.#status) this.#status.textContent = text ?? ""; }
-  #name(x) { return x.label ?? this.#noName.get(x) ?? this.#T("(no name)"); }
+  #name(x) { return x.label ?? this.#T(this.#noName.get(x.id) ?? "(no name)"); }
   #option(i) { return [...(this.#list?.children ?? [])].filter((c) => typeof c === "object")[i] ?? null; }
   #chipButton(id) { return this.#chipNodes.get(id)?.button ?? null; }
 
@@ -238,15 +257,21 @@ export class BasePrincipalPicker extends Base {
   async #resolve() {
     const api = this.#api;
     if (!api) return;
-    const open = this.#chosen.filter((x) => x.label == null && !this.#reading.has(x) && !this.#noName.has(x));
+    // by id: the entries may be set anew (the same ids) while their names are read
+    const open = this.#chosen.filter((x) => x.label == null && !this.#reading.has(x.id) && !this.#noName.has(x.id)).map((x) => x.id);
     if (!open.length) return;
-    for (const x of open) this.#reading.add(x);
-    await Promise.all(open.map(async (x) => {
-      try { x.label = principalName(await (await api(`/v1/objects/${enc(x.id)}`)).json()) || null; if (!x.label) this.#noName.set(x, this.#T("(no name)")); }
-      catch { this.#noName.set(x, this.#T("(not readable)")); }
-      this.#reading.delete(x);
+    for (const id of open) this.#reading.add(id);
+    const names = new Map();
+    await Promise.all(open.map(async (id) => {
+      try { const name = principalName(await (await api(`/v1/objects/${enc(id)}`)).json()) || null; if (name) names.set(id, name); else this.#noName.set(id, "(no name)"); }
+      catch { this.#noName.set(id, "(not readable)"); }
+      this.#reading.delete(id);
     }));
-    if (!open.some((x) => this.#chosen.includes(x))) return;
+    // the api changed meanwhile: read with the new one
+    if (api !== this.#api) { for (const id of open) this.#noName.delete(id); this.#resolve(); return; }
+    const now = this.#chosen.filter((x) => open.includes(x.id));
+    if (!now.length) return;
+    for (const x of now) if (x.label == null && names.has(x.id)) x.label = names.get(x.id);
     this.render();
     this.dispatchEvent(new CustomEvent("resolved", { detail: { chosen: this.chosen }, bubbles: true }));
   }
@@ -292,7 +317,7 @@ export class BasePrincipalPicker extends Base {
     reconcile(this.#chips, this.#chosen.map((x) => {
       const c = this.#chipNodes.get(x.id) ?? this.#chip(x.id);
       c.kind.replaceChildren(...kindMark(x.kind, T));
-      c.name.replaceChildren(x.label ?? this.#noName.get(x) ?? "…");
+      c.name.replaceChildren(x.label ?? (this.#noName.has(x.id) ? T(this.#noName.get(x.id)) : "…"));
       c.button.setAttribute("aria-label", fill(T("Remove {name}"), { name: this.#name(x) }));
       if (this.#disabled) c.button.setAttribute("disabled", ""); else c.button.removeAttribute("disabled");
       return c.li;

@@ -41,7 +41,7 @@ const formError = (id, message) => Object.assign(new Error(message), { error_id:
  * wait until it is answered. `reset()` also drops the key kept for a repeat. Connected without
  * `api`, and again whenever the attribute `operation` changes, the form fires
  * `i3cm-operation-form` (bubbling, composed): the frame answers by setting `api`, `t`, `mt` (of the
- * module of the operation), `open` and `save`. Events (bubbling): `done` {result}, `failed`
+ * module of the operation), `open` and `save`; when module code set `api` itself, only `mt`. Events (bubbling): `done` {result}, `failed`
  * {error: {id, params, hint}} (with `dryRun: true` for a failed dry run), `dry-run` {result}.
  * The server checks the rights; the form asks nothing beforehand.
  */
@@ -198,7 +198,8 @@ export class BaseOperationForm extends Base {
         this.#later = null;
         this.#sync();
         for (const run of later) run();
-        if (!yes) return false;
+        // no: the focus back on the button that asked (it was disabled while the question was open)
+        if (!yes) { this.#button(dryRun ? "dry-run" : "submit")?.focus?.(); return false; }
       }
     }
     // a new key for each sending; the same only for sending the same again after no answer came.

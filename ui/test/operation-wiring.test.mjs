@@ -134,6 +134,51 @@ test("a picker of its own is wired with api and texts, once", () => {
   assert.equal(wiredPickers.get(p), 1);
 });
 
+test("an api set by module code stays: another operation gets only the texts of its module", () => {
+  const own = opForm("crm:createLead");
+  const mine = fakeApi({}), myT = (s) => `${s}!`, myOpen = () => {}, mySave = () => true;
+  own.api = mine; own.t = myT; own.open = myOpen; own.save = mySave;
+  wiredForms.delete(own);
+  page.replaceChildren(own);
+  own.setAttribute("operation", "mail:createMailbox");
+  own.attributeChangedCallback("operation", "crm:createLead", "mail:createMailbox");
+  assert.equal(own.mt, texts.mail, "the texts of the new module");
+  assert.equal(own.api, mine);
+  assert.equal(own.t, myT);
+  assert.equal(own.open, myOpen);
+  assert.equal(own.save, mySave);
+  assert.equal(wiredForms.get(own), undefined, "open not set by the frame");
+  // a picker with an api of its own keeps it and its texts when it asks
+  const p = make("base-principal-picker");
+  p.api = mine; p.t = myT;
+  page.replaceChildren(p);
+  p.dispatchEvent(new CustomEvent("i3cm-principal-picker", { bubbles: true, composed: true }));
+  assert.equal(p.api, mine);
+  assert.equal(p.t, myT);
+});
+
+test("forms and pickers already in the tree when the frame starts to listen are wired once", () => {
+  // a static page: in the tree before anyone listened
+  const root = make("div");
+  const f = opForm("crm:createLead"), p = make("base-principal-picker"), own = opForm("mail:createMailbox");
+  const mine = fakeApi({});
+  own.api = mine;
+  root.append(f, p, own);
+  assert.equal(f.api, null);
+  const otherApi = fakeApi({});
+  const off = wireOperationForms(root, { api: otherApi, t: T, textsOf, save });
+  assert.equal(f.api, otherApi);
+  assert.equal(f.mt, texts.crm);
+  assert.equal(wiredForms.get(f), 1);
+  assert.equal(p.api, otherApi);
+  assert.equal(p.t, T);
+  assert.equal(own.api, mine, "an api of its own stays");
+  assert.equal(wiredForms.get(own), undefined);
+  // the pickers of a form got the api through the form
+  for (const q of all(f).filter((e) => e.localName === "base-principal-picker")) assert.equal(q.api, otherApi);
+  off();
+});
+
 test("the frame wires forms and pickers only through this function", () => {
   const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
   assert.match(frame, /^import \{ wireOperationForms \} from "\.\/lib\/operation-wiring\.js";$/m);

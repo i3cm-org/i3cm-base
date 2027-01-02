@@ -527,7 +527,7 @@ test("the picker in the form: the choice goes into the body as ids", async () =>
 });
 
 test("German texts for every text of the form and the picker", () => {
-  for (const k of ["Run", "Dry run", "Fill in this field.", "Dry run: nothing was written.", "Remove {name}", "(no name)", "Search people and groups…", "Drone", "Person", "Group", "Object"]) assert.ok(FORM_DE[k], k);
+  for (const k of ["Run", "Dry run", "Fill in this field.", "Dry run: nothing was written.", "Remove {name}", "(no name)", "(not readable)", "Search people and groups…", "Drone", "Person", "Group", "Object"]) assert.ok(FORM_DE[k], k);
   assert.equal(FORM_DE["Dry run"], "Probelauf");
   // every text the two building blocks ask the frame's texts for
   const src = ["operation-form", "principal-picker"].map((f) => readFileSync(new URL(`../components/${f}.js`, import.meta.url), "utf8")).join("\n")
@@ -539,7 +539,7 @@ test("German texts for every text of the form and the picker", () => {
   assert.deepEqual([...keys].filter((k) => !de.includes(`"${k}": "`)), []);
 });
 
-// ---- the corrections: each test fails without its correction ----
+// ---- dry run, reset, events, live regions ----
 test("the dry run sends its parameter true also when the schema has a field of that name", async () => {
   const f = form({ [OP]: { body: {} } }, { "dry-run-param": "dryRun" }, { schema: [{ name: "name", kind: "text" }, { name: "dryRun", label: "Only check", kind: "boolean" }] });
   assert.equal(await f.dryRun(), true);
@@ -814,7 +814,7 @@ test("the form keeps the chosen entries with their names: built anew, no (not re
   assert.deepEqual(f.values.readers, [A]);
 });
 
-// ---- second round: each test fails without its correction ----
+// ---- focus, stale hits, wiring ----
 const listbox = (p) => all(p).find((e) => e.getAttribute("role") === "listbox");
 const countRenders = (p) => { const draw = p.render.bind(p); const n = { count: 0 }; p.render = () => { n.count++; draw(); }; return n; };
 
@@ -924,9 +924,102 @@ test("the picker: aria-multiselectable follows multiple; the form draws a picker
   assert.equal(m.count, 0, "setting the same draws nothing");
 });
 
-test("the picker: the texts without a name are kept weakly", () => {
-  const src = readFileSync(new URL("../components/principal-picker.js", import.meta.url), "utf8");
-  assert.match(src, /#noName = new WeakMap\(\)/);
+test("the picker: entries without a name keep their text by id; the same ids set again read nothing", async () => {
+  const p = picker({ [`GET /v1/objects/${D}`]: { body: { id: D, displayName: D } } }, { multiple: "" });
+  const reads = () => p.api.calls.filter((c) => c.path.startsWith("/v1/objects/")).length;
+  p.value = [D, G];
+  await settle(); await settle();
+  assert.equal(reads(), 2);
+  assert.match(p.textContent, /\(no name\)/);
+  assert.match(p.textContent, /\(not readable\)/);
+  // new entries with the same ids (as the form puts its values in again)
+  p.value = [{ id: D }, G];
+  await settle(); await settle();
+  assert.equal(reads(), 2, "nothing read again");
+  assert.match(p.textContent, /\(no name\)/);
+  assert.match(p.textContent, /\(not readable\)/);
+  assert.doesNotMatch(p.textContent, /…/);
+  // set anew while the names are read: read once
+  const q = picker({ [`GET /v1/objects/${A}`]: { body: { id: A, displayName: "Ada" } } });
+  q.value = A; q.value = A;
+  await settle(); await settle();
+  assert.equal(q.api.calls.filter((c) => c.path === `/v1/objects/${A}`).length, 1);
+  assert.match(q.textContent, /Ada/);
+  // the form: after reset (the values put in again) the entries without a name are not read again
+  const f = form({ [`GET /v1/objects/${D}`]: { body: { id: D } } });
+  f.values = { readers: [D] };
+  await settle(); await settle();
+  f.reset();
+  await settle(); await settle();
+  assert.equal(f.api.calls.filter((c) => c.path === `/v1/objects/${D}`).length, 1);
+  assert.match(all(f).find((e) => e.localName === "base-principal-picker").textContent, /\(no name\)/);
+});
+
+test("the picker: drawing again does not put in the options that stay", async () => {
+  let answer = [{ id: A, displayName: "Ada" }, { id: G, displayName: "Adm" }];
+  const p = picker({ [persons("ad")]: () => ({ body: answer }), [groups("ad")]: { body: [] } });
+  await p.search("ad");
+  const [a, g] = options(p);
+  const box = listbox(p), put = [];
+  const { append, replaceChildren } = box;
+  box.append = function (...k) { put.push(...k); return append.apply(this, k); };
+  box.replaceChildren = function (...k) { put.push(...k); return replaceChildren.apply(this, k); };
+  answer = [{ id: A, displayName: "Ada" }, { id: G, displayName: "Adm" }, { id: D, displayName: "Adx" }];
+  await p.search("ad");
+  assert.deepEqual(options(p).slice(0, 2), [a, g], "the same nodes");
+  assert.deepEqual(put, [options(p)[2]], "only the new one is put in");
+  put.length = 0;
+  answer = [{ id: A, displayName: "Ada" }, { id: D, displayName: "Adx" }];
+  const d = options(p)[2];
+  await p.search("ad");
+  assert.deepEqual(options(p), [a, d]);
+  assert.deepEqual(put, [], "one gone: nothing put in");
+  await p.search("ad");
+  assert.deepEqual(put, [], "the same hits: nothing put in");
+});
+
+test("the picker: typing drops the answer of the search on its way", async () => {
+  const d = deferred();
+  const p = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] }, [persons("adm")]: { body: [] }, [groups("adm")]: { body: [] } });
+  const pending = p.search("ad");
+  type(p.input, "adm");
+  d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+  assert.equal(await pending, null, "the answer to the old text is dropped");
+  assert.equal(options(p).length, 0);
+  assert.equal(p.input.getAttribute("aria-expanded"), "false");
+  p.clear();
+});
+
+test("the picker: connected later, the message that the search is not connected goes; disabled, a search opens no list", async () => {
+  const p = document.createElement("base-principal-picker");
+  document.connect(p);
+  await p.search("ad");
+  assert.match(p.textContent, /This search is not connected to the server\./);
+  p.api = fakeApi({ "GET /v1/version": version, [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
+  assert.doesNotMatch(p.textContent, /not connected/);
+  p.disabled = true;
+  assert.deepEqual(await p.search("ad"), []);
+  assert.equal(p.input.getAttribute("aria-expanded"), "false");
+  assert.equal(listbox(p).hidden, true);
+  assert.equal(p.api.calls.filter((c) => c.path.includes("/objects?")).length, 0, "nothing asked");
+  // an answer on its way when the picker is disabled opens nothing
+  p.disabled = false;
+  const d = deferred();
+  const q = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] } });
+  const pending = q.search("ad");
+  q.disabled = true;
+  d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+  assert.equal(await pending, null);
+  assert.equal(q.input.getAttribute("aria-expanded"), "false");
+});
+
+test("after no to the question the focus goes back to the button that sent", async () => {
+  const f = form({ [OP]: { body: {} } }, { confirm: "Sure?" });
+  type(field(f, "name"), "x");
+  f.ask = async () => false;
+  resetFocus();
+  assert.equal(await f.submit(), false);
+  assert.equal(document.activeElement, button(f, "Run"));
 });
 
 test("names read by the picker reach the form: built anew, nothing is read again", async () => {
