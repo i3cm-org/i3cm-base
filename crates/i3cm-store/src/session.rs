@@ -212,6 +212,10 @@ pub struct Session {
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
     /// need it (kept in `tx_call.changes`).
     tx_changes: Option<serde_json::Value>,
+    /// The protected rooms as this order's `protect` and `unprotect` left them (`None`: it
+    /// changed none): the end of the order checks against them, not against the state its caller
+    /// began with (module code runs on copies of the caller's context).
+    protected: Option<Vec<Uuid>>,
 }
 
 /// What an operation that may be left out at a frozen object needs to be undone: the state of
@@ -358,6 +362,7 @@ impl Store {
             reserved: vec![],
             tx: None,
             tx_changes: None,
+            protected: None,
         };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
@@ -620,10 +625,14 @@ impl Session {
         if !self.skip_frozen || self.guards > 0 {
             return self.apply_op(store, ctx, op).await;
         }
+        let protected = self.protected.clone();
         let g = self.frozen_guard(ctx, op).await?;
         let r = self.apply_op(store, ctx, op).await;
         match self.frozen_guard_end(g, ctx, op, r.as_ref().err()).await? {
-            true => Ok(None),
+            true => {
+                self.protected = protected;
+                Ok(None)
+            }
             false => r,
         }
     }
@@ -836,6 +845,9 @@ impl Session {
         // protecting a room and lifting its protection, which change what callers may write
         if matches!(op, Op::Hide { .. } | Op::Unhide { .. } | Op::Protect { .. } | Op::Unprotect { .. }) {
             self.state.marked = true;
+        }
+        if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
+            self.protected = Some(ctx.subject.protected.clone());
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -1338,7 +1350,25 @@ impl Session {
     }
 
     /// Check the end state, then commit (or roll back for a dry run).
+    /// The protected rooms as this order left them, if it protected or lifted any.
+    pub fn protected(&self) -> Option<&Vec<Uuid>> {
+        self.protected.as_ref()
+    }
+
+    /// Carry the protection an earlier order of the same run left into this one (a section of a
+    /// lifecycle hook commits and the next goes on in an order of its own).
+    pub fn carry_protected(&mut self, p: Option<Vec<Uuid>>) {
+        if p.is_some() {
+            self.protected = p;
+        }
+    }
+
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
+        // the end state is checked (freezing, hiding, deleting parts) against the protection
+        // the order left
+        if let Some(p) = self.protected.take() {
+            ctx.subject.protected = p;
+        }
         // the agents of people this order deactivated or deleted go with them
         if !self.state.freed.is_empty() {
             let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();

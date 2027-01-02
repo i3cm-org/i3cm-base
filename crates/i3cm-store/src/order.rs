@@ -787,6 +787,10 @@ pub(crate) struct Freezing {
     pub(crate) marked: BTreeSet<Uuid>,
     /// Those of them marked by `freeze` (blocks on `freeze` count for their parts).
     pub(crate) explicit: BTreeSet<Uuid>,
+    /// The protected rooms as the `freeze` that marked an object saw them: its parts are checked
+    /// against these at the end, so module code may lift a protection, freeze and protect again
+    /// in one run.
+    protected_at: BTreeMap<Uuid, Vec<Uuid>>,
     /// Objects that existed before the order and were attached as parts in it, with their own
     /// placements then: frozen with a whole they need `freeze` on their own types.
     attached: BTreeMap<Uuid, Vec<Vec<Uuid>>>,
@@ -2779,9 +2783,17 @@ impl Exec<'_> {
                 continue;
             }
             // a part write-protected on its own (also one linked after the `freeze`) is not
-            // frozen with its whole
+            // frozen with its whole: by the protection the `freeze` saw
             if x != marked {
-                self.part_not_protected(x, Art::Freeze).await?;
+                match self.to_freeze.protected_at.get(&marked).cloned() {
+                    Some(at) => {
+                        let now = std::mem::replace(&mut self.ctx.subject.protected, at);
+                        let r = self.part_not_protected(x, Art::Freeze).await;
+                        self.ctx.subject.protected = now;
+                        r?;
+                    }
+                    None => self.part_not_protected(x, Art::Freeze).await?,
+                }
             }
             // checked again on the end state: types attached, parts linked or created after the
             // `freeze` (or before it, in any order) count as well; a resolved failure does not
@@ -4957,6 +4969,7 @@ impl Exec<'_> {
                 }
                 self.to_freeze.marked.insert(id);
                 self.to_freeze.explicit.insert(id);
+                self.to_freeze.protected_at.insert(id, self.ctx.subject.protected.clone());
                 self.touched.insert(id);
             }
             Op::Hide { id, reason } => {

@@ -1622,8 +1622,10 @@ nothing. Each change writes an audit line (`protect` or `unprotect`, the room as
 version of the room; the order takes a transaction number as for [hiding](#hiding). The rest of
 the order, its hooks included, acts with the new state at once; module code that protects or
 lifts in an `order()` call acts with the new state in its later calls of the same run, on every
-handle of the run (the caller's, and carriers impersonated before or after), and reads
-it with `room-protection` (WIT 0.13.0, feature `host-room-protection`), which answers as
+handle of the run (the caller's, and carriers impersonated before or after), and in the checks
+at the end of the run. A `freeze` checks the parts of its whole against the protection it saw:
+lifting a protection, freezing a whole with its parts and protecting again works in one run. It
+reads it with `room-protection` (WIT 0.13.0, feature `host-room-protection`), which answers as
 `GET /v1/rooms/{id}`. `GET /v1/rooms/{id}` answers a caller who reads the room or holds `protect`
 at it (a module's carrier on the module's own rooms, whose room objects it does not read); a room
 the caller neither reads nor may protect is `room.unknown`.
