@@ -61,6 +61,14 @@ export { fromCheckApi, positionOf, modeOf } from "./issues.js";
 export { languageOf } from "./highlight.js";
 export { referenceSnippet } from "./diagram.js";
 
+// the building blocks <base-operation-form> (one operation with the parameters typed in) and
+// <base-principal-picker> (people, groups, drones or objects by name), registered by the frame for
+// every page; their classes and helpers for module code that builds them itself
+export { BaseOperationForm } from "../components/operation-form.js";
+export { BasePrincipalPicker } from "../components/principal-picker.js";
+export { operationPath, readSchema, operationBody } from "./operation-form.js";
+export { PRINCIPAL_TYPES, principalTypes } from "./principal-search.js";
+
 /**
  * The invitation secret in a location hash (`#invite=<secret>`), or null. The frame redeems it
  * and removes the fragment at once, so it stays neither in the address bar nor in the history.

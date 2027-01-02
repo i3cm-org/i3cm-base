@@ -15,6 +15,9 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 import { seatSections, sectionFor } from "./components/room-seats.js";
 import "./components/my-seats.js";
+// the building block <base-operation-form> (one operation with the parameters typed in)
+import "./components/operation-form.js";
+import { wireOperationForms } from "./lib/operation-wiring.js";
 import { protectedRefusal } from "./components/room-protect.js";
 // the search field of the header and its hits
 import "./components/search.js";
@@ -25,7 +28,7 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, INVITE_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, FORM_DE, INVITE_DE } from "./lib/texts-de.js";
 import { inviteRunner, addressRestore } from "./lib/invite-run.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
@@ -63,6 +66,7 @@ const UI_DE = {
   ...FOLDER_DE,
   ...SEATS_DE,
   ...PROTECT_DE,
+  ...FORM_DE,
   ...INVITE_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
@@ -953,6 +957,11 @@ function errorView(e, tag = "div", { link = true } = {}) {
 }
 /** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
 const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
+// a form of an operation (in a page, a snippet, or put in later by module code) asks for its wiring
+// when it is connected, as <base-action> is wired (actionResult): the api, the frame's texts, the
+// texts of the module of its operation, "Open" through the address and the frame's download; a
+// picker of its own gets the api and the texts. This is the only place that wires them
+wireOperationForms(document, { api, t: T, textsOf, save: (blob, name) => (save(blob, name), true) });
 function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;

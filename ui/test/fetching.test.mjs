@@ -112,6 +112,17 @@ test("loadBatches: no ids, no request; 200 per batch by default; errors pass on"
   await assert.rejects(loadBatches(fakeApi({}), ["x"]), (e) => e.status === 404);
 });
 
+test("loadBatches: a signal goes with every batch request; without one none is sent", async () => {
+  const seen = [];
+  const api = async (path, init = {}) => { seen.push(Object.hasOwn(init, "signal") ? init.signal : "none"); return { json: async () => ({ objects: JSON.parse(init.body).ids.map((id) => ({ id })) }) }; };
+  const ctl = new AbortController();
+  await loadBatches(api, ["a", "b", "c"], { size: 2, signal: ctl.signal });
+  assert.deepEqual(seen, [ctl.signal, ctl.signal]);
+  seen.length = 0;
+  await loadBatches(api, ["a"]);
+  assert.deepEqual(seen, ["none"]);
+});
+
 test("loadBatches: size from 1 to 200 only; an id given twice is read once, at its first place", async () => {
   const api = fakeApi({ "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.map((id) => ({ id })), missing: [] } }) });
   for (const size of [0, 201, 2.5]) await assert.rejects(loadBatches(api, ["a"], { size }), TypeError, String(size));
