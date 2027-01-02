@@ -353,6 +353,7 @@ pub const FEATURES: &[&str] = &[
     "room-kinds",
     "room-protect",
     "seat-adopt",
+    "seat-requester",
     "seats",
     "solo-http",
     "tenant-time",

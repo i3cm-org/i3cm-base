@@ -205,7 +205,7 @@ fn activation_makes_the_module_visible_per_tenant() {
         assert_eq!(ex["active"], false);
         let (code, a) = e.post("/v1/modules/example/activate", json!({})).await;
         assert_eq!(code, 200, "{a}");
-        assert_eq!(a["carriers"], json!(["example:system", "example:routine", "example:desk"]));
+        assert_eq!(a["carriers"], json!(["example:system", "example:routine", "example:desk", "example:usher"]));
         assert_eq!(
             a["profiles"],
             json!([
@@ -214,7 +214,8 @@ fn activation_makes_the_module_visible_per_tenant() {
                 "example:roomReader",
                 "example:configurator",
                 "example:deskReader",
-                "example:deskAdmin"
+                "example:deskAdmin",
+                "example:usherAdmin"
             ])
         );
         // the writer profile reaches the root room: shown red
@@ -1761,6 +1762,7 @@ fn new_tenants_get_profiles_and_carriers_of_mandatory_modules_and_updates_are_sy
                 "example:deskReader",
                 "example:failures",
                 "example:roomReader",
+                "example:usherAdmin",
                 "example:writer"
             ]
             .map(String::from)
@@ -11517,6 +11519,53 @@ fn module_code_seats_and_hears_of_seating() {
         // kernelOnly and hookOnly: no request runs the seat hook's handler
         let (code, v) = e.op("onSeat", json!({})).await;
         assert_eq!((code, v["error_id"].as_str()), (400, Some("module.hook_only")), "{v}");
+    });
+}
+
+/// Module code acting as a carrier that reads no account seats the person whose request it serves
+/// and takes them off again (0.13.0, feature `seat-requester`); another holder it cannot read stays
+/// unknown to it, as before, and so does the writer in a hook, which serves no person's request.
+#[test]
+fn a_carrier_seats_the_person_who_asked_without_reading_accounts() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (code, v) = e.op("seats", json!({"action": "make", "name": "desk-usher"})).await;
+        assert_eq!(code, 200, "{v}");
+        let room = v["r"].as_str().unwrap().to_string();
+        let (_, me) = e.get("/v1/me").await;
+        let admin = me["id"].as_str().unwrap().to_string();
+        let (pid, _) = person(&e, &format!("usher-{}", uuid::Uuid::new_v4().simple()), &[]).await;
+        // another person: the carrier reads no account, so the holder is unknown to it
+        let (code, v) = e.op("seats", json!({"action": "seat", "room": room, "holder": pid, "usher": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        // the person who asked: seated without a read right on the account
+        let (code, v) = e.op("seats", json!({"action": "seat", "room": room, "holder": admin, "usher": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"][0]["id"].as_str(), Some(admin.as_str()), "{v}");
+        // and taken off again the same way
+        let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": admin, "usher": true})).await;
+        assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
+        // unseating another person it cannot read stays unknown to it as well
+        let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": pid, "usher": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        // a hook serves no person's request: seating the writer there needs the read right
+        let (code, v) =
+            e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": format!("usher seat {room}")}}}]}),
+            )
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        assert_eq!(v["params"]["id"].as_str(), Some(admin.as_str()), "the writer: {v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
     });
 }
 

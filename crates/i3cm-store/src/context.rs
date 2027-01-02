@@ -130,6 +130,14 @@ pub struct OrderCtx {
     /// module assigns one of its own profiles to another module's agent account only when this
     /// is the agent's sponsor.
     pub requester: Option<Uuid>,
+    /// The person whose own request started the operation of [`Self::module`] that writes this
+    /// order, browser sessions included: set like [`Self::requester`] from the requester of the
+    /// frame (so never for hooks, schedules, generators, view providers, calls from another
+    /// module or an agent a person invited), but also where the request rests on a browser
+    /// session, since seating the person who asked creates no credential. A carrier of that
+    /// module seats and unseats this account without a read right on it (feature
+    /// `seat-requester`).
+    pub asker: Option<Uuid>,
     /// Uploads a module carrier may assign for the caller of the running operation: the
     /// caller's account and the handles that came in the operation's parameters unchanged.
     pub uploads_of: Option<UploadsOf>,

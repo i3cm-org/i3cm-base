@@ -6,6 +6,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Added: module code seats the person who asked without reading their account.** Module code
+  acting as a module's carrier may now seat the person whose request started the operation, and
+  take them off a seat, also where the carrier does not read that person's account. Until now
+  `seat` and `unseat` answered `object.not_found` then, so a carrier had to read every account of
+  the tenant to seat the person it was acting for. Other holders still need a read right, and
+  seats filled by `grant` are unchanged. Feature `seat-requester` in `GET /v1/version`.
 - **Fixed: a protection module code set or lifted held only for the handle that sent it.** After
   an `order()` with `protect` or `unprotect`, the other handles of the same run (the caller's, or
   a carrier impersonated before) still read and wrote with the old state, so writing through
