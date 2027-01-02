@@ -33,7 +33,9 @@ is no build step and no server-side rendering. Deploying is copying the director
   anything is cleared: on the sign-in screen when the browser is not signed in; a browser signed
   in (`GET /v1/me` succeeds) starts the app as usual and shows the error in its bar, as does a
   running app. Too many attempts (429 `invitation.rate_limited`) have a text of their own. The
-  error in the bar goes with the next address opened and with an invitation redeemed later. A
+  error in the bar goes with the next view opened (an address, a page button, a node chosen in
+  the tree, the search hits) and with an invitation redeemed later; if the start of the signed-in
+  browser fails, the error stands on the sign-in screen after the start's error. A
   browser signed in already is asked as before, the question naming the invited person and
   tenant. Name and tenant are shown as text only: control characters (line breaks, C0 and C1,
   bidirectional marks and overrides) are taken out, and each value is isolated (`<bdi>` on the
@@ -42,7 +44,14 @@ is no build step and no server-side rendering. Deploying is copying the director
   memory, and the page is emptied when the session ends. A newer link takes over from an
   invitation still running, in any step: the older one shows and redeems nothing more, its page
   gives way to the loading screen (a running app stays), and a start still running does not
-  cover the new page. If an invitation was used up by another device after all, an
+  cover the new page, nor does its 401 (the session is cleared, the page stays). The address of a
+  tool the older link had replaced comes back after the newer one, unless that replaced one of
+  its own. A redeem already sent is not taken back: the newer link waits for its answer (at most
+  ten seconds) before it asks `GET /v1/me`, so that it sees the session that answer may set and
+  asks before it switches. Should the server still answer 409 `invitation.session_active` (the
+  browser was signed in meanwhile, in another tab, say), the frame asks as for a browser signed in
+  already: declined, the app starts with the session it has; confirmed, the session is cleared
+  and the invitation redeemed with `"replace": true`. If an invitation was used up by another device after all, an
   administrator lists the account's devices with `GET /v1/devices?account=<id>`, revokes that
   device with `DELETE /v1/devices/{id}` and sends a new invitation; the frame's page "Devices"
   shows only the devices of the signed-in account. A token
