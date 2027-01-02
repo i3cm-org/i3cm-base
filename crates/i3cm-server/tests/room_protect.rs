@@ -895,9 +895,26 @@ async fn a_whole_outside_does_not_freeze_or_hide_a_protected_part() {
 /// first.
 #[tokio::test]
 async fn attach_names_the_objects_protected_by() {
-    let env = env().await;
-    let a = env.room(env.root, "a").await;
-    let desk = env.admin.rooms().await.unwrap()["desk"];
+    // placements are read in the order of their room ids: `a` after `desk`, so that a path
+    // check meets the rule's placement in `desk` first. A tenant whose `desk` lies in the lower
+    // half of the ids makes that near certain within the tries below.
+    let mut env = env().await;
+    let mut desk = env.admin.rooms().await.unwrap()["desk"];
+    for _ in 0..32 {
+        if desk.as_bytes()[0] < 0x80 {
+            break;
+        }
+        env = self::env().await;
+        desk = env.admin.rooms().await.unwrap()["desk"];
+    }
+    let mut a = env.room(env.root, "a").await;
+    for _ in 0..64 {
+        if a > desk {
+            break;
+        }
+        a = env.room(env.root, "a").await;
+    }
+    assert!(a > desk, "a room after desk");
     let card = env.pinned_card(a).await;
     let (_, p) = env.person("p", &[("rp:all", env.root)]).await;
     assert_eq!(env.protect(&env.admin, desk).await.0, 200);
@@ -907,4 +924,50 @@ async fn attach_names_the_objects_protected_by() {
     assert_eq!(answer(r), (403, "room.protected".to_string(), a.to_string(), "create".to_string()));
     let e = p.order(&one(|o| o.update(card, json!({"rp:Card": {"note": "x"}})))).await.unwrap_err();
     assert_protected(e, a, "write", "update");
+}
+
+/// Changing a group in a protected room needs `grant`, refused there like writing; a caller
+/// without the right to attach gets `rights.denied` naming no room; freezing a whole in the same
+/// order as linking a write-protected part to it is refused.
+#[tokio::test]
+async fn grant_attach_without_the_right_and_freezing_a_whole_with_a_new_part() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let g = env.admin.order(&one(|o| o.create("g", Some(a), json!({"base:Group": {"name": "g"}})))).await.unwrap().created["g"];
+    let d = env.doc(a, "d").await;
+    let whole = env.doc(other, "whole").await;
+    let (_, reader) = env.person("r", &[("rp:reader", a)]).await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.protected_by(&env.admin, g).await, Some(a.to_string()));
+    let (code, v) = env.raw(&env.admin, json!([{"op": "update", "id": g, "types": {"base:Group": {"name": "renamed"}}}])).await;
+    assert_eq!(answer((code, v)), (403, "room.protected".into(), a.to_string(), "grant".into()), "grant on the group");
+    // a reader lacks the right to attach anyway: the usual refusal, no room named
+    let (code, v) = env.raw(&reader, json!([{"op": "attach", "id": d, "type": "rp:Tag", "values": {}}])).await;
+    assert_eq!((code, v["error_id"].as_str()), (404, Some("rights.denied")), "{v}");
+    assert!(v["params"].get("room").is_none(), "{v}");
+    // the whole frozen, then the protected part linked to it in the same order
+    let (code, v) = env
+        .raw(&env.admin, json!([{"op": "freeze", "id": whole}, {"op": "link", "reference": "rp:Doc.whole", "from": d, "to": whole}]))
+        .await;
+    let (code, id, room, _) = answer((code, v));
+    assert_eq!((code, id.as_str(), room.as_str()), (403, "room.protected", a.to_string().as_str()));
+    let v = env.admin.get_q_value(&format!("/objects/{whole}"), &[]).await.unwrap();
+    assert_eq!(v["frozen"], false, "the order changed nothing: {v}");
+}
+
+/// A part frozen already does not change when its whole is frozen: its protection does not stop
+/// the freeze.
+#[tokio::test]
+async fn a_frozen_protected_part_does_not_stop_freezing_its_whole() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let whole = env.doc(other, "whole").await;
+    let part = env.doc(a, "part").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", part, whole).freeze(part))).await.unwrap();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    env.admin.order(&one(|o| o.freeze(whole))).await.unwrap();
+    let v = env.admin.get_q_value(&format!("/objects/{whole}"), &[]).await.unwrap();
+    assert_eq!(v["frozen"], true, "{v}");
 }

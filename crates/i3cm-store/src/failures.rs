@@ -205,7 +205,24 @@ impl Store {
         // a write-protected object is written under a lock only (a rule's or a whole's placement
         // outside does not lift the protection)
         let write = ctx.subject.may(Art::Write, &def.name, &places);
-        let shielded = if write { self.object_protection(&**c, ctx, Art::Write, id).await? } else { None };
+        let shielded = if write {
+            self.object_protection(&**c, ctx, Art::Write, id).await?
+        } else if ctx.subject.protecting(Art::Write, &places).is_some() {
+            // refused through a protected path: the protection's refusal where the right holds
+            // without it, naming the object's `protectedBy` (else the protected room on the path)
+            let mut free = ctx.subject.clone();
+            free.protected.clear();
+            if free.may(Art::Write, &def.name, &places) {
+                match self.object_protection(&**c, ctx, Art::Write, id).await? {
+                    Some(room) => Some(room),
+                    None => ctx.subject.protecting(Art::Write, &places),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if !ctx.subject.kernel() && (!write || shielded.is_some()) {
             let leased: bool = c
                 .query_one(
