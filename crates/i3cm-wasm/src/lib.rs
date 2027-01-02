@@ -270,6 +270,10 @@ struct Shared {
     /// What the order changed, per object, for transaction hooks (recorded only when an active
     /// module declares one).
     changes: std::sync::Mutex<transaction::Changes>,
+    /// The tenant's protected rooms as module code's own `protect` and `unprotect` left them in
+    /// this order (`None`: none ran): every handle of the order reads and writes with this state,
+    /// not only the one that sent them, also handles made before.
+    protected: std::sync::Mutex<Option<Vec<Uuid>>>,
     /// State of objects before the order deleted them (for `leave` hooks fired by the delete).
     old: std::sync::Mutex<BTreeMap<Uuid, Value>>,
     /// The types of objects when the order first changed them (whose hooks a `leave` reaches).
@@ -1280,6 +1284,7 @@ fn shared_within(inner: &Inner, store: &Store, session: Session, budget: Duratio
         worker_running: std::sync::atomic::AtomicBool::new(false),
         commit: std::sync::Mutex::new(vec![]),
         changes: std::sync::Mutex::new(BTreeMap::new()),
+        protected: std::sync::Mutex::new(None),
         old: std::sync::Mutex::new(BTreeMap::new()),
         types_before: std::sync::Mutex::new(BTreeMap::new()),
         memory,
@@ -3596,10 +3601,11 @@ impl HostState {
                     return Ok(Err(err(e.with("op_index", i))));
                 }
             }
-            // a protection set or lifted acts at once for the frame: its later reads and orders
-            // see the new state (each order() starts from the frame's context)
+            // a protection set or lifted acts at once for the whole order: later reads and orders
+            // of every handle see the new state (each order() starts from its handle's context)
             if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
                 self.table.get_mut(&s)?.ctx.subject.protected = ctx.subject.protected.clone();
+                *self.order.protected.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.subject.protected.clone());
             }
             let mut g = self.order.session.lock().await;
             if let Some(sess) = g.as_mut() {
@@ -3910,13 +3916,18 @@ impl HostState {
     fn conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
         self.raw.clear();
         *self.blockers_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(self.table.get(r)?.clone())
+        self.read_conn(r)
     }
 
     /// The handle, for `get`, `ends`, `query` and `blockers`, which change nothing: what the
-    /// frame's reads kept stays.
+    /// frame's reads kept stays. Either way with the protections as this order's module code
+    /// left them.
     fn read_conn(&self, r: &Resource<ConnRep>) -> wasmtime::Result<ConnRep> {
-        Ok(self.table.get(r)?.clone())
+        let mut c = self.table.get(r)?.clone();
+        if let Some(p) = self.order.protected.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            c.ctx.subject.protected = p.clone();
+        }
+        Ok(c)
     }
 
     /// `blockers` asked anew (see [`HostConnection::blockers`]).

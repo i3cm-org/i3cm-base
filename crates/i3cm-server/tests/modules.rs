@@ -11801,7 +11801,8 @@ fn module_code_reads_protected_by() {
 
 /// `room-protection` (0.13.0): module code reads a room's protection as `GET /v1/rooms/{id}`
 /// answers it: unprotected, protected by itself, protected by a room above (also one the identity
-/// cannot read); a `protect` or `unprotect` earlier in the same run counts; a data source (a
+/// cannot read); a `protect` or `unprotect` earlier in the same run counts, for every handle of the
+/// run; a data source (a
 /// read-only handle) reads it too; a room the identity neither reads nor may protect, an object
 /// that is no room and an unknown id are `room.unknown`.
 #[test]
@@ -11868,6 +11869,18 @@ fn module_code_reads_a_rooms_protection() {
         assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "{v}");
         let (_, rest) = e.get(&format!("/v1/rooms/{outer}")).await;
         assert_eq!(rest["protected"], json!(false), "{rest}");
+        // also for another handle of the run, made before the lift: it writes there
+        let (code, v) = e.post(&format!("/v1/rooms/{outer}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e
+            .op(
+                "roomProtection",
+                json!({"room": inner, "readAs": "desk", "first": [{"op": "unprotect", "room": outer}],
+                       "then": [{"op": "create", "ref": "n", "room": inner, "types": {"base:Room": {"name": "after the lift"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!((&v["protected"], &v["protectedBy"]), (&json!(false), &Value::Null), "another handle of the run: {v}");
         // and so does a protection
         let (code, v) = read(&leaf, json!([{"op": "protect", "room": inner}])).await;
         assert_eq!(code, 200, "{v}");
