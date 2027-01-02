@@ -4,9 +4,11 @@ import { listSearch, slotParams, aborted } from "../lib/search-slot.js";
 import { hasFeature } from "../lib/features.js";
 import { objectHref } from "../lib/i3cm-ui.js";
 import {
-  seatsAnswer, seatView, holderKind, pickerCandidates, rightText, needsProfiles, holderPickerType, holderPickerPath, seatRequest, replaceOrder, confirmTexts,
+  seatsAnswer, seatView, rightText, needsProfiles, holderPickerType, seatRequest, replaceOrder, confirmTexts,
   seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, alsoFor, roomsAbove,
 } from "../lib/seats.js";
+// the search of holders, shared with <base-principal-picker>
+import { holderKind, pickerCandidates, holderPickerPath } from "../lib/principal-search.js";
 import "./search-slot.js";
 
 const PICK_PAGE = 50;

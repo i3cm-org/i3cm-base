@@ -18,6 +18,10 @@
 //   mySeatView(row, T)                 one row of "My seats": links, via, whether "Leave seat" is offered
 //   focusAfterLeave(rows, key, left)   where the focus goes after leaving a seat in "My seats"
 import { fill, plural } from "./frame-texts.js";
+import { holderKind } from "./principal-search.js";
+
+// the picker of holders is shared with <base-principal-picker> (lib/principal-search.js)
+export { holderKind, pickerLabel, pickerCandidates, holderPickerPath } from "./principal-search.js";
 
 const id = (T) => (typeof T === "function" ? T : (s) => s);
 
@@ -31,21 +35,6 @@ const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 /** The name a holder is shown by: its display name, title or name, else its id. */
 export function holderName(h) {
   return str(h?.displayName || h?.title || h?.name || h?.id);
-}
-
-/**
- * What kind of carrier a holder is ("account", "person", "group" or "carrier"). A holder of the
- * seats answer says it in `type` ("group" or "account"; a person's account carries `displayName`,
- * an agent's `title`); an entry of a list says it in its type names (`type`, `types`).
- */
-export function holderKind(h) {
-  if (h?.type === "group") return "group";
-  if (h?.type === "account") return h.displayName ? "person" : "account";
-  const types = [].concat(h?.type ?? [], h?.types ?? []).map((t) => (typeof t === "string" ? t : t?.type)).filter(Boolean);
-  if (types.some((t) => /:Group$/.test(t))) return "group";
-  if (types.some((t) => /:Account$/.test(t))) return "account";
-  if (types.some((t) => /:Person$/.test(t))) return "person";
-  return "carrier";
 }
 
 /** A profile of a seat as the answer names it (an object with name, title, rights, assign; a bare
@@ -200,30 +189,6 @@ export function holderPickerType(seat, assignOf = {}, module = "") {
 }
 
 /**
- * The name an entry of the holder picker is shown by: its `displayName`, unless that is missing or
- * only a type name (the listed `type` or one of the entry's `types`, as a server may answer for a
- * carrier without a name of its own); then its title, name or login, else its id.
- */
-export function pickerLabel(x, type = "") {
-  const dn = str(x?.displayName);
-  const types = [type, ...(Array.isArray(x?.types) ? x.types : [])].filter(Boolean);
-  if (dn && !(dn.includes(":") && types.includes(dn))) return dn;
-  return str(x?.title || x?.name || x?.login || x?.id);
-}
-
-/**
- * The candidates of one page of the holder picker: without seat groups (`seat`), each with its
- * `label` (pickerLabel). A module's carrier account may be listed: the kernel has announced that
- * it will refuse such accounts as holders and leave them out of this list; until then the frame
- * offers them like any account, and any refusal shows its text at the row.
- */
-export function pickerCandidates(page, type = "") {
-  return (Array.isArray(page) ? page : [])
-    .filter((x) => x && typeof x === "object" && x.id && !x.seat)
-    .map((x) => ({ ...x, label: pickerLabel(x, type) }));
-}
-
-/**
  * One right of a profile as text: its arts and its types ("read, write — tasks:Task"), "blocked:"
  * before a right with `sign: "block"`. The kernel names a right `{sign, art, types, room?}` (`art`
  * a list or one name, `*` for every art); `kinds`, `rights` and `kind` are read where `art` is missing.
@@ -234,12 +199,6 @@ export function rightText(x, T) {
   const arts = [].concat(x?.art ?? x?.kinds ?? x?.rights ?? x?.right ?? x?.kind ?? []).map((a) => (a === "*" ? t("every right") : a)).join(", ");
   const types = [].concat(x?.types ?? x?.type ?? []).map((y) => (y === "*" ? t("all types") : y)).join(", ");
   return `${x?.sign === "block" ? `${t("blocked:")} ` : ""}${arts || "?"} — ${types || t("all types")}`;
-}
-
-/** The path of one page of the holder picker: seat groups are left out (`seats=false`). */
-export function holderPickerPath(type, { limit = 50, after = null, slot = {} } = {}) {
-  const qs = new URLSearchParams({ limit: String(limit), seats: "false", ...(after ? { after } : {}), ...slot });
-  return `/v1/types/${encodeURIComponent(type)}/objects?${qs}`;
 }
 
 const enc = encodeURIComponent;
