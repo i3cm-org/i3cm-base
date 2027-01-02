@@ -48,13 +48,6 @@ export const treeDetail = (value) => (DETAILS.includes(value) ? value : "pane");
 export const treeSwitch = (value) => (value === "tabs" ? "tabs" : "select");
 
 /**
- * Mark the tab `id` of a tab list as the aspect shown: its `activeid` (the property, which the
- * list mirrors to the attribute only later), the one tab stop and `focusgroupstart` on it (the
- * list sets both only when it is built), and the focus on it if it stood on another tab of the
- * list, so that focusing a tab never names another aspect than the one shown. Returns whether
- * the focus moved. `tabs` are the list's tabs, `focused` the element with the focus.
- */
-/**
  * The aspect a `change` of the tab list switches to, or null: only a change of the list itself
  * (not one bubbling from inside), after an aspect is shown, to a tab of another aspect. The list
  * reports its own start and every tab the frame marks as a change too.
@@ -65,6 +58,13 @@ export function tabSwitch(ev, list, shown) {
   return name && name !== shown ? name : null;
 }
 
+/**
+ * Mark the tab `id` of a tab list as the aspect shown: its `activeid` (the property, which the
+ * list mirrors to the attribute only later), the one tab stop and `focusgroupstart` on it (the
+ * list sets both only when it is built), and the focus on it if it stood on another tab of the
+ * list, so that focusing a tab never names another aspect than the one shown. Returns whether
+ * the focus moved. `tabs` are the list's tabs, `focused` the element with the focus.
+ */
 export function markTab(list, tabs, id, focused) {
   const tab = tabs.find((t) => t.id === id);
   if (!tab) return false;

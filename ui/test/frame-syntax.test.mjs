@@ -26,8 +26,16 @@ test("<base-aspect-tree switch=\"tabs\">: the list's changes go through tabSwitc
   const body = src.slice(src.indexOf("class BaseAspectTree"), src.indexOf("customElements.define(\"base-aspect-tree\""));
   assert.match(body, /treeSwitch\(this\.getAttribute\("switch"\)\)/);
   assert.match(body, /tabSwitch\(ev, tablist, shownName\)/);
-  assert.match(body, /markTab\(tablist, \[\.\.\.tablist\.querySelectorAll\("fluent-tab"\)\], tabId\(name\), document\.activeElement\)/);
-  assert.match(body, /scrollIntoView\?\.\(\{ block: "nearest", inline: "nearest" \}\)/, "the focused tab in sight");
+  assert.match(body, /markTab\(tablist, \[\.\.\.tablist\.querySelectorAll\("fluent-tab"\)\], tabId\(shownName\), document\.activeElement\)/);
+  assert.match(body, /if \(!this\.nav\) this\.build\(\); else this\.remark\?\.\(\);/, "connected again: the tab of the aspect shown");
   assert.match(body, /role: "tabpanel"/);
   assert.match(body, /if \(ev\.altKey\) ev\.stopPropagation\(\); \}, true\)/, "Alt stays with the browser, in the capture phase");
+});
+
+test("the tab list of <base-aspect-tree> wraps instead of scrolling sideways", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const rule = html.match(/base-aspect-tree \.at-tabs \{([^}]*)\}/);
+  assert.ok(rule, "a rule for .at-tabs");
+  assert.match(rule[1], /flex-wrap: wrap/);
+  assert.doesNotMatch(rule[1], /overflow/);
 });

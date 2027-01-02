@@ -1363,7 +1363,9 @@ class BaseAspectTree extends HTMLElement {
   constructor() { super(); this.onPop = () => { this.nav?.popstate().catch((e) => console.error("i3cm: <base-aspect-tree> Back or Forward failed", e)); }; }
   connectedCallback() {
     window.addEventListener("popstate", this.onPop);
-    if (!this.nav) this.build();
+    // connected again: the tab list starts again with its own active tab, which must name the
+    // aspect shown (a select() while out of the document did not reach the list)
+    if (!this.nav) this.build(); else this.remark?.();
   }
   disconnectedCallback() { window.removeEventListener("popstate", this.onPop); }
   /** The context last given to the page's components (undefined before the first selection). */
@@ -1425,6 +1427,9 @@ class BaseAspectTree extends HTMLElement {
     const drives = () => pageTree() === this;
     // the aspect whose tree is shown (none before the address is read)
     let shownName = null;
+    this.remark = () => {
+      if (tablist && shownName) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(shownName), document.activeElement);
+    };
     if (!drives()) console.warn("i3cm: a further <base-aspect-tree> on this page writes and reads no address and sets no context of the page");
     const page = () => this.closest(".page-body");
     this.nav = aspectTreeNav({
@@ -1437,7 +1442,7 @@ class BaseAspectTree extends HTMLElement {
           if (tablist) {
             box.setAttribute("aria-labelledby", tabId(name));
             // a list out of the document cannot mark a tab (it looks the tabs up in its document)
-            if (tablist.isConnected) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement);
+            if (tablist.isConnected) this.remark();
           }
         },
         clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
@@ -1476,8 +1481,6 @@ class BaseAspectTree extends HTMLElement {
       });
       // Alt with an arrow is Back or Forward of the browser, not a move in the list
       tablist.addEventListener("keydown", (ev) => { if (ev.altKey) ev.stopPropagation(); }, true);
-      // the tab with the focus is in sight when the column scrolls sideways
-      tablist.addEventListener("focusin", (ev) => ev.target?.closest?.("fluent-tab")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
       // a click on a tab chooses it, also when the focus stood on it already (the list then reports nothing)
       tablist.addEventListener("click", (ev) => {
         const tab = ev.target?.closest?.("fluent-tab");
