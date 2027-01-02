@@ -22,6 +22,13 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   `I3cm-Confirm: agents` on `PATCH /v1/objects/{id}`) switches them off with the person as before.
   Deleting a person is unchanged, as are the agent accounts modules made for a person. Feature
   `agents-keep-running` in `GET /v1/version`.
+- **Fixed: module code could not lift a protection and freeze a whole with parts in one run.**
+  The checks at the end of a module operation or lifecycle hook used the protection the run began
+  with, so the parts of a whole frozen after an `unprotect` were refused with `room.protected`.
+  The end of the run now uses the protection the run left. A part of a frozen whole counts as
+  protected at the end only through a room protected both when the `freeze` marked it and at the
+  end, so a run may also protect again after the freeze. This holds for every order: a `freeze`
+  followed by a `protect` of a part's room in the same order, refused before, now freezes.
 - **Added: module code seats the person who asked without reading their account.** Module code
   acting as a module's carrier may now seat the person whose request started the operation, and
   take them off a seat, also where the carrier does not read that person's account. Until now

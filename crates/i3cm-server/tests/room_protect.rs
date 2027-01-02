@@ -990,6 +990,39 @@ async fn a_frozen_protected_part_does_not_stop_freezing_its_whole() {
     assert_eq!(v["frozen"], true, "{v}");
 }
 
+/// A part of a frozen whole counts as protected at the end of an order only through a room
+/// protected both at the `freeze` and at the end: lifted after the freeze, or protected after it,
+/// the part is frozen with its whole; protected throughout, it refuses.
+#[tokio::test]
+async fn a_freeze_checks_parts_by_the_protection_at_the_freeze_and_at_the_end() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let other = env.room(env.root, "other").await;
+    let frozen = |v: &Value| v["frozen"] == json!(true);
+    // lifted after the freeze, the part linked then
+    let w1 = env.doc(other, "w1").await;
+    let p1 = env.doc(a, "p1").await;
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    env.admin.order(&one(|o| o.freeze(w1).unprotect(a).link("rp:Doc.whole", p1, w1))).await.expect("lifted after the freeze");
+    for x in [w1, p1] {
+        assert!(frozen(&env.admin.get_q_value(&format!("/objects/{x}"), &[]).await.unwrap()), "{x}");
+    }
+    // protected after the freeze
+    let w2 = env.doc(other, "w2").await;
+    let p2 = env.doc(a, "p2").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", p2, w2))).await.unwrap();
+    env.admin.order(&one(|o| o.freeze(w2).protect(a))).await.expect("protected after the freeze");
+    assert!(frozen(&env.admin.get_q_value(&format!("/objects/{p2}"), &[]).await.unwrap()));
+    // protected throughout: refused
+    let w3 = env.doc(other, "w3").await;
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    let p3 = env.doc(a, "p3").await;
+    env.admin.order(&one(|o| o.link("rp:Doc.whole", p3, w3))).await.unwrap();
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    let e = env.admin.order(&one(|o| o.freeze(w3))).await.unwrap_err();
+    assert_protected(e, a, "freeze", "a part protected throughout");
+}
+
 impl Env {
     /// The ids of type `t` the caller lists with filter `w`, sorted.
     async fn ids_where(&self, c: &Client, t: &str, w: &str) -> Vec<Uuid> {

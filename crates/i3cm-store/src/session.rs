@@ -212,12 +212,16 @@ pub struct Session {
     /// What a request of an explicit transaction changed, as the transaction hooks of its end
     /// need it (kept in `tx_call.changes`).
     tx_changes: Option<serde_json::Value>,
+    /// The protected rooms as this order's `protect` and `unprotect` left them (`None`: it
+    /// changed none): the end of the order checks against them, not against the state its caller
+    /// began with (module code runs on copies of the caller's context).
+    protected: Option<Vec<Uuid>>,
 }
 
 /// What an operation that may be left out at a frozen object needs to be undone: the state of
 /// the order before it (none when the operation cannot fail at a frozen object).
 pub struct FrozenGuard {
-    saved: Option<(Box<State>, i64)>,
+    saved: Option<(Box<State>, i64, Option<Vec<Uuid>>)>,
 }
 
 impl FrozenGuard {
@@ -358,6 +362,7 @@ impl Store {
             reserved: vec![],
             tx: None,
             tx_changes: None,
+            protected: None,
         };
         let c = s.client();
         // the token of the request: every row of `txn` this transaction writes names it and its
@@ -676,7 +681,7 @@ impl Session {
             }
         }
         self.client().batch_execute("SAVEPOINT frozen_skip").await.map_err(db)?;
-        Ok(FrozenGuard { saved: Some((Box::new(self.state.clone()), self.txn)) })
+        Ok(FrozenGuard { saved: Some((Box::new(self.state.clone()), self.txn, self.protected.clone())) })
     }
 
     /// End a [`Session::frozen_guard`] with the error the operation ended in, if any. Answers
@@ -684,12 +689,13 @@ impl Session {
     /// counted per type of the object; otherwise the savepoint is released.
     pub async fn frozen_guard_end(&mut self, g: FrozenGuard, ctx: &Ctx, op: &Op, err: Option<&i3cm_core::BaseError>) -> Result<bool> {
         self.guards = self.guards.saturating_sub(1);
-        let Some((state, txn)) = g.saved else { return Ok(false) };
+        let Some((state, txn, protected)) = g.saved else { return Ok(false) };
         match err {
             Some(e) if e.error_id == "object.frozen" => {
                 self.client().batch_execute("ROLLBACK TO SAVEPOINT frozen_skip; RELEASE SAVEPOINT frozen_skip").await.map_err(db)?;
                 self.state = *state;
                 self.txn = txn;
+                self.protected = protected;
                 let id = e
                     .params
                     .get("id")
@@ -836,6 +842,9 @@ impl Session {
         // protecting a room and lifting its protection, which change what callers may write
         if matches!(op, Op::Hide { .. } | Op::Unhide { .. } | Op::Protect { .. } | Op::Unprotect { .. }) {
             self.state.marked = true;
+        }
+        if matches!(op, Op::Protect { .. } | Op::Unprotect { .. }) {
+            self.protected = Some(ctx.subject.protected.clone());
         }
         // a deactivated or deleted account frees its locks at once (a stopped drone holds none)
         let freed = match op {
@@ -1337,8 +1346,26 @@ impl Session {
         res
     }
 
+    /// The protected rooms as this order left them, if it protected or lifted any.
+    pub fn protected(&self) -> Option<&Vec<Uuid>> {
+        self.protected.as_ref()
+    }
+
+    /// Carry the protection an earlier order of the same run left into this one (a section of a
+    /// lifecycle hook commits and the next goes on in an order of its own).
+    pub fn carry_protected(&mut self, p: Option<Vec<Uuid>>) {
+        if p.is_some() {
+            self.protected = p;
+        }
+    }
+
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
+        // the end state is checked (freezing, hiding, deleting parts) against the protection
+        // the order left
+        if let Some(p) = self.protected.take() {
+            ctx.subject.protected = p;
+        }
         // the agents of people this order deactivated (when it confirms `agents`) or deleted go with them
         if !self.state.freed.is_empty() {
             let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();
