@@ -1708,12 +1708,14 @@ The form is one column and fits a width of 390 px.
 
 Every sending carries a new `Idempotency-Key`. When a request got no answer (a network failure),
 sending the same values again repeats it with the same key. A dry run has keys of its own, so a dry
-run in between does not change the key of the repeat. A secret is emptied after every answer of the
+run in between does not change the key of the repeat. `reset()` drops a key kept for a repeat: the
+next sending is a new one, even with the same values. A secret is emptied after every answer of the
 server to a real sending, success or refusal; it stays filled after a network failure (for the
 repeat) and after a dry run, whatever the dry run answered. After success the form goes back to
 `values` as set last and the defaults unless `keep` is set, and shows the answer under the buttons
 as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)): downloads through the
-frame, and "Open" goes to the object. Unlike `<base-action>`, the frame does not show the node or the
+frame, and "Open" goes to the object. The form loads `<base-action-result>` itself, so it shows
+the answer outside the frame too. Unlike `<base-action>`, the frame does not show the node or the
 tree anew after `done`; a page that shows what the operation changed reads it again itself.
 
 Errors are shown by the form: the core's text with its hint above the fields; a message at the field
@@ -1723,14 +1725,20 @@ protecting room beside it. The server checks the rights; the form checks nothing
 Properties: `api`, `t`, `mt`, `open` and `save` (the authenticated fetch, the frame's texts, the
 texts of the module of `operation`, "Open" of the answer with an object id, the download of a file
 of the answer), `schema`, `values` (read: the values of the fields without secrets, picked fields
-as ids; set: fills the form, missing fields take their default, secrets are not taken). The frame
-sets `api`, `t`, `mt`, `open` and `save` on the forms of pages and snippets; a form that module code
-puts into the page later asks for them when it is connected without `api` (the bubbling, composed
-event `i3cm-operation-form`, which the frame answers). Module code outside the frame sets them
-itself. Without `api`, `submit()` fails with the error id `form.no_api` and says so in the form.
+as ids; set: fills the form, missing fields take their default, secrets are not taken). A form
+asks the frame for `api`, `t`, `mt`, `open` and `save` when it is connected without `api`, in a
+page, a node's snippet or put in later by module code: it fires the bubbling, composed event
+`i3cm-operation-form`, and the frame answers by setting them, once per request. When the attribute
+`operation` changes, the form asks again, and the frame sets `mt` to the texts of the new module.
+Module code outside the frame sets the properties itself (a form that has `api` asks nothing).
+Without `api`, `submit()` fails with the error id `form.no_api` and says so in the form.
 Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before sending
 (`window.confirm` by default) and may answer `true` or `false` or a Promise of it, which the form
-awaits; nothing else is sent while the question is open. Events, all bubbling and composed: `done`
+awaits. The body is fixed before the question is asked, and exactly that body is sent after a yes.
+While the question is open nothing else is sent, the fields and buttons are disabled, and setting
+`values` or calling `reset()` waits: both take effect when the question is answered (before a yes
+sends the body fixed earlier, so a form without `keep` goes back to the new `values` after
+success). Events, all bubbling and composed: `done`
 with `{result}`, `failed` with `{error: {id, params, hint}}` (and `dryRun: true` for a failed dry
 run), `dry-run` with `{result}`. The message above the fields and the answer are live regions that
 change only when what they say changed, so the same message is not announced twice.
@@ -1741,14 +1749,29 @@ labelled text field (`role="combobox"`) that searches as one types
 `base:Group`, `base:DroneAccount`; on a server whose lists do not take `q`, the first page filtered
 in the browser), hits in a `listbox`, each shown by its display name and never by an id, and the
 choices as chips whose button (or Delete and Backspace) removes them. The list is expanded only
-while it shows hits, closes when the focus leaves the picker, and an answer that comes after the
-list was closed or a choice was made is dropped. Enter in the text field never sends a surrounding
-form: with the list open it chooses the first hit (the active option), else it does nothing.
+while it shows hits. When the focus leaves the picker the list closes, and a search that waits for
+the pause after typing or is on its way is dropped, whether the list was open or not; so is an
+answer that comes after a choice was made. Enter in the text field never sends a surrounding
+form: with the list open it chooses the first hit (the active option), else it does nothing. Once
+the person types on, the hits shown are stale until the new search answers: the list stays visible
+but dimmed (`aria-busy="true"`), it has no active option (`aria-activedescendant` is removed), and
+Enter chooses nothing. Drawing the picker again keeps the chips and options of entries that stay,
+so a focused chip button or hit keeps the focus; when its entry is gone, the focus goes back to
+the text field.
+
 Attributes `multiple`, `include`, `ref-type`, `field-id` (the id of the text field, for a
-`<label for>`) and `label`; property `value` (ids, each once; preset ids are shown with the name
-read from `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or "(not readable)",
-never as the id), property `chosen` (`[{id, label, kind}]`, `label` null without a name); event
-`change` with `{value}`, bubbling. The text field's own `change` does not leave the picker.
+`<label for>`) and `label`. Properties `api` and `t`; `value` (ids, each once; preset ids are shown
+with the name read from `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or
+"(not readable)", never as the id); `chosen` (`[{id, label, kind}]`, `label` null without a name,
+read only); `invalid`, `describedBy` (the ids that describe the text field) and `disabled`, which
+a surrounding form sets (setting the same value again draws nothing). Events, bubbling: `change`
+with `{value}` after each choice or removal (the text field's own `change` does not leave the
+picker); `resolved` with `{chosen}` when names of preset ids were read (the value is unchanged; the
+form keeps the names, so it does not read them again when it is built anew). A picker of its own,
+connected without `api` and not inside a `<base-operation-form>`, fires the bubbling, composed event
+`i3cm-principal-picker`, and the frame answers by setting `api` and `t`; the pickers of a form get
+them from the form. Without `api` a search shows "This search is not connected to the server."
+instead of an empty list.
 
 ### Answer of an operation
 
