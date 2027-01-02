@@ -1673,13 +1673,17 @@ Attributes:
 - `operation`: `<ns>:<op>` (`<ns>/<op>` is accepted too). The form sends
   `POST /v1/modules/{module}/ops/{op}` with the parameters as JSON and `X-I3cm-Request: 1`.
 - `schema`: the fields as JSON. The property `schema` (a list) goes before the attribute; setting it
-  to null goes back to the attribute. A schema that is not JSON shows an error instead of fields.
+  to null goes back to the attribute. A schema that is not JSON, or that names a kind not listed
+  below, shows an error instead of fields and offers no button; `submit()` then fails with the
+  error id `form.bad_schema`. A field without `kind` is `text`.
 - `submit-label-key` (a key of the module's texts) or `submit-label`; default "Run".
 - `confirm` and `data-confirm-label`: a question before sending, as for `<base-action>`.
 - `dry-run-param`: the name of a boolean parameter of the operation. A second button "Dry run" sends
-  it as `true`, asks no question, keeps the fields and shows the answer; the normal button sends it
-  as `false`.
-- `keep`: the fields keep their values after success.
+  it as `true` (also when the schema has a field of that name: the dry run overrides it), asks no
+  question, keeps the fields and shows the answer. The normal button sends the value of that field
+  when the schema has one, else `false`.
+- `keep`: the fields keep their values after success. Without it they go back to `values` as set
+  last and the defaults, which is also what `reset()` does.
 
 A field is `{name, label | labelKey, kind, required?, default?, hint? | hintKey?, options?,
 multiple?, refType?, include?}`; `labelKey`, `hintKey` and the `labelKey` of an option are keys of
@@ -1688,46 +1692,63 @@ the module's texts (the module of `operation`), with `label` and `hint` as fallb
 | kind | input | sent as |
 |---|---|---|
 | `text`, `textarea` | a line, several lines | the text |
-| `number` | a line (`,` or `.` as decimal separator) | a number |
+| `number` | a line: decimal digits, an optional sign and one decimal separator (`,` or `.`); no exponent, no hex, no thousands separators | a number |
 | `boolean` | a checkbox | `true` or `false`, always sent |
 | `enum` | a list of `options` `[{value, label \| labelKey}]`; with `multiple` checkboxes | the value, with `multiple` a list of values |
-| `date` | a date | `YYYY-MM-DD` |
-| `secret` | a password field | the text; emptied after the server answered, never in `values` |
+| `date` | a date; a preset value is checked too | `YYYY-MM-DD` |
+| `secret` | a password field | the text; never preset, never in `values` |
 | `principals` | a search of people and groups (`include`: `"person"`, `"group"`, `"drone"`; default person and group) | an account or group id, with `multiple` a list |
 | `ref` | a search of objects of the type `refType` | an object id, with `multiple` a list |
 
 Only fields that are set are sent: an empty optional field is left out, a boolean always goes.
-A required field that is empty, a number that is none or a value outside the options stop the
-sending; the message stands at the field, which gets `aria-invalid`, and the focus moves to the first
+A required field that is empty, a number that is none, a date that is not `YYYY-MM-DD` or a value
+outside the options stop the sending; the message stands at the field, which gets `aria-invalid`, and the focus moves to the first
 such field. Each field has a label, and its hint and its message describe it (`aria-describedby`).
 The form is one column and fits a width of 390 px.
 
 Every sending carries a new `Idempotency-Key`. When a request got no answer (a network failure),
-sending the same values again repeats it with the same key, and a secret stays filled for that;
-after any answer of the server the secret is emptied. After success the form empties its fields
-(back to `values` as set last and the defaults) unless `keep` is set, and shows the answer under the
-buttons as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)).
+sending the same values again repeats it with the same key. A dry run has keys of its own, so a dry
+run in between does not change the key of the repeat. A secret is emptied after every answer of the
+server to a real sending, success or refusal; it stays filled after a network failure (for the
+repeat) and after a dry run, whatever the dry run answered. After success the form goes back to
+`values` as set last and the defaults unless `keep` is set, and shows the answer under the buttons
+as `<base-action>` does ([Answer of an operation](#answer-of-an-operation)): downloads through the
+frame, and "Open" goes to the object. Unlike `<base-action>`, the frame does not show the node or the
+tree anew after `done`; a page that shows what the operation changed reads it again itself.
 
 Errors are shown by the form: the core's text with its hint above the fields; a message at the field
 named by `params.field`, which takes the focus; for a refusal `room.protected` the link to the
 protecting room beside it. The server checks the rights; the form checks nothing beforehand.
 
-Properties: `api`, `t` and `mt` (the frame sets them: the authenticated fetch, the frame's texts and
-the texts of the module of `operation`), `schema`, `values` (read: the values of the fields without
-secrets, picked fields as ids; set: fills the form, missing fields take their default, secrets are
-not taken). Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before
-sending (`window.confirm` by default). Events, all bubbling: `done` with `{result}`, `failed` with
-`{error: {id, params, hint}}` (and `dryRun: true` for a failed dry run), `dry-run` with `{result}`.
+Properties: `api`, `t`, `mt`, `open` and `save` (the authenticated fetch, the frame's texts, the
+texts of the module of `operation`, "Open" of the answer with an object id, the download of a file
+of the answer), `schema`, `values` (read: the values of the fields without secrets, picked fields
+as ids; set: fills the form, missing fields take their default, secrets are not taken). The frame
+sets `api`, `t`, `mt`, `open` and `save` on the forms of pages and snippets; a form that module code
+puts into the page later asks for them when it is connected without `api` (the bubbling, composed
+event `i3cm-operation-form`, which the frame answers). Module code outside the frame sets them
+itself. Without `api`, `submit()` fails with the error id `form.no_api` and says so in the form.
+Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before sending
+(`window.confirm` by default) and may answer `true` or `false` or a Promise of it, which the form
+awaits; nothing else is sent while the question is open. Events, all bubbling and composed: `done`
+with `{result}`, `failed` with `{error: {id, params, hint}}` (and `dryRun: true` for a failed dry
+run), `dry-run` with `{result}`. The message above the fields and the answer are live regions that
+change only when what they say changed, so the same message is not announced twice.
 
 `<base-principal-picker>` is the search the `principals` and `ref` fields use, also on its own: a
 labelled text field (`role="combobox"`) that searches as one types
 (`GET /v1/types/{t}/objects?q=…&seats=false`, one request per type: `base:PersonAccount`,
 `base:Group`, `base:DroneAccount`; on a server whose lists do not take `q`, the first page filtered
 in the browser), hits in a `listbox`, each shown by its display name and never by an id, and the
-choices as chips whose button (or Delete and Backspace) removes them. Attributes `multiple`,
-`include`, `ref-type`, `field-id` (the id of the text field, for a `<label for>`) and `label`;
-property `value` (ids; preset ids are shown with the name read from `GET /v1/objects/{id}`); event
-`change` with `{value}`.
+choices as chips whose button (or Delete and Backspace) removes them. The list is expanded only
+while it shows hits, closes when the focus leaves the picker, and an answer that comes after the
+list was closed or a choice was made is dropped. Enter in the text field never sends a surrounding
+form: with the list open it chooses the first hit (the active option), else it does nothing.
+Attributes `multiple`, `include`, `ref-type`, `field-id` (the id of the text field, for a
+`<label for>`) and `label`; property `value` (ids, each once; preset ids are shown with the name
+read from `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or "(not readable)",
+never as the id), property `chosen` (`[{id, label, kind}]`, `label` null without a name); event
+`change` with `{value}`, bubbling. The text field's own `change` does not leave the picker.
 
 ### Answer of an operation
 
