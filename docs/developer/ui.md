@@ -1224,9 +1224,11 @@ The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
 groups are not offered. A module's carrier account may be listed: the kernel has announced that
 it will refuse such accounts as holders and leave them out of this list; until then the frame
-offers them like any account, and any refusal shows its text at the row. An option is named by its `displayName`;
-where that is missing or only a type name (the listed type or one of its `types`), by its title,
-name or login, else its id; with a search slot where the server's lists take one (Arrow Down moves
+offers them like any account, and any refusal shows its text at the row. An option is named as
+described in [Names of entries and objects](#names-of-entries-and-objects): the list names every
+carrier by the type name, so the frame reads the objects of the page and shows a person's name, a
+group's name or a module carrier's key; an entry without a readable name shows "(no name)", never
+its id; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in
 it; a text still being composed by an input method is filtered once it is done). Escape anywhere
 in the picker closes it. When "Load more" brings the end of the list, the button goes and its
@@ -1752,10 +1754,13 @@ change only when what they say changed, so the same message is not announced twi
 labelled text field (`role="combobox"`) that searches as one types
 (`GET /v1/types/{t}/objects?q=…&seats=false`, one request per type: `base:PersonAccount`,
 `base:Group`, `base:DroneAccount`; on a server whose lists do not take `q`, the first page filtered
-in the browser), hits in a `listbox`, each shown by its display name and never by an id, and the
+in the browser), hits in a `listbox`, each shown by its name (see
+[Names of entries and objects](#names-of-entries-and-objects): the objects of each page are read in
+one `POST /v1/objects/batch`) and never by an id, and the
 choices as chips whose button (or Delete and Backspace) removes them. The list is expanded only
-while it shows hits. When the focus leaves the picker the list closes, and a search that waits for
-the pause after typing or is on its way is dropped, whether the list was open or not; so is an
+while it shows hits. When the focus leaves the picker, or on Escape in the text field, the list
+closes, and a search that waits for the pause after typing or is on its way is dropped, whether the
+list was open or not (Escape with nothing open or pending goes on to what is around); so is an
 answer that comes after a choice was made. Enter in the text field never sends a surrounding
 form: with the list open it chooses the first hit (the active option), else it does nothing. Once
 the person types on, the hits shown are stale until the new search answers: the list stays visible
@@ -1768,7 +1773,7 @@ opens no list.
 Attributes `multiple`, `include` (`"person group drone"`, default person and group), `ref-type`,
 `field-id` (the id of the text field, for a `<label for>`) and `label`. Properties `api` and `t`;
 `include` (a list of kinds; it goes before the attribute, null goes back to it); `value` (ids, each once; preset ids are shown
-with the name read from `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or
+with the name formed from the parts of `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or
 "(not readable)", never as the id; the picker remembers this per id until `api` changes, so the
 same ids set again are not read again); `chosen` (`[{id, label, kind}]`, `label` null without a name,
 read only); `invalid`, `describedBy` (the ids that describe the text field) and `disabled`, which
@@ -1781,6 +1786,32 @@ connected without `api` and not inside a `<base-operation-form>`, fires the bubb
 code set itself); such pickers already in a static page are wired once at the frame's start, and
 the pickers of a form get them from the form. Without `api` a search shows "This search is not
 connected to the server." instead of an empty list; the message goes when `api` is set.
+
+### Names of entries and objects
+
+A list of a type (`GET /v1/types/{t}/objects`) names each entry by the name rule of the listed
+type, rendered with the attributes of that type only. For the kernel's own types this is often not
+a name: `base:PersonAccount` says "Login" (its rule names `login`, an attribute of
+`base:Account`), `base:Room` says "Room" (the name belongs to `base:Structure`), and a type without
+a rule, such as `base:Carrier` or `base:Account`, says its type name. `GET /v1/objects/{id}` and
+`POST /v1/objects/batch` carry no name at the top, only `types` (each with the display name of that
+type, rendered with all readable attributes) and the readable `parts`. The pickers therefore read
+the objects of each page in one batch and name an entry (`displayNameOf` in `lib/display-name.js`):
+
+1. by the list's `displayName`, unless it is a type text: a type name (`ns:Type`), or a text other
+   than the one the object's answer gives the listed type (the list lacked the attributes its rule
+   names);
+2. else by the parts: `name` of `base:Structure` (a room or folder), first and last name of
+   `base:Person`, `name` of `base:Company` or `base:Group`, `key` of `base:Registered` (a module's
+   carrier, `<module>:<name>`), the `login` of an account;
+3. else by a `title`, `name` or `login` of the entry itself;
+4. else by the display name the object's answer gives a type (the listed type first).
+
+A type name, the entry's id or any UUID is never a name; without one the entry shows "(no name)".
+When the batch read fails, the entries keep the names of the list. People are still listed as
+`base:PersonAccount`: the account is the principal that holds rights and seats (`base:Account`
+extends `base:Carrier`), and it is attached to the person object itself, so it has the person's
+id; a `base:Person` without an account is no principal.
 
 ### Answer of an operation
 
