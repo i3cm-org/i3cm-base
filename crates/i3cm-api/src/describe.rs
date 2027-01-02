@@ -229,6 +229,11 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "/v1/invitations/redeem",
         "Redeem an invitation (no token; X-I3cm-Request: 1): {secret, deviceName?, replace?}; sets the device cookie",
     ),
+    (
+        "post",
+        "/v1/invitations/peek",
+        "Whom an open invitation signs in, without redeeming it (no token; X-I3cm-Request: 1): {secret}; answers account, displayName, tenant",
+    ),
     ("get", "/v1/devices", "Devices (own; an administrator: ?account=)"),
     ("delete", "/v1/devices/{id}", "Revoke a device (never the last way in of the last administrator)"),
     ("post", "/v1/session/signout", "Sign out: removes the device cookie, revokes the device where allowed"),

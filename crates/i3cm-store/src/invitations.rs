@@ -57,6 +57,15 @@ pub struct InvitationInfo {
     pub state: String,
 }
 
+/// Whom an open invitation signs in ([`Store::peek_invitation`]).
+#[derive(Debug, Clone)]
+pub struct Peeked {
+    pub account: Uuid,
+    pub display_name: String,
+    pub tenant: Uuid,
+    pub tenant_name: String,
+}
+
 /// A redeemed invitation: the new device and its token (the token goes into the cookie only).
 #[derive(Debug, Clone)]
 pub struct Redeemed {
@@ -286,6 +295,55 @@ impl Store {
             }
             _ => Err(BaseError::not_found("invitation.not_found", "not allowed or not found").with("id", id.to_string())),
         }
+    }
+
+    /// Whom an open device invitation signs in, without redeeming it: the account, a name to show
+    /// (first and last name of its person, else its login) and the tenant. Any other secret
+    /// (unknown, used, revoked, expired, of an agent, for an account that is deactivated, deleted
+    /// or no person account, and a claim, which is not looked up) answers alike,
+    /// `invitation.unknown`, with one statement either way. A tenant still syncing answers
+    /// `tenant.syncing` as redeeming does; the device limit is left to redeeming.
+    pub async fn peek_invitation(&self, secret: &str) -> Result<Peeked> {
+        let hash = hash_token(secret.trim());
+        let account = crate::schema::type_table(self.model.require_type("base:Account")?);
+        let person_account = crate::schema::type_table(self.model.require_type("base:PersonAccount")?);
+        let agent = crate::schema::type_table(self.model.require_type("base:AgentAccount")?);
+        let person = crate::schema::type_table(self.model.require_type("base:Person")?);
+        let c = self.client().await?;
+        let row = c
+            .query_opt(
+                &format!(
+                    "SELECT i.account, i.tenant_id, t.name, p.\"firstName\", p.\"lastName\", a.\"login\" \
+                     FROM token_hash h JOIN {INVITATIONS} i ON i.tenant_id=h.tenant_id AND i.id=h.object_id AND i.hash=h.hash \
+                     JOIN tenant t ON t.id=i.tenant_id \
+                     JOIN {account} a ON a.tenant_id=i.tenant_id AND a.object_id=i.account AND a.valid_to IS NULL AND a.deleted_at IS NULL \
+                       AND coalesce(a.\"deactivated\", false) = false \
+                     JOIN {person_account} pa ON pa.tenant_id=i.tenant_id AND pa.object_id=i.account AND pa.valid_to IS NULL AND pa.deleted_at IS NULL \
+                     JOIN object_state s ON s.tenant_id=i.tenant_id AND s.object_id=i.account AND s.valid_to IS NULL AND s.deleted_at IS NULL \
+                     LEFT JOIN {person} p ON p.tenant_id=i.tenant_id AND p.object_id=i.account AND p.valid_to IS NULL AND p.deleted_at IS NULL \
+                     WHERE h.hash=$1 AND h.kind='invitation' AND i.used_at IS NULL AND i.revoked_at IS NULL \
+                     AND i.expires_at > now() AND NOT i.claim AND i.kind='device' \
+                     AND NOT EXISTS (SELECT 1 FROM {agent} x WHERE x.tenant_id=i.tenant_id AND x.object_id=i.account AND x.valid_to IS NULL AND x.deleted_at IS NULL)"
+                ),
+                &[&hash],
+            )
+            .await
+            .map_err(db)?;
+        let Some(r) = row.filter(|_| secret.trim().starts_with(INVITATION_PREFIX)) else {
+            return Err(BaseError::not_found("invitation.unknown", "no open invitation with this secret"));
+        };
+        if !self.tenant_open_on(&**c, r.get(1)).await? {
+            return Err(crate::sync_gate::syncing(r.get(1)));
+        }
+        let (first, last, login): (Option<String>, Option<String>, Option<String>) = (r.get(3), r.get(4), r.get(5));
+        let name =
+            [first, last].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        Ok(Peeked {
+            account: r.get(0),
+            display_name: if name.is_empty() { login.unwrap_or_default() } else { name },
+            tenant: r.get(1),
+            tenant_name: r.get(2),
+        })
     }
 
     /// Redeem an invitation for a new device: exactly once, also under concurrent attempts.
