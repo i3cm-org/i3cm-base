@@ -405,11 +405,24 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12.4:** `I3CM_ALLOW_DEVELOPMENT` alone
   now allows development tenants only; an existing development instance refuses unsigned packages
   after the upgrade until the second switch is set.
-* Installing the same package again (same bytes, same signature, same version name) with all its
-  files in place changes nothing: `module install` and `worker install` end with exit code 0, say
-  `unchanged` on the error output and answer `"unchanged": true`. A different signature, another
-  version name or a missing or altered file installs it again; files the package does not have
-  (for example under `ui/`) are not looked at then.
+* A module's version is the one its package's `module.json` declares, on every way of installing
+  (from a file, from the registry, over `POST /v1/operator/modules/install` and its dry run). The
+  file name does not count: a package named otherwise (`build.tar.gz`, `<name>-latest.tar.gz`)
+  installs with the declared version. A package whose `module.json` declares no version is refused
+  (`install.no_version`); a file name of the form `<name>-<version>.tar.gz` (the version starting
+  with a digit and containing a dot) for another version, or a registry entry naming another
+  version than its package, is refused (`install.version_mismatch`), and so is a registry entry
+  naming another module than its package holds (`install.name_mismatch`); nothing is installed
+  then. A package built by an earlier `pack` with a `--version` other than the one in `module.ts`
+  is refused now: rename its file to the version its `module.json` declares or pack it again; for
+  a registry entry, its publisher packs it again.
+* Installing the same package again (same bytes, same signature) with all its files in place
+  changes nothing: `module install` and `worker install` end with exit code 0, say `unchanged` on
+  the error output and answer `"unchanged": true`. A different signature, a missing or altered
+  file, or a recorded version other than the one the package declares installs it again; files
+  the package does not have (for example under `ui/`) are not looked at then. Earlier kernels
+  recorded `0.0.0` for a package whose file was not named `<name>-<version>.tar.gz`; installing the
+  same package again corrects the version in `GET /v1/operator/packages` and `GET /v1/modules`.
 
 The installer checks the package, its catalog part against the installed catalog, creates the tables of
 the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI templates and sources into

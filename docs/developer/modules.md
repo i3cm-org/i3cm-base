@@ -1305,12 +1305,14 @@ export const filters: Record<string, FilterDef> = {
   `lifecycle`, the carrier as identity). `upgrade` runs only for a higher version (semantic
   versioning; a version that is not one counts as higher when it differs): a recorded version
   above the installed one, as from an older container during a rolling deploy, runs nothing and
-  stays recorded. A dry run of an activation does not run the hooks. `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
-  (`from` the version the tenant last ran the hooks for). Versions come from `module.version`; the
-  tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
-  before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:
-  find what they set up by an attribute (a purpose), not by id; leave what exists alone and add
-  what is missing. Without module code on the server, an activation of such a module is refused
+  stays recorded. A dry run of an activation does not run the hooks. `activate` gets
+  `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}` (`from` the version
+  the tenant last ran the hooks for). Versions come from `module.version` (in the package's
+  `module.json`, which `pack --version` sets, see [Packaging and signing](#packaging-and-signing));
+  the tenant records the one it ran. A mandatory module in a new tenant, and a module that was
+  active before versions were recorded, run `activate` at their first sync, so write the hooks
+  idempotent: find what they set up by an attribute (a purpose), not by id; leave what exists
+  alone and add what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
 * Frozen objects keep their data, also against lifecycle hooks: in the order of an `activate` or
@@ -1864,6 +1866,15 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
 
+`module.json` names the package's version: `--version` when given, else `module.version` of
+`module.ts` (`0.0.0` without either). When `module.ts` declares another version than `--version`,
+`pack` warns with `pack.version_differs` and packs with `--version`; keep both the same. The kernel
+takes a module's version from `module.json` only: it refuses a package without one
+(`install.no_version`), a package file named `<name>-<version>.tar.gz` (the version starting with
+a digit and containing a dot) or a registry entry for another version (`install.version_mismatch`),
+and a registry entry for another module (`install.name_mismatch`). A file named otherwise
+(`build.tar.gz`) installs with the version of its `module.json`.
+
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
 
@@ -1932,7 +1943,11 @@ named replaces a bundled module of its name. In the kernel image both are set, s
 against exactly the catalog and bundled modules it starts with. The check runs:
 
 * the checks of each package, as an installation makes them: one module, never `base`, its
-  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places;
+  `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places, its
+  version (declared in `module.json`, else `install.no_version`; a file named
+  `<name>-<version>.tar.gz`, the version starting with a digit and containing a dot, for another
+  version fails with `install.version_mismatch`; the file-name check applies to `.tar.gz` names
+  only);
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
   start would leave out (`module.bad_part`, `module.kernel_too_old`, `module.kernel_feature_missing`,
   `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,
@@ -2031,8 +2046,10 @@ from the operator's keys, never from the registry:
     "key": "<hex public key, informative>" } ] }
 ```
 
-`package` and `signature` are URLs or file paths. The installer refuses a package whose checksum
-differs from the entry or whose signature matches none of the trusted keys (see below). An entry
+`package` and `signature` are URLs or file paths. The entry's `name` and `version` must be those
+of the package's `module.json` (else `install.name_mismatch`, `install.version_mismatch`). The
+installer refuses a package whose checksum differs from the entry or whose signature matches none
+of the trusted keys (see below). An entry
 without `signature` is not installed (`registry.no_signature`), also on a development instance
 that allows unsigned packages (install such a package from its file); an entry the server cannot read
 (a field missing or of the wrong kind) is left out with a warning in the log. Neither keeps the

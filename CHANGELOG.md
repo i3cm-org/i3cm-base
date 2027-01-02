@@ -42,6 +42,22 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: names of objects of a module without the caller's language.** A module that brings
   only English texts showed the type name (`ns:Type`) as `displayName` to a caller asking for
   another language. Names and descriptions of types now come in English then.
+- **Behaviour change: a module's version comes from its package's module.json.** The installer took
+  the version from the file name (`<module>-<version>.tar.gz`) and recorded `0.0.0` for a package
+  named otherwise (`build.tar.gz`). The wrong version showed in `GET /v1/modules`,
+  `GET /v1/operator/packages` and the install history, and decided whether a package counted as
+  installed already. The version now comes from the package's `module.json` on every path
+  (`i3cm-server module install` from a file or the registry, `POST /v1/operator/modules/install`,
+  its dry run). Refused now: a package whose `module.json` declares no version
+  (`install.no_version`); a file named `<module>-<version>.tar.gz` (the version starting with a
+  digit and containing a dot) for another version than its `module.json`, or a registry entry naming
+  another version than its package (`install.version_mismatch`); a registry entry naming another
+  module than its package holds (`install.name_mismatch`). `i3cm-server module check` reports a
+  missing version and a file name for another version the same way. An entry recorded as `0.0.0` is
+  corrected by installing the same package again. `pack --version` now writes that version into
+  `module.json` as well, with the warning `pack.version_differs` when `module.ts` declares another
+  one. A package built by an earlier `pack` with a `--version` other than the one in `module.ts` is
+  refused now: pack it again, or rename the file to the version its `module.json` declares.
 - **Changed: the hint of `room.protected` speaks to people.** It no longer names a route and a
   parameter but says that reading still works, that the protection may come from a room above,
   and that someone who may protect that room can remove it in the room's details.
