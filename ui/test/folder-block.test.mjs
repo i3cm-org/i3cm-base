@@ -660,6 +660,55 @@ test("Undo refused: the server's text where the result stood, the button gone", 
   assert.ok(!button(f, "Undo"));
 });
 
+/** A refusal `room.protected` naming the room R. */
+const PROTECTED = { status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: R, art: "remove" } } };
+const roomLinks = (f) => f.querySelectorAll("base-protected-by");
+
+test("a refused action links the protecting room; the next own write that works takes the link away", async () => {
+  const api = tree({ [`DELETE /v1/folders/${A}/items/${D}`]: PROTECTED, [`DELETE /v1/folders/${A}/items/${E}`]: { body: {} } });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete" });
+  await until(() => f.textContent.includes("The room is write-protected."));
+  assert.equal(roomLinks(f).length, 1);
+  assert.equal(roomLinks(f)[0].getAttribute("room"), R);
+  fire(byKey(f, `i:${E}`), "click");
+  fire(byKey(f, `i:${E}`), "keydown", { key: "Delete" });
+  await until(() => f.textContent.includes("Removed from folder."));
+  assert.equal(roomLinks(f).length, 0);
+});
+
+test("a refused action: choosing another folder takes the link away", async () => {
+  const api = tree({ [`DELETE /v1/folders/${A}/items/${D}`]: PROTECTED });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete" });
+  await until(() => roomLinks(f).length === 1);
+  fire(byKey(f, `t:${C}`), "click");
+  await until(() => f.textContent.includes("Plan"));
+  assert.equal(roomLinks(f).length, 0);
+});
+
+test("Undo refused by a protected room: the link beside the result line, gone with the next result", async () => {
+  const api = tree({
+    [`DELETE /v1/folders/${A}/items/${D}`]: { body: {} },
+    [`DELETE /v1/folders/${A}/items/${E}`]: { body: {} },
+    [`POST /v1/folders/${A}/items`]: { status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: R, art: "place" } } },
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete" });
+  await until(() => !!button(f, "Undo"));
+  fire(button(f, "Undo"), "click");
+  await until(() => roomLinks(f).length === 1);
+  const link = roomLinks(f)[0];
+  assert.notEqual(link.parentNode?.getAttribute?.("role"), "status", "not inside the live region");
+  fire(byKey(f, `i:${E}`), "click");
+  fire(byKey(f, `i:${E}`), "keydown", { key: "Delete" });
+  await until(() => f.textContent.includes("Removed from folder."));
+  assert.equal(roomLinks(f).length, 0);
+});
+
 test("an action does not run twice: a second click while it runs is ignored", async () => {
   let release;
   const api = tree({ [`DELETE /v1/folders/${A}/items/${D}`]: () => new Promise((r) => { release = () => r({ body: {} }); }) });
@@ -755,6 +804,38 @@ test("Delete object…: the question names the object; another selection closes 
   await until(() => f.textContent.includes("still referenced"));
   assert.ok(f.textContent.includes("Lies in 1 folder."));
   assert.ok(f.textContent.includes("x:Y"), "the references in the way");
+});
+
+test("Delete object… refused by a protected room after the selection moved on: the refusal and the link in the result line", async () => {
+  let release;
+  const api = tree({
+    [`DELETE /v1/objects/${D}?dry_run=true`]: { body: { dry_run: true, params: { folders: 1 } } },
+    [`DELETE /v1/objects/${D}`]: () => new Promise((r) => { release = () => r({ status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: R, art: "delete" } } }); }),
+  });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete", shiftKey: true });
+  await until(() => f.textContent.includes("Delete Angebot?"));
+  fire(button(dialog(f), "Delete"), "click");
+  await until(() => !!release);
+  fire(byKey(f, `i:${E}`), "click");
+  await settle();
+  release();
+  await until(() => f.textContent.includes("The room is write-protected."));
+  const links = roomLinks(f);
+  assert.equal(links.length, 1, "the link beside the result line");
+  assert.equal(links[0].getAttribute("room"), R);
+  assert.notEqual(links[0].parentNode?.getAttribute?.("role"), "status", "not inside the live region");
+});
+
+test("Delete object… of a room refused by its own protection: the folder page links the room", async () => {
+  const api = tree({ [`DELETE /v1/objects/${D}?dry_run=true`]: { status: 403, body: { error_id: "room.protected", description: "The room is write-protected.", params: { room: D, art: "delete" } } } });
+  const f = await block(api, { ready: (x) => x.textContent.includes("Angebot") });
+  fire(byKey(f, `i:${D}`), "click");
+  fire(byKey(f, `i:${D}`), "keydown", { key: "Delete", shiftKey: true });
+  await until(() => f.textContent.includes("The room is write-protected."));
+  assert.equal(roomLinks(dialog(f)).length, 1);
+  assert.equal(roomLinks(dialog(f))[0].getAttribute("room"), D);
 });
 
 test("the tree: F2 on a folder not selected selects it first; a held key does nothing more", async () => {

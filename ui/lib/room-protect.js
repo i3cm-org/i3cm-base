@@ -7,6 +7,11 @@
 //   splitAt(text, name)               a text cut at a placeholder (to put a link in its place)
 //   timeText(at, lang)                the time of `protectedAt` as shown
 //   roomTitle(obj)                    the title of a room from GET /v1/objects/{id}
+//   protectedByOf(obj)                the protected room that keeps an object from being written, or null
+//   protectedRoomOf(e)                the protecting room of a refusal `room.protected`, or null
+//   objectStatusKey(o)                the line of an object write-protected by a room (English key)
+//   unreadable(e)                     whether a failed read of a room's object means the caller cannot read it
+//   ProtectedLineGate                 whether the Details of an object show the line, and of which room
 //   roomTypes(catalog)                the types that are rooms (base:Room and what reaches it)
 //   isRoomEntry(entry, rooms)         whether a tree entry is a room (its mark is read)
 //   ProtectionCache                   at most one read per room until cleared, a few at a time
@@ -116,12 +121,83 @@ export function timeText(at, lang) {
   try { return d.toLocaleString(lang || undefined); } catch { return d.toLocaleString(); }
 }
 
+/**
+ * The protected room that keeps an object from being written: `protectedBy` of its answer
+ * (`GET /v1/objects/{id}`), or null when the answer has none (not write-protected, or a kernel
+ * without the feature). The frame takes only this field; it never works the rule out from
+ * placements.
+ */
+export function protectedByOf(obj) {
+  return obj && typeof obj === "object" ? str(obj.protectedBy) : null;
+}
+
+/**
+ * The protecting room of a refusal `room.protected` (`params.room`), or null for any other failure
+ * and when it is `self`, the object at hand (a protected room written from its own page: a link
+ * would lead where the person is).
+ */
+export function protectedRoomOf(e, self = null) {
+  const room = e && e.error_id === "room.protected" ? str(e.params?.room) : null;
+  return room && str(self) && room.toLowerCase() === self.toLowerCase() ? null : room;
+}
+
+/**
+ * Whether a failed read of a room's object says the caller cannot read it: only 403 and 404. Any
+ * other failure (no answer, a server error) says nothing about the caller: the room is named
+ * without its title then, not as unreadable.
+ */
+export function unreadable(e) {
+  return e?.status === 403 || e?.status === 404;
+}
+
+/**
+ * Whether the Details of an object show the line of a protecting room, and of which: `put(room)`
+ * is called with the room (`protectedBy` of the latest answer) or with null to take a line away.
+ * Nothing before the types are known (`types(isRoom)`; a room has its own block and never gets the
+ * line), nothing for an answer without the field while no line is shown (no request is made for
+ * it), the latest answer given by `object(o)` counts; `first(o)` never overrides one.
+ */
+export class ProtectedLineGate {
+  #put;
+  #room = null;      // null until the types are known, then whether the object is a room
+  #latest = null;
+  #shown = null;
+  constructor(put) { this.#put = put; }
+  /** The room shown now, or null. */
+  get shown() { return this.#shown; }
+  /** The object's answer read again (newer than every answer before). */
+  object(o) { this.#latest = o; this.#step(); }
+  /** The object's first answer: taken only when no answer came yet (a newer re-read may answer first). */
+  first(o) { if (!this.#latest) this.object(o); }
+  /** The types are known: whether the object is a room. */
+  types(isRoom) { this.#room = !!isRoom; this.#step(); }
+  #step() {
+    if (this.#room === null || !this.#latest) return;
+    const by = this.#room ? null : protectedByOf(this.#latest);
+    if (!by && !this.#shown) return;
+    this.#shown = by;
+    this.#put(by);
+  }
+}
+
+/**
+ * The line of an object that a room keeps from being written (English key with `{room}` when the
+ * room is `readable` and `titled`, `{time}` when `at` is known). A room the caller cannot read is
+ * said to be so; one that is readable but has no title is "a room", never its id. `refusal`: the
+ * line under a refusal, without the time.
+ */
+export function objectStatusKey({ at = null, readable = true, titled = readable, refusal = false } = {}) {
+  const t = !refusal && !!str(at);
+  if (!readable) return t ? "Write-protected by a room you cannot read, since {time}." : "Write-protected by a room you cannot read.";
+  if (!titled) return t ? "Write-protected by a room since {time}." : "Write-protected by a room.";
+  return t ? "Write-protected by the room {room} since {time}." : "Write-protected by the room {room}.";
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * The title of a room from its object (`GET /v1/objects/{id}`): the `name` of its part `base:Room`,
- * else its display name, else null. A
- * name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
+ * The title of a room from its object (`GET /v1/objects/{id}`): its `name` (part `base:Structure`),
+ * else its display name, else null. A name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
  * (the id is never shown as the room's name).
  */
 export function roomTitle(obj, id = obj?.id) {
@@ -132,9 +208,11 @@ export function roomTitle(obj, id = obj?.id) {
     return !s || !k || k === own || k === oid || UUID.test(k) ? null : s;
   };
   // the room's own name first: its display name says "Room <name>" (to tell rooms apart in mixed
-  // lists), which a sentence about a room would repeat
-  const room = Array.isArray(obj.parts) ? obj.parts.find((x) => x && x.type === ROOM_TYPE) : null;
-  const named = title(room?.attributes?.name);
+  // lists), which a sentence about a room would repeat. The name is an attribute of the abstract
+  // base:Structure, so the kernel sends it in that part; a part base:Room that carries it is taken too.
+  const parts = Array.isArray(obj.parts) ? obj.parts.filter((x) => x && typeof x === "object") : [];
+  const nameIn = (ty) => title(parts.find((x) => x.type === ty)?.attributes?.name);
+  const named = nameIn(STRUCTURE_TYPE) ?? nameIn(ROOM_TYPE);
   if (named) return named;
   const types = Array.isArray(obj.types) ? obj.types.filter((t) => t && typeof t === "object") : [];
   return title(obj.displayName) ?? title(types.find((t) => !t.implied && title(t.displayName))?.displayName) ?? title(types.find((t) => title(t.displayName))?.displayName);
@@ -142,6 +220,7 @@ export function roomTitle(obj, id = obj?.id) {
 
 /** The type of rooms. */
 export const ROOM_TYPE = "base:Room";
+const STRUCTURE_TYPE = "base:Structure";
 /** The room types when the catalog cannot be read: base:Room alone. */
 export const ROOM_ONLY = new Set([ROOM_TYPE]);
 
