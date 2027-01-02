@@ -11524,7 +11524,7 @@ fn module_code_seats_and_hears_of_seating() {
 
 /// Module code acting as a carrier that reads no account seats the person whose request it serves
 /// and takes them off again (0.13.0, feature `seat-requester`); another holder it cannot read stays
-/// unknown to it, as before.
+/// unknown to it, as before, and so does the writer in a hook, which serves no person's request.
 #[test]
 fn a_carrier_seats_the_person_who_asked_without_reading_accounts() {
     rt().block_on(async {
@@ -11546,6 +11546,19 @@ fn a_carrier_seats_the_person_who_asked_without_reading_accounts() {
         // and taken off again the same way
         let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": admin, "usher": true})).await;
         assert_eq!(code, 200, "{v}");
+        let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
+        assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
+        // unseating another person it cannot read stays unknown to it as well
+        let (code, v) = e.op("seats", json!({"action": "unseat", "room": room, "holder": pid, "usher": true})).await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        // a hook serves no person's request: seating the writer there needs the read right
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "create", "ref": "n", "types": {"example:Note": {"title": "plain"}}}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let note = v["created"]["n"].as_str().unwrap().to_string();
+        let (code, v) = e
+            .post("/v1/orders", json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": format!("usher seat {room}")}}}]}))
+            .await;
+        assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
         let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
         assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
     });

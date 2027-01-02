@@ -1869,14 +1869,16 @@ room). Errors: `seat.unknown` (no such seat at the room), `seat.retired`,
 the seat on), `seat.holder_invalid` (`reason`: `carrier`, `group` on a single seat, `seat`,
 `assign` for a group on a seat with profiles for accounts, `delegated` for an account an agent
 acts for that the caller reads, `deactivated` for a deactivated account that does not hold the seat yet; `adopt` keeps
-deactivated members), `object.not_found` for a holder the caller does not read (module code acting as a module's
-carrier seats and unseats the person whose request started the operation also without reading
-their account, feature `seat-requester`; an
+deactivated members), `object.not_found` for a holder the caller does not read (an
 invited agent's account lies in the park room of `base`, which tenant administrators and the
 inviting person do not read: such an agent cannot be seated), `seat.operation_only`
 (`params.operation`), `rights.denied` without `grant` on `base:GroupMembership` at the room,
 `grant.beyond_own` beyond the caller's own rights. `_may` in the seats route asks the rights
 alone; the order also checks the limits of granting and can still refuse.
+Module code acting as a module's carrier seats and unseats the person whose request started the
+operation without reading their account (feature `seat-requester`); in hooks, schedules,
+generators and calls from another module, where no person's request is served, the holder needs
+the read right as before.
 `{"op": "adopt", "room", "seat", "group"}` (feature `seat-adopt`, module code of the kind's module
 as its carrier only) makes a group lying in the room the seat group of `seat`, its members the
 holders; errors `seat.adopt_mismatch` (`reason`, and `missing`/`extra`/`hidden` for the

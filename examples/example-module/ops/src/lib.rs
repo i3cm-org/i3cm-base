@@ -624,6 +624,10 @@ impl Guest for Example {
                 if title.contains("spin hook") {
                     loop {}
                 }
+                if let Some(room) = title.strip_prefix("usher seat ") {
+                    let ops = json!([{ "op": "seat", "room": room, "seat": "keeper", "holder": conn.me() }]);
+                    return conn.impersonate("usher")?.order(&ops.to_string()).map(|_| "{}".into());
+                }
                 if title.contains("fail") {
                     return Err(json!({ "error_id": "example.after_failed", "description": "after hook failed", "params": {} }).to_string());
                 }

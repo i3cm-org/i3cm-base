@@ -907,8 +907,8 @@ pub(crate) async fn check_visible(
         Op::Unseat { holder, .. } if resolve(holder) == Some(me) => {}
         Op::Seat { room, holder, .. } | Op::Unseat { room, holder, .. } => {
             must.extend(resolve(room));
-            let requester = ctx.order.as_module.then_some(ctx.order.holder).flatten();
-            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h) && Some(*h) != requester));
+            let asker = ctx.order.as_module.then_some(ctx.order.asker).flatten();
+            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h) && Some(*h) != asker));
         }
         Op::Adopt { room, group, .. } => {
             must.extend(resolve(room));

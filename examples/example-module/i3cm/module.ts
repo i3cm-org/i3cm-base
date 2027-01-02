@@ -79,7 +79,9 @@ export const operations: OperationDef[] = [
   { name: "crash" },
   { name: "spin" },
   /** A hook handler: only hooks run it (a request or a call is refused). */
-  { name: "onUpdate", hookOnly: true },
+  /** A title `usher seat <room>` makes it seat the writer as the carrier `usher`, which reads no
+   * account: a hook serves no person's request, so that fails. */
+  { name: "onUpdate", hookOnly: true, impersonates: ["usher"] },
   /** Calls the operation it is given (`op`, `params`). */
   { name: "callAny" },
   /** Runs its `steps` in turn: `{op, params}` calls an operation, `{order}` runs an order itself. */
