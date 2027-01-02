@@ -172,7 +172,8 @@ pub async fn solo_guard(req: axum::extract::Request, next: axum::middleware::Nex
     let s = solo();
     if s.on {
         let h = req.headers();
-        let cookie_sign_in = req.uri().path() == "/v1/invitations/redeem" || (!has_bearer(h) && cookie_token(h).is_some());
+        let cookie_sign_in =
+            matches!(req.uri().path(), "/v1/invitations/redeem" | "/v1/invitations/peek") || (!has_bearer(h) && cookie_token(h).is_some());
         if cookie_sign_in {
             let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
             if !local_host(h) || !s.peer_allowed(peer) {
@@ -353,6 +354,50 @@ pub struct RedeemBody {
     replace: bool,
 }
 
+#[derive(Deserialize)]
+pub struct PeekBody {
+    secret: String,
+}
+
+/// `POST /v1/invitations/peek` (no token): whom an open invitation signs in, without redeeming
+/// it (a mail scanner that opens the link uses nothing up); counted and limited like redeeming.
+pub async fn peek(State(s): State<Store>, ext: axum::http::Extensions, h: HeaderMap, Json(b): Json<PeekBody>) -> Response {
+    let res: R<Response> = async {
+        if !has_request_header(&h) {
+            return Err(header_missing().into());
+        }
+        if !allow_redeem(source(&ext, &h)) {
+            return Err(rate_limited().into());
+        }
+        let p = s.peek_invitation(&b.secret).await?;
+        let mut resp =
+            Json(json!({"account": p.account, "displayName": p.display_name, "tenant": {"id": p.tenant, "name": p.tenant_name}}))
+                .into_response();
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok(resp)
+    }
+    .await;
+    limited(res)
+}
+
+fn rate_limited() -> BaseError {
+    BaseError::new(ErrorKind::Invalid, "invitation.rate_limited", "too many attempts to redeem an invitation; wait a minute")
+}
+
+/// An answer, a refusal by the limit as 429 with `Retry-After`.
+fn limited(res: R<Response>) -> Response {
+    match res {
+        Ok(r) => r,
+        Err(e) if e.0.error_id == "invitation.rate_limited" => {
+            let mut r = e.into_response();
+            *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            r
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `POST /v1/invitations/redeem` (no token): exchange the invitation for a device of one's own;
 /// the answer sets the cookie and never carries the token.
 pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: HeaderMap, Json(b): Json<RedeemBody>) -> Response {
@@ -361,12 +406,7 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
             return Err(header_missing().into());
         }
         if !allow_redeem(source(&ext, &h)) {
-            return Err(BaseError::new(
-                ErrorKind::Invalid,
-                "invitation.rate_limited",
-                "too many attempts to redeem an invitation; wait a minute",
-            )
-            .into());
+            return Err(rate_limited().into());
         }
         // a browser that is signed in is not switched to another account without being asked
         if !b.replace
@@ -396,16 +436,7 @@ pub async fn redeem(State(s): State<Store>, ext: axum::http::Extensions, h: Head
         Ok(resp)
     }
     .await;
-    match res {
-        Ok(r) => r,
-        Err(e) if e.0.error_id == "invitation.rate_limited" => {
-            let mut r = e.into_response();
-            *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-            r
-        }
-        Err(e) => e.into_response(),
-    }
+    limited(res)
 }
 
 #[derive(Deserialize)]

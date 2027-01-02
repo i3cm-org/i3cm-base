@@ -311,6 +311,18 @@ async fn the_operator_creates_a_tenant_with_a_claim() {
         let (st, _, v) = e.redeem(&guess).await;
         assert_eq!((st, err(&v)), (409, "claim.invalid"), "{guess}: {v}");
     }
+    // a claim is not looked up (it answers as unknown), it is redeemed all the same
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/invitations/peek", e.base))
+        .header("x-i3cm-request", "1")
+        .header("x-real-ip", format!("10.8.{}.{}", rand_byte(), rand_byte()))
+        .json(&json!({"secret": secret}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status().as_u16();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    assert_eq!((st, err(&v)), (404, "invitation.unknown"), "{v}");
     // the administrator redeems: a device of the new tenant's administrator
     let (st, h, v) = e.redeem(&secret).await;
     assert_eq!(st, 200, "{v}");

@@ -14,12 +14,12 @@ use uuid::Uuid;
 
 /// Whether a delegated account (an agent a person invited) is refused at this route, whatever its
 /// rights. By prefix, so that routes added later under them are covered: tokens, devices,
-/// invitations (not redeeming), agent invitations, assignments, drones, workers, installations,
+/// invitations (not redeeming or looking one up), agent invitations, assignments, drones, workers, installations,
 /// generators, settings, the operator, hosts and backup routes, every write under the registry,
 /// module activation, and typing into a pane. Breaking a lock is refused where it happens.
 pub fn denied_to_delegated(method: &Method, path: &str) -> bool {
     let under = |p: &str| path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
-    if path == "/v1/invitations/redeem" {
+    if matches!(path, "/v1/invitations/redeem" | "/v1/invitations/peek") {
         return false;
     }
     let reads = method == Method::GET || method == Method::HEAD;
@@ -314,6 +314,7 @@ mod tests {
         }
         for p in [
             "/v1/invitations/redeem",
+            "/v1/invitations/peek",
             "/v1/objects",
             "/v1/orders",
             "/v1/modules/m/ops/x",
