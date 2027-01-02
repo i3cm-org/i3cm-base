@@ -83,8 +83,13 @@ test("holders: names, the hidden-holders line with singular, vacant only without
   assert.deepEqual(v.holders.map((h) => [h.name, h.kind]), [["Group X", "group"], ["Ada", "account"]]);
   assert.equal(v.vacant, false);
   // a holder the answer names only by its id has no name (the block shows a text for that)
-  assert.equal(holderName({ id: A, type: "account" }), "");
-  assert.deepEqual(seatView(seat({ holders: [{ id: A, type: "account" }] })).holders.map((h) => h.name), [""]);
+  assert.equal(holderName({ id: A, type: "account" }), null);
+  assert.deepEqual(seatView(seat({ holders: [{ id: A, type: "account" }] })).holders.map((h) => h.name), [null]);
+  // nor by its own id or a UUID given as its name
+  assert.equal(holderName({ id: A, displayName: A }), null, "the own id is no name");
+  assert.equal(holderName({ id: A, title: B.toUpperCase() }), null, "a UUID is no name");
+  assert.equal(holderName({ id: "h-1", name: "h-1" }), null, "the own id, also when it is no UUID");
+  assert.equal(holderName({ id: A, displayName: A, title: "Ada" }), "Ada", "the next text that is a name");
 });
 
 test("fill grant: Fill seat… by _may.seat, Remove per holder by its _may.unseat, Leave seat for myself", () => {

@@ -32,10 +32,17 @@ export const may = (m, key) => !(m && typeof m === "object" && m[key] === false)
 const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
 const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
-/** The name a holder is shown by: its display name, title or name; never its id ("" without
- *  one: the block shows a text for that). */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The name a holder is shown by: its display name, title or name; never its own id or a UUID
+ *  (null without one: the block shows a text for that). */
 export function holderName(h) {
-  return str(h?.displayName || h?.title || h?.name);
+  const own = str(h?.id).trim().toLowerCase();
+  for (const v of [h?.displayName, h?.title, h?.name]) {
+    const s = str(v).trim();
+    if (s && !UUID.test(s) && s.toLowerCase() !== own) return s;
+  }
+  return null;
 }
 
 /** A profile of a seat as the answer names it (an object with name, title, rights, assign; a bare
