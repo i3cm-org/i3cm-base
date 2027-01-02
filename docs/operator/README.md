@@ -282,7 +282,9 @@ volume keeps an earlier installed package (blue/green deployments, a volume rest
 database) still loads it, provided its signature verifies under the trust it has now; a package
 never installed on the instance, or one whose key is no longer trusted, stays out
 (`module.untrusted`). Rolling a module back means installing the old package again
-(`module install <package>`); it then is the latest again. `GET /v1/modules` reports the version
+(`module install <package>`); it then is the latest again. Since the version comes from the
+package's `module.json`, an old package whose file name names another version is refused
+(`install.version_mismatch`): rename the file to the version its `module.json` declares. `GET /v1/modules` reports the version
 and checksum of the package the container actually loaded and, when another package is the latest
 installed one, that one under `latest`: a container on an earlier version shows up there.
 

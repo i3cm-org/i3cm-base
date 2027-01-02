@@ -410,9 +410,12 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   file name does not count: a package named otherwise (`build.tar.gz`, `<name>-latest.tar.gz`)
   installs with the declared version. A package whose `module.json` declares no version is refused
   (`install.no_version`); a file name of the form `<name>-<version>.tar.gz` (the version starting
-  with a digit) for another version, or a registry entry naming another version than its package,
-  is refused (`install.version_mismatch`), and a registry entry naming another module than its
-  package holds as well (`install.name_mismatch`); nothing is installed then.
+  with a digit and containing a dot) for another version, or a registry entry naming another
+  version than its package, is refused (`install.version_mismatch`), and so is a registry entry
+  naming another module than its package holds (`install.name_mismatch`); nothing is installed
+  then. A package built by an earlier `pack` with a `--version` other than the one in `module.ts`
+  is refused now: rename its file to the version its `module.json` declares or pack it again; for
+  a registry entry, its publisher packs it again.
 * Installing the same package again (same bytes, same signature) with all its files in place
   changes nothing: `module install` and `worker install` end with exit code 0, say `unchanged` on
   the error output and answer `"unchanged": true`. A different signature, a missing or altered
