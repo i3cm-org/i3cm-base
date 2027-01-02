@@ -895,10 +895,18 @@ async fn a_whole_outside_does_not_freeze_or_hide_a_protected_part() {
 /// first.
 #[tokio::test]
 async fn attach_names_the_objects_protected_by() {
-    let env = env().await;
-    let desk = env.admin.rooms().await.unwrap()["desk"];
     // placements are read in the order of their room ids: `a` after `desk`, so that a path
-    // check meets the rule's placement in `desk` first
+    // check meets the rule's placement in `desk` first. A tenant whose `desk` lies in the lower
+    // half of the ids makes that near certain within the tries below.
+    let mut env = env().await;
+    let mut desk = env.admin.rooms().await.unwrap()["desk"];
+    for _ in 0..32 {
+        if desk.as_bytes()[0] < 0x80 {
+            break;
+        }
+        env = self::env().await;
+        desk = env.admin.rooms().await.unwrap()["desk"];
+    }
     let mut a = env.room(env.root, "a").await;
     for _ in 0..64 {
         if a > desk {

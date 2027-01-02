@@ -4918,7 +4918,7 @@ impl Exec<'_> {
                     }
                     // a part write-protected on its own is not frozen with its whole (one frozen
                     // already does not change, so it does not stop the freeze)
-                    if x != id && !self.is_frozen(x).await? {
+                    if x != id && !self.ctx.subject.protected.is_empty() && !self.is_frozen(x).await? {
                         self.part_not_protected(x, Art::Freeze).await?;
                     }
                     let set = self.store.freeze_types(self.tx, tenant, x).await?;

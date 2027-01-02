@@ -116,6 +116,7 @@ fn model() -> Model {
         "profiles": [
             {"name": "w:drone", "rights": [plus(&["read", "write", "create", "delete"], &["w:Doc", "w:Unpack", "w:Render"])]},
             {"name": "w:reader", "rights": [plus(&["read"], &["w:Doc", "w:Unpack"])]},
+            {"name": "w:roomDrone", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["w:Doc", "w:Unpack"]}]},
             {"name": "w:docDrone", "rights": [plus(&["read", "write"], &["w:Doc"]), plus(&["read"], &["w:Unpack"])]},
             {"name": "w:failures", "rights": [plus(&["read", "delete"], &["w:UnpackFailure"])]},
             {"name": "w:failureReader", "rights": [plus(&["read"], &["w:UnpackFailure"])]}
@@ -735,4 +736,54 @@ async fn fail_on_a_write_protected_object_needs_the_lock() {
     }
     let a = fail(&holder, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
     assert_eq!((a["counted"].clone(), a["attempts"].clone()), (json!(true), json!(1)), "under the lock: {a}");
+}
+
+/// Refusals of a failure report under a protection that are not the lock's: a caller without
+/// `write` gets `rights.denied` naming no room; a caller whose `write` lies only in the protected
+/// room gets `room.protected` naming it, also for an object that lies outside by a placement of
+/// its own (not write-protected).
+#[tokio::test]
+async fn fail_refusals_under_a_protection() {
+    let env = env().await;
+    let root = env.admin.rooms().await.unwrap()["root"];
+    let mut o = Order::new();
+    o.create("r", Some(root), json!({"base:Room": {"name": "guarded"}}));
+    let room = env.admin.order(&o).await.unwrap().created["r"];
+    let mut o = Order::new();
+    o.create("f", Some(root), json!({"base:Room": {"name": "free"}}));
+    let free = env.admin.order(&o).await.unwrap().created["f"];
+    let mut o = Order::new();
+    o.create("d", Some(room), json!({"w:Doc": {"title": "d"}}));
+    o.attach("d", "w:Unpack", json!({}));
+    let d = env.admin.order(&o).await.unwrap().created["d"];
+    let mut o = Order::new();
+    o.place(d, free);
+    env.admin.order(&o).await.unwrap();
+    let (_, reader) = env.user("w:reader").await;
+    let mut o = Order::new();
+    o.create(
+        "p",
+        None,
+        json!({"base:Person": {"lastName": "u"}, "base:PersonAccount": {"login": format!("u-{}", Uuid::new_v4().simple())}}),
+    );
+    let pid = env.admin.order(&o).await.unwrap().created["p"];
+    env.admin.assign_in("w:roomDrone", pid, room).await.unwrap();
+    let inside = Client::new(&env.base, &env.admin.create_token(pid).await.unwrap());
+    env.admin.post_value(&format!("/rooms/{room}/protect"), &json!({})).await.unwrap();
+    let v = env.admin.get_q_value(&format!("/objects/{d}"), &[]).await.unwrap();
+    assert!(v.get("protectedBy").is_none(), "an own placement outside: not write-protected: {v}");
+    match fail(&reader, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err() {
+        ClientError::Api { status, error_id, params, .. } => {
+            assert_eq!((status, error_id.as_str()), (404, "rights.denied"), "{params}");
+            assert!(params.get("room").is_none(), "{params}");
+        }
+        e => panic!("{e}"),
+    }
+    match fail(&inside, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err() {
+        ClientError::Api { status, error_id, params, .. } => {
+            assert_eq!((status, error_id.as_str()), (403, "room.protected"), "{params}");
+            assert_eq!((params["room"].clone(), params["art"].clone()), (json!(room.to_string()), json!("write")), "{params}");
+        }
+        e => panic!("{e}"),
+    }
 }
