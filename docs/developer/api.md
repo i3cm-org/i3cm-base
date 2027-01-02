@@ -1741,10 +1741,11 @@ the caller neither reads nor may protect is `room.unknown`.
   Unlike the rights, this check sees orders that commit while the protecting order runs, checked
   again at the commit (then without `params.ids`): a `protect` is refused at its commit when
   another order committed open work in the room meanwhile, and an order is refused at its commit
-  when an object it wrote (for a room it wrote, moved say, the objects below it) is open and a
-  room another order protected meanwhile makes it write-protected. The end of an
-  [explicit transaction](transactions.md) checks every object the transaction wrote against all
-  protected rooms: its requests wrote pending work no `protect` could see. This covers work that
+  when an object it wrote (for a room it moved, also the objects below it) is open and a room
+  another order protected meanwhile makes it write-protected. The end of an
+  [explicit transaction](transactions.md) checks the objects the transaction wrote against the
+  rooms protected since it began: its requests wrote pending work no `protect` could see. (A
+  protection counts as begun before the transaction when its order started before it.) This covers work that
   the racing order makes open by writing the object itself (or moving its room); an object that
   becomes open only through other objects (a filter with reference paths or `first`) is found by
   the next `protect` or freeze, not at this commit. The kernel's own orders are not bound.

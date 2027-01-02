@@ -1459,3 +1459,61 @@ async fn open_work_of_an_explicit_transaction_and_a_protection_meanwhile() {
     assert_eq!((code, v["error_id"].as_str()), (409, Some("room.open_processing")), "{v}");
     assert!(!env.admin.get_object(x, None).await.unwrap().has_type("rp:Work"));
 }
+
+/// An unresolved failure keeps its object from counting as open work; once the failure is
+/// resolved and kept on the object, the filter decides again.
+#[tokio::test]
+async fn a_resolved_failure_no_longer_shields_open_work() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let d = env.doc(a, "d").await;
+    env.start_work(d).await;
+    let v =
+        env.admin.post_value(&format!("/objects/{d}/fail"), &json!({"type": "rp:Work", "message": "broken", "final": true})).await.unwrap();
+    assert_eq!(v["failed"], true, "{v}");
+    assert_eq!(env.protect(&env.admin, a).await.0, 200, "unresolved: no open work");
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE t_rp_workfailure SET \"resolution\"='discarded', \"resolvedAt\"=now(), \"resolvedBy\"='x' WHERE tenant_id=$1 AND object_id=$2",
+            &[&env.tenant, &d],
+        )
+        .await
+        .unwrap();
+    let (code, v) = env.protect(&env.admin, a).await;
+    assert_eq!(
+        (code, v["error_id"].as_str(), v["params"]["ids"].clone()),
+        (409, Some("room.open_processing"), json!(d.to_string())),
+        "{v}"
+    );
+}
+
+/// Open work already write-protected (old stock) does not refuse a write of a room above it,
+/// neither in a plain order nor at the end of an explicit transaction.
+#[tokio::test]
+async fn old_open_work_under_protection_does_not_refuse_a_rename_above() {
+    let env = env().await;
+    let p = env.room(env.root, "p").await;
+    let a = env.room(p, "a").await;
+    let x = env.doc(a, "x").await;
+    env.start_work(x).await;
+    // protected as the kernel could have before the filter was marked
+    env.store
+        .client()
+        .await
+        .unwrap()
+        .execute("INSERT INTO room_protect (tenant_id, room_id, by_account) VALUES ($1, $2, $3)", &[&env.tenant, &a, &env.admin_id])
+        .await
+        .unwrap();
+    env.admin.order(&one(|o| o.update(p, json!({"base:Room": {"name": "p2"}})))).await.unwrap();
+    let t = env.admin.post_value("/transactions", &json!({})).await.unwrap()["id"].as_str().unwrap().to_string();
+    let (code, v) = env
+        .post(&env.admin, "/orders", json!({"transaction": t, "ops": [{"op": "update", "id": p, "types": {"base:Room": {"name": "p3"}}}]}))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = env.post(&env.admin, &format!("/transactions/{t}/end"), json!({})).await;
+    assert_eq!(code, 200, "{v}");
+}

@@ -1677,8 +1677,8 @@ impl Session {
             // under the tenant's clock row (held until the commit that follows): no protection and
             // no open work committed by another order meanwhile slips past this one
             if wrote {
-                let tx_end = self.tx.as_ref().is_some_and(|t| t.end);
-                store.open_work_at_commit(c, ctx, protected_new, written, tx_end).await?;
+                let tx = self.tx.as_ref().filter(|t| t.end).map(|t| t.id);
+                store.open_work_at_commit(c, ctx, protected_new, written, self.txn, tx).await?;
             }
             // under the tenant's clock row: event numbers follow commit order within the tenant
             if events.len() as i64 >= EVENTS_PER_ORDER {

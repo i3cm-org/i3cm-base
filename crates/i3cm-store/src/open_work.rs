@@ -34,6 +34,8 @@ pub(crate) enum Among<'a> {
     Under(&'a [Uuid]),
     /// These objects.
     Ids(&'a [Uuid]),
+    /// These objects, and those under these rooms as in `Under`.
+    IdsUnder(&'a [Uuid], &'a [Uuid]),
 }
 
 /// Condition on candidate `c.object_id`: write-protected with the protected rooms in parameter
@@ -96,6 +98,16 @@ impl Store {
             Among::Ids(ids) => {
                 params.push(Box::new(ids.to_vec()));
                 format!("SELECT DISTINCT unnest(${}::uuid[])", params.len())
+            }
+            Among::IdsUnder(ids, rooms) => {
+                params.push(Box::new(rooms.to_vec()));
+                let n = params.len();
+                params.push(Box::new(ids.to_vec()));
+                let i = params.len();
+                format!(
+                    "SELECT p.object_id FROM object_room p JOIN room_anc a ON a.tenant_id=p.tenant_id AND a.room_id=p.room_id AND a.anc_id = ANY(${n}) \
+                     WHERE p.tenant_id=$1 AND p.valid_to IS NULL UNION SELECT unnest(${n}::uuid[]) UNION SELECT unnest(${i}::uuid[])"
+                )
             }
         };
         let mut conds: Vec<String> = vec![];
@@ -169,10 +181,10 @@ impl Store {
     /// visible now, and whatever commits later sees this order. `protect` checks its room when it
     /// runs; an order that made work open in that room and committed meanwhile is found here (in
     /// the rooms this order protected), and so is work this order left open in a room another
-    /// order protected meanwhile (among the objects it wrote, and for a room it wrote, moved
-    /// say, the objects below it). The end of an explicit transaction (`tx_end`) checks what the
-    /// transaction wrote against every protected room: its earlier requests wrote pending rows
-    /// nobody else saw, whatever the protection when the end began. All answer
+    /// order protected meanwhile (among the objects it wrote, and for a room it moved, the
+    /// objects below it). The end of an explicit transaction (`tx`) counts every room protected
+    /// since the transaction began: its earlier requests wrote pending rows nobody else saw,
+    /// whatever the protection when the end began. All answer
     /// `room.open_processing`, naming no ids (only `count` and `filters`: no lookups under the
     /// tenant's clock row). Openness that arises only through other objects (reference paths,
     /// `first` windows) is not looked for here; the next `protect` or freeze finds it. Without
@@ -183,7 +195,8 @@ impl Store {
         ctx: &Ctx,
         protected_new: &[Uuid],
         written: &std::collections::BTreeSet<Uuid>,
-        tx_end: bool,
+        txn: i64,
+        tx: Option<Uuid>,
     ) -> Result<()> {
         if ctx.subject.account.is_nil() || self.open_work_filters(ctx).is_empty() {
             return Ok(());
@@ -204,18 +217,44 @@ impl Store {
         if written.is_empty() || fresh.is_empty() {
             return Ok(());
         }
-        let before: Vec<Uuid> = if tx_end {
-            vec![]
-        } else {
-            let theirs: Vec<Uuid> = fresh.iter().filter(|r| !ctx.subject.protected.contains(r) && !mine.contains(r)).copied().collect();
-            if theirs.is_empty() {
-                return Ok(());
-            }
-            fresh.iter().filter(|r| !theirs.contains(r)).copied().collect()
+        // the rooms protected before: at the end of an explicit transaction those protected
+        // before it began (its requests wrote pending work no later `protect` saw), else those
+        // this order knew of
+        let before: Vec<Uuid> = match tx {
+            Some(t) => c
+                .query_one(
+                    "SELECT ARRAY(SELECT p.room_id FROM room_protect p JOIN tx t ON t.tenant_id=p.tenant_id AND t.id=$2 \
+                     WHERE p.tenant_id=$1 AND p.at < t.created_at ORDER BY p.room_id)",
+                    &[&ctx.tenant, &t],
+                )
+                .await
+                .map_err(db)?
+                .get(0),
+            None => fresh.iter().filter(|r| ctx.subject.protected.contains(r) || mine.contains(r)).copied().collect(),
         };
-        // a room written (moved, say) brings the objects below it
+        if fresh.iter().all(|r| before.contains(r)) {
+            return Ok(());
+        }
+        // a room moved in this order (its parent link is new) brings the objects below it; a
+        // room only written (renamed, say) does not
         let ids: Vec<Uuid> = written.iter().copied().collect();
-        let open = self.open_among(c, ctx, Among::Under(&ids), Some((&fresh, &before))).await?;
+        let moved: Vec<Uuid> = match self.model.ref_def(i3cm_core::catalog::ROOM_PARENT) {
+            Some(def) => c
+                .query(
+                    &format!(
+                        "SELECT a_id FROM {} WHERE tenant_id=$1 AND a_id = ANY($2) AND valid_to IS NULL AND valid_from=$3",
+                        crate::schema::ref_table(def)
+                    ),
+                    &[&ctx.tenant, &ids, &txn],
+                )
+                .await
+                .map_err(db)?
+                .iter()
+                .map(|r| r.get(0))
+                .collect(),
+            None => vec![],
+        };
+        let open = self.open_among(c, ctx, Among::IdsUnder(&ids, &moved), Some((&fresh, &before))).await?;
         if !open.is_empty() {
             return Err(open_processing(&open, vec![]));
         }
