@@ -18,7 +18,21 @@ is no build step and no server-side rendering. Deploying is copying the director
   and is not cleared before the answer. Confirmed, the frame first clears everything of the previous
   account (list of pages, page or node shown, tree, menus, module state) and shows the loading
   screen, then redeems the invitation and starts for the new account; a refusal shows the sign-in
-  screen with the error. Declined, nothing is redeemed and a running app stays as it is. A token
+  screen with the error. Declined, nothing is redeemed and a running app stays as it is. With a
+  kernel that names the feature `invitation-peek` in `GET /v1/version`, the frame redeems only
+  after a click, so that a mail scanner opening the link in a real browser uses nothing up: it
+  first asks `POST /v1/invitations/peek` whom the invitation signs in and shows the page "Sign in
+  this browser as <name>" with the tenant (`displayName`, `tenant.name`), a `main` landmark whose
+  heading takes the focus, and one button; only the click redeems. A secret that does not begin
+  with `inv_` (a claim) is not looked up and gets the page without a name. A refused look-up
+  (`invitation.unknown` for every secret that is not an open device invitation) shows the error as
+  a refused redeem does, before anything is cleared (a running app keeps it in its bar); too many
+  attempts (429 `invitation.rate_limited`) have a text of their own. A browser signed in already
+  is asked as before, the question naming the invited person and tenant. Leaving the page without
+  the click keeps nothing: the secret was only in memory. A kernel without the feature, or whose
+  version cannot be read, redeems at once as before. If an invitation was used up by another
+  device after all, an administrator revokes that device in the account's list of devices and
+  sends a new invitation. A token
   (`i3cm-server create-token`, `POST /v1/tokens`) can be pasted on the sign-in screen instead
   (operators, tests); it is kept in the page's memory only, not in any storage, and is gone with a
   reload; the field is emptied when the session ends. Every API call of the frame carries
