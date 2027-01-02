@@ -959,6 +959,16 @@ fn signed_packages_install_and_tampered_ones_are_refused() {
         for q in ["?dry_run=true", ""] {
             let (code, v) = install(q, json!({"name": "example", "version": "0.6.1"})).await;
             assert_eq!((code, v["error_id"].as_str()), (400, Some("install.version_mismatch")), "{q}: {v}");
+            assert!(v["description"].as_str().is_some_and(|d| d.contains("registry entry example@0.6.1") && d.contains("declares 0.6.0")), "{v}");
+        }
+        // a registry entry naming another module than its package holds: refused
+        std::fs::write(&reg, json!({"format": 1, "modules": [{
+            "name": "other", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
+            "package": pkg.display().to_string(), "signature": format!("{}.sig", pkg.display())
+        }]}).to_string()).unwrap();
+        for q in ["?dry_run=true", ""] {
+            let (code, v) = install(q, json!({"name": "other", "version": "0.6.0"})).await;
+            assert_eq!((code, v["error_id"].as_str()), (400, Some("install.name_mismatch")), "{q}: {v}");
         }
         std::fs::write(&reg, json!({"format": 1, "modules": [{
             "name": "example", "version": "0.6.0", "requires": ["base"], "sha256": entry["sha256"],
@@ -5926,12 +5936,15 @@ fn the_version_of_an_install_comes_from_the_package_not_its_file_name() {
             p
         };
         // a file name that names no version: the version module.json declares
-        let odd = copy_as("j35-a5.tar.gz");
+        let odd = copy_as("build.tar.gz");
         let r = install_with(&db, &base, &mods, &odd, &prod).await.unwrap();
         assert!(!r.unchanged, "{r:?}");
         assert_eq!(versions().await, ("0.9.0".into(), "0.9.0".into()), "stored with the declared version");
         // the same package under its own name: unchanged
         assert!(install_with(&db, &base, &mods, &v1, &prod).await.unwrap().unchanged);
+        // a rest after the module's name that is no version names none
+        let latest = copy_as("example-latest.tar.gz");
+        assert!(install_with(&db, &base, &mods, &latest, &prod).await.unwrap().unchanged, "example-latest names no version");
         // a file name naming another version: refused, nothing changes; a dry run refuses it too
         let renamed = copy_as("example-0.9.0-r.tar.gz");
         let e = format!("{:#}", install_with(&db, &base, &mods, &renamed, &prod).await.unwrap_err());

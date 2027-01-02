@@ -37,14 +37,15 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   another language. Names and descriptions of types now come in English then.
 - **Fixed: a module's version came from the package's file name.** The installer took the version
   from the file name (`<module>-<version>.tar.gz`) and recorded `0.0.0` for a package named
-  otherwise (`j35-a5.tar.gz`), in `GET /v1/modules`, `GET /v1/operator/packages` and the install
+  otherwise (`build.tar.gz`), in `GET /v1/modules`, `GET /v1/operator/packages` and the install
   history, and later comparisons went wrong. The version now comes from the package's
   `module.json` on every path (`i3cm-server module install` from a file or the registry,
   `POST /v1/operator/modules/install`, its dry run). A package whose `module.json` declares no
-  version is refused with `install.no_version`; a file named `<module>-<version>.tar.gz` for
-  another version than its `module.json`, or a registry entry naming another version than its
-  package, is refused with `install.version_mismatch`; `i3cm-server module check` reports both the
-  same way. An entry recorded as `0.0.0` is corrected by installing the same package again.
+  version is refused with `install.no_version`; a file name of the form
+  `<module>-<version>.tar.gz` (the version starting with a digit) for another version than its
+  `module.json`, or a registry entry naming another version than its package, is refused with
+  `install.version_mismatch`, and a registry entry naming another module than its package holds
+  with `install.name_mismatch`; `i3cm-server module check` reports the first two the same way. An entry recorded as `0.0.0` is corrected by installing the same package again.
   `pack --version` now writes that version into `module.json` as well, with the warning
   `pack.version_differs` when `module.ts` declares another one, so file name, registry entry and
   `module.json` always agree.

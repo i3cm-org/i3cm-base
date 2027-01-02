@@ -496,6 +496,7 @@ pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router 
                                 install::KERNEL_TOO_OLD,
                                 install::NO_VERSION,
                                 install::VERSION_MISMATCH,
+                                install::NAME_MISMATCH,
                                 "registry.insecure",
                                 "registry.bad_version",
                                 "registry.only_prereleases",

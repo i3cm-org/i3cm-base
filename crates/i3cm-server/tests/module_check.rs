@@ -141,11 +141,13 @@ fn a_package_the_kernel_loads_passes_with_its_code_compiled_and_linked() {
 fn a_package_an_install_would_refuse_for_its_version_fails_the_check() {
     let dir = work("version");
     let files = files_of(example_package());
-    let odd = dir.join("j35-a5.tar.gz");
-    package(&odd, &files);
-    let r = check(&[odd]);
-    assert!(r.ok, "{:?}", r.errors);
-    assert_eq!(r.modules.iter().find(|m| m.name == "example").and_then(|m| m.version.as_deref()), Some("0.6.0"));
+    for name in ["build.tar.gz", "example-latest.tar.gz", "example-signed.tar.gz"] {
+        let odd = dir.join(name);
+        package(&odd, &files);
+        let r = check(&[odd]);
+        assert!(r.ok, "{name}: {:?}", r.errors);
+        assert_eq!(r.modules.iter().find(|m| m.name == "example").and_then(|m| m.version.as_deref()), Some("0.6.0"), "{name}");
+    }
     let other = dir.join("example-0.6.1.tar.gz");
     package(&other, &files);
     let r = check(std::slice::from_ref(&other));

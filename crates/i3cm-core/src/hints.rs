@@ -430,6 +430,10 @@ pub const HINTS: &[(&str, &str)] = &[
         "name the package file <module>-<version>.tar.gz with the version its module.json declares, or pack it again with that version",
     ),
     (
+        "install.name_mismatch",
+        "the registry entry names another module than its package holds; ask the registry's publisher to correct the entry",
+    ),
+    (
         "install.rate",
         "a tenant requests at most 3 installs of new packages in 24 hours; wait, or install a package that is on the instance",
     ),

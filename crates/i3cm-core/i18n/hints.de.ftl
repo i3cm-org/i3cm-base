@@ -429,6 +429,7 @@ attribute-type_changed = gib dem Attribut einen neuen Namen: eine frühere Versi
 install-supertype_changed = behalte die Obertypen (extends) eines Typs, der Objekte hat (nur base:Folder darf oben hinzukommen); für Daten, die die vorhandenen Objekte brauchen, deklariere einen neuen Typ mit @requires und hänge ihn im upgrade-Hook des Moduls an
 install-no_version = packe das Modul neu mit einer Version (module.version in module.ts oder die Version, die pack bekommt)
 install-version_mismatch = nenne die Paketdatei <Modul>-<Version>.tar.gz mit der Version, die ihre module.json angibt, oder packe sie mit dieser Version neu
+install-name_mismatch = der Registry-Eintrag nennt ein anderes Modul, als sein Paket enthält; bitte den Herausgeber der Registry, den Eintrag zu korrigieren
 module-code_changed = lass das Modulverzeichnis nur vom Server beschreiben und starte neu
 module-code_mismatch = installiere eine Version des Moduls, die gegen die WIT-Schnittstellen dieses Kerns gebaut ist (oder nimm einen Kern, der sie anbietet), und starte neu
 module-code_invalid = installiere das Modul neu aus einem Paket für diesen Kern und starte neu

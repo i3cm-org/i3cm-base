@@ -407,11 +407,12 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   after the upgrade until the second switch is set.
 * A module's version is the one its package's `module.json` declares, on every way of installing
   (from a file, from the registry, over `POST /v1/operator/modules/install` and its dry run). The
-  file name does not count: a package named otherwise (`j35-a5.tar.gz`) installs with the
-  declared version. A package whose `module.json` declares no version is refused
-  (`install.no_version`); a file named `<name>-<version>.tar.gz` for another version, or a
-  registry entry naming another version than its package, is refused
-  (`install.version_mismatch`), and nothing is installed.
+  file name does not count: a package named otherwise (`build.tar.gz`, `<name>-latest.tar.gz`)
+  installs with the declared version. A package whose `module.json` declares no version is refused
+  (`install.no_version`); a file name of the form `<name>-<version>.tar.gz` (the version starting
+  with a digit) for another version, or a registry entry naming another version than its package,
+  is refused (`install.version_mismatch`), and a registry entry naming another module than its
+  package holds as well (`install.name_mismatch`); nothing is installed then.
 * Installing the same package again (same bytes, same signature) with all its files in place
   changes nothing: `module install` and `worker install` end with exit code 0, say `unchanged` on
   the error output and answer `"unchanged": true`. A different signature, a missing or altered

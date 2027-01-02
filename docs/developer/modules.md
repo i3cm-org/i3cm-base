@@ -1869,9 +1869,9 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 `module.ts` (`0.0.0` without either). When `module.ts` declares another version than `--version`,
 `pack` warns with `pack.version_differs` and packs with `--version`; keep both the same. The kernel
 takes a module's version from `module.json` only: it refuses a package without one
-(`install.no_version`) and a package file named `<name>-<version>.tar.gz`, or a registry entry, for
-another version (`install.version_mismatch`). A file named otherwise installs with the version of
-its `module.json`.
+(`install.no_version`) and a package file named `<name>-<version>.tar.gz` (the version starting
+with a digit), or a registry entry, for another version (`install.version_mismatch`). A file named
+otherwise (`build.tar.gz`) installs with the version of its `module.json`.
 
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).
@@ -1943,7 +1943,8 @@ against exactly the catalog and bundled modules it starts with. The check runs:
 * the checks of each package, as an installation makes them: one module, never `base`, its
   `minKernel` and `kernelFeatures`, its drone forms, its browser files in its own places, its
   version (declared in `module.json`, else `install.no_version`; a file named
-  `<name>-<version>.tar.gz` for another version fails with `install.version_mismatch`);
+  `<name>-<version>.tar.gz`, the version starting with a digit, for another version fails with
+  `install.version_mismatch`);
 * the checks of each module part and the merge with the base catalog, as at the start. A module the
   start would leave out (`module.bad_part`, `module.kernel_too_old`, `module.kernel_feature_missing`,
   `module.conditions_unsupported`, `module.drones_invalid`, `page.*`,
