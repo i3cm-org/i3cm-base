@@ -25,7 +25,8 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, INVITE_DE } from "./lib/texts-de.js";
+import { placeInviteOffer, switchQuestion, inviteFailure } from "./lib/invite-offer.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -62,6 +63,7 @@ const UI_DE = {
   ...FOLDER_DE,
   ...SEATS_DE,
   ...PROTECT_DE,
+  ...INVITE_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -75,7 +77,6 @@ const UI_DE = {
   "Attribute": "Attribut", "Value": "Wert", "Contents": "Inhalt", "Index": "Index", "Files": "Dateien", "Front matter": "Front Matter", "Not found:": "Nicht gefunden:", "Not found in the first {n} entries:": "Nicht gefunden in den ersten {n} Einträgen:", "This link is not opened here.": "Dieser Link wird hier nicht geöffnet.",
   "Markdown source": "Markdown-Quelle", "This node has no files.": "Dieser Knoten hat keine Dateien.", "Download": "Herunterladen",
   "No preview for this type.": "Keine Vorschau für diesen Typ.",
-  "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
   "Versions": "Versionen", "Time": "Zeit", "Account": "Konto", "current": "aktuell", "Show": "Zeigen", "Changes": "Änderungen", "{n} versions": "{n} Versionen",
   "Compare A with B": "A mit B vergleichen", "only changes": "nur Änderungen", "No versions.": "Keine Versionen.", "State at version {v}": "Stand zu Version {v}",
   "deleted": "gelöscht", "Type": "Typ", "type": "Typ", "Version {a} → {b}": "Version {a} → {b}", "{added} added, {removed} removed, {changed} changed": "{added} hinzugefügt, {removed} entfernt, {changed} geändert",
@@ -269,7 +270,7 @@ const nodeIndex = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/i
 const fileOf = (a, node, name) => api(`/v1/aspects/${encodeURIComponent(a)}/file?${q({ node, name })}`);
 
 // ---- sign in ----------------------------------------------------------------------------
-function show(id) { for (const s of ["#loading", "#login", "#app"]) $(s).hidden = s !== id; }
+function show(id) { for (const s of ["#loading", "#login", "#invite-offer", "#app"]) $(s).hidden = s !== id; }
 /** Sign out: the server removes the cookie and revokes the device where it may. */
 async function signOut() {
   let note = "";
@@ -2250,16 +2251,32 @@ document.addEventListener("activated", (ev) => { if (ev.target?.localName === "b
  * Redeem `#invite=<secret>`: the fragment goes at once; a signed-in browser asks first. Declined,
  * a running app stays as it is. Confirmed, the session is cleared and the loading screen shown
  * before the invitation is redeemed (lib/pagenav.js); a refusal shows the sign-in screen with it.
+ * A server that names whom an invitation signs in gets it looked up first: a browser not signed
+ * in shows "Sign in this browser as <name>" and redeems only on the click; a refusal of the
+ * look-up leaves a running app as it is, with the error in the bar.
  */
+let pendingOffer = null;
 function redeemInvite(secret, back = null) {
   // the tool's address the invitation replaced comes back whatever the outcome (nav.invite drops it)
   const restore = () => { if (back && !location.hash.replace(/^#/, "")) history.replaceState(null, "", location.pathname + location.search + back); };
-  const refused = (e) => { restore(); show("#login"); $("#login-error").textContent = describeFailure(e, T); };
+  const refused = (e) => { restore();
+    // a look-up refused before anything was cleared: the running app stays, the error in its bar
+    const text = inviteFailure(e, T);
+    if (!$("#app").hidden) return barMessage("invite", text);
+    show("#login"); $("#login-error").textContent = text;
+  };
+  // an offer still shown for an earlier link gives way: that secret is gone with it
+  pendingOffer?.(false); pendingOffer = null;
   return nav.invite(secret, {
-    confirm: () => confirm(T("This browser is signed in already. Switch it to the invited account?")),
+    confirm: (who) => confirm(switchQuestion(who, T)),
     running: () => !$("#app").hidden,
     clear: () => clearSession(),
     loading: () => show("#loading"),
+    offer: (who) => new Promise((resolve) => {
+      pendingOffer = resolve;
+      show("#invite-offer");
+      placeInviteOffer($("#invite-offer"), who, { t: T, accept: () => { pendingOffer = null; resolve(true); } });
+    }),
     start: () => { restore(); return runStart(); },
     refused,
     deviceName: (navigator.userAgentData?.platform || navigator.platform || "browser").slice(0, 100),

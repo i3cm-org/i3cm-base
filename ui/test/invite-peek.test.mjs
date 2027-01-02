@@ -1,0 +1,276 @@
+// An invitation link is redeemed only after a click (lib/pagenav.js invite, lib/invite-offer.js):
+// with a server that names whom an invitation signs in, the frame shows "Sign in this browser as
+// <name>" first; without that feature it redeems as before. A fake network stands in for the API.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { installDom } from "../lib/testing.js";
+import { pageNav } from "../lib/pagenav.js";
+import { describeFailure } from "../lib/failure.js";
+import { inviteOffer, placeInviteOffer, switchQuestion, inviteFailure, whoOf, PEEK_FEATURE } from "../lib/invite-offer.js";
+import { INVITE_DE } from "../lib/texts-de.js";
+import { readFileSync } from "node:fs";
+
+installDom();
+
+const SECRET = "inv_" + "Q7xk2".repeat(9);
+const CLAIM = "claim-" + "Z".repeat(20);
+const PEEKED = { account: "7c1f0a52-4f1e-4d7a-9a52-0d1b2c3d4e5f", displayName: "Ada Lovelace", tenant: { id: "0b6a7d0e-1111-4222-8333-944455556666", name: "Acme" } };
+const WITH = { body: { version: "0.14.0", features: ["ui-pages", PEEK_FEATURE] } };
+const WITHOUT = { body: { version: "0.13.0", features: ["ui-pages"] } };
+
+/** A fake network: "METHOD /path" answers {status, body} or "network"; every request is recorded. */
+function fakeFetch(routes, log) {
+  const fetch = async (url, init = {}) => {
+    const method = (init.method ?? "GET").toUpperCase();
+    const path = String(url);
+    fetch.calls.push({ method, path, headers: init.headers ?? {}, body: init.body });
+    log.push(`${method} ${path}`);
+    const r = routes[`${method} ${path}`] ?? { status: 404 };
+    if (r === "network") throw new TypeError("Failed to fetch");
+    const status = r.status ?? 200;
+    const text = r.body === undefined ? "" : typeof r.body === "string" ? r.body : JSON.stringify(r.body);
+    return { status, ok: status >= 200 && status < 300, headers: new Map(), json: async () => JSON.parse(text), text: async () => text };
+  };
+  fetch.calls = [];
+  return fetch;
+}
+
+/**
+ * One invitation link: routes for me, version, peek and redeem; `click` says whether the person
+ * clicks the offer (true), leaves the page (false), or the test clicks itself (null: `s.click()`).
+ */
+function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }, redeem = { body: {} }, confirmed = true, running = false, click = true, secret = SECRET } = {}) {
+  const log = [];
+  const fetch = fakeFetch({ "GET /v1/me": me, "GET /v1/version": version, "POST /v1/invitations/peek": peek, "POST /v1/invitations/redeem": redeem }, log);
+  const location = { hash: `#invite=${secret}`, pathname: "/", search: "" };
+  const history = { entries: [], replaceState(_, __, h) { this.entries.push(h); location.hash = h.includes("#") ? h.slice(h.indexOf("#")) : ""; } };
+  const nav = pageNav({ api: async () => { throw new Error("no api call expected"); }, fetch, history, location, headers: () => ({ "Accept-Language": "en" }) });
+  const s = { log, fetch, location, history, offered: [], asked: [], refusals: [], box: document.createElement("div") };
+  let accept = null;
+  s.clicked = new Promise((resolve) => (accept = resolve));
+  s.done = nav.invite(secret, {
+    confirm: (who) => { log.push("confirm"); s.asked.push(who); return confirmed; },
+    running: () => running,
+    clear: () => log.push("clear"),
+    loading: () => log.push("loading"),
+    start: async () => { log.push("start"); return "started"; },
+    refused: (e) => { log.push("refused"); s.refusals.push(e); },
+    offer: (who) => new Promise((resolve) => {
+      log.push("offer");
+      s.offered.push(who);
+      s.page = placeInviteOffer(s.box, who, { accept: () => { log.push("click"); resolve(true); } });
+      if (click === true) submit(s.page);
+      else if (click === false) resolve(false);
+      accept();
+    }),
+    deviceName: "test",
+  });
+  s.click = () => submit(s.page);
+  return s;
+}
+const form = (page) => page.querySelector("form");
+const submit = (page) => form(page).dispatchEvent({ type: "submit", preventDefault() {} });
+const redeems = (s) => s.fetch.calls.filter((c) => c.path === "/v1/invitations/redeem");
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+// ---- redeemed only on the click -------------------------------------------------------------
+
+test("with the feature: looked up, offered, not redeemed before the click; exactly once after it", async () => {
+  const s = opening({ click: null });
+  await s.clicked;
+  await settle();
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "offer"]);
+  assert.equal(redeems(s).length, 0, "nothing redeemed before the click");
+  assert.equal(s.location.hash, "", "the fragment is gone before anything is asked");
+  const peek = s.fetch.calls.find((c) => c.path === "/v1/invitations/peek");
+  assert.deepEqual(JSON.parse(peek.body), { secret: SECRET });
+  assert.equal(peek.headers["X-I3cm-Request"], "1");
+  assert.deepEqual(s.offered, [{ account: PEEKED.account, name: "Ada Lovelace", tenant: "Acme" }]);
+  s.click();
+  s.click();
+  assert.equal(await s.done.then((r) => r.started), "started");
+  assert.deepEqual(s.log.slice(4), ["click", "loading", "POST /v1/invitations/redeem", "start"]);
+  assert.equal(redeems(s).length, 1, "a second click redeems nothing more");
+  assert.deepEqual(JSON.parse(redeems(s)[0].body), { secret: SECRET, deviceName: "test", replace: false });
+});
+
+test("left without a click: nothing redeemed, nothing started", async () => {
+  const s = opening({ click: false });
+  assert.deepEqual(await s.done, { left: true });
+  assert.equal(redeems(s).length, 0);
+  assert.ok(!s.log.includes("start") && !s.log.includes("loading"));
+});
+
+test("a running app whose session ended (401): cleared, then offered; redeemed only on the click", async () => {
+  const s = opening({ running: true, click: null });
+  await s.clicked;
+  await settle();
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "clear", "offer"]);
+  assert.equal(redeems(s).length, 0);
+  s.click();
+  await s.done;
+  assert.equal(redeems(s).length, 1);
+});
+
+test("a claim (no device invitation) is not looked up: offered without a name, redeemed on the click", async () => {
+  const s = opening({ secret: CLAIM });
+  await s.done;
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "offer", "click", "loading", "POST /v1/invitations/redeem", "start"]);
+  assert.deepEqual(s.offered, [{ account: null, name: null, tenant: null }]);
+  assert.equal(s.page.querySelector("h1").textContent, "Sign in this browser");
+});
+
+// ---- without the feature ------------------------------------------------------------------
+
+for (const [what, version] of [["names no such feature", WITHOUT], ["cannot be read (404)", { status: 404 }], ["gives no answer", "network"], ["answers no JSON", { body: "<html>" }]]) {
+  test(`a server that ${what}: redeemed at once, as before; no look-up, no offer`, async () => {
+    const s = opening({ version });
+    assert.deepEqual(await s.done, { started: "started" });
+    assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "loading", "POST /v1/invitations/redeem", "start"]);
+    assert.equal(s.offered.length, 0);
+  });
+}
+
+test("without the feature a signed-in browser is asked with the old question", async () => {
+  const s = opening({ me: { body: { displayName: "Someone" } }, version: WITHOUT });
+  await s.done;
+  assert.deepEqual(s.asked, [null]);
+  assert.equal(switchQuestion(s.asked[0]), "This browser is signed in already. Switch it to the invited account?");
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "confirm", "clear", "loading", "POST /v1/invitations/redeem", "start"]);
+});
+
+// ---- refusals of the look-up ----------------------------------------------------------------
+
+test("an invalid secret: refused before anything is cleared, nothing redeemed, the refusal's text as before", async () => {
+  const peek = { status: 404, body: { error_id: "invitation.unknown", description: "no open invitation with this secret" } };
+  for (const running of [false, true]) {
+    const s = opening({ peek, running });
+    assert.deepEqual(await s.done, { refused: true });
+    assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "refused"]);
+    assert.equal(redeems(s).length, 0);
+    assert.equal(s.refusals[0].error_id, "invitation.unknown");
+    assert.equal(inviteFailure(s.refusals[0]), describeFailure(s.refusals[0]), "the text of a failed redeem");
+  }
+});
+
+test("too many attempts (429): refused, nothing redeemed, a text of its own", async () => {
+  const s = opening({ peek: { status: 429, body: { error_id: "invitation.rate_limited", description: "too many attempts to redeem an invitation; wait a minute" } } });
+  assert.deepEqual(await s.done, { refused: true });
+  assert.equal(redeems(s).length, 0);
+  const e = s.refusals[0];
+  assert.equal(e.status, 429);
+  assert.equal(inviteFailure(e), "Too many sign-in attempts from this network. Wait a minute, then open the invitation link again.");
+  assert.equal(inviteFailure(e, (k) => INVITE_DE[k] ?? k), "Zu viele Anmeldeversuche aus diesem Netz. Warte eine Minute und öffne dann den Einladungslink noch einmal.");
+  assert.notEqual(inviteFailure(e), describeFailure(e));
+});
+
+test("a look-up without an answer is refused as a network failure; nothing redeemed", async () => {
+  const s = opening({ peek: "network" });
+  assert.deepEqual(await s.done, { refused: true });
+  assert.equal(describeFailure(s.refusals[0]), "network failure");
+  assert.equal(redeems(s).length, 0);
+});
+
+// ---- a browser signed in already ------------------------------------------------------------
+
+test("signed in already: asked as before, the question names the invited person; confirmed replaces without the offer", async () => {
+  const s = opening({ me: { body: { displayName: "Someone" } } });
+  await s.done;
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "confirm", "clear", "loading", "POST /v1/invitations/redeem", "start"]);
+  assert.equal(s.offered.length, 0, "the question is the click");
+  assert.equal(switchQuestion(s.asked[0]), "This browser is signed in already. Switch it to Ada Lovelace in Acme?");
+  assert.equal(switchQuestion(s.asked[0], (k) => INVITE_DE[k] ?? k), "Dieser Browser ist schon angemeldet. Zu Ada Lovelace in Acme wechseln?");
+  assert.equal(JSON.parse(redeems(s)[0].body).replace, true);
+});
+
+test("signed in already and declined: nothing redeemed or cleared", async () => {
+  const s = opening({ me: { body: { displayName: "Someone" } }, confirmed: false, running: true });
+  assert.deepEqual(await s.done, { declined: true });
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "confirm"]);
+  assert.equal(redeems(s).length, 0);
+});
+
+// ---- the secret stays in memory -----------------------------------------------------------
+
+test("the secret is never in DOM attributes or text, the address, the history, storage or logs", async () => {
+  const stored = [];
+  const storage = () => ({ setItem: (k, v) => stored.push(`${k}=${v}`), getItem: () => null, removeItem() {}, clear() {}, key: () => null, length: 0 });
+  const names = ["localStorage", "sessionStorage"];
+  const kept = names.map((n) => Object.getOwnPropertyDescriptor(globalThis, n));
+  for (const n of names) Object.defineProperty(globalThis, n, { value: storage(), configurable: true, writable: true });
+  const logged = [], saved = {};
+  for (const k of ["log", "info", "warn", "error", "debug"]) { saved[k] = console[k]; console[k] = (...a) => logged.push(a.map(String).join(" ")); }
+  let s;
+  try {
+    s = opening({ click: null });
+    await s.clicked;
+    await settle();
+    s.click();
+    await s.done;
+  } finally {
+    Object.assign(console, saved);
+    names.forEach((n, i) => (kept[i] ? Object.defineProperty(globalThis, n, kept[i]) : delete globalThis[n]));
+  }
+  const seen = [];
+  const walk = (e) => {
+    for (const [k, v] of e.attributes) seen.push(`${k}=${v}`);
+    for (const [k, v] of Object.entries(e.dataset ?? {})) seen.push(`data-${k}=${v}`);
+    for (const c of e.children ?? []) if (typeof c === "object") walk(c); else seen.push(String(c));
+  };
+  walk(s.box);
+  assert.ok(seen.length > 3, "the page was rendered");
+  for (const [where, values] of [["DOM", seen], ["address", [s.location.hash]], ["history", s.history.entries], ["storage", stored], ["logs", logged]])
+    assert.ok(!values.some((v) => String(v).includes(SECRET)), `${where}: ${values.join(" | ")}`);
+  assert.ok(seen.some((v) => v.includes("Ada Lovelace")), "the name is shown");
+  // only the bodies of the two requests carry it
+  assert.deepEqual(s.fetch.calls.filter((c) => JSON.stringify(c).includes(SECRET)).map((c) => c.path), ["/v1/invitations/peek", "/v1/invitations/redeem"]);
+});
+
+// ---- the page ------------------------------------------------------------------------------
+
+test("the page: a main landmark named by its heading, the tenant, one button; the focus on the heading", () => {
+  const box = document.createElement("div");
+  const other = document.createElement("p");
+  box.append(other);
+  const page = placeInviteOffer(box, whoOf(PEEKED), { accept: () => {} });
+  assert.deepEqual(box.children, [page], "what was shown before goes");
+  assert.equal(page.localName, "main");
+  const h1 = page.querySelector("h1");
+  assert.equal(page.getAttribute("aria-labelledby"), h1.getAttribute("id"));
+  assert.equal(h1.textContent, "Sign in this browser as Ada Lovelace");
+  assert.equal(h1.getAttribute("tabindex"), "-1");
+  assert.equal(document.activeElement, h1);
+  assert.ok(page.textContent.includes("Tenant: Acme"));
+  const buttons = page.querySelectorAll("fluent-button");
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].getAttribute("type"), "submit");
+  assert.equal(buttons[0].textContent, "Sign in");
+});
+
+test("the page in German, with du; every text of the offer has a German entry", () => {
+  const de = (k) => INVITE_DE[k] ?? k;
+  const page = inviteOffer(whoOf(PEEKED), { t: de });
+  assert.equal(page.querySelector("h1").textContent, "Diesen Browser als Ada Lovelace anmelden");
+  assert.ok(page.textContent.includes("Mandant: Acme"));
+  const src = readFileSync(new URL("../lib/invite-offer.js", import.meta.url), "utf8");
+  const keys = [...src.matchAll(/\bt\("((?:[^"\\]|\\.)+)"\)/g)].map((m) => m[1]);
+  assert.ok(keys.length >= 8, `found ${keys.length} texts`);
+  assert.deepEqual(keys.filter((k) => !(k in INVITE_DE)), []);
+  assert.ok(!Object.values(INVITE_DE).some((v) => /\b(Sie|Ihnen|Ihr)\b/.test(v)), "no formal address");
+  const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
+  assert.match(frame, /\.\.\.INVITE_DE/);
+});
+
+test("the page fits 390 px: the form keeps a margin and long names wrap", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /#login form, #invite-offer form \{\s*width: min\(440px, calc\(100% - 32px\)\)/);
+  assert.match(html, /#invite-offer h1, #invite-offer p \{ overflow-wrap: anywhere; \}/);
+  assert.match(html, /<div id="invite-offer" hidden><\/div>/);
+});
+
+test("the answer of the look-up: account, displayName and tenant.name; empty ones are null", () => {
+  assert.deepEqual(whoOf(PEEKED), { account: PEEKED.account, name: "Ada Lovelace", tenant: "Acme" });
+  assert.deepEqual(whoOf({ account: "a", displayName: "  ", tenant: {} }), { account: "a", name: null, tenant: null });
+  assert.deepEqual(whoOf(null), { account: null, name: null, tenant: null });
+  assert.equal(switchQuestion({ name: "Bo", tenant: null }), "This browser is signed in already. Switch it to Bo?");
+});
