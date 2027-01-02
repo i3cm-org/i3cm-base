@@ -901,12 +901,14 @@ pub(crate) async fn check_visible(
         | Op::Unlink { id, end: Some(_), .. }
         | Op::Clone { id, .. } => must.extend(resolve(id)),
         // the room; a holder the caller cannot read is not seated by it (its own account and
-        // groups need no read right). A holder takes itself off a seat also at a room it cannot
-        // read: the operation answers for an unknown room unless it holds the seat.
+        // groups need no read right, nor, for module code acting as its carrier, the person whose
+        // request it serves). A holder takes itself off a seat also at a room it cannot read: the
+        // operation answers for an unknown room unless it holds the seat.
         Op::Unseat { holder, .. } if resolve(holder) == Some(me) => {}
         Op::Seat { room, holder, .. } | Op::Unseat { room, holder, .. } => {
             must.extend(resolve(room));
-            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h)));
+            let asker = ctx.order.as_module.then_some(ctx.order.asker).flatten();
+            must.extend(resolve(holder).filter(|h| !ctx.subject.carriers.contains(h) && Some(*h) != asker));
         }
         Op::Adopt { room, group, .. } => {
             must.extend(resolve(room));

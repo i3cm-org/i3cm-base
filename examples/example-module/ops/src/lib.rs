@@ -624,6 +624,10 @@ impl Guest for Example {
                 if title.contains("spin hook") {
                     loop {}
                 }
+                if let Some(room) = title.strip_prefix("usher seat ") {
+                    let ops = json!([{ "op": "seat", "room": room, "seat": "keeper", "holder": conn.me() }]);
+                    return conn.impersonate("usher")?.order(&ops.to_string()).map(|_| "{}".into());
+                }
                 if title.contains("fail") {
                     return Err(json!({ "error_id": "example.after_failed", "description": "after hook failed", "params": {} }).to_string());
                 }
@@ -1172,8 +1176,8 @@ fn desk_kind(room: &str) -> Value {
 /// kind), `kind` (`room`: give it the kind `example:desk` now, outside a lifecycle hook),
 /// `catchUp` (the rooms the upgrade hook passed over as protected, noted as templates with purpose
 /// `desk-kind-skipped`: where the protection is gone, the kind now and the note deleted; answers
-/// `done` and `still`), `seat` / `unseat` (`room`, `holder`: the keeper; `seat`
-/// asks first whether the caller may read the room, `may-caller`), `holders` (`room`, `seat`?),
+/// `done` and `still`), `seat` / `unseat` (`room`, `holder`: the keeper, `usher`: as the carrier
+/// `usher`, which reads no account; asks first whether the caller may read the room, `may-caller`), `holders` (`room`, `seat`?),
 /// `of` (`carrier`), `mayCaller` (`id`, `art`: asked on the caller's own handle).
 #[cfg(feature = "v13")]
 fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
@@ -1216,7 +1220,8 @@ fn seats(conn: &Connection, args: &Value) -> Result<String, String> {
             }
             let seat = args["seat"].as_str().unwrap_or("keeper");
             let ops = json!([{ "op": action, "room": s("room"), "seat": seat, "holder": s("holder") }]);
-            desk.order(&ops.to_string())
+            // `usher: true`: as the carrier that reads no account
+            if args["usher"] == true { conn.impersonate("usher")?.order(&ops.to_string()) } else { desk.order(&ops.to_string()) }
         }
         "holders" => desk.seat_holders(&s("room"), args["seat"].as_str()),
         "of" => desk.seats_of(&s("carrier")),
