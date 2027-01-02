@@ -95,14 +95,6 @@ test("markTab: activeid as property, one tab stop with focusgroupstart, the focu
   assert.equal(writes, 0);
 });
 
-test("markTab native: the browser's focusgroup keeps the tab stops, focusgroupstart moves", () => {
-  const tabs = ["a", "b"].map(fakeTab);
-  const list = { activeid: "a" };
-  markTab(list, tabs, "b", null, { native: true });
-  assert.deepEqual(tabs.map((t) => t.tabIndex), [0, 0]);
-  assert.deepEqual(tabs.map((t) => t.attrs.has("focusgroupstart")), [false, true]);
-});
-
 test("tabSwitch: only a change of the list itself, after an aspect is shown, to another aspect", () => {
   const list = {};
   const tab = (aspect) => ({ dataset: { aspect } });

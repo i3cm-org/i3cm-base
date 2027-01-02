@@ -1349,8 +1349,6 @@ function hidePage() {
 }
 
 // ---- building block <base-aspect-tree> for the templates of pages ------------------------------
-// a browser's own focusgroup (the tab list's polyfill then stays out, and keeps no tab stops)
-const nativeFocusgroup = "focusgroup" in HTMLElement.prototype || "focusGroup" in HTMLElement.prototype;
 /** The building block of the page shown that drives the address (the first on the page), or null. */
 const pageTree = () => ($("#page").hidden ? null : $("#page-content").querySelector("base-aspect-tree"));
 let treeSeq = 0;
@@ -1439,7 +1437,7 @@ class BaseAspectTree extends HTMLElement {
           if (tablist) {
             box.setAttribute("aria-labelledby", tabId(name));
             // a list out of the document cannot mark a tab (it looks the tabs up in its document)
-            if (tablist.isConnected) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement, { native: nativeFocusgroup });
+            if (tablist.isConnected) markTab(tablist, [...tablist.querySelectorAll("fluent-tab")], tabId(name), document.activeElement);
           }
         },
         clear: () => { for (const t of trees.values()) markSelected(t.tree, null); },
@@ -1478,6 +1476,8 @@ class BaseAspectTree extends HTMLElement {
       });
       // Alt with an arrow is Back or Forward of the browser, not a move in the list
       tablist.addEventListener("keydown", (ev) => { if (ev.altKey) ev.stopPropagation(); }, true);
+      // the tab with the focus is in sight when the column scrolls sideways
+      tablist.addEventListener("focusin", (ev) => ev.target?.closest?.("fluent-tab")?.scrollIntoView?.({ block: "nearest", inline: "nearest" }));
       // a click on a tab chooses it, also when the focus stood on it already (the list then reports nothing)
       tablist.addEventListener("click", (ev) => {
         const tab = ev.target?.closest?.("fluent-tab");

@@ -2858,7 +2858,8 @@ are in `ui/lib/aspect-tree.js`, without DOM and unit-tested (`ui/test/aspect-tre
   shown. The focus stays on the tab chosen. The arrow keys, Home and End choose the tab they move
   to at once, as a click does, and the arrows wrap around at the ends; Alt with an arrow is left
   to the browser (Back and Forward). Changes of the list that switch nothing do not bubble out of
-  the building block. Tabs suit a few aspects: a narrow column scrolls the list sideways.
+  the building block. Tabs suit a few aspects: in a narrow column the column scrolls sideways, and
+  the tab with the focus is scrolled into sight.
   With one aspect there are no tabs, as there is no `<select>`.
 * **Every node is selectable:** objects, groups, folders, files and the root of an aspect (the
   node `""`, its top entry). A selection gives the page's components `context` anew (every

@@ -26,7 +26,8 @@ test("<base-aspect-tree switch=\"tabs\">: the list's changes go through tabSwitc
   const body = src.slice(src.indexOf("class BaseAspectTree"), src.indexOf("customElements.define(\"base-aspect-tree\""));
   assert.match(body, /treeSwitch\(this\.getAttribute\("switch"\)\)/);
   assert.match(body, /tabSwitch\(ev, tablist, shownName\)/);
-  assert.match(body, /markTab\(tablist, /);
+  assert.match(body, /markTab\(tablist, \[\.\.\.tablist\.querySelectorAll\("fluent-tab"\)\], tabId\(name\), document\.activeElement\)/);
+  assert.match(body, /scrollIntoView\?\.\(\{ block: "nearest", inline: "nearest" \}\)/, "the focused tab in sight");
   assert.match(body, /role: "tabpanel"/);
   assert.match(body, /if \(ev\.altKey\) ev\.stopPropagation\(\); \}, true\)/, "Alt stays with the browser, in the capture phase");
 });
