@@ -1677,7 +1677,8 @@ the caller neither reads nor may protect is `room.unknown`.
   area: a part that lies there by a placement of its own or of a placement rule (not only through
   its whole), and nowhere unprotected by one of its own, refuses it (`art` `delete`, `freeze` or
   `hide`, `params.room` the part's `protectedBy`, left out when the caller does not read that
-  room; a part linked later in the same order counts when the whole is frozen).
+  room; a part linked later in the same order counts when the whole is frozen, a part frozen
+  already does not stop a freeze).
 * Placement rules neither put an object into a protected area nor take one out of it, nor move a
   protected room or a room below it (rule `parent`): the rule passes the object over (logged at
   info with rule, room and object) and the order or rules run goes on; so does a module version

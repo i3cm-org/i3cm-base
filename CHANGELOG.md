@@ -19,7 +19,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   write lock through an attachable type and reporting a failed attempt without a lock; module code's
   `may()` answers `false` for them. Freezing, hiding or showing again a whole outside is refused
   when one of its parts is such an object and lies in the protected area by a placement of its own
-  or of a rule, as deleting it already was. Placement rules act as before.
+  or of a rule, as deleting it already was (a part frozen already does not stop a freeze).
+  Placement rules act as before.
 - **Behaviour change: `params.room` of `room.protected` names the nearest protected room.** Where
   protected rooms lie inside each other, a refusal named the outermost one; it now names the nearest
   one on the path, the same room `protectedBy` of rooms and objects names.

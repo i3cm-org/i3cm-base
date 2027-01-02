@@ -706,3 +706,33 @@ async fn the_start_repairs_a_failure_attached_anew_with_an_old_resolution() {
     let v = env.admin.get_object(r, None).await.unwrap();
     assert_eq!(v.attr("resolution").and_then(Value::as_str), Some("discarded"), "resolved after it failed: stays");
 }
+
+/// A write-protected object: a report without a lock is refused with `room.protected`, also for
+/// a caller who holds `write` on the processing type; under the caller's own lock by filter it
+/// counts.
+#[tokio::test]
+async fn fail_on_a_write_protected_object_needs_the_lock() {
+    let env = env().await;
+    let root = env.admin.rooms().await.unwrap()["root"];
+    let mut o = Order::new();
+    o.create("r", Some(root), json!({"base:Room": {"name": "guarded"}}));
+    let room = env.admin.order(&o).await.unwrap().created["r"];
+    let mut o = Order::new();
+    o.create("d", Some(room), json!({"w:Doc": {"title": "d"}}));
+    o.attach("d", "w:Unpack", json!({}));
+    let d = env.admin.order(&o).await.unwrap().created["d"];
+    let (_, holder) = env.user("w:drone").await;
+    let (_, other) = env.user("w:drone").await;
+    let l = lock_filter(&holder).await;
+    assert!(locked(&l).contains(&d.to_string()), "{l}");
+    env.admin.post_value(&format!("/rooms/{room}/protect"), &json!({})).await.unwrap();
+    match fail(&other, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap_err() {
+        ClientError::Api { status, error_id, params, .. } => {
+            assert_eq!((status, error_id.as_str()), (403, "room.protected"), "{params}");
+            assert_eq!((params["room"].clone(), params["art"].clone()), (json!(room.to_string()), json!("write")), "{params}");
+        }
+        e => panic!("{e}"),
+    }
+    let a = fail(&holder, d, json!({"type": "w:Unpack", "message": "x"})).await.unwrap();
+    assert_eq!((a["counted"].clone(), a["attempts"].clone()), (json!(true), json!(1)), "under the lock: {a}");
+}

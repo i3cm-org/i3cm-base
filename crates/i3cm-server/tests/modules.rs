@@ -11345,6 +11345,35 @@ fn get_with_reports_the_ends_asked_for() {
     });
 }
 
+/// `get` in module code carries `protectedBy` of a write-protected object as
+/// `GET /v1/objects/{id}` answers it, and leaves it out otherwise.
+#[test]
+fn module_code_reads_protected_by() {
+    rt().block_on(async {
+        let e = v13_env().await;
+        let (_, rooms) = e.get("/v1/rooms").await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [{"op": "create", "ref": "r", "room": rooms["root"], "types": {"base:Room": {"name": "guarded"}}},
+                               {"op": "create", "ref": "n", "room": "r", "types": {"example:Note": {"title": "guarded note"}}}]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let (room, note) = (v["created"]["r"].as_str().unwrap().to_string(), v["created"]["n"].as_str().unwrap().to_string());
+        let (code, v) = e.op("getWith", json!({"id": note, "options": ""})).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(v.get("protectedBy").is_none(), "not protected: {v}");
+        let (code, v) = e.post(&format!("/v1/rooms/{room}/protect"), json!({})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, v) = e.op("getWith", json!({"id": note, "options": ""})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["protectedBy"], json!(room), "{v}");
+        let (_, rest) = e.get(&format!("/v1/objects/{note}")).await;
+        assert_eq!(v["protectedBy"], rest["protectedBy"], "as GET /v1/objects/{{id}} answers: {rest}");
+    });
+}
+
 /// `room-protection` (0.13.0): module code reads a room's protection as `GET /v1/rooms/{id}`
 /// answers it: unprotected, protected by itself, protected by a room above (also one the identity
 /// cannot read); a `protect` or `unprotect` earlier in the same run counts; a data source (a
