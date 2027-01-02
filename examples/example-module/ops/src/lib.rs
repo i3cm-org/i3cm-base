@@ -360,15 +360,20 @@ impl Guest for Example {
                 let sections = find("sections")?.first().and_then(|t| {
                     t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str()?.parse::<u64>().ok()
                 });
-                // a template with purpose `report` asks for a `report` in the answer: what this call
-                // set up and the section it ran as; with title `big` one larger than the kernel keeps
-                let report = find("report")?.first().map(|t| {
-                    let title = t["parts"]
+                // a template with purpose `report` (or, at activation, a version with `report` in
+                // it) asks for a `report` in the answer: what this call set up and the section it
+                // ran as; with title `big` one larger than the kernel keeps, with title `early` one
+                // in the answers with `more` only
+                let title = find("report")?.first().map(|t| {
+                    t["parts"]
                         .as_array()
                         .and_then(|p| p.iter().find(|p| p["type"] == "example:Template"))
                         .and_then(|p| p["attributes"]["title"].as_str())
                         .unwrap_or_default()
-                        .to_string();
+                        .to_string()
+                });
+                let title = title.or_else(|| args["version"].as_str().filter(|v| v.contains("report")).map(|_| String::new()));
+                let report = title.as_ref().map(|title| {
                     let created = ops.iter().filter(|o| o["op"] == "create").count();
                     let section = args["state"].as_u64().unwrap_or(0);
                     if title == "big" {
@@ -387,8 +392,8 @@ impl Guest for Example {
                     }
                 }
                 Ok(match report {
-                    Some(r) => json!({ "report": r }).to_string(),
-                    None => "{}".into(),
+                    Some(r) if title.as_deref() != Some("early") => json!({ "report": r }).to_string(),
+                    _ => "{}".into(),
                 })
             }
             "stampDenied" => {

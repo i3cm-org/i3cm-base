@@ -68,8 +68,9 @@ pub use context::Ctx;
 pub use drones::{CreateOn, May};
 pub use order::{Op, Order, OrderResult};
 
-/// The `report` of each lifecycle hook's last answer that carried one: `(op, report)`.
-pub type HookReports = Vec<(String, serde_json::Value)>;
+/// The `report` of each lifecycle hook's last answer that carried one, as kept (see
+/// [`tenant::HookReport`]), in the order the hooks ran.
+pub type HookReports = Vec<tenant::HookReport>;
 
 /// What [`OrderRunner::lifecycle`] comes back with: the open session and the hooks' reports.
 pub type Lifecycle = (session::Session, HookReports);
@@ -114,9 +115,10 @@ pub trait OrderRunner: Send + Sync {
 
     /// Run the lifecycle hooks (`on: "activate"` or `"upgrade"`) of a module inside the open order
     /// of its activation or sync, as the module's carrier. The session comes back still open,
-    /// with the `report` of each hook's last answer (the one without `more`) that carried one, as
-    /// `(op, report)` in the order the hooks ran; on an error it is aborted and the activation or
-    /// sync fails as a whole.
+    /// with the `report` of each hook's last answer (the one without `more`) that carried one,
+    /// already cut to [`tenant::MAX_HOOK_REPORT`], in the order the hooks ran (a run resumed in
+    /// sections starts from the reports its marker carries, `params.reports`); on an error it is
+    /// aborted and the activation or sync fails as a whole.
     fn lifecycle<'a>(
         &'a self,
         store: &'a Store,

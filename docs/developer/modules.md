@@ -1520,17 +1520,20 @@ export const filters: Record<string, FilterDef> = {
   answer counts, the one without `more`; reports of earlier sections are ignored, so a hook in
   sections carries its running totals in `state` and reports them at the end. The kernel keeps at
   most 16 KiB of it, serialized (`MAX_HOOK_REPORT`); a larger report is replaced by
-  `{"truncated": true, "bytes": n}` and a warning goes to the log (module, tenant, hook, bytes). It
-  writes the report to the server log at `info` (`lifecycle hook report`, with `module`,
-  `tenant`, `hook`, `op`, `from`, `to`, `report`) and puts it into the module's entry of the sync
-  report: `modules` of the tenant's sync (the answer of `GET /v1/operator/modules/sync/{job}`, per
-  tenant and in its `report`) carries per module
-  `{"hook": "upgrade", "from": "1.0.0", "to": "1.1.0", "report": {…}}` (`from` is `null` for
-  `activate`); an activation answers it as `hookReport`. A module whose hooks gave no report has
-  no entry, and `modules` is absent when no module has one. With several hooks on the same `on`,
-  each report is logged and the entry carries the last one. A report is a summary for the
-  operator, not data: keep it to counts and short notes, and never put personal data or secrets in
-  it.
+  `{"truncated": true, "bytes": n}` and a warning goes to the log (module, tenant, hook, bytes).
+  Once the order that ran the hooks is committed, the kernel writes the report to the server log
+  at `info` (`lifecycle hook report`, with `module`, `tenant`, `hook`, `op`, `from`, `to`,
+  `report`) and puts it into the module's entry of the sync report: `modules` of the tenant's
+  sync (the answer of `GET /v1/operator/modules/sync/{job}`, per tenant and in its `report`)
+  carries per module `{"hook": "upgrade", "from": "1.0.0", "to": "1.1.0", "report": {…}}` (`from`
+  is `null` for `activate`); an activation answers it as `hookReport`. A failed activation or sync
+  logs and reports nothing, and its retry runs the hooks again for reports of its own. A run in
+  sections that resumes (after a restart or a failed sync) still carries the reports of the hooks
+  that ended in sections already committed. A module whose hooks gave no report has no entry, and
+  `modules` is absent when no module has one. With several hooks on the same `on`, each report is
+  logged and the entry carries the last one. A hook whose operation is marked `secretResult`
+  gives no report: the kernel neither logs nor keeps it. A report is a summary for the operator,
+  not data: keep it to counts and short notes, and never put personal data or secrets in it.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly). In a

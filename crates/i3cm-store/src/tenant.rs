@@ -1067,7 +1067,7 @@ impl Store {
                 let txn = sess.txn;
                 // the module's `on: "activate"` hooks, as its carrier, in this same order; not in
                 // a dry run: module code may reach beyond the transaction (workers, uploads)
-                let (sess, hook_report) = if dry_run {
+                let (sess, hooks) = if dry_run {
                     (sess, None)
                 } else {
                     self.run_lifecycle(sess, tenant, name, "activate", json!({ "on": "activate", "module": name, "version": m.version }))
@@ -1084,6 +1084,11 @@ impl Store {
                     }
                 };
                 sess.finish(self, &mut gctx, !dry_run).await?;
+                // the hooks' reports once their work is committed
+                if let Some(h) = &hooks {
+                    h.log(tenant, name);
+                }
+                let hook_report = hooks.as_ref().and_then(HookOutcome::entry);
                 if !dry_run {
                     self.reindex_module(tenant, name).await;
                     // the module's placement rules, once, over the stock it finds
@@ -1141,8 +1146,8 @@ impl Store {
     }
 
     /// Run a module's lifecycle hooks inside the open order (through the module runtime). Comes
-    /// back with the module's entry for the sync report when a hook answered a `report` (see
-    /// [`hook_report_entry`]); each such report is logged.
+    /// back with the hooks' reports when one answered a `report` ([`HookOutcome`]): the caller
+    /// logs them once the order is committed and puts the entry into its report.
     async fn run_lifecycle(
         &self,
         sess: crate::session::Session,
@@ -1150,14 +1155,17 @@ impl Store {
         module: &str,
         on: &str,
         params: Value,
-    ) -> Result<(crate::session::Session, Option<Value>)> {
+    ) -> Result<(crate::session::Session, Option<HookOutcome>)> {
         if !self.has_lifecycle(module, on) {
             return Ok((sess, None));
         }
         match self.order_runner() {
             Some(r) => {
-                let (sess, reports) = r.lifecycle(self, sess, tenant, module, on, params.clone()).await?;
-                Ok((sess, hook_report_entry(tenant, module, on, &params, reports)))
+                let from = params.get("from").cloned().unwrap_or(Value::Null);
+                let to = params.get("to").or_else(|| params.get("version")).cloned().unwrap_or(Value::Null);
+                let (sess, reports) = r.lifecycle(self, sess, tenant, module, on, params).await?;
+                let outcome = (!reports.is_empty()).then(|| HookOutcome { on: on.to_string(), from, to, reports });
+                Ok((sess, outcome))
             }
             None => {
                 sess.abort().await;
@@ -1536,33 +1544,84 @@ impl Store {
 /// `{"truncated": true, "bytes": n}`.
 pub const MAX_HOOK_REPORT: usize = 16 * 1024;
 
-/// A hook's `report` as the kernel keeps it: as given, or the truncation marker when larger than
-/// [`MAX_HOOK_REPORT`] serialized.
+/// Counts what is written to it (the serialized size of a value without building the text).
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The size of a value serialized as compact JSON, in bytes.
+pub fn json_size(v: &Value) -> usize {
+    let mut n = ByteCount(0);
+    // writing into the counter cannot fail
+    let _ = serde_json::to_writer(&mut n, v);
+    n.0
+}
+
+/// A hook's `report` as the kernel keeps it: as given when at most [`MAX_HOOK_REPORT`]
+/// serialized, else its size.
 pub fn hook_report_kept(report: Value) -> std::result::Result<Value, usize> {
-    let bytes = report.to_string().len();
+    let bytes = json_size(&report);
     if bytes > MAX_HOOK_REPORT { Err(bytes) } else { Ok(report) }
 }
 
-/// The reports of a module's lifecycle hooks (`(op, report)`, the last answer of each hook that
-/// carried one), each logged at info (a too large one replaced by the truncation marker, with a
-/// warning), as the module's entry in the sync report: `{"hook", "from", "to", "report"}` with
-/// the report of the last hook that gave one; `None` when none did.
-fn hook_report_entry(tenant: Uuid, module: &str, on: &str, params: &Value, reports: crate::HookReports) -> Option<Value> {
-    let from = params.get("from").cloned().unwrap_or(Value::Null);
-    let to = params.get("to").or_else(|| params.get("version")).cloned().unwrap_or(Value::Null);
-    let mut last = None;
-    for (op, report) in reports {
-        let report = match hook_report_kept(report) {
-            Ok(r) => r,
-            Err(bytes) => {
-                tracing::warn!(%module, %tenant, hook = %on, %op, bytes, max = MAX_HOOK_REPORT, "the report of a lifecycle hook is too large; kept as truncated");
-                json!({"truncated": true, "bytes": bytes})
-            }
-        };
-        tracing::info!(%module, %tenant, hook = %on, %op, from = %from, to = %to, report = %report, "lifecycle hook report");
-        last = Some(report);
+/// The report of one lifecycle hook (`op`) as kept: as given, or `{"truncated": true, "bytes":
+/// n}` when larger than [`MAX_HOOK_REPORT`] (then `truncated` is its size). Carried in the
+/// marker of a hook in sections, so a resumed run still names the hooks that reported before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookReport {
+    pub op: String,
+    pub report: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<usize>,
+}
+
+impl HookReport {
+    /// The report `report` of the hook `op`, cut to [`MAX_HOOK_REPORT`].
+    pub fn new(op: &str, report: Value) -> Self {
+        match hook_report_kept(report) {
+            Ok(report) => HookReport { op: op.to_string(), report, truncated: None },
+            Err(bytes) => HookReport { op: op.to_string(), report: json!({"truncated": true, "bytes": bytes}), truncated: Some(bytes) },
+        }
     }
-    last.map(|report| json!({"hook": on, "from": from, "to": to, "report": report}))
+}
+
+/// The reports of a module's lifecycle hooks in one activation or sync, with the hook (`on`) and
+/// the versions.
+#[derive(Debug, Clone)]
+pub(crate) struct HookOutcome {
+    on: String,
+    from: Value,
+    to: Value,
+    reports: crate::HookReports,
+}
+
+impl HookOutcome {
+    /// The module's entry in the sync report: `{"hook", "from", "to", "report"}` with the report
+    /// of the last hook that gave one.
+    fn entry(&self) -> Option<Value> {
+        self.reports.last().map(|r| json!({"hook": self.on, "from": self.from, "to": self.to, "report": r.report}))
+    }
+
+    /// Log each report at info (a too large one with a warning); only once the order that ran
+    /// the hooks is committed.
+    fn log(&self, tenant: Uuid, module: &str) {
+        let (on, from, to) = (&self.on, &self.from, &self.to);
+        for r in &self.reports {
+            let op = &r.op;
+            if let Some(bytes) = r.truncated {
+                tracing::warn!(%module, %tenant, hook = %on, %op, bytes, max = MAX_HOOK_REPORT, "the report of a lifecycle hook is too large; kept as truncated");
+            }
+            tracing::info!(%module, %tenant, hook = %on, %op, from = %from, to = %to, report = %r.report, "lifecycle hook report");
+        }
+    }
 }
 
 /// What `sync_modules` changed or noticed in one tenant.
@@ -2178,6 +2237,8 @@ impl Store {
                         o.insert("state".into(), mk.get("state").cloned().unwrap_or(Value::Null));
                         o.insert("section".into(), mk.get("section").cloned().unwrap_or(Value::Null));
                         o.insert("resume".into(), mk.get("op").cloned().unwrap_or(Value::Null));
+                        // the reports of the hooks that ended before the one in sections
+                        o.insert("reports".into(), mk.get("reports").cloned().unwrap_or_else(|| json!([])));
                     }
                     (Some((on, params)), true)
                 }
@@ -2240,7 +2301,7 @@ impl Store {
                     Some((on, params)) => self.run_lifecycle(sess, tenant, &name, on, params).await,
                     None => Ok((sess, None)),
                 };
-                let (mut sess, hook_report) = sess?;
+                let (mut sess, hooks) = sess?;
                 sess.mark_wrote();
                 let skipped = sess.frozen_skipped().clone();
                 let unmet = match requires_unmet(sess.client(), &self.model, tenant, &name).await {
@@ -2257,8 +2318,12 @@ impl Store {
                 out.requires_unmet.extend(unmet);
                 out.parts_widened.extend(widened);
                 out.changes.extend(changes);
-                if let Some(r) = hook_report {
-                    out.modules.insert(name.clone(), r);
+                // the hooks' reports once their work is committed
+                if let Some(h) = hooks {
+                    h.log(tenant, &name);
+                    if let Some(r) = h.entry() {
+                        out.modules.insert(name.clone(), r);
+                    }
                 }
                 // searchable attributes, display names or imprinted types may have changed
                 if dry.is_none() {
@@ -2438,5 +2503,37 @@ mod requires_first_tests {
         assert_eq!(names(requires_first(ms)), ["base", "fibu", "example", "tasks"]);
         let ms = vec![module("a", &["b"]), module("b", &["a"]), module("c", &["c"])];
         assert_eq!(names(requires_first(ms)), ["b", "a", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod hook_report_tests {
+    use super::{HookReport, MAX_HOOK_REPORT, hook_report_kept, json_size};
+    use serde_json::{Value, json};
+
+    /// A JSON string of `n` bytes serialized (the quotes count).
+    fn of_size(n: usize) -> Value {
+        Value::String("x".repeat(n - 2))
+    }
+
+    #[test]
+    fn a_report_is_kept_up_to_16_kib_serialized() {
+        assert_eq!(MAX_HOOK_REPORT, 16384);
+        assert_eq!(json_size(&of_size(16384)), 16384);
+        assert_eq!(json_size(&json!({"a": [1, "b"]})), json!({"a": [1, "b"]}).to_string().len());
+        assert_eq!(hook_report_kept(of_size(16384)), Ok(of_size(16384)));
+        assert_eq!(hook_report_kept(of_size(16385)), Err(16385));
+        let r = HookReport::new("setup", of_size(16385));
+        assert_eq!((r.report, r.truncated), (json!({"truncated": true, "bytes": 16385}), Some(16385)));
+        let r = HookReport::new("setup", json!({"created": 1}));
+        assert_eq!((r.report, r.truncated), (json!({"created": 1}), None));
+    }
+
+    /// A report carried in the marker of a hook in sections comes back as it was.
+    #[test]
+    fn a_report_survives_the_sections_marker() {
+        let reports = vec![HookReport::new("a", json!({"n": 1})), HookReport::new("b", of_size(20000))];
+        let back: Vec<HookReport> = serde_json::from_value(json!(reports)).unwrap();
+        assert_eq!(back, reports);
     }
 }

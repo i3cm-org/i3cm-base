@@ -1626,8 +1626,12 @@ impl i3cm_store::OrderRunner for HookRunner {
             session.skip_frozen();
             // resumed after a restart: from the hook that answered `more` last, with its state;
             // the hooks after it start afresh
-            let given = params;
+            let mut given = params;
             let resume = given.get("resume").and_then(Value::as_str).map(str::to_string);
+            // the reports of hooks that ended before a run in sections stopped: kept in its marker,
+            // never handed to module code
+            let mut reports: i3cm_store::HookReports =
+                given.as_object_mut().and_then(|o| o.remove("reports")).and_then(|r| serde_json::from_value(r).ok()).unwrap_or_default();
             let mut fresh = given.clone();
             if let Some(o) = fresh.as_object_mut() {
                 o.remove("state");
@@ -1635,8 +1639,9 @@ impl i3cm_store::OrderRunner for HookRunner {
                 o.remove("resume");
             }
             let mut skipping = resume.is_some();
-            let mut reports: i3cm_store::HookReports = vec![];
             for h in hooks {
+                // the answer of an operation marked `secretResult` is never kept: no report
+                let secret = op_def(&self.inner.model, module, &h.op).is_some_and(|d| d.secret_result);
                 let mut params = fresh.clone();
                 if skipping {
                     if Some(&h.op) != resume.as_ref() {
@@ -1652,12 +1657,13 @@ impl i3cm_store::OrderRunner for HookRunner {
                         session.abort().await;
                         return Err(e);
                     }
-                    let (s, answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle", on).await?;
+                    let (s, mut answer) = run_open(&self.inner, store, session, &ctx, module, &h.op, &params, "lifecycle", on).await?;
                     session = s;
                     if answer.get("more").and_then(Value::as_bool) != Some(true) {
-                        // only the last answer's report counts; earlier sections' are ignored
-                        if let Some(r) = answer.get("report").filter(|r| !r.is_null()) {
-                            reports.push((h.op.clone(), r.clone()));
+                        // only the last answer's report counts (earlier sections' are ignored),
+                        // taken out of the answer and cut to its limit right here
+                        if !secret && let Some(r) = answer.as_object_mut().and_then(|o| o.remove("report")).filter(|r| !r.is_null()) {
+                            reports.push(i3cm_store::tenant::HookReport::new(&h.op, r));
                         }
                         break;
                     }
@@ -1674,8 +1680,8 @@ impl i3cm_store::OrderRunner for HookRunner {
                         .with("op", h.op.clone())
                         .with("max", MAX_SECTIONS));
                     }
-                    let state = answer.get("state").cloned().unwrap_or(Value::Null);
-                    let size = state.to_string().len();
+                    let state = answer.as_object_mut().and_then(|o| o.remove("state")).unwrap_or(Value::Null);
+                    let size = i3cm_store::tenant::json_size(&state);
                     if size > MAX_SECTION_STATE {
                         session.abort().await;
                         return Err(BaseError::invalid(
@@ -1694,7 +1700,9 @@ impl i3cm_store::OrderRunner for HookRunner {
                         o.remove("section");
                         o.remove("resume");
                     }
-                    let marker = serde_json::json!({ "op": h.op, "on": on, "state": state, "section": section, "params": base });
+                    // with the reports of the hooks that ended before, for a run resumed after a restart
+                    let marker =
+                        serde_json::json!({ "op": h.op, "on": on, "state": state, "section": section, "params": base, "reports": reports });
                     let next = async {
                         store.mark_sections(session.client(), tenant, module, Some(&marker)).await?;
                         session.mark_wrote();
