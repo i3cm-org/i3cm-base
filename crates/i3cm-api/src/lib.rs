@@ -361,6 +361,7 @@ pub const FEATURES: &[&str] = &[
     "tenant-time",
     "ui-pages",
     "weak-references",
+    "writable-filter",
 ];
 
 /// The API with the WebAssembly runtime for module operations and hooks.

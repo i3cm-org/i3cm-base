@@ -49,6 +49,10 @@ pub struct Access {
     /// (and compartments) of folders of that type, one level down, as rights on a whole do;
     /// only where the parent folder carries the type.
     pub parents: Vec<ParentGrant>,
+    /// The tenant's protected rooms, for an access that counts only placements outside them
+    /// (writing: a path through a protected room grants only the arts free under protection);
+    /// empty for every other access.
+    pub unprotected: Vec<Uuid>,
 }
 
 /// A right on folder type `ft` at the rooms `grant` (minus `block`), reaching the folder part of
@@ -142,14 +146,41 @@ pub(crate) fn placed_below(n: usize) -> String {
     )
 }
 
+/// [`placed_below`], counting only placements outside the protected areas in parameter `$k`.
+fn placed_below_free(n: usize, k: Option<usize>) -> String {
+    let Some(k) = k else { return placed_below(n) };
+    format!(
+        "EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL \
+         AND p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n}))) \
+         AND NOT p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${k}))))"
+    )
+}
+
 /// `EXISTS`: object `x` has a current placement with an origin in parameter `$o`, in a room below
 /// one of the rooms in parameter `$n` (any room when `n` is none).
 fn placed_by(o: usize, n: Option<usize>) -> String {
+    placed_by_free(o, n, None)
+}
+
+/// [`placed_by`], counting only placements outside the protected areas in parameter `$k`.
+fn placed_by_free(o: usize, n: Option<usize>, k: Option<usize>) -> String {
     let rooms =
         n.map(|n| format!(" AND p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n})))")).unwrap_or_default();
+    let free = k
+        .map(|k| format!(" AND NOT p.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${k})))"))
+        .unwrap_or_default();
     format!(
-        "EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL AND p.origin = ANY(${o}){rooms})"
+        "EXISTS (SELECT 1 FROM object_room p WHERE p.tenant_id=x.tenant_id AND p.object_id=x.object_id AND p.valid_to IS NULL AND p.origin = ANY(${o}){rooms}{free})"
     )
+}
+
+/// The parameter of the protected areas an access leaves out (`None`: it counts every placement).
+fn unprotected_param(a: &Access, params: &mut Vec<Param>) -> Option<usize> {
+    if a.unprotected.is_empty() {
+        return None;
+    }
+    params.push(Box::new(a.unprotected.clone()));
+    Some(params.len())
 }
 
 /// A text for `LIKE` that matches only itself: `\`, `%` and `_` escaped with `\` (the default
@@ -292,17 +323,23 @@ impl Store {
     fn parent_sql(a: &Access, p: &ParentGrant, params: &mut Vec<Param>) -> String {
         params.push(Box::new(p.ft.clone()));
         let t = params.len();
-        let below = |n: usize| {
+        let below = |n: usize, free: &str| {
             format!(
                 "EXISTS (SELECT 1 FROM object_room pr WHERE pr.tenant_id=pl.tenant_id AND pr.object_id=pl.b_id AND pr.valid_to IS NULL \
-                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))))"
+                 AND pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${n}))){free})"
             )
         };
         params.push(Box::new(if p.all { vec![a.root] } else { p.grant.clone() }));
-        let mut cond = below(params.len());
+        let g = params.len();
+        // a parent placement in a protected room passes no write on (as [`placed_below_free`]):
+        // the grant counts through a placement outside them
+        let free = unprotected_param(a, params)
+            .map(|k| format!(" AND NOT pr.room_id = ANY(ARRAY(SELECT ra.room_id FROM room_anc ra WHERE ra.anc_id = ANY(${k})))"))
+            .unwrap_or_default();
+        let mut cond = below(g, &free);
         if !p.block.is_empty() {
             params.push(Box::new(p.block.clone()));
-            cond = format!("{cond} AND NOT {}", below(params.len()));
+            cond = format!("{cond} AND NOT {}", below(params.len(), ""));
         }
         format!(
             "EXISTS (SELECT 1 FROM {} pl JOIN object_type pt ON pt.tenant_id=pl.tenant_id AND pt.object_id=pl.b_id AND pt.type_name=${t} \
@@ -363,6 +400,10 @@ impl Store {
     /// Condition on the part `x` for the rights reaching it through its wholes: a placement it
     /// has from them, below a room where a right on a whole type acts, and none below a block.
     fn whole_sql(a: &Access, w: &WholeAccess, params: &mut Vec<Param>) -> String {
+        // before any parameter: an untyped statement refuses one it does not use
+        if w.block.contains(&a.root) {
+            return "false".to_string();
+        }
         params.push(Box::new(w.origins.clone()));
         let o = params.len();
         let grant = if !a.parks && (w.all || w.grant.contains(&a.root)) {
@@ -374,10 +415,8 @@ impl Store {
             params.push(Box::new(w.grant.clone()));
             Some(params.len())
         };
-        let mut s = placed_by(o, grant);
-        if w.block.contains(&a.root) {
-            return "false".to_string();
-        }
+        let k = unprotected_param(a, params);
+        let mut s = placed_by_free(o, grant, k);
         if !w.block.is_empty() {
             params.push(Box::new(w.block.clone()));
             s = format!("{s} AND NOT {}", placed_by(o, Some(params.len())));
@@ -388,20 +427,24 @@ impl Store {
     /// The direct (not through wholes) branches of an access, each a condition on `x`.
     fn direct_branches(a: &Access, params: &mut Vec<Param>) -> Vec<String> {
         let mut out = vec![];
-        if !a.parks && (a.sets.all || a.sets.grant.contains(&a.root)) {
+        if !a.parks && (a.sets.all || a.sets.grant.contains(&a.root)) && a.unprotected.is_empty() {
             // everything placed lies below the root (or, for a type that never lies in a park
             // room, may be taken as if)
             out.push("true".to_string());
-        } else if a.sets.all {
+        } else if a.sets.all || (!a.parks && a.sets.grant.contains(&a.root)) {
             // under the root, and at the rooms outside it where a right of the guardian acts (a park
             // room, the person's own room)
             let mut rooms = vec![a.root];
             rooms.extend(a.sets.grant.iter().copied());
             params.push(Box::new(rooms));
-            out.push(placed_below(params.len()));
+            let n = params.len();
+            let k = unprotected_param(a, params);
+            out.push(placed_below_free(n, k));
         } else if !a.sets.grant.is_empty() {
             params.push(Box::new(a.sets.grant.clone()));
-            out.push(placed_below(params.len()));
+            let n = params.len();
+            let k = unprotected_param(a, params);
+            out.push(placed_below_free(n, k));
         }
         if !a.own_rooms.is_empty() {
             params.push(Box::new(a.own_rooms.clone()));
@@ -1458,6 +1501,7 @@ impl Store {
                 format!("{}({})", if *yes { "NOT NOT " } else { "NOT " }, self.is_hidden_sql())
             }
             Filter::First(w) => self.window_sql(q.ctx, w, params)?,
+            Filter::Writable(tn) => self.writable_sql(q.ctx, tn, params)?,
             Filter::HasContent(yes) => {
                 let guard = self.content_guard(q, params)?.map(|r| format!("{r} AND ")).unwrap_or_default();
                 format!(
@@ -1581,6 +1625,84 @@ impl Store {
         ))
     }
 
+    /// `_writable('<type>')` on `x`: the caller may write type `tn` there as an order would, where
+    /// it (or a subtype) is attached `write` on it, where not the right to attach it (`create`;
+    /// `grant` for the types that decide rights; `write` is `grant` for them as well) where an
+    /// attach would take it (not abstract, no room or assignment, its hosts there). Not managed
+    /// by the module sync, not frozen, and, for a caller the protection binds, not
+    /// write-protected: the right counts only through placements outside the protected areas,
+    /// the object is no protected room, and it has an own placement outside them or none in them
+    /// ([`crate::protect::protected_by`]).
+    fn writable_sql(&self, ctx: &Ctx, tn: &str, params: &mut Vec<Param>) -> Result<String> {
+        if ctx.inactive.contains(i3cm_core::Model::module_of(tn)) {
+            return Ok("false".to_string());
+        }
+        let s = &ctx.subject;
+        let m = &self.model;
+        let def = m.require_type(tn)?;
+        // written and attached by the module sync alone, or by the kernel alone
+        let implied = m.implied_closure_in(&[tn.to_string()].into(), &ctx.inactive);
+        // written and attached by the kernel alone: failure types, save-conflict cases
+        let kernel_only = |t: &String| {
+            i3cm_core::rights::MANAGED.contains(&t.as_str())
+                || t.as_str() == i3cm_core::catalog::FAILURE
+                || m.is_failure_type(t)
+                || crate::save_conflicts::is_case_type(t)
+        };
+        if !s.kernel() && implied.iter().any(kernel_only) {
+            return Ok("false".to_string());
+        }
+        let protected = (!s.protected.is_empty() && !s.account.is_nil()).then(|| s.protected.clone());
+        let clause = |art: Art, params: &mut Vec<Param>| -> Result<String> {
+            let mut a = self.access(ctx, art, tn)?;
+            if let Some(p) = &protected {
+                set_unprotected(&mut a, p);
+            }
+            if a.is_empty() { Ok("false".to_string()) } else { self.rights_clause(&a, ctx, params) }
+        };
+        let write = clause(crate::order::write_art(tn), params)?;
+        // the object carries the type or a subtype of it
+        let carries = |t: &str, params: &mut Vec<Param>| {
+            params.push(Box::new(m.subtypes_closure(t)));
+            format!(
+                "EXISTS (SELECT 1 FROM object_type wt WHERE wt.tenant_id=x.tenant_id AND wt.object_id=x.object_id AND wt.type_name = ANY(${}) \
+                 AND wt.valid_to IS NULL AND wt.deleted_at IS NULL)",
+                params.len()
+            )
+        };
+        // attaching: what an attach refuses whatever the rights (abstract types, rooms and
+        // assignments only at their creation), and the hosts the type requires
+        let no_attach = def.is_abstract || implied.iter().any(|t| m.is_a(t, ROOM) || m.is_a(t, crate::order::ASSIGNMENT));
+        let attach = if no_attach {
+            "false".to_string()
+        } else {
+            let mut attach = clause(crate::order::create_art(tn), params)?;
+            if !def.requires.types.is_empty() {
+                let hosts: Vec<String> = def.requires.types.iter().map(|h| carries(h, params)).collect();
+                let join = if def.requires.mode == i3cm_core::catalog::RequireMode::All { " AND " } else { " OR " };
+                attach = format!("{attach} AND ({})", hosts.join(join));
+            }
+            attach
+        };
+        let attached = carries(tn, params);
+        let mut out = format!(
+            "(NOT EXISTS (SELECT 1 FROM object_state wf WHERE wf.tenant_id=x.tenant_id AND wf.object_id=x.object_id AND wf.valid_to IS NULL AND wf.frozen) \
+             AND (({attached} AND {write}) OR (NOT {attached} AND {attach})))"
+        );
+        if let Some(p) = protected {
+            params.push(Box::new(p));
+            let n = params.len();
+            let inside = format!("wp.room_id = ANY(ARRAY(SELECT a.room_id FROM room_anc a WHERE a.anc_id = ANY(${n})))");
+            let own = "wp.origin NOT LIKE 'whole%' AND wp.origin NOT LIKE 'rule:%'";
+            out = format!(
+                "({out} AND NOT x.object_id = ANY(${n}) \
+                 AND (EXISTS (SELECT 1 FROM object_room wp WHERE wp.tenant_id=x.tenant_id AND wp.object_id=x.object_id AND wp.valid_to IS NULL AND {own} AND NOT {inside}) \
+                 OR NOT EXISTS (SELECT 1 FROM object_room wp WHERE wp.tenant_id=x.tenant_id AND wp.object_id=x.object_id AND wp.valid_to IS NULL AND {inside})))"
+            );
+        }
+        Ok(out)
+    }
+
     /// Column of attribute `n` (defined on `owner`) for the entry object `x` of type `t`: the
     /// entry table itself, or a subquery on the owner's table for inherited, host or attached
     /// attributes (absent, so NULL, when the owner type is not attached).
@@ -1594,5 +1716,13 @@ impl Store {
                 col(n)
             )
         }
+    }
+}
+
+/// Count only placements outside the protected rooms `p` in `a` and in its variants.
+fn set_unprotected(a: &mut Access, p: &[Uuid]) {
+    a.unprotected = p.to_vec();
+    for v in &mut a.variants {
+        set_unprotected(&mut v.access, p);
     }
 }
