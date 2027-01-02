@@ -196,7 +196,7 @@ export function objectStatusKey({ at = null, readable = true, titled = readable,
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * The title of a room from its object (`GET /v1/objects/{id}`): the `name` of its part `base:Room`,
+ * The title of a room from its object (`GET /v1/objects/{id}`): its `name` (part `base:Structure`),
  * else its display name, else null. A
  * name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
  * (the id is never shown as the room's name).
@@ -210,8 +210,11 @@ export function roomTitle(obj, id = obj?.id) {
   };
   // the room's own name first: its display name says "Room <name>" (to tell rooms apart in mixed
   // lists), which a sentence about a room would repeat
-  const room = Array.isArray(obj.parts) ? obj.parts.find((x) => x && x.type === ROOM_TYPE) : null;
-  const named = title(room?.attributes?.name);
+  // the name is an attribute of the abstract base:Structure, so the kernel sends it in that part;
+  // a part base:Room that carries it is taken too
+  const parts = Array.isArray(obj.parts) ? obj.parts.filter((x) => x && typeof x === "object") : [];
+  const nameIn = (ty) => title(parts.find((x) => x.type === ty)?.attributes?.name);
+  const named = nameIn(STRUCTURE_TYPE) ?? nameIn(ROOM_TYPE);
   if (named) return named;
   const types = Array.isArray(obj.types) ? obj.types.filter((t) => t && typeof t === "object") : [];
   return title(obj.displayName) ?? title(types.find((t) => !t.implied && title(t.displayName))?.displayName) ?? title(types.find((t) => title(t.displayName))?.displayName);
@@ -219,6 +222,7 @@ export function roomTitle(obj, id = obj?.id) {
 
 /** The type of rooms. */
 export const ROOM_TYPE = "base:Room";
+const STRUCTURE_TYPE = "base:Structure";
 /** The room types when the catalog cannot be read: base:Room alone. */
 export const ROOM_ONLY = new Set([ROOM_TYPE]);
 

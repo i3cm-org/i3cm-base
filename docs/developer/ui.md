@@ -1342,8 +1342,8 @@ gives it `api` and its texts (a node's template, also in the detail pane of an a
 `protectedBy` is the nearest protected room on the path: the room itself (its **own** protection)
 or a room above it (an **inherited** one). For an inherited protection the block also reads
 `GET /v1/rooms/{id}` of the protecting room (the caller's right there) and its object (its title:
-the `name` of `base:Room`, since the display name says "Room <name>" and the sentence says "room"
-already; without a name the display name).
+the room's `name`, which the kernel sends in the part `base:Structure`, since the display name
+says "Room <name>" and the sentence says "room" already; without a name the display name).
 A room the caller cannot ask about shows nothing, as without the feature: the block is `hidden`
 and `absent`, and dispatches `protect-absent`. A room that is not protected and offers the caller
 no button is hidden too (`absent`), without the event.
