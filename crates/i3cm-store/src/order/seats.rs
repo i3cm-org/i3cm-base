@@ -1161,8 +1161,9 @@ impl Exec<'_> {
         };
         let carrier = self.ctx.subject.kernel() || self.carrier_of(&module).await?;
         if !created && !self.lifecycle && !self.ctx.subject.kernel() {
-            // module code of another module: the kind is foreign to it, as in a hook
-            if !carrier && (self.ctx.module_code.is_some() || self.ctx.order.module.is_some()) {
+            // code of another module: the kind is foreign to it, as in a hook
+            let acting = self.ctx.order.module.as_deref().or(self.ctx.module_code.as_deref());
+            if acting.is_some_and(|m| m != module) {
                 return Err(foreign());
             }
             if !carrier || !self.created_by_caller(room).await? {
