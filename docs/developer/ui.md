@@ -1729,8 +1729,13 @@ as ids; set: fills the form, missing fields take their default, secrets are not 
 asks the frame for `api`, `t`, `mt`, `open` and `save` when it is connected without `api`, in a
 page, a node's snippet or put in later by module code: it fires the bubbling, composed event
 `i3cm-operation-form`, and the frame answers by setting them, once per request. When the attribute
-`operation` changes, the form asks again, and the frame sets `mt` to the texts of the new module.
-Module code outside the frame sets the properties itself (a form that has `api` asks nothing).
+`operation` changes, the form asks again, and the frame sets `mt` to the texts of the new module;
+a form whose `api` module code set itself keeps it, with `t`, `open` and `save`, and gets only
+`mt`. Forms already in a static page when the frame starts are wired once at its start (shadow roots
+are not searched then: a form connected in one before the frame starts is wired by its module code). Module code
+outside the frame sets the properties itself (a form that has `api` asks nothing). The frame
+cannot reach a form inside a closed shadow root: module code that puts one there sets its
+properties itself.
 Without `api`, `submit()` fails with the error id `form.no_api` and says so in the form.
 Methods: `submit()`, `dryRun()`, `reset()`; `ask(question)` is the question before sending
 (`window.confirm` by default) and may answer `true` or `false` or a Promise of it, which the form
@@ -1757,21 +1762,25 @@ the person types on, the hits shown are stale until the new search answers: the 
 but dimmed (`aria-busy="true"`), it has no active option (`aria-activedescendant` is removed), and
 Enter chooses nothing. Drawing the picker again keeps the chips and options of entries that stay,
 so a focused chip button or hit keeps the focus; when its entry is gone, the focus goes back to
-the text field.
+the text field. While the picker is disabled (a surrounding form sending or asking), a search
+opens no list.
 
-Attributes `multiple`, `include`, `ref-type`, `field-id` (the id of the text field, for a
-`<label for>`) and `label`. Properties `api` and `t`; `value` (ids, each once; preset ids are shown
+Attributes `multiple`, `include` (`"person group drone"`, default person and group), `ref-type`,
+`field-id` (the id of the text field, for a `<label for>`) and `label`. Properties `api` and `t`;
+`include` (a list of kinds; it goes before the attribute, null goes back to it); `value` (ids, each once; preset ids are shown
 with the name read from `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or
-"(not readable)", never as the id); `chosen` (`[{id, label, kind}]`, `label` null without a name,
+"(not readable)", never as the id; the picker remembers this per id until `api` changes, so the
+same ids set again are not read again); `chosen` (`[{id, label, kind}]`, `label` null without a name,
 read only); `invalid`, `describedBy` (the ids that describe the text field) and `disabled`, which
 a surrounding form sets (setting the same value again draws nothing). Events, bubbling: `change`
 with `{value}` after each choice or removal (the text field's own `change` does not leave the
 picker); `resolved` with `{chosen}` when names of preset ids were read (the value is unchanged; the
 form keeps the names, so it does not read them again when it is built anew). A picker of its own,
 connected without `api` and not inside a `<base-operation-form>`, fires the bubbling, composed event
-`i3cm-principal-picker`, and the frame answers by setting `api` and `t`; the pickers of a form get
-them from the form. Without `api` a search shows "This search is not connected to the server."
-instead of an empty list.
+`i3cm-principal-picker`, and the frame answers by setting `api` and `t` (not over an `api` module
+code set itself); such pickers already in a static page are wired once at the frame's start, and
+the pickers of a form get them from the form. Without `api` a search shows "This search is not
+connected to the server." instead of an empty list; the message goes when `api` is set.
 
 ### Answer of an operation
 
