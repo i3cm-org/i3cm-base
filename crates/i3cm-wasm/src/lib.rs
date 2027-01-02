@@ -1321,6 +1321,7 @@ async fn execute_session(inner: &Arc<Inner>, store: &Store, session: Session, ct
         if !(ctx.order.transaction.is_some() && !ctx.order.tx_end) {
             settle(inner, &shared, ctx).await.map_err(first)?;
         }
+        protected_into(&shared, ctx);
         if let Some(e) = shared.failure() {
             return Err(e);
         }
@@ -1413,6 +1414,7 @@ async fn end_transaction(inner: &Arc<Inner>, store: &Store, session: Session, ct
             }
             shared.kernel_check("apply")?;
             settle(inner, &shared, ctx).await.map_err(first)?;
+            protected_into(&shared, ctx);
             if let Some(e) = shared.failure() {
                 return Err(e);
             }
@@ -2659,11 +2661,6 @@ fn hook_op_json(op: &Op) -> Value {
     }
 }
 
-/// Apply one operation of an order, with the hooks around it, in the identity of the order.
-/// Before hooks get read-only handles and may reject the order; after hooks may write in the
-/// same order. Any failing hook aborts the order. In an order of an `activate` or `upgrade` hook
-/// an operation that fails at a frozen object is left out with its hooks: what its `before`
-/// hooks wrote and noted is undone as well, and it counts as skipped.
 /// The protected rooms as this order left them so far, into `ctx` (see [`Shared::protected`]).
 fn protected_into(shared: &Shared, ctx: &mut Ctx) {
     if let Some(p) = shared.protected.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -2671,6 +2668,11 @@ fn protected_into(shared: &Shared, ctx: &mut Ctx) {
     }
 }
 
+/// Apply one operation of an order, with the hooks around it, in the identity of the order.
+/// Before hooks get read-only handles and may reject the order; after hooks may write in the
+/// same order. Any failing hook aborts the order. In an order of an `activate` or `upgrade` hook
+/// an operation that fails at a frozen object is left out with its hooks: what its `before`
+/// hooks wrote and noted is undone as well, and it counts as skipped.
 async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, op: &Op, depth: u32) -> IResult<Option<Uuid>> {
     protected_into(shared, ctx);
     let g = {
@@ -2686,6 +2688,7 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).len(),
             shared.changes.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             shared.protected.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            ctx.subject.protected.clone(),
         ))
     } else {
         None
@@ -2698,14 +2701,14 @@ async fn apply_with_hooks(rt: &Arc<Inner>, shared: &Arc<Shared>, ctx: &mut Ctx, 
         s.frozen_guard_end(g, ctx, op, r.as_ref().err()).await?
     };
     if skipped {
-        if let Some((trans, old, commits, changes, protected)) = mem {
+        if let Some((trans, old, commits, changes, protected, own)) = mem {
             *shared.trans.lock().unwrap_or_else(|e| e.into_inner()) = trans;
             *shared.old.lock().unwrap_or_else(|e| e.into_inner()) = old;
             shared.commit.lock().unwrap_or_else(|e| e.into_inner()).truncate(commits);
             *shared.changes.lock().unwrap_or_else(|e| e.into_inner()) = changes;
             *shared.protected.lock().unwrap_or_else(|e| e.into_inner()) = protected;
+            ctx.subject.protected = own;
         }
-        protected_into(shared, ctx);
         return Ok(None);
     }
     r
