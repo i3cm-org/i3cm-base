@@ -608,6 +608,15 @@ Checks that became stricter (a module that passed before may be refused on insta
   reference with the same id. The module's data stays as it is; objects that are parts of more than
   one whole are counted at every start (the warning `objects that are parts of more than one
   whole`, described further down).
+- **0.13.0-beta.7:** the version of a module package now comes from its `module.json`. A package
+  whose `module.json` declares no version is refused (`install.no_version`), and so is a file named
+  `<module>-<version>.tar.gz` for another version than its `module.json` declares
+  (`install.version_mismatch`): rename it, or pack it again. Run `i3cm-server module check` on the
+  packages you keep before upgrading; it reports both. An installed module recorded as `0.0.0` is
+  corrected by installing the same package again. An `upgrade` hook that gives a room protected
+  itself its kind now fails, and the module stays held (`module.upgrade_pending`) until the
+  protection is lifted; see [modules.md](../developer/modules.md) for hooks that pass over
+  protected rooms.
 
 Modules that may not load do not stop the start. The server leaves out the module's catalog part,
 and every module that requires it, logs `module not loaded` with the reason, and lists the module in
