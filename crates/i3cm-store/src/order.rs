@@ -4355,6 +4355,12 @@ impl Exec<'_> {
                                 let r = Err(denied(Art::Create, ROOM).with("reason", "kind"));
                                 self.hidden(id, r).await?;
                             }
+                            // a write of the room: its protection holds, the room's own as well
+                            if !self.new_objects.contains(&id)
+                                && let Some(room) = self.store.object_protection(self.tx, self.ctx, Art::Write, id).await?
+                            {
+                                return Err(protected_error(room, Art::Write.as_str()));
+                            }
                             let folder = set.contains_key(i3cm_core::catalog::FOLDER);
                             self.check_room_kind(id, k, folder, self.new_objects.contains(&id)).await?;
                             new_kind = Some(k.to_string());

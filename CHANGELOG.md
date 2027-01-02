@@ -6,6 +6,21 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Added: a room kind given later outside a lifecycle hook.** The carrier of the module that
+  declares a room kind gives a room it created itself, and that has no kind yet, that kind also
+  from an operation or a schedule, with the same `update` of `{"base:Room": {"kind": …}}` as in
+  the hook. So a module whose `upgrade` hook passed over a protected room catches up once the
+  protection is lifted, without a new version. Only a declared kind that is not retired; the room's
+  protection holds (`room.protected`), the kind stays fixed once set, and the change is a version
+  like any update. Anyone else outside a hook, and a room someone else created, are refused with
+  `room.kind_fixed` as before; module code giving a kind of another module gets
+  `room.kind_foreign`, as in a hook. Feature `room-kind-later` in `GET /v1/version`.
+- **Fixed: giving a room its kind passed over the room's own protection.** An `update` that gave a
+  protected room without a kind its kind (in a lifecycle hook) went through where only the room
+  itself, not a room above it, was protected. It is now refused with `room.protected` (`art`
+  `write`) like any other write there. An existing `upgrade` hook that gives such a room its kind
+  without asking `room-protection` first now fails, and the module stays held in the tenant
+  (`module.upgrade_pending`) until the protection is lifted or the hook passes over the room.
 - **Behaviour change: placement rules and wholes no longer lift a protection.** Until now an object
   that lay in an unprotected room as well was written through the rights there, whatever put it
   there. Now only the object's own placements (created, placed or moved there) count: an object none

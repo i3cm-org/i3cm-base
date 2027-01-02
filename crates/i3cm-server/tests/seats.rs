@@ -104,6 +104,15 @@ fn catalog() -> Catalog {
         c.references.push(serde_json::from_value(r).unwrap());
     }
     c.modules.push(serde_json::from_value(module()).unwrap());
+    // a second module with a kind and a carrier of its own: a kind of another module
+    c.modules.push(
+        serde_json::from_value(json!({"name": "sy", "requires": ["base"], "rooms": [], "i18n": {}, "mandatory": true,
+            "roomKinds": [{"name": "tray", "title": {"en": "Tray"}, "seats": []}],
+            "profiles": [{"name": "sy:clerk", "assign": "account", "rights": [
+                {"sign": "+", "art": ["read", "write", "create"], "types": ["base:Room"], "room": "root"}]}],
+            "carriers": [{"name": "sy:clerk", "profiles": ["sy:clerk"]}]}))
+        .unwrap(),
+    );
     c
 }
 
@@ -430,7 +439,7 @@ async fn a_room_kind_is_set_at_creation_and_lists_its_seats() {
     let f = env.get(&env.admin, &format!("/folders/{binder}")).await;
     assert_eq!(f["kind"], "sx:binder");
     assert_eq!(f["operations"], json!({}));
-    // outside the upgrade hook not even the module gives an existing room a kind
+    // outside a lifecycle hook the module gives no kind to a room it did not create
     assert_eq!(
         env.as_module(vec![json!({"op": "update", "id": plain.to_string(), "types": {"base:Room": {"kind": "sx:mailbox"}}})]).await.err(),
         Some("room.kind_fixed".into())
@@ -444,6 +453,92 @@ impl Env {
     async fn admin_id(&self) -> Uuid {
         self.admin.me().await.unwrap().id
     }
+}
+
+/// Outside a lifecycle hook (`room-kind-later`) the carrier of the kind's module gives a room it
+/// created itself, and that has no kind yet, the kind: from its own code, with a version like any
+/// update, under the room's protection. The kind stays fixed then; a room someone else created,
+/// a retired, unknown or other module's kind (`room.kind_foreign`), and anyone but that carrier
+/// are refused.
+#[tokio::test]
+async fn the_carrier_gives_its_own_room_a_kind_later() {
+    let env = env().await;
+    let plain = |by: &'static str| {
+        let env = &env;
+        async move {
+            let ops = vec![json!({"op": "create", "ref": "r", "room": env.root.to_string(), "types": {"base:Room": {"name": "later"}}})];
+            env.as_carrier(by, ops).await.unwrap().created["r"]
+        }
+    };
+    let set = |room: Uuid, kind: &str| json!({"op": "update", "id": room.to_string(), "types": {"base:Room": {"kind": kind}}});
+    // its own room without a kind: the kind, with a version
+    let room = plain("sx:desk").await;
+    let before = env.admin.versions(room).await.unwrap().len();
+    env.as_module(vec![set(room, "sx:mailbox")]).await.unwrap();
+    assert_eq!(env.admin.versions(room).await.unwrap().len(), before + 1, "a version");
+    let path = env.get(&env.admin, &format!("/rooms/{room}/path")).await;
+    assert_eq!(path.as_array().unwrap().last().unwrap()["kind"], "sx:mailbox");
+    assert_eq!(env.get(&env.admin, &format!("/rooms/{room}/seats")).await["kind"], "sx:mailbox");
+    // set once: fixed as before; naming the kind it has changes nothing
+    assert_eq!(env.as_module(vec![set(room, "sx:binder")]).await.err(), Some("room.kind_fixed".into()));
+    assert_eq!(env.as_module(vec![set(room, "")]).await.err(), Some("room.kind_fixed".into()));
+    env.as_module(vec![set(room, "sx:mailbox")]).await.unwrap();
+    assert_eq!(env.admin.versions(room).await.unwrap().len(), before + 1, "no version");
+    // a room another carrier of the module created, or a person
+    let other = plain("sx:mover").await;
+    assert_eq!(env.as_module(vec![set(other, "sx:mailbox")]).await.err(), Some("room.kind_fixed".into()));
+    let made = env.make(env.root, json!({"base:Room": {"name": "made"}})).await;
+    assert_eq!(env.as_module(vec![set(made, "sx:mailbox")]).await.err(), Some("room.kind_fixed".into()));
+    // a retired kind, one nobody declares, one of another module
+    let own = plain("sx:desk").await;
+    assert_eq!(env.as_module(vec![set(own, "sx:old")]).await.err(), Some("room.kind_retired".into()));
+    assert_eq!(env.as_module(vec![set(own, "sx:nothing")]).await.err(), Some("room.kind_unknown".into()));
+    assert_eq!(env.as_module(vec![set(own, "sy:tray")]).await.err(), Some("room.kind_foreign".into()), "as in a hook");
+    // the carrier of another module on a room it created itself
+    let ops = vec![json!({"op": "create", "ref": "r", "room": env.root.to_string(), "types": {"base:Room": {"name": "theirs"}}})];
+    let theirs = env.store.execute_as_carrier(env.tenant, "sy", "sy:clerk", &serde_json::from_value(json!({"ops": ops})).unwrap()).await;
+    let theirs = theirs.unwrap().created["r"];
+    let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": [set(theirs, "sx:mailbox")]})).unwrap();
+    let e = env.store.execute_as_carrier(env.tenant, "sy", "sy:clerk", &order).await.unwrap_err();
+    assert_eq!(e.error_id, "room.kind_foreign", "{e:?}");
+    // the module's own code through the caller's handle (no carrier): as anyone else
+    let admin = env.admin_id().await;
+    let mut ctx = env.store.ctx(env.tenant, admin).await.unwrap();
+    ctx.order.module = Some("sx".into());
+    ctx.module_code = Some("sx".into());
+    let order: i3cm_store::order::Order = serde_json::from_value(json!({"ops": [set(made, "sx:mailbox")]})).unwrap();
+    assert_eq!(env.store.execute(&mut ctx, &order).await.unwrap_err().error_id, "room.kind_fixed");
+    // anyone but the carrier that created it: another carrier, the guardian
+    assert_eq!(env.as_carrier("sx:mover", vec![set(own, "sx:mailbox")]).await.err(), Some("room.kind_fixed".into()));
+    let mut o = Order::new();
+    o.update(own, json!({"base:Room": {"kind": "sx:mailbox"}}));
+    assert_eq!(err_id(env.admin.order(&o).await.unwrap_err()), "room.kind_fixed", "not even the guardian");
+    // a protected room: refused as any write, until the protection is lifted
+    let (code, v) = env.call(&env.admin, reqwest::Method::POST, &format!("/rooms/{own}/protect"), None).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(env.as_module(vec![set(own, "sx:mailbox")]).await.err(), Some("room.protected".into()));
+    assert_eq!(env.get(&env.admin, &format!("/rooms/{own}/seats")).await["kind"], Value::Null);
+    let (code, v) = env.call(&env.admin, reqwest::Method::POST, &format!("/rooms/{own}/unprotect"), None).await;
+    assert_eq!(code, 200, "{v}");
+    env.as_module(vec![set(own, "sx:mailbox")]).await.unwrap();
+    assert_eq!(env.get(&env.admin, &format!("/rooms/{own}/seats")).await["kind"], "sx:mailbox");
+    // a kind with `folder`: the room becomes a coincident structure, its coincident child room
+    // hangs in it
+    let outer = plain("sx:desk").await;
+    let w = env
+        .as_module(vec![
+            json!({"op": "create", "ref": "c", "room": outer.to_string(), "types": {"base:Room": {"name": "inner"}, "base:Folder": {}}}),
+        ])
+        .await
+        .unwrap();
+    let inner = w.created["c"];
+    assert_eq!(env.get(&env.admin, &format!("/folders/{inner}")).await["parent"], Value::Null, "no folder above yet");
+    env.as_module(vec![set(outer, "sx:binder")]).await.unwrap();
+    let f = env.get(&env.admin, &format!("/folders/{outer}")).await;
+    assert_eq!((&f["kind"], &f["coincident"]), (&json!("sx:binder"), &json!(true)), "{f}");
+    let f = env.get(&env.admin, &format!("/folders/{inner}")).await;
+    assert_eq!(f["parent"].as_str(), Some(outer.to_string().as_str()), "{f}");
+    assert_eq!(env.as_module(vec![set(outer, "sx:mailbox")]).await.err(), Some("room.kind_fixed".into()));
 }
 
 /// Seating gives the holder the seat's profiles at the room; a single seat takes one holder;

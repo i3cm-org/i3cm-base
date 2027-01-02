@@ -784,7 +784,10 @@ pub const HINTS: &[(&str, &str)] = &[
     ("install.bad_dry_run", "give dry_run as true or false, or bare (?dry_run) for true"),
     ("room.kind_retired", "give new rooms a kind that is not retired; rooms of a retired kind keep it"),
     ("room.kind_needs_folder", "create a room of a folder kind with base:Room and base:Folder in one create"),
-    ("room.kind_fixed", "a room keeps its kind; only the module's upgrade hook gives a room without a kind one"),
+    (
+        "room.kind_fixed",
+        "a room keeps its kind; a room without a kind takes one in a lifecycle hook of the kind's module, or from the carrier of that module that created the room",
+    ),
     ("seat.unknown", "GET /v1/rooms/{id}/seats lists the seats of the room's kind"),
     ("seat.operation_only", "run the operation the seat names (params.operation); the room kind's module seats it"),
     ("seat.single_taken", "unseat the holder first, in the same order, then seat the new one"),
