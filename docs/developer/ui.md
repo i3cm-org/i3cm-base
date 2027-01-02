@@ -24,15 +24,28 @@ is no build step and no server-side rendering. Deploying is copying the director
   first asks `POST /v1/invitations/peek` whom the invitation signs in and shows the page "Sign in
   this browser as <name>" with the tenant (`displayName`, `tenant.name`), a `main` landmark whose
   heading takes the focus, and one button; only the click redeems. A secret that does not begin
-  with `inv_` (a claim) is not looked up and gets the page without a name. A refused look-up
-  (`invitation.unknown` for every secret that is not an open device invitation) shows the error as
-  a refused redeem does, before anything is cleared (a running app keeps it in its bar); too many
-  attempts (429 `invitation.rate_limited`) have a text of their own. A browser signed in already
-  is asked as before, the question naming the invited person and tenant. Leaving the page without
-  the click keeps nothing: the secret was only in memory. A kernel without the feature, or whose
-  version cannot be read, redeems at once as before. If an invitation was used up by another
-  device after all, an administrator revokes that device in the account's list of devices and
-  sends a new invitation. A token
+  with `inv_` (a claim) is not looked up and gets the page without a name. The version is read by the
+  frame's one reader of features (`ui/lib/features.js`, with its time limit); if it cannot be read
+  (no answer, an error status, no JSON, the time limit), the invitation is not looked up and the
+  page is shown without a name: again only the click redeems. Only a version read that lacks the
+  feature redeems at once, as before. A refused look-up (`invitation.unknown` for every secret
+  that is not an open device invitation; 404, 429, 503 or no answer) shows the error before
+  anything is cleared: on the sign-in screen when the browser is not signed in; a browser signed
+  in (`GET /v1/me` succeeds) starts the app as usual and shows the error in its bar, as does a
+  running app. Too many attempts (429 `invitation.rate_limited`) have a text of their own. The
+  error in the bar goes with the next address opened and with an invitation redeemed later. A
+  browser signed in already is asked as before, the question naming the invited person and
+  tenant. Name and tenant are shown as text only: control characters (line breaks, C0 and C1,
+  bidirectional marks and overrides) are taken out, and each value is isolated (`<bdi>` on the
+  page, U+2068 … U+2069 in the question), so that a name written right to left cannot reorder
+  the text around it. Leaving the page without the click keeps nothing: the secret was only in
+  memory, and the page is emptied when the session ends. A newer link takes over from an
+  invitation still running, in any step: the older one shows and redeems nothing more, its page
+  gives way to the loading screen (a running app stays), and a start still running does not
+  cover the new page. If an invitation was used up by another device after all, an
+  administrator lists the account's devices with `GET /v1/devices?account=<id>`, revokes that
+  device with `DELETE /v1/devices/{id}` and sends a new invitation; the frame's page "Devices"
+  shows only the devices of the signed-in account. A token
   (`i3cm-server create-token`, `POST /v1/tokens`) can be pasted on the sign-in screen instead
   (operators, tests); it is kept in the page's memory only, not in any storage, and is gone with a
   reload; the field is emptied when the session ends. Every API call of the frame carries
