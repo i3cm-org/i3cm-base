@@ -326,7 +326,25 @@ impl Guest for Example {
             // one comes back. The last run is noted with its versions (purpose `setup-log`). A
             // template with purpose `refuse` makes it fail (tests: a failing hook refuses the
             // activation or sync as a whole).
+            // lifecycle hook in a test catalog, after `setup`: two sections; the second fails
+            // while a template with purpose `fail-section` exists
+            "sectionsThenFail" => {
+                if !args["reports"].is_null() {
+                    return Err(json!({ "error_id": "example.reports_seen", "description": "the kernel's reports reached module code", "params": {} }).to_string());
+                }
+                let raw = conn.query("example:Template", &json!({ "purpose": "fail-section" }).to_string())?;
+                let fail = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?.as_array().is_some_and(|a| !a.is_empty());
+                match args["section"].as_u64() {
+                    None => Ok(json!({ "more": true, "state": 1 }).to_string()),
+                    Some(_) if fail => Err(json!({ "error_id": "example.section_failed", "description": "a template asks the second section to fail", "params": {} }).to_string()),
+                    Some(_) => Ok("{}".into()),
+                }
+            }
             "setup" => {
+                // the reports the kernel carries between sections are its own
+                if !args["reports"].is_null() {
+                    return Err(json!({ "error_id": "example.reports_seen", "description": "the kernel's reports reached module code", "params": {} }).to_string());
+                }
                 let on = args["on"].as_str().unwrap_or_default();
                 if on != "activate" && on != "upgrade" {
                     return Err(json!({ "error_id": "example.hook_only", "description": "setup runs as a lifecycle hook", "params": {} }).to_string());

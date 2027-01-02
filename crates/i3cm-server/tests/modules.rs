@@ -579,20 +579,75 @@ fn lifecycle_hook_report_reaches_the_sync_report() {
     });
 }
 
+/// The example's catalog with its module changed by `edit`, written as `file` beside it.
+fn example_variant(file: &str, edit: &dyn Fn(&mut Value)) -> PathBuf {
+    let (model, _) = example();
+    let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+    let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
+    edit(ex);
+    let p = model.with_file_name(file);
+    std::fs::write(&p, cat.to_string()).unwrap();
+    p
+}
+
+/// Two `upgrade` hooks, the second in sections: the first one's report rides in the marker the
+/// kernel writes at the second one's section; when the second section fails, the retry resumes
+/// and the entry still has the first hook's report. Module code never gets the carried reports
+/// (the example's hooks fail when they see them).
+#[test]
+fn a_report_before_a_hook_in_sections_survives_its_failure() {
+    rt().block_on(async {
+        let p = example_variant("catalog-hook-report-sections.json", &|ex| {
+            let ops = ex["operations"].as_array_mut().unwrap();
+            let mut op = ops.iter().find(|o| o["name"] == "setup").unwrap().clone();
+            op["name"] = json!("sectionsThenFail");
+            ops.push(op);
+            let hooks = ex["hooks"].as_array_mut().unwrap();
+            let mut h = hooks.iter().find(|h| h["on"] == "upgrade" && h["op"] == "setup").unwrap().clone();
+            h["op"] = json!("sectionsThenFail");
+            hooks.push(h);
+        });
+        let e = Env::with_catalog(&p, &db_named("hook_report_sections")).await;
+        e.activate().await;
+        let (code, v) = e
+            .post(
+                "/v1/orders",
+                json!({"ops": [
+                    {"op": "create", "types": {"example:Template": {"title": "small", "purpose": "report"}}},
+                    {"op": "create", "ref": "f", "types": {"example:Template": {"title": "fail", "purpose": "fail-section"}}}
+                ]}),
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        let fail = v["created"]["f"].as_str().unwrap().to_string();
+        let c = e.store.client().await.unwrap();
+        c.execute("UPDATE module_version SET version='0.9.0' WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap();
+        // the second hook's second section fails: no entry; its first section is committed
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.iter().any(|x| x.error_id == "example.section_failed"), "{s:?}");
+        assert!(s.modules.is_empty(), "{s:?}");
+        let marker: Option<Value> =
+            c.query_one("SELECT sections FROM module_version WHERE tenant_id=$1 AND name='example'", &[&e.tenant]).await.unwrap().get(0);
+        let marker = marker.expect("the marker of the section that was committed");
+        assert_eq!(marker["op"], "sectionsThenFail", "{marker}");
+        assert_eq!(marker["reports"][0]["op"], "setup", "the kernel wrote the first hook's report into it: {marker}");
+        // the cause gone, the retry resumes the second hook and reports the first one's report
+        let (code, v) = e.post("/v1/orders", json!({"ops": [{"op": "delete", "id": fail}]})).await;
+        assert_eq!(code, 200, "{v}");
+        let s = e.store.sync_modules(e.tenant).await.unwrap();
+        assert!(s.failed.is_empty(), "module code got no reports: {s:?}");
+        assert!(s.changes.iter().any(|x| x == "example: lifecycle hook continued in sections"), "{:?}", s.changes);
+        let entry = json!({"hook": "upgrade", "from": "0.9.0", "to": "1.1.0", "report": {"on": "upgrade", "created": 0, "section": 0}});
+        assert_eq!(s.modules.get("example"), Some(&entry), "{s:?}");
+    });
+}
+
 /// The report of an `activate` hook is in the activation's answer (`hookReport`, `from` null);
 /// a hook whose operation is marked `secretResult` gives no report.
 #[test]
 fn activation_answers_the_hook_report_and_a_secret_result_gives_none() {
     rt().block_on(async {
-        let (model, _) = example();
-        let variant = |file: &str, edit: &dyn Fn(&mut Value)| {
-            let mut cat: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
-            let ex = cat["modules"].as_array_mut().unwrap().iter_mut().find(|m| m["name"] == "example").unwrap();
-            edit(ex);
-            let p = model.with_file_name(file);
-            std::fs::write(&p, cat.to_string()).unwrap();
-            p
-        };
+        let variant = example_variant;
         // a version with `report` in it asks the example's setup for a report at activation
         let p = variant("catalog-hook-report.json", &|ex| ex["version"] = json!("1.1.0-report"));
         let e = Env::with_catalog(&p, &db_named("hook_report_activate")).await;

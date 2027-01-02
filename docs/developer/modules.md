@@ -1515,19 +1515,22 @@ export const filters: Record<string, FilterDef> = {
   Write such hooks so that a section can run twice.
 * <a id="hook-reports"></a>**Hook reports** (kernel feature `hook-report`). The answer of a
   lifecycle hook is a JSON object; the kernel reads `more` and `state` (sections, above) and
-  `report`, and ignores any other field. `report` is any JSON value (an object is expected) that
-  says what the hook did, for example `{"created": 12, "skipped": 3}`. Only the report of the last
-  answer counts, the one without `more`; reports of earlier sections are ignored, so a hook in
-  sections carries its running totals in `state` and reports them at the end. The kernel keeps at
-  most 16 KiB of it, serialized (`MAX_HOOK_REPORT`); a larger report is replaced by
-  `{"truncated": true, "bytes": n}` and a warning goes to the log (module, tenant, hook, bytes).
+  `report`, and ignores any other field. `report` is any JSON value (an object is expected;
+  `null` counts as none) that says what the hook did, for example `{"created": 12, "skipped": 3}`.
+  Only the report of the last answer counts, the one without `more`; reports of earlier sections
+  are ignored, so a hook in sections carries its running totals in `state` and reports them at
+  the end. The kernel keeps at most 16 KiB of it, serialized (`MAX_HOOK_REPORT`); a larger report
+  is replaced by `{"truncated": true, "bytes": n}` and a warning goes to the log (module, tenant,
+  hook, bytes).
   Once the order that ran the hooks is committed, the kernel writes the report to the server log
   at `info` (`lifecycle hook report`, with `module`, `tenant`, `hook`, `op`, `from`, `to`,
   `report`) and puts it into the module's entry of the sync report: `modules` of the tenant's
   sync (the answer of `GET /v1/operator/modules/sync/{job}`, per tenant and in its `report`)
   carries per module `{"hook": "upgrade", "from": "1.0.0", "to": "1.1.0", "report": {…}}` (`from`
-  is `null` for `activate`); an activation answers it as `hookReport`. A failed activation or sync
-  logs and reports nothing, and its retry runs the hooks again for reports of its own. A run in
+  is `null` for `activate`); an activation answers it as `hookReport`. A failed activation logs
+  and reports nothing; in a sync this holds per module: a module whose sync fails has no entry and
+  no log line, the other modules keep theirs. The retry runs the hooks again for reports of its
+  own. A run in
   sections that resumes (after a restart or a failed sync) still carries the reports of the hooks
   that ended in sections already committed. A module whose hooks gave no report has no entry, and
   `modules` is absent when no module has one. With several hooks on the same `on`, each report is
@@ -2148,7 +2151,8 @@ Other installed modules are activated by the tenant administrator:
 `POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
 rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
 hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
-of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+of other modules). A `report` of its `activate` hooks is in the answer as `hookReport` (see
+[hook reports](#hook-reports)). `?dry_run=true` gives the same answer and keeps nothing. Types of
 modules not active in a tenant do not exist for it. The carriers' profiles are assigned by the
 kernel, as in the module sync.
 
