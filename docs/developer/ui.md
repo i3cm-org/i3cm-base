@@ -35,8 +35,7 @@ is no build step and no server-side rendering. Deploying is copying the director
   them; links,
   "Open", `open(id)` and the buttons and entries of pages set the address and so add one, and
   Back returns to the view before. The page New… has no address.
-* **Components:** the frame currently uses Fluent 2 Web Components (`@fluentui/web-components`;
-  the choice of the library is not final), themed with
+* **Components:** the frame uses Fluent 2 Web Components (`@fluentui/web-components`), themed with
   `@fluentui/tokens`. `config.json` sets `apiBase` (empty: same origin), `appName` and
   `brandColor`; the brand ramp of the theme is derived from that colour. Light and dark follow
   the system at first; the switch in the person menu ("Dark"/"Light") is kept in `sessionStorage`
@@ -2277,8 +2276,8 @@ what is still planned or proposed. The reasons are recorded in
   installed modules with activation (as today, the only place of activation), the installations
   of the tenant as objects with their state and next step (requested, fetching, waiting for a
   restart, syncing, active, failed), and the catalog of what the operator offers, also as
-  objects; "Install…" is offered once it is decided who may install. The link to the operator
-  page stays until the installation path is settled.
+  objects. Tenant administrators install: "Install…" on the catalog is planned, not built yet;
+  until then the link to the operator page stays.
 * **Operator pages** of modules are declared, and the server lists them for the operator; the
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
@@ -2310,8 +2309,7 @@ what is still planned or proposed. The reasons are recorded in
   catalog are assumptions until the kernel fixes them; the operator page's session and pages
   wait for the kernel.
 * **Proposed, not decided:** the
-  read-only page "<module> in this tenant"; tenant administrators installing from the Modules
-  page; for "Invite an agent", the validity period of an invitation, a list of the person's
+  read-only page "<module> in this tenant"; for "Invite an agent", the validity period of an invitation, a list of the person's
   agents and invitations with "Extend" and "Revoke", and a page around the dialog.
 
 ## The frame from registrations
