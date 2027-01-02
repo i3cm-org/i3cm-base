@@ -1807,13 +1807,14 @@ readable `parts`. The pickers therefore read the objects of each page in one bat
 entry (`displayNameOf` in `lib/display-name.js`), taking the first of these that gives a name:
 
 1. asked for a structure type of the kernel (`base:Room`, `base:Folder`, `base:Structure`, a
-   picker's `ref-type`): the readable `name` of `base:Structure`, so a room is "Room P", not the
+   picker's `ref-type`): the readable `name` of `base:Structure` (or of `base:Room` or
+   `base:Folder` where `base:Structure` carries none), so a room is "Room P", not the
    rule `Room { $name }` rendered with it; a module's room type asked for goes on to step 2 and
    keeps its own rule;
 2. the display name the object's answer gives a type, tried in this order: when no type or a
-   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`, `base:Account`,
-   `base:Carrier`) is listed or asked for, `base:Person` first (a person is named as a person,
-   whatever it was listed by) and then that type; when a module's type is asked for, that type
+   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`,
+   `base:AgentAccount`, `base:Account`, `base:Carrier`) is listed or asked for, `base:Person` first (a person is named as a person,
+   whatever it was listed by) and then that type; when any other type is asked for, that type
    first (its own rule, also at a person) and then `base:Person`; after both the types of the
    principals' kinds (`base:PersonAccount`, `base:Group`, `base:DroneAccount`; the holder picker
    lists `base:Carrier`). A type name is never taken. For a principal type, whose rule has the form

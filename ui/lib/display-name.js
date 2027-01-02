@@ -15,7 +15,7 @@
 // readable attributes) and the readable `parts`.
 
 const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 // a person is named as a person, whatever type it was listed by (its account, a module's type)
 const PERSON = "base:Person";
 // the types of the kinds of principals: an entry listed by a supertype (the holder picker lists
@@ -24,7 +24,7 @@ const KINDS = ["base:PersonAccount", "base:Group", "base:DroneAccount"];
 // the kernel's principal types: their rules have the form "word { $attribute }", so a single word
 // is the rule rendered without its attribute (see typeText); the person goes first when one of them
 // (or no type) is asked
-const PRINCIPALS = [...KINDS, "base:Account", "base:Carrier"];
+const PRINCIPALS = [...KINDS, "base:AgentAccount", "base:Account", "base:Carrier"];
 // the kernel's structure types: a room or folder is named by `base:Structure.name` when asked by one
 const STRUCTURES = ["base:Room", "base:Folder", "base:Structure"];
 
@@ -44,10 +44,11 @@ export function isTypeName(s, types = []) {
   return !!k && Array.isArray(types) && types.includes(k);
 }
 
-/** A text that may be shown as a name: not empty, not a type name, not an id (`ids`) or any UUID. */
+/** A text that may be shown as a name: not empty, not a type name, and containing neither an id
+ *  (`ids`) nor any UUID ("Room <uuid>" is no name). */
 function nameText(v, types, ids) {
-  const s = str(v).trim();
-  if (!s || UUID.test(s) || ids.includes(s.toLowerCase()) || isTypeName(s, types)) return "";
+  const s = str(v).trim(), low = s.toLowerCase();
+  if (!s || UUID.test(s) || ids.some((id) => low.includes(id)) || isTypeName(s, types)) return "";
   return s;
 }
 
@@ -91,7 +92,7 @@ export function partsName(obj) {
  * holder picker; steps 4 and 5 use the entry itself (the list's text, or a seats answer's holder).
  *
  * 1. Asked by a structure type (`base:Room`, `base:Folder`, `base:Structure`): the readable `name`
- *    of `base:Structure`.
+ *    of `base:Structure`, or of `base:Room` or `base:Folder` where `base:Structure` carries none.
  * 2. The display name the object's answer gives a type, in this order: with no type asked, or a
  *    principal type (PRINCIPALS), `base:Person` first, then the asked type; with another asked
  *    type, that type first, then `base:Person`; then the types of the principals' kinds
@@ -110,9 +111,11 @@ export function displayNameOf(x, { type = "", object = null } = {}) {
   const ids = [str(x.id).toLowerCase(), str(obj?.id).toLowerCase()].filter(Boolean);
   const ok = (v) => nameText(v, types, ids);
   if (asked.some((t) => STRUCTURES.includes(t))) {
-    const structure = (Array.isArray(obj?.parts) ? obj.parts : []).find((p) => p?.type === "base:Structure");
-    const n = ok(structure?.attributes?.name);
-    if (n) return n;
+    const parts = Array.isArray(obj?.parts) ? obj.parts : [];
+    for (const t of ["base:Structure", "base:Room", "base:Folder"]) {
+      const n = ok(parts.find((p) => p?.type === t)?.attributes?.name);
+      if (n) return n;
+    }
   }
   const shown = (obj && Array.isArray(obj.types) ? obj.types : []).filter((t) => t && typeof t === "object" && typeof t.type === "string");
   const parts = partsName(obj);

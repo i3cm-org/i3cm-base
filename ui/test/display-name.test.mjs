@@ -171,3 +171,27 @@ test("displayNameOf: a module's room type keeps the name of its own rule", () =>
   assert.equal(displayNameOf(lab, { type: "base:Room" }), "Raum P", "asked by base:Room: the structure's name");
   assert.equal(displayNameOf(lab), "Raum P", "no type asked: the parts");
 });
+
+test("displayNameOf: base:AgentAccount is a principal type; its rule without the login is a type text", () => {
+  const agent = { id: C, types: [{ type: "base:AgentAccount", implied: false, displayName: "Agent" }],
+    parts: [{ attributes: { purpose: "module tasks" }, type: "base:AgentAccount" }, { attributes: { key: "tasks:system" }, type: "base:Registered" }] };
+  assert.equal(displayNameOf({ id: C }, { type: "base:AgentAccount", object: agent }), "tasks:system");
+  assert.equal(displayNameOf({ id: C, displayName: "Agent" }, { type: "base:AgentAccount", object: agent }), "tasks:system");
+  const read = { ...agent, types: [{ type: "base:AgentAccount", implied: false, displayName: "Agent system" }] };
+  assert.equal(displayNameOf({ id: C }, { type: "base:AgentAccount", object: read }), "Agent system", "with the login readable the rule is the name");
+});
+
+test("displayNameOf and partsName: a text containing a UUID or the own id is no name", () => {
+  assert.equal(partsName({ id: R, parts: [{ type: "base:Structure", attributes: { name: `Raum ${R}` } }] }), "");
+  assert.equal(partsName({ id: R, parts: [{ type: "base:Structure", attributes: { name: `Raum ${FOREIGN}` } }] }), "", "any UUID");
+  assert.equal(displayNameOf({ id: A, displayName: `Zugang ${A}` }), "");
+  assert.equal(displayNameOf({ id: "c-1", displayName: "Zugang c-1" }), "", "the own id, also when it is no UUID");
+  assert.equal(displayNameOf({ id: A, types: [{ type: "base:PersonAccount", implied: false, displayName: `Zugang ${A.toUpperCase()}` }], parts: annaParts }), "Anna Arendt");
+});
+
+test("displayNameOf: a structure type asked reads the name at base:Room or base:Folder where base:Structure has none", () => {
+  const room = { id: R, types: [{ type: "base:Room", implied: false, displayName: "Room P" }], parts: [{ type: "base:Room", attributes: { name: "P" } }] };
+  assert.equal(displayNameOf({ id: R }, { type: "base:Room", object: room }), "P");
+  const folder = { id: X, types: [{ type: "base:Folder", implied: false, displayName: "Folder Q" }], parts: [{ type: "base:Structure", attributes: {} }, { type: "base:Folder", attributes: { name: "Q" } }] };
+  assert.equal(displayNameOf({ id: X }, { type: "base:Folder", object: folder }), "Q");
+});
