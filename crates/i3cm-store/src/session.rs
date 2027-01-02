@@ -1339,7 +1339,7 @@ impl Session {
 
     /// Check the end state, then commit (or roll back for a dry run).
     pub async fn finish(mut self, store: &Store, ctx: &mut Ctx, commit: bool) -> Result<OrderResult> {
-        // the agents of people this order deactivated or deleted go with them
+        // the agents of people this order deactivated (when it confirms `agents`) or deleted go with them
         if !self.state.freed.is_empty() {
             let freed: Vec<Uuid> = self.state.freed.iter().copied().collect();
             if let Err(e) = store.settle_agents(&mut self, ctx, &freed).await {

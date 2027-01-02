@@ -207,3 +207,16 @@ export const FORM_DE = {
   "(no name)": "(ohne Namen)", "(not readable)": "(nicht lesbar)",
   "Person": "Person", "Group": "Gruppe", "Drone": "Drohne", "Object": "Objekt",
 };
+
+// An invitation link before it is redeemed (lib/invite-offer.js).
+export const INVITE_DE = {
+  "Sign in this browser as {name}": "Diesen Browser als {name} anmelden",
+  "Sign in this browser": "Diesen Browser anmelden",
+  "Tenant: {tenant}": "Mandant: {tenant}",
+  "Sign in": "Anmelden",
+  "An invitation link signs in one browser. Continue only on a device of your own.": "Ein Einladungslink meldet einen Browser an. Mach nur auf einem eigenen Gerät weiter.",
+  "This browser is signed in already. Switch it to the invited account?": "Dieser Browser ist schon angemeldet. Zum eingeladenen Konto wechseln?",
+  "This browser is signed in already. Switch it to {name} in {tenant}?": "Dieser Browser ist schon angemeldet. Zu {name} in {tenant} wechseln?",
+  "This browser is signed in already. Switch it to {name}?": "Dieser Browser ist schon angemeldet. Zu {name} wechseln?",
+  "Too many sign-in attempts from this network. Wait a minute, then open the invitation link again.": "Zu viele Anmeldeversuche aus diesem Netz. Warte eine Minute und öffne dann den Einladungslink noch einmal.",
+};

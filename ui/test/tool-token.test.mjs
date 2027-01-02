@@ -83,13 +83,13 @@ test("an invitation opened over the page's address brings the person back to it"
   const change = frame.slice(frame.indexOf('window.addEventListener("hashchange"'), frame.indexOf("// the tab visible again"));
   assert.match(change, /if \(inv\) \{ const back = ev\.oldURL \? new URL\(ev\.oldURL\)\.hash : ""; return redeemInvite\(inv, toolTokenRequest\(back\) \? back : null\); \}/);
   const redeem = frame.slice(frame.indexOf("function redeemInvite("), frame.indexOf("function showSettings"));
-  assert.match(redeem, /start: \(\) => \{ restore\(\); return runStart\(\); \}/);
-  assert.match(redeem, /const refused = \(e\) => \{ restore\(\);/, "a refused invitation keeps the address");
-  assert.match(redeem, /if \(r\?\.declined\) restore\(\)/, "a declined one too");
+  // lib/invite-run.js calls it on the start, a refusal and a decline (test/invite-run.test.mjs)
+  assert.match(redeem, /return invites\.redeem\(secret, \{ restore: addressRestore\(back, \{ location, history \}\) \}\);/);
+  assert.match(frame, /start: \(\) => runStart\(\),/);
 });
 
 test("start and a changed address open the page before any other address", () => {
-  const start = frame.slice(frame.indexOf("async function start()"), frame.indexOf("const runStart"));
+  const start = frame.slice(frame.indexOf("async function start("), frame.indexOf("const runStart"));
   assert.ok(start.indexOf("toolTokenRequest(location.hash)") > 0 && start.indexOf("toolTokenRequest(location.hash)") < start.indexOf("openPageSafe(h.p"));
   const change = frame.slice(frame.indexOf('window.addEventListener("hashchange"'), frame.indexOf("// the tab visible again"));
   const at = change.indexOf("toolTokenRequest(location.hash)");

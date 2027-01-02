@@ -6,12 +6,39 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Added: `_writable('<type>')`, what the caller may write, as a filter criterion.** It holds where
+  the caller may write the type at the object as an order would: `write` on it where it is
+  attached, the right to attach it where not, not frozen, and with room protection as writing
+  applies it. It works in queries, lists, module code and named filters, with `and`, `or` and
+  `not()`. Feature `writable-filter` in `GET /v1/version`.
+- **Changed: a lock by filter asks for the filter's type.** It takes only objects where the caller
+  may write the filter's type (or attach it), or, where it is attached, a type it requires (the
+  document a processing type hangs on), or holds `derive` for derived texts; apart from derived
+  texts it leaves write-protected objects out. Write on another type of the object no longer counts. A drone that wrote only another type of the object gets no lock now:
+  give it `write` on the filter's type.
+- **Changed: deactivating a person leaves their agents working.** Until now the agents a person
+  invited were deactivated with the person. They now go on, so work an agent does for others does
+  not stop with its person. An order that confirms `agents` (`"confirm": ["agents"]`, or
+  `I3cm-Confirm: agents` on `PATCH /v1/objects/{id}`) switches them off with the person as before.
+  Deleting a person is unchanged, as are the agent accounts modules made for a person. Feature
+  `agents-keep-running` in `GET /v1/version`.
 - **Added: module code seats the person who asked without reading their account.** Module code
   acting as a module's carrier may now seat the person whose request started the operation, and
   take them off a seat, also where the carrier does not read that person's account. Until now
   `seat` and `unseat` answered `object.not_found` then, so a carrier had to read every account of
   the tenant to seat the person it was acting for. Other holders still need a read right, and
   seats filled by `grant` are unchanged. Feature `seat-requester` in `GET /v1/version`.
+- **Added: an invitation can be looked up without redeeming it.** `POST /v1/invitations/peek
+  {"secret"}` (feature `invitation-peek`) names whom an open device invitation signs in (account,
+  display name, tenant), so a user interface can redeem only on a click and a mail scanner opening
+  the link uses nothing up. Every other secret, a claim included, answers alike (404
+  `invitation.unknown`); it counts against the redeem limit. The bundled web interface still
+  redeems on opening for now.
+- **Fixed: a protection module code set or lifted held only for the handle that sent it.** After
+  an `order()` with `protect` or `unprotect`, the other handles of the same run (the caller's, or
+  a carrier impersonated before) still read and wrote with the old state, so writing through
+  them after a lift was refused with `room.protected`. Every handle of the run now acts with the
+  new state, as the documentation says.
 
 ## 0.13.0-beta.7 (2027-01-02)
 

@@ -91,8 +91,21 @@ and memberships, but its tokens are refused (`auth.account_inactive`) until `dea
 {"ops": [{"op": "update", "id": "<account id>", "types": {"base:PersonAccount": {"deactivated": true}}}]}
 ```
 
-Deactivating a person also deactivates the agents they invited. Switching the person on again does
-not switch the agents on: you or the person reactivate each one
+Deactivating a person leaves the agents they invited working: an agent keeps its own rights, so
+work it does for others does not stop with its person. To switch the agents off as well, confirm it
+in the same order, `"confirm": ["agents"]` (on `PATCH /v1/objects/{id}` the header
+`I3cm-Confirm: agents`):
+
+```json
+{"ops": [{"op": "update", "id": "<account id>", "types": {"base:PersonAccount": {"deactivated": true}}}],
+ "confirm": ["agents"]}
+```
+
+The confirmation counts in the order that switches the person off; for a person switched off
+already, revoke the agents (`DELETE /v1/agent-invitations/{id}`). If the account may be
+compromised, confirm `agents` right away: agents invited with it keep working otherwise.
+
+Switching the person on again does not switch such agents on: you or the person reactivate each one
 (`POST /v1/agent-invitations/{id}/reactivate`). An agent a person invited lies in the park room of
 `base`, so this update does not reach it; revoke it instead (`DELETE /v1/agent-invitations/{id}`).
 Deactivating or deleting a person also deactivates the agent accounts modules made for that person;
@@ -155,6 +168,13 @@ own in the web interface (Devices, "Create a sign-in link"). The last administra
 token cannot be revoked (`tenant.last_admin`). A deactivated or deleted account cannot be invited
 (`invitation.inactive`: activate it first); agent and drone accounts get tokens instead
 (`invitation.not_human`).
+
+A link is used up by the first browser that redeems it. Some mail filters open every link of a mail
+in a real browser before the person sees it. The kernel lets a user interface show whom a link signs
+in and redeem it only on a click (kernel feature `invitation-peek`); the bundled web interface still
+redeems a link when it opens. If a link is reported as already
+used although the person never clicked it, look at the person's devices (`GET /v1/devices?account=<id>`),
+revoke the one they do not know (`DELETE /v1/devices/{id}`), and send a new invitation.
 
 ### A tenant the operator created for you
 
@@ -228,8 +248,9 @@ holds. You can end any of its assignments (`DELETE /v1/assignments/{id}`), add o
 **A copy does not follow the person.** When you take a right from a person (an assignment ends,
 they leave a group), their agents keep it; the person's list and yours (`?person=`) show
 `copyWider`. End the agent's assignments yourself or revoke the agent. Rights the person gains
-never reach an agent. Only deactivating or deleting the person stops the agents at once; deleting
-also ends their copied assignments and marks the record `personDeleted`. After a module update the
+never reach an agent. Only deleting the person, or deactivating them with `"confirm": ["agents"]`,
+stops the agents at once; deleting also ends their copied assignments and marks the record
+`personDeleted`. After a module update the
 module sync names each agent whose copied profile now carries `grant` and so gives it nothing.
 Details: [API](../developer/api.md#agents-a-person-invites) and
 [profiles and rights](profiles-and-rights.md#agents-people-invite).

@@ -18,7 +18,45 @@ is no build step and no server-side rendering. Deploying is copying the director
   and is not cleared before the answer. Confirmed, the frame first clears everything of the previous
   account (list of pages, page or node shown, tree, menus, module state) and shows the loading
   screen, then redeems the invitation and starts for the new account; a refusal shows the sign-in
-  screen with the error. Declined, nothing is redeemed and a running app stays as it is. A token
+  screen with the error. Declined, nothing is redeemed and a running app stays as it is. With a
+  kernel that names the feature `invitation-peek` in `GET /v1/version`, the frame redeems only
+  after a click, so that a mail scanner opening the link in a real browser uses nothing up: it
+  first asks `POST /v1/invitations/peek` whom the invitation signs in and shows the page "Sign in
+  this browser as <name>" with the tenant (`displayName`, `tenant.name`), a `main` landmark whose
+  heading takes the focus, and one button; only the click redeems. A secret that does not begin
+  with `inv_` (a claim) is not looked up and gets the page without a name. The version is read by the
+  frame's one reader of features (`ui/lib/features.js`, with its time limit); if it cannot be read
+  (no answer, an error status, no JSON, the time limit), the invitation is not looked up and the
+  page is shown without a name: again only the click redeems. Only a version read that lacks the
+  feature redeems at once, as before. A refused look-up (`invitation.unknown` for every secret
+  that is not an open device invitation; 404, 429, 503 or no answer) shows the error before
+  anything is cleared: on the sign-in screen when the browser is not signed in; a browser signed
+  in (`GET /v1/me` succeeds) starts the app as usual and shows the error in its bar, as does a
+  running app. Too many attempts (429 `invitation.rate_limited`) have a text of their own. The
+  error in the bar goes with the next view opened (an address, a page button, a node chosen in
+  the tree, the search hits; a node chosen in a page's own tree keeps the page and the error) and with an invitation redeemed later; if the start of the signed-in
+  browser fails, the error stands on the sign-in screen after the start's error. A
+  browser signed in already is asked as before, the question naming the invited person and
+  tenant. Name and tenant are shown as text only: control characters (line breaks, C0 and C1,
+  bidirectional marks and overrides) are taken out, and each value is isolated (`<bdi>` on the
+  page, U+2068 … U+2069 in the question), so that a name written right to left cannot reorder
+  the text around it. Leaving the page without the click keeps nothing: the secret was only in
+  memory, and the page is emptied when the session ends. A newer link takes over from an
+  invitation still running, in any step: the older one shows and redeems nothing more, its page
+  gives way to the loading screen (a running app stays), and a start still running does not
+  cover the new page; while that page waits for the click, a 401 of the start does not cover it
+  either (the session is cleared, the page stays), after the click it shows the sign-in screen as
+  usual. The address of a tool the older link had replaced comes back after the newer one, unless
+  that replaced one of its own. The older link's secret is dropped as soon as the newer one takes
+  over, also while its redeem still runs. A redeem already sent is not taken back: the newer link waits for its answer (at most
+  ten seconds) before it asks `GET /v1/me`, so that it sees the session that answer may set and
+  asks before it switches. Should the server still answer 409 `invitation.session_active` (the
+  browser was signed in meanwhile, in another tab, say), the frame asks as for a browser signed in
+  already: declined, the app starts with the session it has; confirmed, the session is cleared
+  and the invitation redeemed with `"replace": true`. If an invitation was used up by another device after all, an
+  administrator lists the account's devices with `GET /v1/devices?account=<id>`, revokes that
+  device with `DELETE /v1/devices/{id}` and sends a new invitation; the frame's page "Devices"
+  shows only the devices of the signed-in account. A token
   (`i3cm-server create-token`, `POST /v1/tokens`) can be pasted on the sign-in screen instead
   (operators, tests); it is kept in the page's memory only, not in any storage, and is gone with a
   reload; the field is emptied when the session ends. Every API call of the frame carries
@@ -35,8 +73,7 @@ is no build step and no server-side rendering. Deploying is copying the director
   them; links,
   "Open", `open(id)` and the buttons and entries of pages set the address and so add one, and
   Back returns to the view before. The page New… has no address.
-* **Components:** the frame currently uses Fluent 2 Web Components (`@fluentui/web-components`;
-  the choice of the library is not final), themed with
+* **Components:** the frame uses Fluent 2 Web Components (`@fluentui/web-components`), themed with
   `@fluentui/tokens`. `config.json` sets `apiBase` (empty: same origin), `appName` and
   `brandColor`; the brand ramp of the theme is derived from that colour. Light and dark follow
   the system at first; the switch in the person menu ("Dark"/"Light") is kept in `sessionStorage`
@@ -442,8 +479,9 @@ installation. Tested in `ui/test/features.test.mjs`.
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
 activates them. The frame opens it as its page **Modules** (`#p=_/modules`, under
 **Administration**; see [Pages](#pages)), in the place of the detail pane. Installing further
-modules from the registry is not in the frame: the console links to the operator page (below),
-where the same component runs with `mode="operator"`.
+modules from the registry is not in the frame yet (planned, see
+[Pages by level](#pages-by-level)): the console links to the operator page (below), where the
+same component runs with `mode="operator"`.
 
 Planned from 0.12.x: the console also shows links to a module's administration views,
 documentation and changelog, and every person gets a page of their own with the modules they see
@@ -2472,12 +2510,15 @@ what is still planned or proposed. The reasons are recorded in
   settings form themselves (see [Administration and My settings](#administration-and-my-settings)).
   Until then, and for anything beyond the form, a module's page uses its own component on these
   routes. Secrets do not belong in settings.
-* **Module console** (see also [The two pages Modules](#the-two-pages-modules)): the Modules page shows, in three parts that load and fail on their own, the
-  installed modules with activation (as today, the only place of activation), the installations
-  of the tenant as objects with their state and next step (requested, fetching, waiting for a
-  restart, syncing, active, failed), and the catalog of what the operator offers, also as
-  objects; "Install…" is offered once it is decided who may install. The link to the operator
-  page stays until the installation path is settled.
+* **Module console** (see also [The two pages Modules](#the-two-pages-modules)), planned, not
+  built beyond the first part: the Modules page shows, in three parts that load and fail on
+  their own, the installed modules with activation (built; the only place of activation), the
+  installations of the tenant as objects with their state and next step (requested, fetching,
+  waiting for a restart, syncing, active, failed), and the catalog of what the operator offers,
+  also as objects. Tenant administrators install modules there with "Install…" on the catalog;
+  holders of `base:installer` may install too (through the API: the server lists the Modules
+  page only for tenant administrators). Until that is built, the link to the operator page
+  stays.
 * **Operator pages** of modules are declared, and the server lists them for the operator; the
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
@@ -2505,13 +2546,11 @@ what is still planned or proposed. The reasons are recorded in
   from the browser, with a confirmation page code cannot give, is open. The frame has no pane
   component of its own: the module brings it
   ([0030](../decisions/0030-direct-operations-and-agent-panes-through-their-module.md)).
-* **Not decided yet:** the answer formats of the user administration, the installations and the
-  catalog are assumptions until the kernel fixes them; the operator page's session and pages
-  wait for the kernel.
-* **Proposed, not decided:** the
-  read-only page "<module> in this tenant"; tenant administrators installing from the Modules
-  page; for "Invite an agent", the validity period of an invitation, a list of the person's
-  agents and invitations with "Extend" and "Revoke", and a page around the dialog.
+* **Not decided yet:** the answer formats of the user administration are assumptions until the
+  kernel fixes them; the operator page's session and pages wait for the kernel.
+* **Proposed, not decided:** the read-only page "<module> in this tenant"; for "Invite an
+  agent", the validity period of an invitation, a list of the person's agents and invitations
+  with "Extend" and "Revoke", and a page around the dialog.
 
 ## The frame from registrations
 

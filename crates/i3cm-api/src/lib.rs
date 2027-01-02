@@ -317,6 +317,7 @@ struct Mods {
 pub const FEATURES: &[&str] = &[
     "agent-invitations",
     "agent-panes",
+    "agents-keep-running",
     "assignment-move",
     "audit-token",
     "blockers",
@@ -336,6 +337,7 @@ pub const FEATURES: &[&str] = &[
     "host-trust-audit",
     "install-dry-run",
     "install-objects",
+    "invitation-peek",
     "keys-by-prefix",
     "keys-reload",
     "link-replace",
@@ -359,6 +361,7 @@ pub const FEATURES: &[&str] = &[
     "tenant-time",
     "ui-pages",
     "weak-references",
+    "writable-filter",
 ];
 
 /// The API with the WebAssembly runtime for module operations and hooks.
@@ -660,6 +663,7 @@ fn base_router(store: Store) -> Router {
         .route("/v1/agent-invitations/{id}/assignments/{a}", delete(agents::remove))
         .route("/v1/invitations", post(session::invite).get(session::invitations))
         .route("/v1/invitations/redeem", post(session::redeem))
+        .route("/v1/invitations/peek", post(session::peek))
         .route("/v1/invitations/{id}", delete(session::revoke_invitation))
         .route("/v1/devices", get(session::devices))
         .route("/v1/devices/{id}", delete(session::revoke_device))
@@ -1466,6 +1470,18 @@ async fn default_views_batch(State(s): State<Store>, h: HeaderMap, Json(b): Json
     Ok(resp)
 }
 
+/// What the caller confirms in advance (`I3cm-Confirm: save-conflicts`, `agents`), as `confirm`
+/// of an order.
+fn confirmed(h: &HeaderMap) -> Vec<String> {
+    h.get_all("i3cm-confirm")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 async fn update(
     State(s): State<Store>,
     h: HeaderMap,
@@ -1473,19 +1489,13 @@ async fn update(
     Query(d): Query<DryRun>,
     Json(b): Json<UpdateBody>,
 ) -> R<Json<Value>> {
-    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }], ..Default::default() }).await
+    let confirm = confirmed(&h);
+    run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Update { id: id.to_string(), types: b.types }], confirm, ..Default::default() })
+        .await
 }
 
 async fn remove(State(s): State<Store>, h: HeaderMap, Path(id): Path<Uuid>, Query(d): Query<DryRun>) -> R<Json<Value>> {
-    // what the caller confirms in advance (`I3cm-Confirm: save-conflicts`), as `confirm` of an order
-    let confirm: Vec<String> = h
-        .get_all("i3cm-confirm")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect();
+    let confirm = confirmed(&h);
     run(&s, &h, Order { dry_run: d.dry_run, ops: vec![Op::Delete { id: id.to_string() }], confirm, ..Default::default() }).await
 }
 

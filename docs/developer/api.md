@@ -153,7 +153,7 @@ the ones marked "operator" ([configuration](../operator/configuration.md)).
 | failures in a row before a generator rests (`FAILURES_TO_REST`) | 3 | a broken routine must not fail forever | — (state `resting`, a notice) |
 | run of a generator | like an order of module code: 10 s, depth 16 | | `module.timeout`, `module.depth` |
 | lifetime of an invitation (`INVITE_TTL_HOURS`, `INVITE_TTL_MAX_HOURS`) | 72 hours by default, at most 30 days (`ttl` in hours) | misuse of forwarded links | `invitation.bad_ttl` |
-| attempts to redeem invitations (`REDEEM_PER_ADDRESS`, `REDEEM_PER_INSTANCE`) | 10 per minute per address, 100 per minute per instance | guessing, overload | 429 `invitation.rate_limited` |
+| attempts to redeem or look up invitations (`REDEEM_PER_ADDRESS`, `REDEEM_PER_INSTANCE`; `peek` and `redeem` count together) | 10 per minute per address, 100 per minute per instance | guessing, overload | 429 `invitation.rate_limited` |
 | devices per account (`DEVICES_MAX`) | 20 | overview | `device.too_many` |
 | device token (`DEVICE_TTL_DAYS`) | lapses after 90 days without use, at most 1 year | lost devices | `auth.unused_token`, `auth.expired_token` |
 | device name (`DEVICE_NAME_MAX`) | 100 characters | | `device.bad_name` |
@@ -181,6 +181,9 @@ short: an operation holds what it locked until its order ends.
 `"confirm": ["save-conflicts"]` confirms in advance that deleting an account in this order ends
 its open save conflicts; without it such a delete answers 409 `account.open_save_conflicts` (see
 [Save conflicts](#save-conflicts)). The hooks the order runs do not confirm with it.
+
+`"confirm": ["agents"]` deactivates the agents a person invited together with a person the order
+deactivates, also one its hooks deactivate (see [Agents a person invites](#agents-a-person-invites)).
 
 `{"op": "hold", "id": "<id>"}` locks an object until the order ends without writing it: no
 version, no `_changedAt`, the object does not count as written, and no hook runs. Orders that
@@ -259,7 +262,15 @@ members of the window only. `n` bounds the objects held only while their order k
 are: an object created later or changed to rank higher overtakes one already locked, and both are
 then held. Locking needs write on the object, or read on it and `derive` (so
 a worker that writes derived texts can lock a frozen object), or read on it and create on a type
-that can be attached to it and is not attached yet. A lock by filter on a processing type leaves
+that can be attached to it and is not attached yet. A lock by filter (kernel feature
+`writable-filter`) asks for the filter's own type: it takes an object only where the caller may
+write that type there as [`_writable`](#writable) says (or attach it where it is not attached), or,
+where the type is attached, write a type it requires (the document a processing type hangs on), or
+read the object and hold `derive` on one of its types (derived texts are free under protection, so
+this also takes a write-protected object). Write on another type of the object does not count, and
+otherwise a write-protected object is left out. A delegated account locks as with a list of ids. A frozen object is taken as before; a filter that
+names `_frozen = false` or `_writable('<type>')` leaves it out. Name `_writable('<type>')` in the
+filter itself, so that the same filter without a lock finds what the lock would take. A lock by filter on a processing type leaves
 out objects with an open failure of it or waiting for their next attempt
 ([Failures of processing work](#failures-of-processing-work)). A lock by filter takes frozen objects like any other; name
 `_frozen = false` in the filter to leave them out. The answer
@@ -991,7 +1002,7 @@ as a redemption code) keeps only a marker: a repeat with its key answers
 | `GET /v1/tokens`, `DELETE /v1/tokens/{id}` | list (without secrets; `current` marks the token of the request, `purpose` a personal tool's), revoke |
 | `GET /v1/metrics` | requests served by this server process; placements written by rules and parts following their wholes (`placementMovements`) |
 | `GET /health` | liveness, no token; always 200 while the server runs, `text/plain` body `ok`. `GET /health?format=json` answers `application/json` with counts from the server's memory: `failed`, the tenants whose last sync in this process failed as a whole or left a module held (until a later sync of the tenant succeeds), and while the start's module sync runs `syncing` with the tenants of that pass `done`, `waiting` and `failed` (`{"status": "ok", "failed": 0, "syncing": {"done": 3, "waiting": 9, "failed": 0}}`); no tenant names |
-| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `hook-report`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `object-protected-by`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kind-later`, `room-kinds`, `room-protect`, `seat-adopt`, `seat-requester`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `object-protected-by`: `protectedBy` on an object's answer, the protected room that keeps it from being written ([Protected rooms](#protected-rooms)); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `seat-requester`: module code acting as a carrier seats and unseats the person whose request started the operation without reading their account ([Seats](#seats)); `room-kind-later`: the carrier of a kind's module gives a room it created itself, and that has no kind yet, that kind also outside a lifecycle hook, from an operation or a schedule ([types](types.md#room-kinds-and-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `hook-report`: the answer of a module's `activate` or `upgrade` hook may carry a `report`, which the kernel logs and puts into the sync report at the module's entry, see [Lifecycle hooks](modules.md#hook-reports); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion)), no token |
+| `GET /v1/version` | version, source revision and `features` (what this kernel offers: `agent-invitations`, `agent-panes`, `agents-keep-running`, `assignment-move`, `audit-token`, `blockers`, `cli-audit`, `cli-json`, `cli-out`, `clone`, `db-url-file`, `events`, `failures`, `folder-supertype`, `folders`, `get-with`, `hook-report`, `host-objects`, `host-room-protection`, `host-trust-audit`, `install-dry-run`, `install-objects`, `invitation-peek`, `keys-by-prefix`, `keys-reload`, `link-replace`, `list-search`, `module-agents`, `module-list`, `module-transactions`, `object-protected-by`, `operator-tenant`, `pane-typed`, `personal-tool-tokens`, `query-room`, `redact`, `room-kind-later`, `room-kinds`, `room-protect`, `seat-adopt`, `seat-requester`, `seats`, `solo-http`, `tenant-time`, `ui-pages`, `weak-references`, `writable-filter`; `room-protect`: rooms protected against writing ([Protected rooms](#protected-rooms)); `object-protected-by`: `protectedBy` on an object's answer, the protected room that keeps it from being written ([Protected rooms](#protected-rooms)); `folders`, `room-kinds`, `seats`: [folders](#folders), room kinds and seats ([types](types.md#room-kinds-and-seats)); `seat-adopt`: the order operation `adopt` ([modules](modules.md#groups-become-seats)); `seat-requester`: module code acting as a carrier seats and unseats the person whose request started the operation without reading their account ([Seats](#seats)); `room-kind-later`: the carrier of a kind's module gives a room it created itself, and that has no kind yet, that kind also outside a lifecycle hook, from an operation or a schedule ([types](types.md#room-kinds-and-seats)); `get-with`: module code has `get-with`, `get` with a choice of reference ends, see [Module code](modules.md#module-code-webassembly); `hook-report`: the answer of a module's `activate` or `upgrade` hook may carry a `report`, which the kernel logs and puts into the sync report at the module's entry, see [Lifecycle hooks](modules.md#hook-reports); `host-room-protection`: module code has `room-protection`, a room's protection as `GET /v1/rooms/{id}` answers it, see [Module code](modules.md#module-code-webassembly); `invitation-peek`: `POST /v1/invitations/peek` names whom an invitation signs in without redeeming it ([Sessions in the browser](#invitation-peek)); `install-dry-run`: installs take `?dry_run=true` ([Catalog and installs](#catalog-and-installs), [operator](../operator/tenants-and-modules.md#installing-modules)); `link-replace`: `link` takes `"replace": true` ([References, rights and deletion](#references-rights-and-deletion)); `folder-supertype`: a new version of a module may make a type with objects a folder type ([types](types.md#late-folder-types)); `query-room`: `query` of module code takes the filter key `room` ([Module code](modules.md#module-code-webassembly)); `list-search`: lists take the [search slot](#search-slot-of-lists) `q` and `prefix`; `blockers`: references protect their target (`object.referenced`, `GET /v1/objects/{id}/blockers`, `blockers` in module code, see [References, rights and deletion](#references-rights-and-deletion)); `pane-typed`: typing into an agent's pane needs `write` on the pane type the module declares only, see [Panes of agents](#panes-of-agents); `personal-tool-tokens`: `POST /v1/tokens` takes `purpose` `personal-tool`, `GET /v1/tokens` marks the token of the request with `current`, and a module's carrier gets no token (see [Tokens](#tokens)); `assignment-move`: a module's carrier, through the module's code, moves an assignment of the module's own profile beyond its own rights and the new one names the old room in `movedFrom`, see [moving assignments](modules.md#moving-assignments); `weak-references`: a reference marked `@weak` protects no target, its links end with the target, see [References, rights and deletion](#references-rights-and-deletion); `writable-filter`: the filter criterion `_writable('<type>')` and locks by filter that ask for the filter's type, see [Filters](#writable) and [Locks](#locks)), no token |
 | `GET /v1/objects/{id}/eval?expr=` | evaluate a path (FHIRPath, profile views) on an object |
 | `GET /v1/aspects` | aspects |
 | `GET /v1/aspects/{aspect}/children?node=&after=&limit=` | children of a node; empty `node` is the entry; `limit` 1 to 1000, default 1000. Every listing pages by key: the header `I3cm-Next` is an opaque cursor; page with `after=<I3cm-Next>`, passed back unchanged, and stop when the header is absent (the last page may be empty). Do not use the last node of the page: objects the caller cannot read are left out after paging, so a short or empty page is not the end. A cursor the listing does not hold is `400 after.unknown`; a listing that is built anew per request (the children of an object, a folder) may skip or repeat one entry when it changed between two pages. `offset` (short listings) is ignored when `after` is given; send only one. `q` and `prefix`: the [search slot](#search-slot-of-lists): only the object nodes whose object it finds, in the order of the listing; groups and files are not found; `offset` counts the nodes found (at most 5,000 nodes are read per request, see there) |
@@ -1173,6 +1184,21 @@ hooks. It translates into SQL; what does not translate is refused when the catal
   only in queries of a caller who holds `hide` somewhere (others get 400
   `query.hidden_needs_right`), not in named filters of the catalog (`path.hidden_in_catalog`), and
   useful only together with `?hidden=true` (see [Hiding](#hiding));
+* <a id="writable"></a>`_writable('<type>')` (kernel feature `writable-filter`): the caller may write
+  the type at the object as an order would. Where the type is attached, that is `write` on it; where
+  it is not, the right to attach it (`create`, `grant` for the types that decide rights). A frozen
+  object is not writable. Room protection counts as in writing: the right counts only through
+  placements outside protected rooms; a protected room itself is not writable, and neither is an
+  object with a placement in a protected area and no own placement outside them (see
+  [Protected rooms](#protected-rooms)). An object carrying a subtype carries the type. Attaching
+  counts only where an attach would take the type (not abstract, no room or assignment, the hosts
+  it requires there); types the module sync manages, failure types and save-conflict cases are
+  writable for nobody but the kernel. The type is one
+  the entry type carries (itself, a supertype) or one that can be attached to it, qualified or by
+  its local name (`path.unknown_writable` otherwise). It works in every search (queries, lists,
+  module code's `query`, named filters) and combines with `and`, `or` and `not()`. It depends on
+  the caller, so a filter bound to hooks or events, and the `where` of a filter with `first`,
+  cannot use it (`filter.not_bindable`, `filter.bad_first`);
 * the object itself: `_id = %me` (the object is the caller's account or one of its groups),
   `_createdBy = %me` (created by the caller), `_createdAt` compared like a date-time
   (`_createdAt > today() - 30 days`);
@@ -1621,7 +1647,8 @@ protect is `object.not_found`. An object that is no room is `room.unknown`, the 
 nothing. Each change writes an audit line (`protect` or `unprotect`, the room as target) and no
 version of the room; the order takes a transaction number as for [hiding](#hiding). The rest of
 the order, its hooks included, acts with the new state at once; module code that protects or
-lifts in an `order()` call acts with the new state in its later calls of the same run, and reads
+lifts in an `order()` call acts with the new state in its later calls of the same run, on every
+handle of the run (the caller's, and carriers impersonated before or after), and reads
 it with `room-protection` (WIT 0.13.0, feature `host-room-protection`), which answers as
 `GET /v1/rooms/{id}`. `GET /v1/rooms/{id}` answers a caller who reads the room or holds `protect`
 at it (a module's carrier on the module's own rooms, whose room objects it does not read); a room
@@ -2807,6 +2834,19 @@ browser gets a token of its own for that device, kept as a cookie the page canno
 - `GET /v1/invitations` lists the caller's invitations (an administrator: all of the tenant) with
   `state` (`open`, `used`, `revoked`, `expired`), never the secret; `DELETE /v1/invitations/{id}`
   revokes an open one.
+- <a id="invitation-peek"></a>`POST /v1/invitations/peek {"secret"}` (kernel feature
+  `invitation-peek`) needs no token but the header `X-I3cm-Request: 1` and says whom an open device
+  invitation signs in, without redeeming it: `{"account", "displayName", "tenant": {"id", "name"}}`
+  (`displayName`: first and last name of the account's person, else its login). A user interface
+  shows it and redeems only on a click, so a mail scanner that opens the link in a real browser
+  uses nothing up. Every other secret (unknown, used, revoked, expired, an agent's invitation, one
+  for an account that is deactivated, deleted or no person account) answers alike with 404
+  `invitation.unknown`. A claim is not looked up and answers the same, though it redeems: a user
+  interface offers redeeming without a name for a secret that does not begin with `inv_`. A tenant
+  still syncing answers 503 `tenant.syncing`; the device limit shows only on redeeming
+  (`device.too_many`). It counts against the same limit as redeeming (429
+  `invitation.rate_limited`). Like redeeming, it works with a stale device cookie and for delegated
+  accounts, and on a single-user installation only from this machine.
 - `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
   `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
   `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A claim (a secret
@@ -2929,7 +2969,9 @@ of both): the person lost a right after the invitation. `wider` lists the agent'
 cause it; the person shortens the copy or leaves it. A new right of the person never reaches the
 agent.
 
-**The person's account.** Deactivating the person deactivates their agents (their assignments stay;
+**The person's account.** Deactivating the person leaves their agents working, unless the order
+confirms `"confirm": ["agents"]` (`I3cm-Confirm: agents` on `PATCH /v1/objects/{id}`, kernel feature
+`agents-keep-running`): then the agents are deactivated with the person (their assignments stay;
 reactivating the person does not reactivate them). Deleting the person leaves the agents
 deactivated, ends their `agentCopy` assignments and sets the record to `personDeleted`; the record
 and the agent keep naming the person. A person who loses `base:agentInviter` keeps their agents
