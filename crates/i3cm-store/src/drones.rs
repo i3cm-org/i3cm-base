@@ -1654,7 +1654,7 @@ impl Store {
         if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
             let e = BaseError::invalid(
                 "filter.not_bindable",
-                "events need a filter without %me, now(), today(), paths over references or first",
+                "events need a filter without %me, _writable, now(), today(), paths over references or first",
             )
             .with("filter", n)
             .with("reason", why);

@@ -740,7 +740,7 @@ fn check_hook(m: &Model, module: &str, h: &crate::catalog::HookDef) -> Result<()
             if let Some(why) = if def.first.is_some() { Some("first") } else { f.not_bindable() } {
                 return Err(err(
                     "filter.not_bindable",
-                    "a filter of a hook may not use %me, now(), today(), paths over references or first",
+                    "a filter of a hook may not use %me, _writable, now(), today(), paths over references or first",
                 )
                 .hint("bind a state filter on the object's own attributes; time-driven work belongs to a generator")
                 .with("module", module)

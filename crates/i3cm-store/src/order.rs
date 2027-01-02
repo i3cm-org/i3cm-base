@@ -529,7 +529,7 @@ pub(crate) fn create_art(t: &str) -> Art {
 }
 
 /// Art needed to change a type part: `grant` for the types of [`GRANT_TYPES`].
-fn write_art(t: &str) -> Art {
+pub(crate) fn write_art(t: &str) -> Art {
     if GRANT_TYPES.contains(&t) { Art::Grant } else { Art::Write }
 }
 

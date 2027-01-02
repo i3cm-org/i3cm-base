@@ -85,6 +85,23 @@ fn model() -> Model {
             "attributes": [], "requires": {"mode": "any", "types": ["rp:Card"]}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
         .unwrap(),
     );
+    // a subtype of documents, and pages: parts of a document, written through it
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Memo", "ns": "rp", "local": "Memo", "abstract": false, "extends": "rp:Doc",
+            "attributes": [], "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.types.push(
+        serde_json::from_value(json!({"name": "rp:Page", "ns": "rp", "local": "Page", "abstract": false, "extends": null,
+            "attributes": [{"name": "n", "vt": {"kind": "string"}, "required": false, "list": false, "indexed": false, "unique": false}],
+            "requires": {"mode": "any", "types": []}, "imprintsOn": [], "brings": [], "content": null, "textTypes": []}))
+        .unwrap(),
+    );
+    c.references.push(
+        serde_json::from_value(json!({"name": "rp:Page.doc", "holder": {"type": "rp:Page", "end": "doc", "min": 0, "max": 1},
+            "target": {"type": "rp:Doc", "end": "pages", "min": 0, "max": null}, "partOf": true, "mutual": false, "ordered": false}))
+        .unwrap(),
+    );
     for (name, end, back, part, mutual) in [("rp:Doc.whole", "whole", "parts", true, false), ("rp:Doc.see", "see", "seenBy", false, true)] {
         c.references.push(
             serde_json::from_value(json!({"name": name, "holder": {"type": "rp:Doc", "end": end, "min": 0, "max": 1},
@@ -110,6 +127,7 @@ fn model() -> Model {
                 {"name": "rp:editor", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["rp:Doc", "base:Room"]}]},
                 {"name": "rp:all", "rights": [{"sign": "+", "art": ["*"], "types": ["*"], "room": "root"}]},
                 {"name": "rp:annotator", "rights": [{"sign": "+", "art": ["read", "create"], "types": ["rp:Card", "rp:Note", "base:Room"], "room": "root"}]},
+                {"name": "rp:groupWriter", "rights": [{"sign": "+", "art": ["read", "write"], "types": ["base:Group"], "room": "root"}]},
                 {"name": "rp:keeper", "rights": [{"sign": "+", "art": ["read", "protect"], "types": ["base:Room"]}]},
                 {"name": "rp:sys", "assign": "account", "rights": [
                     {"sign": "+", "art": ["read", "write", "create", "delete"], "types": ["rp:Doc", "base:Room"], "room": "desk"},
@@ -1003,4 +1021,97 @@ async fn a_freeze_checks_parts_by_the_protection_at_the_freeze_and_at_the_end() 
     assert_eq!(env.protect(&env.admin, a).await.0, 200);
     let e = env.admin.order(&one(|o| o.freeze(w3))).await.unwrap_err();
     assert_protected(e, a, "freeze", "a part protected throughout");
+}
+
+impl Env {
+    /// The ids of type `t` the caller lists with filter `w`, sorted.
+    async fn ids_where(&self, c: &Client, t: &str, w: &str) -> Vec<Uuid> {
+        let q = i3cm_client::ListQuery { where_: Some(w.to_string()), limit: Some(200), ..Default::default() };
+        let mut v: Vec<Uuid> = c.list(t, &q).await.unwrap_or_else(|e| panic!("{w}: {e}")).into_iter().map(|s| s.id).collect();
+        v.sort();
+        v
+    }
+}
+
+fn sorted(mut v: Vec<Uuid>) -> Vec<Uuid> {
+    v.sort();
+    v
+}
+
+/// `_writable('<type>')`: what the caller may write as an order would, by the rights on the
+/// type named, not frozen, and with the protection as writing applies it (placement by placement).
+#[tokio::test]
+async fn writable_follows_rights_freezing_and_protection() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let b = env.room(env.root, "b").await;
+    let o2 = env.room(env.root, "o2").await;
+    let da = env.doc(a, "da").await;
+    let db = env.doc(b, "db").await;
+    let frozen = env.doc(a, "frozen").await;
+    let both = env.doc(a, "both").await;
+    env.admin.order(&one(|o| o.place(both, o2).freeze(frozen))).await.unwrap();
+    let (_, ed) = env.person("ed", &[("rp:editor", a), ("rp:reader", b), ("rp:editor", o2)]).await;
+    let (_, via_a) = env.person("va", &[("rp:editor", a)]).await;
+    let w = "_writable('rp:Doc')";
+    assert_eq!(env.ids_where(&ed, "rp:Doc", w).await, sorted(vec![da, both]), "write on Doc, not frozen");
+    assert_eq!(env.ids_where(&ed, "rp:Doc", &format!("not({w})")).await, sorted(vec![db, frozen]));
+    assert_eq!(env.ids_where(&ed, "rp:Doc", "_writable('Doc') and title = 'da'").await, vec![da], "local name, combined");
+    assert_eq!(env.ids_where(&via_a, "rp:Doc", w).await, sorted(vec![da, both]));
+    // protected: `da` goes; `both` stays for whoever writes it through its other room, not for
+    // whoever reaches it only through the protected one
+    assert_eq!(env.protect(&env.admin, a).await.0, 200);
+    assert_eq!(env.ids_where(&ed, "rp:Doc", w).await, vec![both]);
+    assert_eq!(env.ids_where(&via_a, "rp:Doc", w).await, Vec::<Uuid>::new());
+    // the protected room itself is not writable, its name not either
+    assert_eq!(env.ids_where(&env.admin, "base:Room", "_writable('base:Room') and name = 'a'").await, Vec::<Uuid>::new());
+    assert_eq!(env.ids_where(&env.admin, "base:Room", "_writable('base:Room') and name = 'b'").await, vec![b]);
+    // the answers agree with writing itself
+    ed.order(&one(|o| o.update(both, json!({"rp:Doc": {"title": "both2"}})))).await.unwrap();
+    assert!(via_a.order(&one(|o| o.update(both, json!({"rp:Doc": {"title": "x"}})))).await.is_err());
+    assert_eq!(env.unprotect(&env.admin, a).await.0, 200);
+    assert_eq!(env.ids_where(&via_a, "rp:Doc", w).await, sorted(vec![da, both]));
+
+    // a type not attached yet: the right to attach it; attached: write on it
+    let c1 = env.admin.order(&one(|o| o.create("c", Some(a), json!({"rp:Card": {"title": "c1"}})))).await.unwrap().created["c"];
+    let c2 =
+        env.admin.order(&one(|o| o.create("c", Some(a), json!({"rp:Card": {"title": "c2"}, "rp:Note": {}})))).await.unwrap().created["c"];
+    let (_, ann) = env.person("ann", &[("rp:annotator", env.root)]).await;
+    assert_eq!(env.ids_where(&ann, "rp:Card", "_writable('rp:Note')").await, vec![c1], "may attach, may not write an attached one");
+    assert_eq!(env.ids_where(&ann, "rp:Card", "_writable('rp:Card')").await, Vec::<Uuid>::new(), "no write on Card");
+    let _ = c2;
+    // a type neither carried nor attachable is refused
+    let q = i3cm_client::ListQuery { where_: Some("_writable('rp:Note')".into()), ..Default::default() };
+    let e = env.admin.list("rp:Doc", &q).await.unwrap_err();
+    assert_eq!(refusal(e).1, "path.unknown_writable");
+}
+
+/// `_writable` through a whole under a protection elsewhere, on a subtype, and on a type whose
+/// writing needs `grant`.
+#[tokio::test]
+async fn writable_through_wholes_subtypes_and_grant_types() {
+    let env = env().await;
+    let a = env.room(env.root, "a").await;
+    let elsewhere = env.room(env.root, "elsewhere").await;
+    let closed = env.room(env.root, "closed").await;
+    let d = env.doc(a, "d").await;
+    let r = env.admin.order(&one(|o| o.create("p", Some(elsewhere), json!({"rp:Page": {"n": "1"}})))).await.unwrap();
+    let page = r.created["p"];
+    env.admin.order(&one(|o| o.link("rp:Page.doc", page, d))).await.unwrap();
+    let r = env.admin.order(&one(|o| o.create("m", Some(a), json!({"rp:Memo": {"title": "memo"}})))).await.unwrap();
+    let memo = r.created["m"];
+    let (_, ed) = env.person("ed", &[("rp:editor", a)]).await;
+    assert_eq!(env.protect(&env.admin, closed).await.0, 200, "a protection elsewhere: the rights count placement by placement");
+    // the page only through its document
+    ed.order(&one(|o| o.update(page, json!({"rp:Page": {"n": "2"}})))).await.expect("the editor writes the page through its document");
+    assert_eq!(env.ids_where(&ed, "rp:Page", "_writable('rp:Page')").await, vec![page]);
+    // a memo is a document
+    assert_eq!(env.ids_where(&ed, "rp:Doc", "_writable('rp:Doc')").await, sorted(vec![d, memo]));
+    // groups are written with grant
+    let g = env.admin.order(&one(|o| o.create("g", None, json!({"base:Group": {"name": "team"}})))).await.unwrap().created["g"];
+    let (_, gw) = env.person("gw", &[("rp:groupWriter", env.root)]).await;
+    let w = "_writable('base:Group') and name = 'team'";
+    assert_eq!(env.ids_where(&gw, "base:Group", w).await, Vec::<Uuid>::new(), "write without grant");
+    assert!(gw.order(&one(|o| o.update(g, json!({"base:Group": {"name": "x"}})))).await.is_err(), "as the order answers");
+    assert_eq!(env.ids_where(&env.admin, "base:Group", w).await, vec![g]);
 }

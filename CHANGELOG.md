@@ -6,6 +6,16 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 
 ## Unreleased
 
+- **Added: `_writable('<type>')`, what the caller may write, as a filter criterion.** It holds where
+  the caller may write the type at the object as an order would: `write` on it where it is
+  attached, the right to attach it where not, not frozen, and with room protection as writing
+  applies it. It works in queries, lists, module code and named filters, with `and`, `or` and
+  `not()`. Feature `writable-filter` in `GET /v1/version`.
+- **Changed: a lock by filter asks for the filter's type.** It takes only objects where the caller
+  may write the filter's type (or attach it), or, where it is attached, a type it requires (the
+  document a processing type hangs on), or holds `derive` for derived texts; apart from derived
+  texts it leaves write-protected objects out. Write on another type of the object no longer counts. A drone that wrote only another type of the object gets no lock now:
+  give it `write` on the filter's type.
 - **Fixed: module code could not lift a protection and freeze a whole with parts in one run.**
   The checks at the end of a module operation or lifecycle hook used the protection the run began
   with, so the parts of a whole frozen after an `unprotect` were refused with `room.protected`.

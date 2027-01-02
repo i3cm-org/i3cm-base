@@ -162,6 +162,61 @@ impl Store {
         Ok(false)
     }
 
+    /// May the caller lock this object found by a filter on type `t`: a delete lock, and any lock
+    /// of a delegated account (bound by its mask), as [`Store::may_lock_as`]; otherwise it may write `t` there (where `t` is attached `write` on
+    /// it, where not the right to attach it; not write-protected) as `_writable` says, or a type
+    /// `t` requires where `t` is attached (the document a processing type hangs on), or it may
+    /// lock it for derived texts as before (read on it and `derive` on one of its types; free
+    /// under protection, like writing derived texts). Rights on the object's other types do not
+    /// count. Unlike `_writable`, a frozen object is taken; a
+    /// filter leaves it out with `_frozen = false`.
+    async fn may_lock_found<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, t: &str, mode: &str) -> Result<bool> {
+        if mode == "delete" || ctx.delegated.is_some() {
+            return self.may_lock_as(c, ctx, id, mode).await;
+        }
+        let scope = ctx.subject.check_scope(Art::Write);
+        let may = self.may_lock_found_in(c, ctx, id, t).await?;
+        Ok(scope.map_or(may, |s| s.done(may)))
+    }
+
+    async fn may_lock_found_in<C: tokio_postgres::GenericClient>(&self, c: &C, ctx: &Ctx, id: Uuid, t: &str) -> Result<bool> {
+        if ctx.inactive.contains(i3cm_core::Model::module_of(t)) {
+            return Ok(false);
+        }
+        let Some(path) = Self::live_places(c, ctx.tenant, id).await? else { return Ok(false) };
+        let types = types_of(c, ctx.tenant, id, None).await?;
+        // the types the object is (its supertypes included): carrying a subtype is carrying `t`
+        let is = self.model.table_types(&types.keys().cloned().collect());
+        if is.contains(t) {
+            if self.may_obj(c, ctx, crate::order::write_art(t), t, &path, id).await? {
+                return Ok(true);
+            }
+            // a type the filter's type requires, at the object (the document a processing type
+            // hangs on): its writer does the work as well
+            let required = self.model.type_def(t).map(|d| d.requires.types.clone()).unwrap_or_default();
+            for r in required.iter().filter(|r| is.contains(*r) && !ctx.inactive.contains(i3cm_core::Model::module_of(r))) {
+                if self.may_obj(c, ctx, crate::order::write_art(r), r, &path, id).await? {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let art = crate::order::create_art(t);
+            if ctx.subject.may(art, t, &path) && self.unless_protected(c, ctx, art, id, true).await? {
+                return Ok(true);
+            }
+        }
+        // derived texts: read on it and `derive` on one of its types
+        if !self.readable_on(c, ctx, id).await? {
+            return Ok(false);
+        }
+        for tt in &self.model.table_types(&types.keys().cloned().collect()) {
+            if !ctx.inactive.contains(i3cm_core::Model::module_of(tt)) && self.may_obj(c, ctx, Art::Derive, tt, &path, id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Does the object still match the named filter (a catalog expression, paths allowed)?
     pub(crate) async fn matches_named(&self, c: &tokio_postgres::Client, ctx: &Ctx, f: &str, id: Uuid) -> Result<bool> {
         let name = f.trim_start_matches('@');
@@ -242,6 +297,8 @@ impl Store {
             .await
             .map_err(db)?;
         let mut work: Option<(String, String, String)> = None;
+        // the type of the filter: what a lock by filter needs the right to write
+        let mut filter_type: Option<String> = None;
         let chosen: Vec<Uuid> = match &req.filter {
             Some(f) => {
                 if !req.objects.is_empty() {
@@ -260,6 +317,7 @@ impl Store {
                 if self.access(ctx, Art::Read, &def.type_name)?.is_empty() {
                     return Err(unknown());
                 }
+                filter_type = Some(def.type_name.clone());
                 // a paused drone fetches no new work: the answer is that of a filter that found
                 // nothing; locks it holds stay
                 if ctx.subject.drone && self.drone_paused(tx, ctx.tenant, ctx.me()).await? {
@@ -295,7 +353,9 @@ impl Store {
                             continue;
                         }
                         let parts = self.lock_closure(tx, ctx.tenant, v.id).await?;
-                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some() || !self.may_lock_as(tx, ctx, v.id, &mode).await? {
+                        if self.held_by_other(tx, ctx, &parts, &mode).await?.is_some()
+                            || !self.may_lock_found(tx, ctx, v.id, &def.type_name, &mode).await?
+                        {
                             continue;
                         }
                         out.push(v.id);
@@ -342,15 +402,16 @@ impl Store {
         let mut chosen = chosen;
         let mut kept = vec![];
         for id in &chosen {
-            let still = self.may_lock_as(tx, ctx, *id, &mode).await?
-                && match &req.filter {
-                    Some(f) => self.matches_named(tx, ctx, f, *id).await?,
-                    None => true,
-                }
-                && match &work {
-                    Some((pt, ft, _)) => !self.failure_blocked(tx, ctx.tenant, *id, pt, ft).await?,
-                    None => true,
-                };
+            let still = match &filter_type {
+                Some(t) => self.may_lock_found(tx, ctx, *id, t, &mode).await?,
+                None => self.may_lock_as(tx, ctx, *id, &mode).await?,
+            } && match &req.filter {
+                Some(f) => self.matches_named(tx, ctx, f, *id).await?,
+                None => true,
+            } && match &work {
+                Some((pt, ft, _)) => !self.failure_blocked(tx, ctx.tenant, *id, pt, ft).await?,
+                None => true,
+            };
             if still {
                 kept.push(*id);
             } else if req.filter.is_none() {
