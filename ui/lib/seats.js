@@ -21,7 +21,7 @@ import { fill, plural } from "./frame-texts.js";
 import { holderKind } from "./principal-search.js";
 
 // the picker of holders is shared with <base-principal-picker> (lib/principal-search.js)
-export { holderKind, pickerLabel, pickerCandidates, holderPickerPath } from "./principal-search.js";
+export { holderKind, pickerCandidates, holderPickerPath } from "./principal-search.js";
 
 const id = (T) => (typeof T === "function" ? T : (s) => s);
 
@@ -32,9 +32,10 @@ export const may = (m, key) => !(m && typeof m === "object" && m[key] === false)
 const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
 const num = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
 
-/** The name a holder is shown by: its display name, title or name, else its id. */
+/** The name a holder is shown by: its display name, title or name; never its id ("" without
+ *  one: the block shows a text for that). */
 export function holderName(h) {
-  return str(h?.displayName || h?.title || h?.name || h?.id);
+  return str(h?.displayName || h?.title || h?.name);
 }
 
 /** A profile of a seat as the answer names it (an object with name, title, rights, assign; a bare

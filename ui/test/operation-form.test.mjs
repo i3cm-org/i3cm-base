@@ -1206,12 +1206,12 @@ test("the picker: a preset id whose object answers only parts is named from them
   assert.equal(p.chosen[0].label, "Anna Arendt");
 });
 
-test("the picker: a ref search for base:Room names each room by base:Structure.name, not the type text", async () => {
+test("the picker: a ref search for base:Room names each room as the object names base:Room, not by the list's type text", async () => {
   const room = { id: R, types: [{ type: "base:Room", implied: false, displayName: "Raum Raum P", displayDescription: "Raum" }],
     parts: [{ attributes: {}, type: "base:Room" }, { attributes: { name: "Raum P" }, type: "base:Structure" }] };
   const p = picker({ "/v1/types/base%3ARoom/objects?limit=50&seats=false&q=Raum&prefix=true": { body: [{ displayName: "Raum", id: R, types: ["base:Room"] }] }, ...batchOf({ [R]: room }) }, { "ref-type": "base:Room" });
   const hits = await p.search("Raum");
-  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[R, "Raum P"]]);
+  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[R, "Raum Raum P"]], "the rule `Raum { $name }` with the name");
 });
 
 test("the picker: Escape before the first answer drops the search; the late answer opens no list", async () => {
@@ -1235,4 +1235,41 @@ test("the picker: Escape before the first answer drops the search; the late answ
   // nothing open or pending: Escape goes on to what is around
   const e2 = fire(w.input, "keydown", { key: "Escape" });
   assert.equal(e2.defaultPrevented, false);
+});
+
+test("the picker: a group has the same name in a search and as a preset id", async () => {
+  // de.ftl `base-Group-name = Gruppe { $name }`: the list renders it whole, the object gives base:Group the same
+  const sales = { id: G, types: [{ type: "base:Group", implied: false, displayName: "Gruppe Vertrieb" }, { type: "base:Carrier", implied: true, displayName: "base:Carrier" }],
+    parts: [{ attributes: {}, type: "base:Carrier" }, { attributes: { name: "Vertrieb" }, type: "base:Group" }] };
+  const p = picker({ [persons("Ver")]: { body: [] }, [groups("Ver")]: { body: [{ displayName: "Gruppe Vertrieb", id: G, types: ["base:Group"] }] }, ...batchOf({ [G]: sales }) });
+  const hits = await p.search("Ver");
+  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[G, "Gruppe Vertrieb"]]);
+  const q = picker({ [`GET /v1/objects/${G}`]: { body: sales } });
+  q.value = G;
+  await settle(); await settle();
+  assert.equal(q.chosen[0].label, "Gruppe Vertrieb");
+});
+
+test("the picker: a search overtaken between its list and the batch read reads no objects", async () => {
+  const d = deferred();
+  const p = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] }, ...batchOf({ [A]: anna() }) });
+  const pending = p.search("ad");
+  for (let i = 0; i < 10 && !p.api.calls.some((c) => c.path === persons("ad")); i++) await settle();
+  p.close();
+  d.resolve({ body: [{ id: A, displayName: "Zugang", types: ["base:PersonAccount"] }] });
+  assert.equal(await pending, null);
+  assert.equal(p.api.calls.some((c) => c.path === "/v1/objects/batch"), false, "no batch read for an overtaken search");
+});
+
+test("the picker: under the least length typing waits for nothing, so Escape goes on to what is around", async () => {
+  const p = picker({ [persons("a")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("a")]: { body: [] } });
+  p.focus();
+  type(p.input, "a");
+  const ev = fire(p.input, "keydown", { key: "Escape" });
+  assert.equal(ev.defaultPrevented, false, "nothing open or waiting: Escape is not taken");
+  await new Promise((r) => setTimeout(r, SLOT_DELAY + 30));
+  assert.equal(p.api.calls.filter((c) => c.path.includes("/objects?")).length, 0, "nothing asked");
+  // long enough: the search waits for the pause, and Escape drops it
+  type(p.input, "ad");
+  assert.equal(fire(p.input, "keydown", { key: "Escape" }).defaultPrevented, true);
 });

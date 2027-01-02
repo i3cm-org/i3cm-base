@@ -8,11 +8,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { displayNameOf, partsName, isTypeName } from "../lib/display-name.js";
-import { namedCandidates, principalName, pickerLabel } from "../lib/principal-search.js";
+import { namedCandidates, principalName, pickerCandidates } from "../lib/principal-search.js";
 import { fakeApi } from "../lib/testing.js";
 
 const A = "11111111-1111-4111-8111-111111111111", G = "22222222-2222-4222-8222-222222222222", R = "44444444-4444-4444-8444-444444444444";
-const C = "33333333-3333-4333-8333-333333333333";
+const C = "33333333-3333-4333-8333-333333333333", X = "55555555-5555-4555-8555-555555555555";
+// an id of another object (not the entry's own)
+const FOREIGN = "66666666-6666-4666-8666-666666666666";
 const annaParts = [{ attributes: { login: "anna" }, type: "base:Account" }, { attributes: {}, type: "base:Carrier" },
   { attributes: { firstName: "Anna", lastName: "Arendt" }, type: "base:Person" }, { attributes: {}, type: "base:PersonAccount" }];
 const anna = { id: A, parts: annaParts, types: [{ type: "base:Person", implied: false, displayName: "Anna Arendt" }, { type: "base:PersonAccount", implied: false, displayName: "Zugang anna" }] };
@@ -20,12 +22,29 @@ const room = { id: R, parts: [{ attributes: {}, type: "base:Room" }, { attribute
 const group = { id: G, parts: [{ attributes: {}, type: "base:Carrier" }, { attributes: { name: "Gruppe G" }, type: "base:Group" }], types: [{ type: "base:Group", implied: false, displayName: "Gruppe Gruppe G" }] };
 const carrier = { id: C, parts: [{ attributes: { login: "system" }, type: "base:Account" }, { attributes: { purpose: "module tasks" }, type: "base:AgentAccount" }, { attributes: { key: "tasks:system" }, type: "base:Registered" }] };
 
-test("type names: the listed ones and the form ns:Type; a colon in a text is none", () => {
-  assert.equal(isTypeName("base:Carrier"), true);
-  assert.equal(isTypeName("rstest:Doc"), true);
-  assert.equal(isTypeName("Note: urgent"), false);
-  assert.equal(isTypeName("tasks:system"), false, "a carrier's key is no type name");
+test("type names: only the ones known for the entry; the form ns:Name alone is none", () => {
+  assert.equal(isTypeName("base:Carrier", ["base:Carrier"]), true);
   assert.equal(isTypeName("X", ["X"]), true);
+  assert.equal(isTypeName("rstest:Doc"), false, "no pattern: unknown, it is a text");
+  assert.equal(isTypeName("acme:Main", ["base:Group", "base:Carrier"]), false);
+  assert.equal(isTypeName("Note: urgent", ["base:Carrier"]), false);
+  assert.equal(isTypeName("tasks:system", ["base:Registered"]), false, "a carrier's key is no type name");
+});
+
+test("displayNameOf: a name of the form ns:Name stays unless it is a type the entry, its object or its parts name", () => {
+  assert.equal(displayNameOf({ id: G, displayName: "acme:Main", types: ["base:Group"] }, { type: "base:Group" }), "acme:Main");
+  assert.equal(displayNameOf({ id: G, types: [{ type: "base:Group", implied: false, displayName: "acme:Main" }], parts: [{ type: "base:Group", attributes: {} }] }), "acme:Main");
+  // the listed type, a type of the entry, a type of the object's answer, a type of a part
+  assert.equal(displayNameOf({ id: C, displayName: "base:Carrier" }, { type: "base:Carrier" }), "");
+  assert.equal(displayNameOf({ id: C, displayName: "base:Account", types: ["base:Account"] }), "");
+  assert.equal(displayNameOf({ id: C, displayName: "base:Registered" }, { object: carrier }), "tasks:system");
+  assert.equal(displayNameOf({ id: C, types: [{ type: "base:AgentAccount", implied: true, displayName: "base:Registered" }], parts: [{ type: "base:Registered", attributes: {} }] }), "");
+});
+
+test("displayNameOf: an id of another object as a name is none either", () => {
+  assert.equal(displayNameOf({ id: A, displayName: FOREIGN }), "");
+  assert.equal(displayNameOf({ id: A, displayName: FOREIGN.toUpperCase(), title: "Sales" }), "Sales");
+  assert.equal(displayNameOf({ id: A, parts: [{ type: "base:Group", attributes: { name: FOREIGN } }], types: [{ type: "base:Group", implied: false, displayName: FOREIGN }] }), "");
 });
 
 test("names from parts: structure, person, group, carrier; an object only with parts", () => {
@@ -43,7 +62,8 @@ test("displayNameOf: the list's text unless it is a type text; the object's part
   // the list of base:PersonAccount says "Zugang": the object gives the type "Zugang anna", so the list lacked the login
   assert.equal(displayNameOf({ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: anna }), "Anna Arendt");
   assert.equal(displayNameOf({ displayName: "Login", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: anna }), "Anna Arendt", "in English too");
-  assert.equal(displayNameOf({ displayName: "Raum", id: R, types: ["base:Room"] }, { type: "base:Room", object: room }), "Raum P");
+  // the object gives the room "Raum Raum P" (the rule `Raum { $name }` with the name): that is its name
+  assert.equal(displayNameOf({ displayName: "Raum", id: R, types: ["base:Room"] }, { type: "base:Room", object: room }), "Raum Raum P");
   assert.equal(displayNameOf({ displayName: "base:Carrier", id: C, types: ["base:Carrier"] }, { type: "base:Carrier", object: carrier }), "tasks:system");
   // a name the list gives as the object does stays
   assert.equal(displayNameOf({ displayName: "Gruppe Gruppe G", id: G, types: ["base:Group"] }, { type: "base:Group", object: group }), "Gruppe Gruppe G");
@@ -54,7 +74,7 @@ test("displayNameOf: the list's text unless it is a type text; the object's part
   assert.equal(displayNameOf({ id: A, types: [{ type: "base:Carrier", implied: false, displayName: "base:Carrier" }], parts: [] }), "", "no name: not the type name");
   assert.equal(displayNameOf({ id: A, displayName: A }), "");
   assert.equal(principalName({ id: A, displayName: "Zugang" }, "base:PersonAccount", anna), "Anna Arendt");
-  assert.equal(pickerLabel({ id: A, displayName: "base:Carrier" }, "base:Carrier"), A, "pickerLabel keeps its id fallback");
+  assert.deepEqual(pickerCandidates([{ id: A, displayName: "base:Carrier" }], "base:Carrier").map((x) => x.label), [""], "no name: no label, not the id");
 });
 
 test("namedCandidates: one batch read for the page; a failed read keeps the list's names", async () => {
@@ -67,4 +87,57 @@ test("namedCandidates: one batch read for the page; a failed read keeps the list
   assert.deepEqual((await namedCandidates(down, page, "base:PersonAccount")).map((x) => x.label), ["Zugang", "Zugang"]);
   assert.deepEqual(await namedCandidates(down, [], "base:PersonAccount"), []);
   assert.equal(down.calls.length, 1, "an empty page reads nothing");
+});
+
+// A group "Vertrieb" (de.ftl `base-Group-name = Gruppe { $name }`; `name` is an attribute of base:Group, so
+// its list renders the whole rule) and a company with a module's type whose rule names the company's name
+// (a type that requires base:Company renders the host's attributes in its list).
+const sales = { id: G, types: [{ type: "base:Group", implied: false, displayName: "Gruppe Vertrieb" }, { type: "base:Carrier", implied: true, displayName: "base:Carrier" }],
+  parts: [{ attributes: {}, type: "base:Carrier" }, { attributes: { name: "Vertrieb" }, type: "base:Group" }] };
+const acme = { id: X, types: [{ type: "base:Company", implied: false, displayName: "Acme GmbH" }, { type: "crm:Customer", implied: false, displayName: "Kunde Acme GmbH" }],
+  parts: [{ attributes: { name: "Acme GmbH" }, type: "base:Company" }, { attributes: { number: "K-1" }, type: "crm:Customer" }] };
+
+test("displayNameOf: an entry has one name in a search, as a preset id and in the holders' picker", () => {
+  const search = displayNameOf({ displayName: "Gruppe Vertrieb", id: G, types: ["base:Group"] }, { type: "base:Group", object: sales });
+  assert.equal(search, "Gruppe Vertrieb");
+  assert.equal(displayNameOf(sales, { type: ["base:PersonAccount", "base:Group"] }), search, "a preset id of a picker of people and groups");
+  assert.equal(displayNameOf(sales), search, "an object answer alone");
+  assert.equal(displayNameOf({ displayName: "base:Carrier", id: G, types: ["base:Carrier"] }, { type: "base:Carrier", object: sales }), search, "listed as base:Carrier");
+  // a module's type at a company: the type asked by (a picker's ref-type) names it everywhere
+  assert.equal(displayNameOf({ displayName: "Kunde Acme GmbH", id: X, types: ["crm:Customer"] }, { type: "crm:Customer", object: acme }), "Kunde Acme GmbH");
+  assert.equal(displayNameOf(acme, { type: "crm:Customer" }), "Kunde Acme GmbH");
+  // a person: by base:Person, whatever it was listed by
+  assert.equal(displayNameOf({ displayName: "base:Carrier", id: A, types: ["base:Carrier"] }, { type: "base:Carrier", object: anna }), "Anna Arendt");
+  assert.equal(displayNameOf(anna, { type: ["base:PersonAccount", "base:Group"] }), "Anna Arendt");
+});
+
+test("displayNameOf: a rule rendered without its attributes is a type text, also where the object gives the same", () => {
+  // base:Account not readable: the list and the object both say "Zugang"; the person's names are readable
+  const hidden = { id: A, types: [{ type: "base:Person", implied: false, displayName: "Anna Arendt" }, { type: "base:PersonAccount", implied: false, displayName: "Zugang" }],
+    parts: annaParts.filter((p) => p.type !== "base:Account") };
+  assert.equal(displayNameOf({ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }, { type: "base:PersonAccount", object: hidden }), "Anna Arendt");
+  // a module's type at a person whose rule names attributes the caller cannot read, and no base:Person in `types`
+  const contact = { id: A, types: [{ type: "crm:Contact", implied: false, displayName: "Kontakt" }], parts: [{ type: "base:Person", attributes: { firstName: "Anna", lastName: "Arendt" } }, { type: "crm:Contact", attributes: {} }] };
+  assert.equal(displayNameOf({ displayName: "Kontakt", id: A, types: ["crm:Contact"] }, { type: "crm:Contact", object: contact }), "Anna Arendt");
+  assert.equal(displayNameOf(contact, { type: "crm:Contact" }), "Anna Arendt", "a preset id alike");
+  // one word that the parts name too is a name
+  const one = { id: G, types: [{ type: "base:Group", implied: false, displayName: "Vertrieb" }], parts: [{ type: "base:Group", attributes: { name: "Vertrieb" } }] };
+  assert.equal(displayNameOf({ displayName: "Vertrieb", id: G, types: ["base:Group"] }, { type: "base:Group", object: one }), "Vertrieb");
+  const short = { id: X, types: [{ type: "crm:Customer", implied: false, displayName: "ACME" }], parts: [{ type: "base:Company", attributes: { name: "Acme Corporation" } }] };
+  assert.equal(displayNameOf(short, { type: "crm:Customer" }), "ACME");
+  // without parts that name the object, the type's text is what there is
+  assert.equal(displayNameOf({ id: R, types: [{ type: "base:Room", implied: false, displayName: "Raum" }], parts: [{ type: "base:Room", attributes: {} }] }, { type: "base:Room" }), "Raum");
+});
+
+test("namedCandidates: the batch read takes the signal of the list", async () => {
+  const seen = [];
+  const api = async (path, init = {}) => { seen.push([init.method ?? "GET", path, init.signal ?? null]); return { ok: true, status: 200, json: async () => ({ objects: [anna], missing: [] }) }; };
+  const ctl = new AbortController();
+  const list = await namedCandidates(api, [{ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }], "base:PersonAccount", { signal: ctl.signal });
+  assert.deepEqual(list.map((x) => x.label), ["Anna Arendt"]);
+  assert.deepEqual(seen, [["POST", "/v1/objects/batch", ctl.signal]]);
+  // aborted: the abort is passed on, not the list's names
+  const gone = async (path, init = {}) => { if (init.signal?.aborted) throw new DOMException("aborted", "AbortError"); return { json: async () => ({ objects: [] }) }; };
+  ctl.abort();
+  await assert.rejects(namedCandidates(gone, [{ displayName: "Zugang", id: A }], "base:PersonAccount", { signal: ctl.signal }), { name: "AbortError" });
 });

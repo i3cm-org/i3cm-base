@@ -231,7 +231,7 @@ export class BaseRoomSeats extends HTMLElement {
       const page = await (await this.#api(holderPickerPath(p.type ?? "base:Carrier", { limit: PICK_PAGE, after: fresh ? null : p.after, slot: slotParams(p.text) }), signal ? { signal } : {})).json();
       if (this.#rows.get(name) !== p || mine !== p.seq) return null;
       // named from their objects: the list names a carrier by its type name only
-      const list = await namedCandidates(this.#api, page, p.type ?? "base:Carrier");
+      const list = await namedCandidates(this.#api, page, p.type ?? "base:Carrier", { signal });
       if (this.#rows.get(name) !== p || mine !== p.seq) return null;
       p.items.push(...list);
       p.after = (Array.isArray(page) ? page.at(-1)?.id : null) ?? p.after;
@@ -277,7 +277,7 @@ export class BaseRoomSeats extends HTMLElement {
     // said after reading again: named as the seats just read name the holder, else as in the picker
     const said = () => {
       const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === String(holder.id));
-      return fill(this.#T("{holder} now holds {seat}."), { holder: h && h.name !== h.id ? h.name : label, seat: (s ?? seat).title });
+      return fill(this.#T("{holder} now holds {seat}."), { holder: h?.name || label, seat: (s ?? seat).title });
     };
     const focus = `${name}|h|${holder.id}`;
     if (p.mode === "replace") {
@@ -296,8 +296,9 @@ export class BaseRoomSeats extends HTMLElement {
     const seat = this.#seat(name);
     const v = seat && this.#view(seat).holders.find((x) => x.id === holderId);
     if (!v || this.#busy(name)) return;
-    const texts = confirmTexts(kind, { holder: v.name, seat: seat.title, self: v.self }, this.#t);
-    this.#rows.set(name, { panel: "confirm", kind, holder: holderId, holderName: v.name, self: v.self, via: kind === "leave" ? "grant" : v.remove, texts, trigger: `${name}|${kind}|${holderId}` });
+    const who = v.name || this.#T("(no name)");
+    const texts = confirmTexts(kind, { holder: who, seat: seat.title, self: v.self }, this.#t);
+    this.#rows.set(name, { panel: "confirm", kind, holder: holderId, holderName: who, self: v.self, via: kind === "leave" ? "grant" : v.remove, texts, trigger: `${name}|${kind}|${holderId}` });
     // the question itself takes the focus (read out with its text), not the button that takes rights away
     this.#focus = `${name}|question`;
     this.render();
@@ -521,8 +522,8 @@ export class BaseRoomSeats extends HTMLElement {
         f.rights ? el("ul", { id: `${rid}-rights`, class: "rs-rights" }, v.profiles.flatMap((p) => p.rights.map((x) => el("li", {}, `${p.title}: ${rightText(x, T)}`)))) : null) : null);
     const holders = el("td", {},
       v.holders.length ? el("ul", { class: "rs-holders" }, v.holders.map((h) => el("li", { "data-focus": `${seat.name}|h|${h.id}`, tabindex: "-1" },
-        kindMark(h.kind, T), h.name,
-        h.remove ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|remove|${h.id}`, "aria-label": fill(T("Remove: {holder} from {seat}"), { holder: h.name, seat: v.title }), onclick: () => this.ask(seat.name, h.id, "remove") }, T("Remove"))] : null,
+        kindMark(h.kind, T), h.name || T("(no name)"),
+        h.remove ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|remove|${h.id}`, "aria-label": fill(T("Remove: {holder} from {seat}"), { holder: h.name || T("(no name)"), seat: v.title }), onclick: () => this.ask(seat.name, h.id, "remove") }, T("Remove"))] : null,
         h.leave ? [" ", el("fluent-button", { size: "small", disabled: busy, "data-focus": `${seat.name}|leave|${h.id}`, "aria-label": fill(T("Leave seat: {seat}"), { seat: v.title }), onclick: () => this.ask(seat.name, h.id, "leave") }, T("Leave seat"))] : null))) : null,
       v.hidden ? el("div", { class: "gv-info rs-hidden" }, v.hidden) : null,
       v.vacant ? el("span", { class: "gv-info rs-vacant" }, T("vacant")) : null,

@@ -3,17 +3,14 @@
 //   PRINCIPAL_TYPES                 the type a kind of principal is listed by (person, group, drone)
 //   principalTypes(include)         [{kind, type}] for a list of kinds (default person and group)
 //   holderKind(h)                   what kind of carrier an entry is (account, person, group, carrier)
-//   pickerLabel(x, type)            the name an entry is shown by, else its id
 //   pickerCandidates(page, type)    the entries of one page, without seat groups, with `label`
-//   namedCandidates(api, page, type) the same, named from their objects (read in one batch)
+//   namedCandidates(api, page, type, {signal}) the same, named from their objects (read in one batch)
 //   holderPickerPath(type, opts)    the path of one page of the picker (`seats=false`)
 //   principalName(x, type, object)  the name of a principal, never an id ("" when it has none)
 //   mergeHits(lists)                the hits of several types in one list, each id once
 import { slotParams, aborted } from "./search-slot.js";
 import { displayNameOf } from "./display-name.js";
 import { loadBatches } from "./fetching.js";
-
-const str = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
 
 /** The type each kind of principal is listed by. Drones are listed by their account type. */
 export const PRINCIPAL_TYPES = Object.freeze({ person: "base:PersonAccount", group: "base:Group", drone: "base:DroneAccount" });
@@ -45,14 +42,6 @@ export function holderKind(h) {
 }
 
 /**
- * The name an entry of a picker is shown by: displayNameOf (its `displayName` unless that is a
- * type text, else a name from its object's parts, its title, name or login), else its id.
- */
-export function pickerLabel(x, type = "") {
-  return displayNameOf(x, { type }) || str(x?.id);
-}
-
-/**
  * The candidates of one page of a picker: without seat groups (`seat`), each with its `label`
  * (principalName: "" for an entry without a name, never its id). A module's carrier account may
  * be listed: the kernel has announced that it will refuse such accounts as holders and leave them
@@ -70,14 +59,15 @@ export function pickerCandidates(page, type = "") {
  * only by the attributes of the listed type (`base:PersonAccount` "Login", `base:Room` "Room",
  * `base:Carrier` its type name), so the objects are read with `POST /v1/objects/batch` (one
  * request for the page) and each entry is named by principalName with its object. Where that read
- * fails, the entries keep the names of the list (an abort is passed on).
+ * fails, the entries keep the names of the list (an abort is passed on). `signal`: the signal of
+ * the list's request, passed on to the batch read (a search overtaken aborts both).
  */
-export async function namedCandidates(api, page, type = "") {
+export async function namedCandidates(api, page, type = "", { signal = null } = {}) {
   const list = pickerCandidates(page, type);
   if (!list.length || typeof api !== "function") return list;
   const objects = new Map();
   try {
-    for (const o of await loadBatches(api, list.map((x) => String(x.id)))) if (o?.id) objects.set(String(o.id).toLowerCase(), o);
+    for (const o of await loadBatches(api, list.map((x) => String(x.id)), signal ? { signal } : {})) if (o?.id) objects.set(String(o.id).toLowerCase(), o);
   } catch (e) {
     if (aborted(e)) throw e;
     return list;
@@ -101,7 +91,9 @@ export function candidatesPath(type, text, { limit = 50, search = true } = {}) {
 }
 
 /** The name of a principal or object as shown (displayNameOf, with its object where it was read),
- *  never its id or any UUID ("" then: the caller shows a text for an entry without a name). */
+ *  never its id or any UUID ("" then: the caller shows a text for an entry without a name).
+ *  `type`: the type it was listed or asked by, or a list of them (a preset id of a picker of
+ *  several kinds). */
 export function principalName(x, type = "", object = null) {
   return displayNameOf(x, { type, object });
 }

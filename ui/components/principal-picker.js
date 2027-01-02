@@ -167,7 +167,9 @@ export class BasePrincipalPicker extends Base {
     this.#text = this.#input.value ?? "";
     // the search on its way answers the old text: dropped; the hits shown stay until the next answer
     ++this.#seq; this.#busy = false;
-    clearTimeout(this.#timer);
+    clearTimeout(this.#timer); this.#timer = null;
+    // too short to search: the list closes now, and nothing waits (Escape goes on to what is around)
+    if (!queryable(this.#text, SLOT_MIN)) { this.search(this.#text); return; }
     this.render();
     this.#timer = setTimeout(() => { this.#timer = null; this.search(this.#text); }, SLOT_DELAY);
   }
@@ -195,6 +197,8 @@ export class BasePrincipalPicker extends Base {
       const slot = await listSearch(api);
       const lists = await Promise.all(this.types.map(async ({ kind, type }) => {
         const page = await (await api(candidatesPath(type, q, { limit: PAGE, search: slot }))).json();
+        // overtaken or closed meanwhile: its objects are not read
+        if (mine !== this.#seq) return [];
         // named from their objects: a list names an entry only by the listed type's own attributes
         const items = (await namedCandidates(api, page, type)).map((x) => ({ id: String(x.id), label: x.label, kind }));
         return slot ? items : items.filter((x) => matchesLoaded({ displayName: x.label }, q));
@@ -270,7 +274,7 @@ export class BasePrincipalPicker extends Base {
     for (const id of open) this.#reading.add(id);
     const names = new Map();
     await Promise.all(open.map(async (id) => {
-      try { const name = principalName(await (await api(`/v1/objects/${enc(id)}`)).json(), this.refType ?? "") || null; if (name) names.set(id, name); else this.#noName.set(id, "(no name)"); }
+      try { const name = principalName(await (await api(`/v1/objects/${enc(id)}`)).json(), this.refType ?? this.types.map((x) => x.type)) || null; if (name) names.set(id, name); else this.#noName.set(id, "(no name)"); }
       catch { this.#noName.set(id, "(not readable)"); }
       this.#reading.delete(id);
     }));
