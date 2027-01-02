@@ -2,7 +2,7 @@ import { el } from "../lib/dom.js";
 import { frameTexts, fill } from "../lib/frame-texts.js";
 import { describeFailure } from "../lib/failure.js";
 import { listSearch, aborted, queryable, matchesLoaded, SLOT_MIN, SLOT_DELAY } from "../lib/search-slot.js";
-import { principalTypes, pickerCandidates, candidatesPath, principalName, mergeHits } from "../lib/principal-search.js";
+import { principalTypes, namedCandidates, candidatesPath, principalName, mergeHits } from "../lib/principal-search.js";
 
 const PAGE = 50;
 const ICON = { person: "👤", group: "👥", drone: "⚙", object: "•" };
@@ -17,12 +17,13 @@ const Base = globalThis.HTMLElement ?? class {};
  * <base-principal-picker>: choose people, groups and drones (or objects of one type) by name. A
  * labelled text field searches as one types (`GET /v1/types/{t}/objects?q=…&seats=false`, one
  * request per type; a server whose lists do not take `q` is read without it and its first page
- * filtered in the browser); the hits are a listbox, each shown by its display name, never by an id.
+ * filtered in the browser); the hits are a listbox, each shown by its name (principalName, with the objects of the page read
+ * in one batch), never by an id.
  * Each choice is a chip with a button that removes it (also Delete or Backspace on the chip).
  * Enter in the field never sends a surrounding form: with the list open it chooses the first hit
  * (the active option), else it does nothing. Typed on, the hits shown are stale until the next
  * answer: dimmed (`aria-busy` on the list), no active option, Enter chooses nothing. The list
- * closes when the focus leaves the picker, and a search waiting or on its way is dropped. Drawing
+ * closes when the focus leaves the picker or on Escape, and a search waiting or on its way is dropped. Drawing
  * again keeps the chips and options of entries that stay, so a focused one keeps the focus.
  * Attributes: `multiple`, `include` ("person group drone", default person and group), `ref-type`
  * (objects of this type instead of principals), `field-id` (the id of the text field, for a
@@ -131,7 +132,9 @@ export class BasePrincipalPicker extends Base {
       onkeydown: (ev) => {
         if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === "ArrowDown") { ev.preventDefault?.(); if (this.#active()) this.#option(0)?.focus?.(); }
-        else if (ev.key === "Escape" && this.#open) { ev.preventDefault?.(); ev.stopPropagation?.(); this.close(); }
+        // Escape closes the list, and drops a search waiting or on its way (also before the first
+        // answer opened the list); with nothing open or pending it goes on to what is around
+        else if (ev.key === "Escape" && (this.#open || this.#pending())) { ev.preventDefault?.(); ev.stopPropagation?.(); this.close(); }
         // Enter never sends the form around the picker: it chooses the active hit, if the list shows
         // one that answers the text as it is now
         else if (ev.key === "Enter") { ev.preventDefault?.(); if (this.#active()) this.choose(this.#hits[0]); }
@@ -156,21 +159,23 @@ export class BasePrincipalPicker extends Base {
   #stale() { return this.#hitsFor !== this.#text; }
   /** Whether the list offers its first hit as the active option (Enter chooses it). */
   #active() { return this.#shows() && !this.#stale(); }
+  /** Whether a search waits for the pause after typing or is on its way. */
+  #pending() { return this.#busy || this.#timer != null; }
   /** Close the list; a search waiting or on its way is not shown any more. */
-  #collapse() { ++this.#seq; clearTimeout(this.#timer); this.#busy = false; this.#open = false; this.#hits = []; this.render(); }
+  #collapse() { ++this.#seq; clearTimeout(this.#timer); this.#timer = null; this.#busy = false; this.#open = false; this.#hits = []; this.render(); }
   #typed() {
     this.#text = this.#input.value ?? "";
     // the search on its way answers the old text: dropped; the hits shown stay until the next answer
     ++this.#seq; this.#busy = false;
     clearTimeout(this.#timer);
     this.render();
-    this.#timer = setTimeout(() => { this.search(this.#text); }, SLOT_DELAY);
+    this.#timer = setTimeout(() => { this.#timer = null; this.search(this.#text); }, SLOT_DELAY);
   }
 
   /** Search for `text` now (typing does it after a short pause). Resolves to the hits, or null when
    *  a newer search overtook this one or the list was closed meanwhile. */
   async search(text = this.#text) {
-    clearTimeout(this.#timer);
+    clearTimeout(this.#timer); this.#timer = null;
     const q = this.#text = String(text ?? "");
     if (this.#input && this.#input.value !== q) this.#input.value = q;
     const mine = ++this.#seq;
@@ -190,7 +195,8 @@ export class BasePrincipalPicker extends Base {
       const slot = await listSearch(api);
       const lists = await Promise.all(this.types.map(async ({ kind, type }) => {
         const page = await (await api(candidatesPath(type, q, { limit: PAGE, search: slot }))).json();
-        const items = pickerCandidates(page, type).map((x) => ({ id: String(x.id), label: principalName(x, type), kind }));
+        // named from their objects: a list names an entry only by the listed type's own attributes
+        const items = (await namedCandidates(api, page, type)).map((x) => ({ id: String(x.id), label: x.label, kind }));
         return slot ? items : items.filter((x) => matchesLoaded({ displayName: x.label }, q));
       }));
       if (mine !== this.#seq) return null;
@@ -252,7 +258,8 @@ export class BasePrincipalPicker extends Base {
   #option(i) { return [...(this.#list?.children ?? [])].filter((c) => typeof c === "object")[i] ?? null; }
   #chipButton(id) { return this.#chipNodes.get(id)?.button ?? null; }
 
-  /** The names of entries set by id only: read from `GET /v1/objects/{id}` (never shown as the id).
+  /** The names of entries set by id only: read from `GET /v1/objects/{id}`, named from its parts
+   *  (principalName; never shown as the id).
    *  When names were read, the event `resolved` says so with the entries ({chosen}). */
   async #resolve() {
     const api = this.#api;
@@ -263,7 +270,7 @@ export class BasePrincipalPicker extends Base {
     for (const id of open) this.#reading.add(id);
     const names = new Map();
     await Promise.all(open.map(async (id) => {
-      try { const name = principalName(await (await api(`/v1/objects/${enc(id)}`)).json()) || null; if (name) names.set(id, name); else this.#noName.set(id, "(no name)"); }
+      try { const name = principalName(await (await api(`/v1/objects/${enc(id)}`)).json(), this.refType ?? "") || null; if (name) names.set(id, name); else this.#noName.set(id, "(no name)"); }
       catch { this.#noName.set(id, "(not readable)"); }
       this.#reading.delete(id);
     }));

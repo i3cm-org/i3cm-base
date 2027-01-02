@@ -8,7 +8,7 @@ import {
   seatRefusal, seatsAbsent, servingKinds, typesOfObject, roomOfObject, alsoFor, roomsAbove,
 } from "../lib/seats.js";
 // the search of holders, shared with <base-principal-picker>
-import { holderKind, pickerCandidates, holderPickerPath } from "../lib/principal-search.js";
+import { holderKind, namedCandidates, holderPickerPath } from "../lib/principal-search.js";
 import "./search-slot.js";
 
 const PICK_PAGE = 50;
@@ -230,7 +230,9 @@ export class BaseRoomSeats extends HTMLElement {
     try {
       const page = await (await this.#api(holderPickerPath(p.type ?? "base:Carrier", { limit: PICK_PAGE, after: fresh ? null : p.after, slot: slotParams(p.text) }), signal ? { signal } : {})).json();
       if (this.#rows.get(name) !== p || mine !== p.seq) return null;
-      const list = pickerCandidates(page, p.type ?? "base:Carrier");
+      // named from their objects: the list names a carrier by its type name only
+      const list = await namedCandidates(this.#api, page, p.type ?? "base:Carrier");
+      if (this.#rows.get(name) !== p || mine !== p.seq) return null;
       p.items.push(...list);
       p.after = (Array.isArray(page) ? page.at(-1)?.id : null) ?? p.after;
       p.done = !Array.isArray(page) || page.length < PICK_PAGE;
@@ -271,7 +273,7 @@ export class BaseRoomSeats extends HTMLElement {
   choose(name, holder) {
     const p = this.#rows.get(name), seat = this.#seat(name);
     if (p?.panel !== "pick" || p.busy || !seat || !holder?.id) return;
-    const label = holder.label || holder.displayName || holder.title || holder.id;
+    const label = holder.label || this.#T("(no name)");
     // said after reading again: named as the seats just read name the holder, else as in the picker
     const said = () => {
       const s = this.#seat(name), h = s && this.#view(s).holders.find((x) => x.id === String(holder.id));
@@ -587,7 +589,7 @@ export class BaseRoomSeats extends HTMLElement {
       r.slot ?? filterIn,
       r.error ? this.#error$(r.error) : null,
       el("ul", { class: "of-options", role: "listbox", "aria-label": T("Holders"), "aria-disabled": r.busy ? "true" : null }, items.map((x) => el("li", { role: "option", tabindex: "0", "aria-selected": "false", "aria-disabled": r.busy ? "true" : null, "data-focus": `${name}|opt|${x.id}`,
-        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKind(x), T), x.label))),
+        onclick: () => this.choose(name, x), onkeydown: (ev) => keys(ev, x) }, kindMark(holderKind(x), T), x.label || T("(no name)")))),
       el("div", { class: "of-bar" },
         !r.done ? el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|more`, onclick: () => this.morePicker(name) }, T("Load more")) : null,
         el("fluent-button", { size: "small", disabled: !!r.busy, "data-focus": `${name}|cancel`, onclick: () => this.closePanel(name) }, T("Cancel"))));

@@ -190,7 +190,8 @@ function form(routes = {}, attrs = {}, { schema = SCHEMA, prop = true } = {}) {
 const all = (root) => root.querySelectorAll("*");
 const field = (f, name) => all(f).find((e) => e.getAttribute("data-field") === name && ["input", "select", "textarea"].includes(e.localName));
 const type = (input, value) => { input.value = value; fire(input, "input"); };
-const posts = (f) => f.api.calls.filter((c) => c.method === "POST");
+// the orders sent (not the batch reads that name the hits of a search)
+const posts = (f) => f.api.calls.filter((c) => c.method === "POST" && c.path !== "/v1/objects/batch");
 const events = (f, ...names) => { const out = []; for (const n of names) f.addEventListener(n, (ev) => out.push([n, ev.detail])); return out; };
 const button = (f, label) => all(f).find((e) => e.localName === "fluent-button" && e.textContent === label);
 const resultView = (f) => all(f).find((e) => e.localName === "base-action-result");
@@ -810,7 +811,7 @@ test("the form keeps the chosen entries with their names: built anew, no (not re
   await settle(); await settle();
   assert.match(p2.textContent, /Ada/);
   assert.doesNotMatch(p2.textContent, /not readable/);
-  assert.equal(f.api.calls.some((c) => c.path.startsWith("/v1/objects/")), false, "the name was not read again");
+  assert.equal(f.api.calls.some((c) => c.method === "GET" && c.path.startsWith("/v1/objects/")), false, "the name was not read again");
   assert.deepEqual(f.values.readers, [A]);
 });
 
@@ -1160,4 +1161,78 @@ test("the status line and the answer are not written again while nothing changed
   assert.equal(results, 0, "the answer was not set again");
   assert.equal(notes, 0, "the status line was not written again");
   assert.match(note.textContent, /Dry run: nothing was written\./);
+});
+
+// ---- names as the kernel gives them ----
+// The answer forms: a list of a type names each entry by the name rule of the listed type rendered
+// with that type's own attributes (crates/i3cm-store/src/read.rs, the list of a type:
+// `self.i18n.names(lang, t, &attrs)`), and the rules of types/base/i18n/de.ftl
+// (`base-PersonAccount-name = Zugang { $login }`, `base-Room-name = Raum { $name }`); `login` is an
+// attribute of base:Account, `name` of base:Structure (types/base/parties.ts, rooms.ts), so the
+// list says "Zugang" and "Raum". `GET /v1/objects/{id}` and `POST /v1/objects/batch` answer
+// `types` (each with the displayName of that type, rendered with all readable attributes,
+// read.rs `Shown`) and the readable `parts`, no name of its own (docs/developer/api.md, "Objects:
+// bodies and answers"). Lists and parts as the kernel v0.13.0-beta.7 answered them in a browser test.
+const ANNA_PARTS = [{ attributes: { login: "anna" }, type: "base:Account" }, { attributes: {}, type: "base:Carrier" },
+  { attributes: { firstName: "Anna", lastName: "Arendt" }, type: "base:Person" }, { attributes: {}, type: "base:PersonAccount" }];
+const ANNA_TYPES = [{ type: "base:Person", implied: false, displayName: "Anna Arendt", displayDescription: "Person" },
+  { type: "base:PersonAccount", implied: false, displayName: "Zugang anna", displayDescription: "Zugang einer Person" },
+  { type: "base:Account", implied: true, displayName: "base:Account", displayDescription: "" },
+  { type: "base:Carrier", implied: true, displayName: "base:Carrier", displayDescription: "" }];
+const anna = (id = A) => ({ id, room: null, rooms: [], deleted: false, types: ANNA_TYPES, parts: ANNA_PARTS, content: null, texts: [], _version: 3, frozen: false, frozenVersion: null });
+const batchOf = (objects) => ({ "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.map((id) => objects[id]).filter(Boolean), missing: body.ids.filter((id) => !objects[id]) } }) });
+
+test("the picker: a person listed as base:PersonAccount with the type text as displayName is named from the object", async () => {
+  const p = picker({
+    [persons("Ann")]: { body: [{ displayName: "Zugang", id: A, types: ["base:PersonAccount"] }] },
+    [groups("Ann")]: { body: [] },
+    ...batchOf({ [A]: anna() }),
+  });
+  const hits = await p.search("Ann");
+  assert.deepEqual(hits.map((x) => [x.id, x.label, x.kind]), [[A, "Anna Arendt", "person"]], "the id stays the account's");
+  assert.doesNotMatch(p.textContent, /Zugang/);
+  p.choose(hits[0]);
+  assert.match(p.textContent, /Anna Arendt/, "the chip too");
+  assert.equal(p.value, A);
+});
+
+test("the picker: a preset id whose object answers only parts is named from them", async () => {
+  // the answer without any name at its top: keys as the kernel sent them, parts as above
+  const p = picker({ [`GET /v1/objects/${A}`]: { body: { id: A, parts: ANNA_PARTS, _may: {}, _version: 3, content: null, created_at: "2027-01-01T00:00:00Z", created_by: A, deleted: false, frozen: false, frozenVersion: null, placements: [], room: null, rooms: [], texts: [] } } });
+  p.value = A;
+  await settle(); await settle();
+  assert.match(p.textContent, /Anna Arendt/);
+  assert.doesNotMatch(p.textContent, /\(no name\)/);
+  assert.equal(p.chosen[0].label, "Anna Arendt");
+});
+
+test("the picker: a ref search for base:Room names each room by base:Structure.name, not the type text", async () => {
+  const room = { id: R, types: [{ type: "base:Room", implied: false, displayName: "Raum Raum P", displayDescription: "Raum" }],
+    parts: [{ attributes: {}, type: "base:Room" }, { attributes: { name: "Raum P" }, type: "base:Structure" }] };
+  const p = picker({ "/v1/types/base%3ARoom/objects?limit=50&seats=false&q=Raum&prefix=true": { body: [{ displayName: "Raum", id: R, types: ["base:Room"] }] }, ...batchOf({ [R]: room }) }, { "ref-type": "base:Room" });
+  const hits = await p.search("Raum");
+  assert.deepEqual(hits.map((x) => [x.id, x.label]), [[R, "Raum P"]]);
+});
+
+test("the picker: Escape before the first answer drops the search; the late answer opens no list", async () => {
+  const d = deferred();
+  const p = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] } });
+  p.focus();
+  const pending = p.search("ad");
+  const ev = fire(p.input, "keydown", { key: "Escape" });
+  assert.ok(ev.defaultPrevented, "Escape is taken by the picker");
+  d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+  assert.equal(await pending, null, "the late answer is dropped");
+  assert.equal(p.input.getAttribute("aria-expanded"), "false");
+  assert.equal(options(p).length, 0);
+  // waiting for the pause after typing: Escape drops it too
+  const w = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
+  type(w.input, "ad");
+  fire(w.input, "keydown", { key: "Escape" });
+  await new Promise((r) => setTimeout(r, SLOT_DELAY + 30));
+  assert.equal(w.api.calls.filter((c) => c.path.includes("/objects?")).length, 0, "nothing asked after Escape");
+  assert.equal(w.input.getAttribute("aria-expanded"), "false");
+  // nothing open or pending: Escape goes on to what is around
+  const e2 = fire(w.input, "keydown", { key: "Escape" });
+  assert.equal(e2.defaultPrevented, false);
 });

@@ -1137,14 +1137,14 @@ test("rightText reads the kernel's {sign, art, types}; older keys still count", 
 
 test("the holder picker: a type name as displayName is no name; registered accounts stay (drones among them)", () => {
   assert.equal(pickerLabel({ id: A, displayName: "Ada" }, "base:Carrier"), "Ada");
-  assert.equal(pickerLabel({ id: A, displayName: "base:Carrier", types: ["base:Carrier", "base:PersonAccount"] }, "base:Carrier"), A, "only the id is left");
+  assert.equal(pickerLabel({ id: A, displayName: "base:Carrier", types: ["base:Carrier", "base:PersonAccount"] }, "base:Carrier"), A, "pickerLabel: only the id is left");
   assert.equal(pickerLabel({ id: A, displayName: "base:PersonAccount", types: ["base:PersonAccount"], login: "ada" }, "base:Carrier"), "ada");
   assert.equal(pickerLabel({ id: A, displayName: "", title: "Sales" }), "Sales");
   assert.equal(pickerLabel({ id: A, displayName: "Note: urgent" }, "base:Carrier"), "Note: urgent", "a colon alone is no type name");
   const list = pickerCandidates([{ id: A, displayName: "base:Carrier", types: ["base:Carrier"], name: "ada" },
     { id: B, displayName: "Lead at X", seat: "projects:project/lead" },
     { id: C, displayName: "base:Carrier", types: ["base:Account", "base:Registered", "base:Carrier"] }, null, { displayName: "no id" }], "base:Carrier");
-  assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"], [C, C]]);
+  assert.deepEqual(list.map((x) => [x.id, x.label]), [[A, "ada"], [C, ""]], "a candidate without a name has no label, never its id");
 });
 
 test("<base-room-seats>: picker options named by pickerLabel, the live text names the holder as the seats read again do; a refusal of a choice shows its text at the row", async () => {
@@ -1172,6 +1172,35 @@ test("<base-room-seats>: picker options named by pickerLabel, the live text name
   byFocus(b, `members|opt|${A}`).dispatchEvent(new Event("click"));
   await settle(); await settle(); await settle();
   assert.match(text(b), /Ada now holds Members\./, "named from the seats read again, not the picker label");
+});
+
+test("<base-room-seats>: the holder picker names carriers from their objects (a person, a module's carrier), never by id", async () => {
+  // base:Carrier has no name rule: the list names every entry by the type name (crates/i3cm-core/src/i18n.rs
+  // `names`: without a message the type's name). The objects come from POST /v1/objects/batch, the parts
+  // as the kernel keeps them: a person's account (base:Account login, base:Person names) and a module's
+  // carrier, an agent account with login and purpose (crates/i3cm-store/src/tenant.rs, carriers) and
+  // base:Registered `<module>:<name>` (docs/developer/types.md, base:Registered).
+  const objects = {
+    [A]: { id: A, types: [{ type: "base:Person", implied: false, displayName: "Anna Arendt" }, { type: "base:PersonAccount", implied: false, displayName: "Login anna" }],
+      parts: [{ attributes: { login: "anna" }, type: "base:Account" }, { attributes: {}, type: "base:Carrier" }, { attributes: { firstName: "Anna", lastName: "Arendt" }, type: "base:Person" }, { attributes: {}, type: "base:PersonAccount" }] },
+    [C]: { id: C, types: [{ type: "base:AgentAccount", implied: false, displayName: "Agent system" }],
+      parts: [{ attributes: { login: "system" }, type: "base:Account" }, { attributes: { purpose: "module tasks" }, type: "base:AgentAccount" }, { attributes: {}, type: "base:Carrier" }, { attributes: { key: "tasks:system" }, type: "base:Registered" }] },
+  };
+  const b = block({
+    "GET /v1/rooms/r1/seats": { body: answer() },
+    "GET /v1/profiles": { body: [{ name: "member", assign: "person" }] },
+    "GET /v1/types/base%3ACarrier/objects?limit=50&seats=false": { body: [{ displayName: "base:Carrier", id: A, types: ["base:Carrier"] },
+      { displayName: "base:Carrier", id: C, types: ["base:Carrier"] }, { displayName: "base:Carrier", id: B, types: ["base:Carrier"] }] },
+    "POST /v1/objects/batch": ({ body }) => ({ body: { objects: body.ids.map((id) => objects[id]).filter(Boolean), missing: body.ids.filter((id) => !objects[id]) } }),
+  });
+  await settle(); await settle();
+  await b.openPicker("members", "fill");
+  await settle();
+  assert.match(text(byFocus(b, `members|opt|${A}`)), /Anna Arendt/);
+  assert.match(text(byFocus(b, `members|opt|${C}`)), /tasks:system/);
+  assert.match(text(byFocus(b, `members|opt|${B}`)), /\(no name\)/, "not readable: a text, not the id");
+  for (const id of [A, B, C]) assert.doesNotMatch(text(b), new RegExp(id));
+  assert.doesNotMatch(text(b), /base:Carrier/);
 });
 
 test("<base-room-seats>: a holder the seats read again name only by id is said by the picker's label", async () => {
