@@ -199,6 +199,7 @@ export const FORM_DE = {
   "The schema of this form is not JSON.": "Das Schema dieses Formulars ist kein JSON.",
   "The schema of this form names an unknown kind of field.": "Das Schema dieses Formulars nennt eine unbekannte Art von Feld.",
   "This form is not connected to the server.": "Dieses Formular ist nicht mit dem Server verbunden.",
+  "This search is not connected to the server.": "Diese Suche ist nicht mit dem Server verbunden.",
   "Enter a date (YYYY-MM-DD).": "Gib ein Datum ein (JJJJ-MM-TT).",
   "Search people and groups…": "Personen und Gruppen suchen…", "Search…": "Suchen…",
   "Chosen": "Gewählt", "Hits": "Treffer", "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",

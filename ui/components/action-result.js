@@ -2,6 +2,8 @@ import { el } from "../lib/dom.js";
 import { readResult, fileName, bytesOf } from "../lib/action-result.js";
 import { frameTexts } from "../lib/frame-texts.js";
 const T0 = frameTexts;
+// the module loads outside a browser too (<base-operation-form> imports it, exported through @i3cm/ui)
+const Base = globalThis.HTMLElement ?? class {};
 
 /**
  * <base-action-result>: what an operation answered, under its <base-action> button: the message,
@@ -11,7 +13,7 @@ const T0 = frameTexts;
  * (the frame's download), `result` (the answer; set last). The live region stays in place, so a
  * new answer is announced. Events: `open` (detail: object id), `downloaded` (detail: file name).
  */
-export class BaseActionResult extends HTMLElement {
+export class BaseActionResult extends Base {
   t = T0;
   mt = null;
   save = saveBlob;
@@ -89,4 +91,4 @@ function saveBlob(blob, name) {
   return true;
 }
 
-customElements.define("base-action-result", BaseActionResult);
+if (globalThis.customElements && !globalThis.customElements.get("base-action-result")) globalThis.customElements.define("base-action-result", BaseActionResult);

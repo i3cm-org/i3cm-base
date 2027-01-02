@@ -14,6 +14,8 @@ import {
 import { principalTypes, principalName, mergeHits, candidatesPath, PRINCIPAL_TYPES } from "../lib/principal-search.js";
 import * as seats from "../lib/seats.js";
 import { FORM_DE } from "../lib/texts-de.js";
+import { SLOT_DELAY } from "../lib/search-slot.js";
+import { execFileSync } from "node:child_process";
 
 const A = "11111111-1111-4111-8111-111111111111", G = "22222222-2222-4222-8222-222222222222", D = "33333333-3333-4333-8333-333333333333";
 const R = "44444444-4444-4444-8444-444444444444", M = "55555555-5555-4555-8555-555555555555";
@@ -141,6 +143,29 @@ extendDom();
     for (const k of kids) if (k instanceof HTMLElement) for (const x of [k, ...k.querySelectorAll("*")]) x.connectedCallback?.();
   };
 }
+// as in a browser: an element taken out of the tree takes the focus with it, and the elements
+// around hear a focusout (the worst case: a browser may also say nothing)
+{
+  const E = HTMLElement.prototype, replace = E.replaceChildren;
+  const lose = (parent, gone) => {
+    const a = document.activeElement;
+    if (!a || !gone.some((g) => g === a || g.contains?.(a))) return;
+    document.activeElement = document.body;
+    for (let x = parent; x; x = x.parentNode) for (const f of [...(x.listeners?.focusout ?? [])]) f({ type: "focusout", target: a, relatedTarget: null });
+  };
+  E.replaceChildren = function (...kids) {
+    const old = this.children.filter((c) => c instanceof HTMLElement);
+    replace.apply(this, kids);
+    lose(this, old);
+  };
+  E.remove = function () {
+    const p = this.parentNode;
+    if (!p) return;
+    p.children = p.children.filter((c) => c !== this);
+    this.parentNode = null;
+    lose(p, [this]);
+  };
+}
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 globalThis.navigator ??= { language: "en" };
 const { BaseOperationForm } = await import("../components/operation-form.js");
@@ -226,7 +251,8 @@ test("sending: only fields that are set, boolean always, the headers; the secret
   assert.equal(field(f, "name").value, "", "the fields are emptied after done");
   assert.equal(f.values.access, "imap", "back to the default");
   const out = all(f).find((e) => e.localName === "base-action-result");
-  assert.deepEqual(out.result, { id: M, message: "created" }, "the answer is shown");
+  assert.deepEqual(out.result.raw, { id: M, message: "created" }, "the answer is shown");
+  assert.match(out.textContent, /created/, "by <base-action-result>, which the form loads itself");
 });
 
 test("keep: the fields keep their values after done, the secret is emptied all the same", async () => {
@@ -364,7 +390,7 @@ test("the dry run: the parameter true, the answer shown, nothing emptied, no que
   assert.equal(asked, 0, "a dry run writes nothing: no question");
   assert.deepEqual(seen, [["dry-run", { result: { wouldCreate: "Info" } }]], "no done for a dry run");
   assert.match(f.textContent, /Dry run: nothing was written\./);
-  assert.deepEqual(all(f).find((e) => e.localName === "base-action-result").result, { wouldCreate: "Info" });
+  assert.deepEqual(all(f).find((e) => e.localName === "base-action-result").result.raw, { wouldCreate: "Info" });
   assert.equal(field(f, "name").value, "Info", "the fields stay after a dry run");
   assert.equal(field(f, "password").value, "pw");
   button(f, "Dry run").listeners.click[0]();
@@ -462,10 +488,8 @@ test("the picker: include drones; one choice without multiple; arrow keys and Es
   fire(options(p)[1], "keydown", { key: "Escape" });
   assert.equal(document.activeElement, p.input);
   assert.equal(p.input.getAttribute("aria-expanded"), "false");
-  await p.search("bo");
-  p.choose(p.hits[0]);
-  await p.search("bo");
-  p.choose(p.hits[1]);
+  p.choose((await p.search("bo"))[0]);
+  p.choose((await p.search("bo"))[1]);
   assert.equal(p.value, D, "without multiple one id, the new one in place of the old");
   assert.equal(chipButtons(p).length, 1);
 });
@@ -494,8 +518,7 @@ test("the picker in the form: the choice goes into the body as ids", async () =>
   const f = form({ [OP]: { body: {} }, [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [{ id: G, displayName: "Admins" }] } });
   const p = all(f).find((e) => e.localName === "base-principal-picker");
   assert.equal(p.input.getAttribute("id"), all(f).find((e) => e.localName === "label" && e.textContent === "Readers").getAttribute("for"), "the label names the field");
-  await p.search("ad");
-  p.choose(p.hits[0]); await p.search("ad"); p.choose(p.hits[1]);
+  p.choose((await p.search("ad"))[0]); p.choose((await p.search("ad"))[1]);
   assert.deepEqual(f.values.readers, [A, G]);
   type(field(f, "name"), "x");
   await f.submit();
@@ -557,10 +580,6 @@ test("Open in the answer goes where the property open says, the download through
   for (const h of view.listeners.open ?? []) h({ type: "open", detail: M, stopPropagation() { stopped = true; } });
   assert.deepEqual(opened, [M]);
   assert.ok(stopped, "handled here: it does not bubble on");
-  // the frame sets open and save as it does for <base-action>, also for forms connected later
-  const frame = readFileSync(new URL("../frame.js", import.meta.url), "utf8");
-  assert.match(frame, /function operationForm\(e\) \{[\s\S]{0,300}open: \(id\) =>[\s\S]{0,200}save: /);
-  assert.match(frame, /document\.addEventListener\("i3cm-operation-form"/);
 });
 
 test("ask may answer with a Promise; nothing else is sent while it is open", async () => {
@@ -637,12 +656,12 @@ test("the form: onsubmit sends; the busy lock stops a second sending", async () 
   assert.ok(ev.defaultPrevented, "the browser does not send the form itself");
   await settle();
   assert.equal(posts(f).length, 1, "onsubmit calls submit()");
-  assert.equal(f.state.busy, true);
+  assert.equal(all(f).find((e) => e.localName === "form").getAttribute("aria-busy"), "true");
   assert.equal(await f.submit(), false, "busy: no second sending");
   assert.equal(posts(f).length, 1);
   d.resolve({ body: {} });
   await settle(); await settle();
-  assert.equal(f.state.busy, false);
+  assert.equal(all(f).find((e) => e.localName === "form").getAttribute("aria-busy"), "false");
 });
 
 test("events bubble and are composed: done, failed, dry-run; the picker's change bubbles", async () => {
@@ -656,8 +675,7 @@ test("events bubble and are composed: done, failed, dry-run; the picker's change
   const p = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
   const changes = [];
   p.addEventListener("change", (ev) => changes.push(ev.bubbles));
-  await p.search("ad");
-  p.choose(p.hits[0]);
+  p.choose((await p.search("ad"))[0]);
   assert.deepEqual(changes, [true]);
 });
 
@@ -737,7 +755,7 @@ test("the picker: stale hits are dropped; aria-expanded false for an empty list"
   d.resolve({ body: [{ id: A, displayName: "Ada" }] });
   assert.equal(await first, null, "the older search is overtaken");
   assert.deepEqual(second.map((x) => x.label), ["Bob"]);
-  assert.deepEqual(p.hits.map((x) => x.label), ["Bob"]);
+  assert.deepEqual(options(p).map((o) => o.textContent.replace(/^.*: /, "").trim()), ["Bob"], "the list shows the newer hits");
   await p.search("zz");
   assert.equal(p.input.getAttribute("aria-expanded"), "false", "no hits: not expanded");
   assert.equal(all(p).find((e) => e.getAttribute("role") === "listbox").hidden, true);
@@ -785,8 +803,7 @@ test("the picker: chosen without internals; value without doubles; an unreadable
 test("the form keeps the chosen entries with their names: built anew, no (not readable)", async () => {
   const f = form({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
   const p = all(f).find((e) => e.localName === "base-principal-picker");
-  await p.search("ad");
-  p.choose(p.hits[0]);
+  p.choose((await p.search("ad"))[0]);
   f.mt = (k) => k;
   const p2 = all(f).find((e) => e.localName === "base-principal-picker");
   assert.notEqual(p2, p, "the form was built anew");
@@ -795,4 +812,259 @@ test("the form keeps the chosen entries with their names: built anew, no (not re
   assert.doesNotMatch(p2.textContent, /not readable/);
   assert.equal(f.api.calls.some((c) => c.path.startsWith("/v1/objects/")), false, "the name was not read again");
   assert.deepEqual(f.values.readers, [A]);
+});
+
+// ---- second round: each test fails without its correction ----
+const listbox = (p) => all(p).find((e) => e.getAttribute("role") === "listbox");
+const countRenders = (p) => { const draw = p.render.bind(p); const n = { count: 0 }; p.render = () => { n.count++; draw(); }; return n; };
+
+test("the picker: the focus leaving drops a search waiting or on its way, the list open or not", async () => {
+  // on its way, the list not open yet
+  const d = deferred();
+  const p = picker({ [persons("ad")]: () => d.promise, [groups("ad")]: { body: [] } });
+  const pending = p.search("ad");
+  fire(p, "focusout", { relatedTarget: null });
+  d.resolve({ body: [{ id: A, displayName: "Ada" }] });
+  assert.equal(await pending, null, "the late answer is dropped");
+  assert.equal(p.input.getAttribute("aria-expanded"), "false");
+  assert.equal(options(p).length, 0);
+  // on its way, the list open with older hits
+  const d2 = deferred();
+  const q = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] }, [persons("adm")]: () => d2.promise, [groups("adm")]: { body: [] } });
+  await q.search("ad");
+  const later = q.search("adm");
+  fire(q, "focusout", { relatedTarget: null });
+  d2.resolve({ body: [{ id: D, displayName: "Admiral" }] });
+  assert.equal(await later, null);
+  assert.equal(q.input.getAttribute("aria-expanded"), "false");
+  // waiting: typed, the pause not over
+  const w = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] } });
+  type(w.input, "ad");
+  fire(w, "focusout", { relatedTarget: null });
+  await new Promise((r) => setTimeout(r, SLOT_DELAY + 30));
+  assert.equal(w.api.calls.filter((c) => c.path.includes("/objects?")).length, 0, "nothing asked after the focus left");
+  assert.equal(w.input.getAttribute("aria-expanded"), "false");
+});
+
+test("the picker: typed on, the hits shown are stale until the next answer: no active option, Enter chooses nothing", async () => {
+  const d = deferred();
+  const p = picker({ [persons("ad")]: { body: [{ id: A, displayName: "Ada" }] }, [groups("ad")]: { body: [] }, [persons("adm")]: () => d.promise, [groups("adm")]: { body: [] } });
+  await p.search("ad");
+  assert.ok(p.input.getAttribute("aria-activedescendant"));
+  type(p.input, "adm");
+  assert.equal(p.input.getAttribute("aria-activedescendant"), null, "no active option while stale");
+  assert.equal(listbox(p).hidden, false, "the list stays visible");
+  assert.equal(listbox(p).getAttribute("aria-busy"), "true", "and is dimmed");
+  const ev = fire(p.input, "keydown", { key: "Enter" });
+  assert.ok(ev.defaultPrevented, "Enter still does not send a form");
+  assert.equal(p.value, null, "Enter chooses nothing while stale");
+  resetFocus();
+  fire(p.input, "keydown", { key: "ArrowDown" });
+  assert.notEqual(document.activeElement, options(p)[0], "no way into a stale list");
+  const s = p.search("adm");
+  d.resolve({ body: [{ id: D, displayName: "Admiral" }] });
+  await s;
+  assert.equal(listbox(p).getAttribute("aria-busy"), null);
+  assert.equal(p.input.getAttribute("aria-activedescendant"), options(p)[0].getAttribute("id"));
+  fire(p.input, "keydown", { key: "Enter" });
+  assert.equal(p.value, D, "the fresh hit is chosen");
+});
+
+test("the picker: drawing again keeps a focused hit or chip button; the focus goes to the same entry or the field", async () => {
+  let answer = [{ id: A, displayName: "Ada" }, { id: G, displayName: "Adm" }];
+  const p = picker({ [persons("ad")]: () => ({ body: answer }), [groups("ad")]: { body: [] } }, { multiple: "" });
+  await p.search("ad");
+  fire(p.input, "keydown", { key: "ArrowDown" });
+  const first = options(p)[0];
+  assert.equal(document.activeElement, first);
+  // the same hits again (and one more): the option stays, with the focus
+  answer = [{ id: A, displayName: "Ada" }, { id: G, displayName: "Adm" }, { id: D, displayName: "Adx" }];
+  await p.search("ad");
+  assert.equal(options(p)[0], first, "the option of the same hit is kept");
+  assert.equal(document.activeElement, first, "and keeps the focus");
+  // the hits in another order: moved, the focus goes back to the same entry; the focusout while
+  // moving neither closes the list nor draws again
+  fire(first, "keydown", { key: "ArrowDown" });
+  const adm = options(p)[1];
+  assert.equal(document.activeElement, adm);
+  answer = [{ id: G, displayName: "Adm" }, { id: A, displayName: "Ada" }];
+  const pending = p.search("ad");
+  const n = countRenders(p);
+  await pending;
+  assert.equal(n.count, 1, "one drawing for the answer, none from the focusout");
+  assert.equal(p.input.getAttribute("aria-expanded"), "true", "the list is still open");
+  assert.equal(document.activeElement, adm, "the focus on the same entry");
+  // the focused hit is gone from the list: the focus goes back into the field
+  answer = [{ id: A, displayName: "Ada" }];
+  await p.search("ad");
+  assert.equal(document.activeElement, p.input);
+  // a chip's button keeps the focus when the picker is drawn again
+  p.value = [A, G];
+  const btn = chipButtons(p)[1];
+  btn.focus();
+  p.invalid = true; p.describedBy = "x"; p.t = (s) => `${s}!`;
+  assert.equal(chipButtons(p)[1], btn, "the chip is kept");
+  assert.equal(document.activeElement, btn, "its button keeps the focus");
+});
+
+test("the picker: aria-multiselectable follows multiple; the form draws a picker only for what changed", async () => {
+  const p = picker({});
+  p.multiple = true; p.render();
+  assert.equal(listbox(p).getAttribute("aria-multiselectable"), "true");
+  p.multiple = false; p.render();
+  assert.equal(listbox(p).getAttribute("aria-multiselectable"), null, "removed again");
+  const f = form({}, {}, { schema: [{ name: "name", kind: "text", required: true }, { name: "readers", kind: "principals", multiple: true }] });
+  const inForm = all(f).find((e) => e.localName === "base-principal-picker");
+  const n = countRenders(inForm);
+  assert.equal(await f.submit(), false, "the required field stops it");
+  assert.equal(n.count, 0, "nothing of the picker changed: not drawn");
+  p.invalid = true;
+  const m = countRenders(p);
+  p.invalid = true; p.describedBy = null; p.disabled = false;
+  assert.equal(m.count, 0, "setting the same draws nothing");
+});
+
+test("the picker: the texts without a name are kept weakly", () => {
+  const src = readFileSync(new URL("../components/principal-picker.js", import.meta.url), "utf8");
+  assert.match(src, /#noName = new WeakMap\(\)/);
+});
+
+test("names read by the picker reach the form: built anew, nothing is read again", async () => {
+  const f = form({ [`GET /v1/objects/${A}`]: { body: { id: A, displayName: "Ada" } } });
+  f.values = { readers: [A] };
+  await settle(); await settle();
+  assert.equal(f.api.calls.filter((c) => c.path === `/v1/objects/${A}`).length, 1);
+  f.mt = (k) => k;
+  await settle(); await settle();
+  assert.equal(f.api.calls.filter((c) => c.path === `/v1/objects/${A}`).length, 1, "the name was not read again");
+  assert.match(all(f).find((e) => e.localName === "base-principal-picker").textContent, /Ada/);
+  assert.deepEqual(f.values.readers, [A]);
+  // the picker says so itself: the event resolved with the entries
+  const p = picker({ [`GET /v1/objects/${G}`]: { body: { id: G, displayName: "Admins" } } });
+  const seen = [];
+  p.addEventListener("resolved", (ev) => seen.push(ev.detail.chosen));
+  p.value = G;
+  await settle(); await settle();
+  assert.deepEqual(seen, [[{ id: G, label: "Admins", kind: null }]]);
+});
+
+test("a picker on its own asks the frame for api and texts; inside a form it does not; without api a search says so", async () => {
+  const p = document.createElement("base-principal-picker");
+  const asked = [];
+  p.addEventListener("i3cm-principal-picker", (ev) => asked.push(ev));
+  document.connect(p);
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].bubbles && asked[0].composed);
+  assert.deepEqual(await p.search("ad"), []);
+  assert.match(p.textContent, /This search is not connected to the server\./);
+  // the pickers of a form get its api from the form: they ask nothing
+  const f = document.createElement("base-operation-form");
+  f.schema = [{ name: "readers", kind: "principals" }];
+  const fired = [];
+  const P = ui.BasePrincipalPicker.prototype, own = Object.hasOwn(P, "dispatchEvent"), send = P.dispatchEvent;
+  P.dispatchEvent = function (ev) { fired.push(ev.type); return send.call(this, ev); };
+  try { document.connect(f); f.t = (s) => `${s}.`; } finally { if (own) P.dispatchEvent = send; else delete P.dispatchEvent; }
+  assert.ok(all(f).some((e) => e.localName === "base-principal-picker"));
+  assert.equal(fired.includes("i3cm-principal-picker"), false);
+});
+
+test("the question before sending: the body is fixed first, the fields are locked, values and reset wait", async () => {
+  const f = form({ [OP]: { body: {} } }, { confirm: "Sure?" });
+  type(field(f, "name"), "first");
+  let answer;
+  f.ask = () => new Promise((r) => { answer = r; });
+  const sending = f.submit();
+  await settle();
+  assert.equal(field(f, "name").hasAttribute("disabled"), true, "locked while the question is open");
+  assert.equal(button(f, "Run").hasAttribute("disabled"), true);
+  assert.equal(all(f).find((e) => e.localName === "base-principal-picker").disabled, true);
+  f.values = { name: "second" };
+  assert.equal(field(f, "name").value, "first", "values waits for the answer");
+  f.reset();
+  assert.equal(field(f, "name").value, "first", "reset waits too");
+  answer(true);
+  assert.equal(await sending, true);
+  assert.equal(posts(f)[0].body.name, "first", "the body asked about is the body sent");
+  assert.equal(field(f, "name").value, "second", "then values and reset took effect");
+  assert.equal(field(f, "name").hasAttribute("disabled"), false);
+  // no: unlocked, nothing sent
+  f.ask = async () => false;
+  assert.equal(await f.submit(), false);
+  assert.equal(posts(f).length, 1);
+  assert.equal(field(f, "name").hasAttribute("disabled"), false);
+});
+
+test("another operation: the form asks the frame again and takes the texts of its module", () => {
+  const f = document.createElement("base-operation-form");
+  f.setAttribute("operation", "mail:createMailbox");
+  f.schema = [{ name: "name", labelKey: "k-name", label: "Name", kind: "text" }];
+  const texts = { mail: (k) => `mail ${k}`, crm: (k) => `crm ${k}` };
+  const asked = [];
+  f.addEventListener("i3cm-operation-form", () => { const ns = f.operation.split(":")[0]; asked.push(ns); Object.assign(f, { api: fakeApi({}), mt: texts[ns] }); });
+  document.connect(f);
+  const label = () => all(f).find((e) => e.localName === "label").textContent;
+  assert.deepEqual(asked, ["mail"]);
+  assert.match(label(), /mail k-name/);
+  f.setAttribute("operation", "crm:createLead");
+  f.attributeChangedCallback("operation", "mail:createMailbox", "crm:createLead");
+  assert.deepEqual(asked, ["mail", "crm"], "asked again for the new module");
+  assert.match(label(), /crm k-name/);
+  f.attributeChangedCallback("operation", "crm:createLead", "crm:createLead");
+  assert.equal(asked.length, 2, "the same operation asks nothing");
+});
+
+test("no state for tests on the form, no text or hits on the picker", () => {
+  const f = form();
+  assert.equal("state" in f, false);
+  const p = picker({});
+  assert.equal("hits" in p, false);
+  assert.equal("text" in p, false);
+});
+
+test("the answer without the frame: the form loads <base-action-result>; all of it loads without a DOM", () => {
+  const src = readFileSync(new URL("../components/operation-form.js", import.meta.url), "utf8");
+  assert.match(src, /^import "\.\/action-result\.js";$/m);
+  const urls = ["../lib/i3cm-ui.js", "../components/operation-form.js", "../components/action-result.js", "../lib/operation-wiring.js"].map((u) => new URL(u, import.meta.url).href);
+  const code = `for (const u of ${JSON.stringify(urls)}) await import(u); console.log("ok");`;
+  assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8" }).trim(), "ok");
+});
+
+test("save stays when the form is built anew", () => {
+  const f = form();
+  const saver = () => true;
+  f.save = saver;
+  f.mt = (k) => k;
+  assert.equal(resultView(f).save, saver, "built anew for the module's texts");
+  f.t = (s) => s;
+  assert.equal(resultView(f).save, saver, "and for the frame's");
+});
+
+test("reset drops the key kept for a repeat: the next sending has a new one", async () => {
+  let fail = 1;
+  const f = form({ [OP]: () => { if (fail-- > 0) throw new NetworkError(new TypeError("offline")); return { body: {} }; } });
+  type(field(f, "name"), "x");
+  assert.equal(await f.submit(), false);
+  f.reset();
+  type(field(f, "name"), "x");
+  assert.equal(await f.submit(), true);
+  const [k1, k2] = posts(f).map((c) => c.headers["Idempotency-Key"]);
+  assert.notEqual(k2, k1, "after reset the same values are a new sending");
+});
+
+test("the status line and the answer are not written again while nothing changed", async () => {
+  const f = form({ [OP]: { body: { message: "created" } } }, { "dry-run-param": "dryRun" });
+  type(field(f, "name"), "x");
+  assert.equal(await f.dryRun(), true);
+  const view = resultView(f), note = all(f).find((e) => (e.getAttribute("class") ?? "").includes("opf-note"));
+  let results = 0, notes = 0;
+  const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(view), "result");
+  Object.defineProperty(view, "result", { configurable: true, get: desc.get, set(v) { results++; desc.set.call(this, v); } });
+  const replace = note.replaceChildren;
+  note.replaceChildren = function (...k) { notes++; return replace.apply(this, k); };
+  type(field(f, "name"), "");
+  assert.equal(await f.submit(), false, "the required field stops it: the form is drawn again");
+  type(field(f, "name"), "y");
+  assert.equal(results, 0, "the answer was not set again");
+  assert.equal(notes, 0, "the status line was not written again");
+  assert.match(note.textContent, /Dry run: nothing was written\./);
 });

@@ -8,6 +8,8 @@ import {
   errorDetail, errorField, fieldText,
 } from "../lib/operation-form.js";
 import "./principal-picker.js";
+// the answer is shown by <base-action-result>, also for a form outside the frame
+import "./action-result.js";
 
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 // the module loads outside a browser too (it is exported through @i3cm/ui)
@@ -34,9 +36,12 @@ const formError = (id, message) => Object.assign(new Error(message), { error_id:
  * request that got no answer repeats it with the same key (dry runs keep keys of their own).
  * Properties: `api`, `t` (the frame's texts), `mt` (the module's texts), `open` (id => void, for
  * "Open" in the answer), `save` (the download of the answer), `schema`, `values`; methods
- * `submit()`, `dryRun()`, `reset()`, `ask(question)` (boolean or Promise<boolean>). Connected
- * without `api`, the form fires `i3cm-operation-form` (bubbling, composed): the frame answers by
- * setting `api`, `t`, `mt`, `open` and `save`. Events (bubbling): `done` {result}, `failed`
+ * `submit()`, `dryRun()`, `reset()`, `ask(question)` (boolean or Promise<boolean>). The body is
+ * fixed before the question; while it is open the fields are locked, and `values =` and `reset()`
+ * wait until it is answered. `reset()` also drops the key kept for a repeat. Connected without
+ * `api`, and again whenever the attribute `operation` changes, the form fires
+ * `i3cm-operation-form` (bubbling, composed): the frame answers by setting `api`, `t`, `mt` (of the
+ * module of the operation), `open` and `save`. Events (bubbling): `done` {result}, `failed`
  * {error: {id, params, hint}} (with `dryRun: true` for a failed dry run), `dry-run` {result}.
  * The server checks the rights; the form asks nothing beforehand.
  */
@@ -58,6 +63,7 @@ export class BaseOperationForm extends Base {
   #result = null;        // { dryRun, answer }
   #busy = false;
   #asking = false;       // the question before sending is open
+  #later = null;         // what waits for the question: `values =` and `reset()`
   // { what, key } per kind of sending: kept only for a repeat after a request without answer
   #idem = { submit: null, dry: null };
   #uid = `opf${++seq}`;
@@ -70,15 +76,22 @@ export class BaseOperationForm extends Base {
 
   get api() { return this.#api; }
   set api(fn) {
-    this.#api = typeof fn === "function" ? fn : null;
+    const next = typeof fn === "function" ? fn : null;
+    if (next === this.#api) return;
+    this.#api = next;
     for (const r of this.#rows.values()) if (r.picker) r.picker.api = this.#api;
     if (this.#view) this.#view.api = this.#api;
   }
   get t() { return this.#t; }
   // the message of a schema that cannot be shown is in the frame's language: read again
-  set t(fn) { this.#t = typeof fn === "function" ? fn : frameTexts; if (this.#schemaError) this.#readSchema(); else this.#rebuild(); }
+  set t(fn) {
+    const next = typeof fn === "function" ? fn : frameTexts;
+    if (next === this.#t) return;
+    this.#t = next;
+    if (this.#schemaError) this.#readSchema(); else this.#rebuild();
+  }
   get mt() { return this.#mt; }
-  set mt(fn) { this.#mt = typeof fn === "function" ? fn : null; this.#rebuild(); }
+  set mt(fn) { const next = typeof fn === "function" ? fn : null; if (next === this.#mt) return; this.#mt = next; this.#rebuild(); }
   /** "Open" in the answer: called with the object id (the frame goes to the object). */
   get open() { return this.#open; }
   set open(fn) { this.#open = typeof fn === "function" ? fn : null; }
@@ -94,23 +107,26 @@ export class BaseOperationForm extends Base {
   /** The values of the fields (secrets left out); set to fill the form (missing fields take their default). */
   get values() { return shownValues(this.#schema, this.#raw); }
   set values(v) {
+    // while the question before sending is open the fields stay as they were sent
+    if (this.#asking) { (this.#later ??= []).push(() => { this.values = v; }); return; }
     this.#given = v && typeof v === "object" ? { ...v } : {};
     this.#raw = startValues(this.#schema, this.#given);
     this.#putAll();
   }
-  /** The state for tests: the field errors, the last failure and result, busy. */
-  get state() { return { errors: { ...this.#errors }, failure: this.#failure, result: this.#result, busy: this.#busy }; }
 
   connectedCallback() {
     if (!this.#form) this.#readSchema();
-    // put into the page by module code after the frame wired the page: the frame sets api and texts
-    if (!this.#api) this.dispatchEvent(new CustomEvent("i3cm-operation-form", { bubbles: true, composed: true }));
+    // in a page or a snippet of the frame: the frame sets api and texts
+    if (!this.#api) this.#request();
   }
-  attributeChangedCallback(name) {
+  attributeChangedCallback(name, old, now) {
     if (!this.#form) return;
     if (name === "schema") { if (this.#schemaProp == null) this.#readSchema(); }
+    // another operation: the texts of its module (the frame sets mt again)
+    else if (name === "operation") { if (old !== now && this.isConnected) this.#request(); }
     else this.#rebuild();
   }
+  #request() { this.dispatchEvent(new CustomEvent("i3cm-operation-form", { bubbles: true, composed: true })); }
 
   #T = (s) => this.#t(s);
   #readSchema() {
@@ -135,6 +151,7 @@ export class BaseOperationForm extends Base {
   /** Back to the start: the values set last (`values`) over the defaults, no errors, no answer; the
    *  same the form does after success without `keep`. */
   reset() {
+    if (this.#asking) { (this.#later ??= []).push(() => this.reset()); return; }
     this.#raw = startValues(this.#schema, this.#given);
     this.#errors = {}; this.#failure = null; this.#refusal = null; this.#result = null; this.#idem = { submit: null, dry: null };
     this.#putAll();
@@ -165,17 +182,25 @@ export class BaseOperationForm extends Base {
       this.#focusFirst();
       return false;
     }
+    // the body as it is now: what the question asks about is what is sent
+    const body = JSON.stringify(operationBody(schema, this.#raw, { dryRunParam: this.dryRunParam, dryRun }));
     if (!dryRun) {
       const q = confirmText(this.getAttribute("data-confirm-label"), this.getAttribute("confirm"), this.#mt);
       if (q) {
-        // the question may be answered later (a dialog of the page): nothing else is sent meanwhile
+        // the question may be answered later (a dialog of the page): nothing else is sent meanwhile,
+        // the fields are locked, `values =` and `reset()` wait for the answer
         this.#asking = true;
+        this.#sync();
         let yes = false;
-        try { yes = await this.ask(q); } catch { yes = false; } finally { this.#asking = false; }
+        try { yes = await this.ask(q); } catch { yes = false; }
+        this.#asking = false;
+        const later = this.#later ?? [];
+        this.#later = null;
+        this.#sync();
+        for (const run of later) run();
         if (!yes) return false;
       }
     }
-    const body = JSON.stringify(operationBody(schema, this.#raw, { dryRunParam: this.dryRunParam, dryRun }));
     // a new key for each sending; the same only for sending the same again after no answer came.
     // A dry run has keys of its own: it does not take the key of a real sending waiting for a repeat
     const slot = dryRun ? "dry" : "submit", what = `${path}\n${body}`;
@@ -316,6 +341,8 @@ export class BaseOperationForm extends Base {
         p.t = this.#t;
         // the entries with their names: a form built anew shows them without reading them again
         p.addEventListener("change", (ev) => { if (ev?.target && ev.target !== p) return; set(p.chosen); });
+        // names the picker read for entries set by id: kept too, the value is the same
+        p.addEventListener("resolved", (ev) => { if ((ev?.target && ev.target !== p) || this.#rows.get(f.name)?.picker !== p) return; this.#raw[f.name] = p.chosen; });
         row.picker = control = p;
         break;
       }
@@ -355,6 +382,8 @@ export class BaseOperationForm extends Base {
     if (!this.#form) return;
     const T = this.#T;
     this.#form.setAttribute("aria-busy", this.#busy ? "true" : "false");
+    // locked while sending and while the question before sending is open
+    const locked = this.#busy || this.#asking;
     for (const [name, r] of this.#rows) {
       const msg = this.#errors[name] ?? null;
       r.err.replaceChildren(msg ?? "");
@@ -365,11 +394,17 @@ export class BaseOperationForm extends Base {
         if (!x) continue;
         if (msg) x.setAttribute("aria-invalid", "true"); else x.removeAttribute("aria-invalid");
         if (described) x.setAttribute("aria-describedby", described); else x.removeAttribute("aria-describedby");
-        if (this.#busy) x.setAttribute("disabled", ""); else x.removeAttribute("disabled");
+        if (locked) x.setAttribute("disabled", ""); else x.removeAttribute("disabled");
       }
-      if (r.picker) { r.picker.invalid = !!msg; r.picker.describedBy = described; r.picker.disabled = this.#busy; }
+      // only what changed: each of them draws the picker again
+      if (r.picker) {
+        const p = r.picker;
+        if (p.invalid !== !!msg) p.invalid = !!msg;
+        if (p.describedBy !== described) p.describedBy = described;
+        if (p.disabled !== locked) p.disabled = locked;
+      }
     }
-    for (const b of this.#bar.children ?? []) if (typeof b === "object") { if (this.#busy) b.setAttribute("disabled", ""); else b.removeAttribute("disabled"); }
+    for (const b of this.#bar.children ?? []) if (typeof b === "object") { if (locked) b.setAttribute("disabled", ""); else b.removeAttribute("disabled"); }
     // the live regions change only when what they say changed: a message is not announced again
     const e = this.#failure ?? this.#schemaError;
     if (!("failure" in this.#shown) || this.#shown.failure !== e) {

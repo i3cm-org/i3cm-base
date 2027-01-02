@@ -17,6 +17,7 @@ import { seatSections, sectionFor } from "./components/room-seats.js";
 import "./components/my-seats.js";
 // the building block <base-operation-form> (one operation with the parameters typed in)
 import "./components/operation-form.js";
+import { wireOperationForms } from "./lib/operation-wiring.js";
 import { protectedRefusal } from "./components/room-protect.js";
 // the search field of the header and its hits
 import "./components/search.js";
@@ -951,25 +952,11 @@ function errorView(e, tag = "div", { link = true } = {}) {
 }
 /** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
 const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
-/** A form of an operation wired as <base-action> is (actionResult): the api, the frame's texts, the
- *  texts of the module of its operation (for `labelKey`, `hintKey`, `submit-label-key`,
- *  `data-confirm-label`), "Open" through the address and the frame's download. */
-function operationForm(e) {
-  Object.assign(e, {
-    api, t: T, mt: textsOf(splitOp(e.getAttribute("operation"))?.[0] ?? ""),
-    open: (id) => { location.hash = pageAddress({ a: "_id", n: `o:${id}` }); },
-    save: (blob, name) => (save(blob, name), true),
-  });
-}
-/** The forms of operations in a template. */
-function operationForms(root) {
-  for (const e of root.querySelectorAll("base-operation-form")) operationForm(e);
-}
-// a form put into the page later (by module code) asks for the same when it is connected
-document.addEventListener("i3cm-operation-form", (ev) => {
-  const e = ev.composedPath?.()[0] ?? ev.target;
-  if (e?.localName === "base-operation-form") operationForm(e);
-});
+// a form of an operation (in a page, a snippet, or put in later by module code) asks for its wiring
+// when it is connected, as <base-action> is wired (actionResult): the api, the frame's texts, the
+// texts of the module of its operation, "Open" through the address and the frame's download; a
+// picker of its own gets the api and the texts. This is the only place that wires them
+wireOperationForms(document, { api, t: T, textsOf, save: (blob, name) => (save(blob, name), true) });
 function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;
@@ -1328,7 +1315,6 @@ function showPage(ns, t, context = null, { navigated = false } = {}) {
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) { if (e.localName === "base-folder") e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
-  operationForms(page);
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1543,7 +1529,6 @@ class BaseAspectTree extends HTMLElement {
     if (summary) wireModules(this.pane, summary.i3cmContext);
     // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
     if (summary) for (const e of this.pane.querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
-    if (summary) operationForms(this.pane);
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1641,7 +1626,6 @@ async function select(aspect, entry, parentName) {
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
   if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
-  if (summary) operationForms($("#summary"));
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again
