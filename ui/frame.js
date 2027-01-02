@@ -15,6 +15,8 @@ import "./components/object-form.js";
 import "./components/action-result.js";
 import { seatSections, sectionFor } from "./components/room-seats.js";
 import "./components/my-seats.js";
+// the building block <base-operation-form> (one operation with the parameters typed in)
+import "./components/operation-form.js";
 import { protectedRefusal } from "./components/room-protect.js";
 // the search field of the header and its hits
 import "./components/search.js";
@@ -25,7 +27,7 @@ import { focusesSearch, searchHref, searchFromHash, showSearchIn } from "./lib/s
 import { answerOf, writtenOf, refreshPlan, matchEntries, unknownWrite } from "./lib/action-result.js";
 import { splitOp, fillParams } from "./lib/actions.js";
 import { el, ApiError, wire, translator, inviteFromHash, fileActions, objectHref } from "./lib/i3cm-ui.js";
-import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE } from "./lib/texts-de.js";
+import { CONSOLE_DE, SEARCH_DE, BLOCKS_DE, FOLDER_DE, SEATS_DE, PROTECT_DE, FORM_DE } from "./lib/texts-de.js";
 import { setFrameTexts, fill } from "./lib/frame-texts.js";
 import { renderMarkdown, splitFrontMatter } from "./lib/markdown.js";
 import { shownValues, moduleText, confirmText, hasDetails } from "./lib/templates.js";
@@ -62,6 +64,7 @@ const UI_DE = {
   ...FOLDER_DE,
   ...SEATS_DE,
   ...PROTECT_DE,
+  ...FORM_DE,
   "The workspace is being brought to the installed version; retrying…": "Der Arbeitsbereich wird auf die installierte Version gebracht; neuer Versuch…",
   "Token": "Token", "Sign in": "Anmelden", "Sign out": "Abmelden", "Dark": "Dunkel", "Light": "Hell", "Devices": "Geräte",
   "Light or dark": "Hell oder dunkel", "Devices and sign-in links": "Geräte und Anmeldelinks",
@@ -948,6 +951,11 @@ function errorView(e, tag = "div", { link = true } = {}) {
 }
 /** The link to the protecting room under a refusal `room.protected` (not for `self`), or null. */
 const refusalRoom = (e, self = null) => protectedRefusal(e, { api, t: T, lang: navigator.language || "en", self });
+/** The forms of operations in a template: the api, the frame's texts and the texts of the module of
+ *  their operation (for `labelKey`, `hintKey`, `submit-label-key`, `data-confirm-label`). */
+function operationForms(root) {
+  for (const e of root.querySelectorAll("base-operation-form")) Object.assign(e, { api, t: T, mt: textsOf(splitOp(e.getAttribute("operation"))?.[0] ?? "") });
+}
 function wireModules(root, context) {
   const lang = navigator.language || "en";
   const t = textsOf;
@@ -1306,6 +1314,7 @@ function showPage(ns, t, context = null, { navigated = false } = {}) {
   const tr = textsOf(ns);
   for (const e of page.querySelectorAll("[data-label]")) { const s = moduleText(e.dataset.label, tr); if (s != null) e.textContent = s; }
   for (const e of page.querySelectorAll("*")) { if (e.localName === "base-folder") e.apiBase = config.apiBase; if ("api" in e) e.api = api; }
+  operationForms(page);
   if (context) page.querySelectorAll("base-action").forEach((e) => { e.context = { id: context.id, attrs: context.attrs }; });
   wireModules(page, context);
 }
@@ -1520,6 +1529,7 @@ class BaseAspectTree extends HTMLElement {
     if (summary) wireModules(this.pane, summary.i3cmContext);
     // the frame's own blocks in the template (wire() leaves base-* alone): the api and the texts
     if (summary) for (const e of this.pane.querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
+    if (summary) operationForms(this.pane);
   }
 }
 customElements.define("base-aspect-tree", BaseAspectTree);
@@ -1617,6 +1627,7 @@ async function select(aspect, entry, parentName) {
   if (summary) wireModules($("#summary"), summary.i3cmContext);
   // the frame's own blocks in a template (wire() leaves base-* alone): the api and the texts, as on pages
   if (summary) for (const e of $("#summary").querySelectorAll("base-room-seats, base-room-protect, base-protected-by")) Object.assign(e, { t: T, api });
+  if (summary) operationForms($("#summary"));
   // after an operation the node is shown again once; its answer stays under the button that ran it
   // (by position in the template), and is forgotten when another node is shown; an open form keeps
   // its edits and its lock, so then the node is not shown again

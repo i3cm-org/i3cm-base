@@ -187,3 +187,19 @@ export const PROTECT_DE = {
   "Write-protected by a room you cannot read.": "Schreibgeschützt durch einen Raum, den du nicht lesen kannst.",
   "write-protected": "schreibgeschützt", "Write-protected": "Schreibgeschützt", "Cancel": "Abbrechen", "Write protection": "Schreibschutz",
 };
+
+// German texts of the form of an operation (<base-operation-form>) and of the choice of people,
+// groups and objects (<base-principal-picker>).
+export const FORM_DE = {
+  "Run": "Ausführen", "Dry run": "Probelauf", "Sending…": "Wird gesendet…",
+  "Dry run: nothing was written.": "Probelauf: Es wurde nichts geschrieben.",
+  "Fill in this field.": "Fülle dieses Feld aus.", "Enter a number.": "Gib eine Zahl ein.",
+  "Choose one of the options.": "Wähle eine der Möglichkeiten.",
+  "This form names no operation.": "Dieses Formular nennt keine Operation.",
+  "The schema of this form is not JSON.": "Das Schema dieses Formulars ist kein JSON.",
+  "Search people and groups…": "Personen und Gruppen suchen…", "Search…": "Suchen…",
+  "Chosen": "Gewählt", "Hits": "Treffer", "1 hit": "1 Treffer", "{n} hits": "{n} Treffer", "No hits for “{q}”": "Keine Treffer für „{q}“",
+  "{name} chosen.": "{name} gewählt.", "{name} removed.": "{name} entfernt.", "Remove {name}": "{name} entfernen",
+  "(no name)": "(ohne Namen)", "(not readable)": "(nicht lesbar)",
+  "Person": "Person", "Group": "Gruppe", "Drone": "Drohne", "Object": "Objekt",
+};
