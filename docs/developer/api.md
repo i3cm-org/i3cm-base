@@ -2814,8 +2814,8 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   interface offers redeeming without a name for a secret that does not begin with `inv_`. A tenant
   still syncing answers 503 `tenant.syncing`; the device limit shows only on redeeming
   (`device.too_many`). It counts against the same limit as redeeming (429
-  `invitation.rate_limited`), holds for a browser with a stale device cookie and for delegated
-  accounts as redeeming does, and on a single-user installation counts only from this machine.
+  `invitation.rate_limited`). Like redeeming, it works with a stale device cookie and for delegated
+  accounts, and on a single-user installation only from this machine.
 - `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
   `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
   `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A claim (a secret
