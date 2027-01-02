@@ -440,9 +440,9 @@ installation. Tested in `ui/test/features.test.mjs`.
 `<base-module-console>` (`ui/components/module-console.js`) lists the modules of the tenant and
 activates them. The frame opens it as its page **Modules** (`#p=_/modules`, under
 **Administration**; see [Pages](#pages)), in the place of the detail pane. Installing further
-modules from the registry is not in the frame yet (planned for tenant administrators, see
-[The two pages Modules](#the-two-pages-modules)): the console links to the operator page
-(below), where the same component runs with `mode="operator"`.
+modules from the registry is not in the frame yet (planned, see
+[Pages by level](#pages-by-level)): the console links to the operator page (below), where the
+same component runs with `mode="operator"`.
 
 Planned from 0.12.x: the console also shows links to a module's administration views,
 documentation and changelog, and every person gets a page of their own with the modules they see
@@ -2278,8 +2278,10 @@ what is still planned or proposed. The reasons are recorded in
   their own, the installed modules with activation (built; the only place of activation), the
   installations of the tenant as objects with their state and next step (requested, fetching,
   waiting for a restart, syncing, active, failed), and the catalog of what the operator offers,
-  also as objects. Tenant administrators and holders of `base:installer` install modules there
-  with "Install…" on the catalog; until that is built, the link to the operator page stays.
+  also as objects. Tenant administrators install modules there with "Install…" on the catalog;
+  holders of `base:installer` may install too (through the API: the server lists the Modules
+  page only for tenant administrators). Until that is built, the link to the operator page
+  stays.
 * **Operator pages** of modules are declared, and the server lists them for the operator; the
   operator page does not read the list yet, and whether and how their content is shown there is
   not decided yet (see [Operator pages](#operator-pages)).
