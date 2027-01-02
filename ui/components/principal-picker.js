@@ -262,8 +262,8 @@ export class BasePrincipalPicker extends Base {
   #option(i) { return [...(this.#list?.children ?? [])].filter((c) => typeof c === "object")[i] ?? null; }
   #chipButton(id) { return this.#chipNodes.get(id)?.button ?? null; }
 
-  /** The names of entries set by id only: read from `GET /v1/objects/{id}`, named from its parts
-   *  (principalName; never shown as the id).
+  /** The names of entries set by id only: read from `GET /v1/objects/{id}` and named in the order
+   *  of displayNameOf (principalName; never shown as the id).
    *  When names were read, the event `resolved` says so with the entries ({chosen}). */
   async #resolve() {
     const api = this.#api;

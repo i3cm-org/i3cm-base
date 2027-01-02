@@ -1188,7 +1188,8 @@ part of the header's name),
 the profiles (their rights behind a button with `aria-expanded`; each right as the kernel names
 it, `{sign, art, types}`: "read, write — {types}", "blocked: …" for `sign: "block"`, `*` as "every
 right" or "all types"), the holders (person, account or
-group, with a symbol and the kind as text for a screen reader), "at most one holder" for `single`,
+group, with a symbol and the kind as text for a screen reader; a holder without a name, or whose
+name is only its id, shows "(no name)"), "at most one holder" for `single`,
 "and {n} more you cannot read" for `hiddenHolders` (without names), "vacant" only when no holder
 is named and none is hidden, and the actions. On a narrow screen the table scrolls sideways in
 a region of its own (`.rs-scroll`, focusable, named "{heading}: table, scrolls sideways"), so the Actions column stays
@@ -1221,15 +1222,16 @@ with `{room, seat, holder, change}`, `change` `"seat"` to seat the holder and `"
 it off, the form the kernel documents for a seat's operation (not the `seat` hook, which says
 `add` and `remove`).
 
-The picker of holders lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
+The holder picker lists `base:Carrier` (`base:Account` for a single seat, or when a profile of
 the seat has `assign: "account"`) from `GET /v1/types/{type}/objects` with `seats=false`, so seat
 groups are not offered. A module's carrier account may be listed: the kernel has announced that
 it will refuse such accounts as holders and leave them out of this list; until then the frame
 offers them like any account, and any refusal shows its text at the row. An option is named as
 described in [Names of entries and objects](#names-of-entries-and-objects): the list names every
 carrier by the type name, so the frame reads the objects of the page and shows a person's name, a
-group's name or a module carrier's key; an entry without a readable name shows "(no name)", never
-its id; with a search slot where the server's lists take one (Arrow Down moves
+group by the display name its object gives `base:Group` (with the rule `Group { $name }`: "Group
+Sales", as the holder rows show it) or a module carrier's key; an entry without a readable name
+shows "(no name)", never its id; with a search slot where the server's lists take one (Arrow Down moves
 from the field into the list; a text typed into the filter field before the slot came goes on in
 it; a text still being composed by an input method is filtered once it is done). Escape anywhere
 in the picker closes it. When "Load more" brings the end of the list, the button goes and its
@@ -1776,7 +1778,8 @@ opens no list.
 Attributes `multiple`, `include` (`"person group drone"`, default person and group), `ref-type`,
 `field-id` (the id of the text field, for a `<label for>`) and `label`. Properties `api` and `t`;
 `include` (a list of kinds; it goes before the attribute, null goes back to it); `value` (ids, each once; preset ids are shown
-with the name formed from the parts of `GET /v1/objects/{id}`, an id without a readable name as "(no name)" or
+with the name `GET /v1/objects/{id}` gives them, in the order of [Names of entries and
+objects](#names-of-entries-and-objects), an id without a readable name as "(no name)" or
 "(not readable)", never as the id; the picker remembers this per id until `api` changes, so the
 same ids set again are not read again); `chosen` (`[{id, label, kind}]`, `label` null without a name,
 read only); `invalid`, `describedBy` (the ids that describe the text field) and `disabled`, which
@@ -1801,25 +1804,36 @@ to `base:Structure`), and a type without a rule, such as `base:Carrier` or `base
 its type name. `GET /v1/objects/{id}` and `POST /v1/objects/batch` carry no name at the top, only
 `types` (each with the display name of that type, rendered with all readable attributes) and the
 readable `parts`. The pickers therefore read the objects of each page in one batch and name an
-entry (`displayNameOf` in `lib/display-name.js`). Where the object was read, the name comes from
-the object alone, so an entry has the same name in a search, as a preset id and in the holders'
-picker:
+entry (`displayNameOf` in `lib/display-name.js`), taking the first of these that gives a name:
 
-1. by the display name the object's answer gives a type, unless it is a type text: `base:Person`
-   first (a person is named as a person, whatever it was listed by), then the type listed or
-   asked for (a picker's `ref-type`), then the type of a principal's kind (`base:PersonAccount`,
-   `base:Group`, `base:DroneAccount`; the holders' picker lists `base:Carrier`). A type text is a
-   type name, or the rule rendered without its attributes: a single word that is not among the
-   words of the name the parts give (the frame does not know the rules themselves);
-2. else by the parts: `name` of `base:Structure` (a room or folder), first and last name of
+1. asked for a structure type of the kernel (`base:Room`, `base:Folder`, `base:Structure`, a
+   picker's `ref-type`): the readable `name` of `base:Structure`, so a room is "Room P", not the
+   rule `Room { $name }` rendered with it; a module's room type asked for goes on to step 2 and
+   keeps its own rule;
+2. the display name the object's answer gives a type, tried in this order: when no type or a
+   principal type (`base:PersonAccount`, `base:Group`, `base:DroneAccount`, `base:Account`,
+   `base:Carrier`) is listed or asked for, `base:Person` first (a person is named as a person,
+   whatever it was listed by) and then that type; when a module's type is asked for, that type
+   first (its own rule, also at a person) and then `base:Person`; after both the types of the
+   principals' kinds (`base:PersonAccount`, `base:Group`, `base:DroneAccount`; the holder picker
+   lists `base:Carrier`). A type name is never taken. For a principal type, whose rule has the form
+   "word { $attribute }", a single word that is not among the words of the name the parts give is
+   the rule rendered without its attribute and is skipped too; a module's type keeps its display
+   name whatever its form ("Apollo", "K-1");
+3. the name from the parts: `name` of `base:Structure` (a room or folder), first and last name of
    `base:Person`, `name` of `base:Company` or `base:Group`, `key` of `base:Registered` (a module's
    carrier, `<module>:<name>`), the `login` of an account;
-3. else by the list's `displayName`, unless it is a type name;
-4. else by a `title`, `name` or `login` of the entry itself;
-5. else by the display name the object's answer gives any type (one of its own first).
+4. the entry's own `displayName` (the list's text), unless it is a type name;
+5. a `title`, `name` or `login` of the entry itself;
+6. the display name the object's answer gives any type (one of its own first).
 
-So a group "Sales" with the rule `Group { $name }` is "Group Sales" in the search, as a preset id
-and among the holders, and a person is "Anna Arendt" also where the account's login cannot be
+Steps 1 to 3 and 6 use the object; steps 4 and 5 use the entry itself. So where the object was
+read and names the entry, an entry has the same name in a search, as a preset id and in the holder
+picker, as long as the same type is asked for; an object not read, or one that names nothing, is
+named by the entry.
+
+Thus a group "Sales" with the rule `Group { $name }` is "Group Sales" in the search, as a preset id
+and in the holder picker, and a person is "Anna Arendt" also where the account's login cannot be
 read. A type name is one the entry names: the listed or asked type, the types of the entry and of
 its object, the types of the parts; a text such as `acme:Main` that is none of them is a name. The
 entry's id or any UUID is never a name; without one the entry shows "(no name)". An entry whose
