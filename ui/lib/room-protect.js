@@ -197,8 +197,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * The title of a room from its object (`GET /v1/objects/{id}`): its `name` (part `base:Structure`),
- * else its display name, else null. A
- * name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
+ * else its display name, else null. A name that is the room's id (`id`, default the object's; case ignored) or any UUID is no title
  * (the id is never shown as the room's name).
  */
 export function roomTitle(obj, id = obj?.id) {
@@ -209,9 +208,8 @@ export function roomTitle(obj, id = obj?.id) {
     return !s || !k || k === own || k === oid || UUID.test(k) ? null : s;
   };
   // the room's own name first: its display name says "Room <name>" (to tell rooms apart in mixed
-  // lists), which a sentence about a room would repeat
-  // the name is an attribute of the abstract base:Structure, so the kernel sends it in that part;
-  // a part base:Room that carries it is taken too
+  // lists), which a sentence about a room would repeat. The name is an attribute of the abstract
+  // base:Structure, so the kernel sends it in that part; a part base:Room that carries it is taken too.
   const parts = Array.isArray(obj.parts) ? obj.parts.filter((x) => x && typeof x === "object") : [];
   const nameIn = (ty) => title(parts.find((x) => x.type === ty)?.attributes?.name);
   const named = nameIn(STRUCTURE_TYPE) ?? nameIn(ROOM_TYPE);

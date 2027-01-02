@@ -93,7 +93,7 @@ const text = (e) => (e == null ? "" : typeof e !== "object" ? String(e) : e.chil
 const find = (root, pred) => { const out = []; const walk = (e) => { for (const c of e.children ?? []) if (typeof c === "object") { if (pred(c)) out.push(c); walk(c); } }; walk(root); return out; };
 const links = (root) => find(root, (e) => e.localName === "a");
 const when = () => new Date(AT).toLocaleString("en");
-const roomObj = (name) => ({ body: { id: TOP, displayName: `Room ${name}`, types: [{ type: "base:Room" }], parts: [{ type: "base:Room", attributes: { name } }] } });
+const roomObj = (name) => ({ body: { id: TOP, displayName: `Room ${name}`, types: [{ type: "base:Room" }], parts: [{ type: "base:Room", attributes: { kind: null } }, { type: "base:Structure", attributes: { name } }] } });
 const roomProt = { body: { id: TOP, protected: true, protectedAt: AT, protectedBy: TOP } };
 const denied = { status: 404, body: { error_id: "object.not_found" } };
 
@@ -113,7 +113,7 @@ test("<base-protected-by>: a readable room: its name as a link to its object, si
   assert.equal(b.statusText(), `Write-protected by the room Archive since ${when()}.`);
   const [a] = links(b);
   assert.equal(a.getAttribute("href"), `#a=_id&n=o:${TOP}`, "the same link form as the room block");
-  assert.equal(text(a), "Archive", "the name of base:Room, not the display name \"Room …\"");
+  assert.equal(text(a), "Archive", "the name (part base:Structure), not the display name \"Room …\"");
   assert.doesNotMatch(text(b), re(TOP));
   assert.equal(find(b, (e) => e.getAttribute("role") === "status" || e.hasAttribute("aria-live")).length, 0);
   assert.equal(find(b, (e) => e.localName === "fluent-button").length, 0, "no buttons: the protection is changed on the room's page");
@@ -153,7 +153,7 @@ test("<base-protected-by>: a read of the room's object failing otherwise (5xx, n
 });
 
 test("<base-protected-by>: a readable room without a title (its name is its id): a room, no id, not called unreadable", async () => {
-  const b = line({ [`GET /v1/objects/${TOP}`]: { body: { id: TOP, displayName: TOP, parts: [{ type: "base:Room", attributes: { name: TOP } }] } }, [`GET /v1/rooms/${TOP}`]: roomProt });
+  const b = line({ [`GET /v1/objects/${TOP}`]: { body: { id: TOP, displayName: TOP, parts: [{ type: "base:Structure", attributes: { name: TOP } }] } }, [`GET /v1/rooms/${TOP}`]: roomProt });
   await b.load();
   assert.equal(text(b), `🔒 Write-protected by a room since ${when()}.`);
   assert.equal(links(b).length, 0);
@@ -174,7 +174,7 @@ test("<base-protected-by>: German through t", async () => {
 test("<base-protected-by>: the object read again: another room is read and shown; none takes the line away", async () => {
   const OTHER = "44444444-4444-4444-8444-444444444444";
   const b = line({ [`GET /v1/objects/${TOP}`]: roomObj("Archive"), [`GET /v1/rooms/${TOP}`]: roomProt,
-    [`GET /v1/objects/${OTHER}`]: { body: { id: OTHER, parts: [{ type: "base:Room", attributes: { name: "Vault" } }] } } });
+    [`GET /v1/objects/${OTHER}`]: { body: { id: OTHER, parts: [{ type: "base:Structure", attributes: { name: "Vault" } }] } } });
   await b.load();
   await b.show(OTHER);
   assert.equal(text(b), "🔒 Write-protected by the room Vault.");
@@ -190,7 +190,7 @@ test("<base-protected-by>: show(another room): the old room is neither named nor
   let release;
   const slow = new Promise((r) => { release = r; });
   const b = line({ [`GET /v1/objects/${TOP}`]: roomObj("Archive"), [`GET /v1/rooms/${TOP}`]: denied,
-    [`GET /v1/objects/${OTHER}`]: async () => { await slow; return { body: { id: OTHER, parts: [{ type: "base:Room", attributes: { name: "Vault" } }] } }; },
+    [`GET /v1/objects/${OTHER}`]: async () => { await slow; return { body: { id: OTHER, parts: [{ type: "base:Structure", attributes: { name: "Vault" } }] } }; },
     [`GET /v1/rooms/${OTHER}`]: denied });
   await b.load();
   const again = b.show(TOP);
@@ -210,7 +210,7 @@ test("<base-protected-by>: an older read answering after a newer one is dropped"
   const slow = new Promise((r) => { release = r; });
   const OTHER = "44444444-4444-4444-8444-444444444444";
   const b = line({ [`GET /v1/objects/${TOP}`]: async () => { await slow; return roomObj("Archive"); }, [`GET /v1/rooms/${TOP}`]: denied,
-    [`GET /v1/objects/${OTHER}`]: { body: { id: OTHER, parts: [{ type: "base:Room", attributes: { name: "Vault" } }] } }, [`GET /v1/rooms/${OTHER}`]: denied });
+    [`GET /v1/objects/${OTHER}`]: { body: { id: OTHER, parts: [{ type: "base:Structure", attributes: { name: "Vault" } }] } }, [`GET /v1/rooms/${OTHER}`]: denied });
   const first = b.load();
   await b.show(OTHER);
   release();

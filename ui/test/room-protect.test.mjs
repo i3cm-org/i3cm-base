@@ -98,6 +98,8 @@ test("roomTitle, roomTypes and isRoomEntry: module types that are rooms count, a
   assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "" } }] }), "Raum Archiv", "no name: the display name");
   assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { kind: null } }, { type: "base:Structure", attributes: { name: "Archiv" } }] }), "Archiv", "the name as the kernel sends it: in the part base:Structure");
   assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Structure", attributes: { name: "" } }] }), "Raum Archiv", "an empty name there: the display name");
+  assert.equal(roomTitle({ displayName: "Raum Archiv", parts: [{ type: "base:Room", attributes: { name: "Alt" } }, { type: "base:Structure", attributes: { name: "Archiv" } }] }), "Archiv", "both carry a name: base:Structure first");
+  assert.equal(roomTitle({ id: "x", displayName: "Raum Archiv", parts: [{ type: "base:Structure", attributes: { name: "X" } }, { type: "base:Room", attributes: { name: "Archiv" } }] }), "Archiv", "the id there: the name of base:Room");
   assert.equal(roomTitle({ id: TOP, displayName: TOP, types: [{ type: "p:Project", implied: false, displayName: "Project" }] }), "Project", "then the type's name");
   assert.equal(roomTitle({ id: TOP, displayName: "Top room" }), "Top room");
   const rooms = roomTypes({ types: [
