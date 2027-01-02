@@ -31,10 +31,11 @@ const formError = (id, message) => Object.assign(new Error(message), { error_id:
  * refType?, include?}`, kinds text, textarea, number, boolean, enum, date, secret, principals, ref;
  * an unknown kind is an error of the schema (no fields are shown).
  * Only fields that are set are sent, booleans always. A secret is emptied after each answer of the
- * server to a real sending (not after a request that got no answer or `idempotency.in_progress`,
- * not after a dry run) and never read back in `values`. Each sending has its own Idempotency-Key;
- * sending the same again after a request that got no answer, or `idempotency.in_progress`, repeats
- * it with the same key (dry runs keep keys of their own).
+ * server to a real sending (not after a request whose end is unknown: no answer,
+ * `idempotency.in_progress`, or a 502, 503 or 504 without an error id; not after a dry run) and
+ * never read back in `values`. Each sending has its own Idempotency-Key; sending the same again
+ * after a request whose end is unknown repeats it with the same key (dry runs keep keys of their
+ * own).
  * Properties: `api`, `t` (the frame's texts), `mt` (the module's texts), `open` (id => void, for
  * "Open" in the answer), `save` (the download of the answer), `schema`, `values`; methods
  * `submit()`, `dryRun()`, `reset()`, `ask(question)` (boolean or Promise<boolean>). The body is
@@ -65,7 +66,8 @@ export class BaseOperationForm extends Base {
   #busy = false;
   #asking = false;       // the question before sending is open
   #later = null;         // what waits for the question: `values =` and `reset()`
-  // { what, key } per kind of sending: kept only for a repeat after a request without answer
+  // { what, key } per kind of sending: kept only for a repeat after a request whose end is unknown
+  // (no answer, `idempotency.in_progress`, 502, 503 or 504)
   #idem = { submit: null, dry: null };
   #uid = `opf${++seq}`;
   #form = null; #fieldsBox = null; #bar = null; #alert = null; #roomLine = null; #out = null; #note = null; #view = null;
@@ -203,7 +205,7 @@ export class BaseOperationForm extends Base {
         if (!yes) { this.#button(dryRun ? "dry-run" : "submit")?.focus?.(); return false; }
       }
     }
-    // a new key for each sending; the same only for sending the same again after no answer came.
+    // a new key for each sending; the same only for sending the same again after its end was unknown.
     // A dry run has keys of its own: it does not take the key of a real sending waiting for a repeat
     const slot = dryRun ? "dry" : "submit", what = `${path}\n${body}`;
     const key = this.#idem[slot]?.what === what ? this.#idem[slot].key : uuid();
@@ -215,10 +217,12 @@ export class BaseOperationForm extends Base {
       const r = await this.#api(path, { method: "POST", headers: { "Content-Type": "application/json", "X-I3cm-Request": "1", "Idempotency-Key": key }, body });
       answer = answerOf(await r.text().catch(() => null));
     } catch (e) {
-      // no answer, or the same sending still running at the server (`idempotency.in_progress`): it
-      // may be repeated (same key, the secret kept); any other answer refused it (the secret of a
-      // real sending is emptied; a dry run keeps it)
-      const pending = e instanceof NetworkError || e?.error_id === "idempotency.in_progress";
+      // the end unknown: no answer, the same sending still running at the server
+      // (`idempotency.in_progress`), or a gateway's 502, 503 or 504 (the sending may have run
+      // behind it): it may be repeated (same key, the secret kept); any other answer refused it
+      // (the secret of a real sending is emptied; a dry run keeps it)
+      const pending = e instanceof NetworkError || e?.error_id === "idempotency.in_progress"
+        || (!e?.error_id && [502, 503, 504].includes(e?.status));
       if (!pending) { this.#idem[slot] = null; if (!dryRun) this.#clearSecrets(); }
       this.#busy = false;
       await this.#fail(e, dryRun);

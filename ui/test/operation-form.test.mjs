@@ -302,6 +302,41 @@ test("the Idempotency-Key: idempotency.in_progress keeps the key and the secret 
   assert.notEqual(k3, k4, "after another refusal the next sending is a new one");
 });
 
+test("the Idempotency-Key: a gateway's 502, 503 or 504 keeps it; a dry run still running keeps its own; changed values take a new one", async () => {
+  let answer = null;
+  const f = form({ [OP]: () => { if (answer) { const a = answer; answer = null; throw new ApiError(a.status, a.body ?? {}); } return { body: {} }; } }, { keep: "", "dry-run-param": "dryRun" });
+  type(field(f, "name"), "Info");
+  type(field(f, "password"), "pw");
+  for (const status of [502, 503, 504]) {
+    answer = { status };
+    assert.equal(await f.submit(), false);
+    assert.equal(field(f, "password").value, "pw", `${status}: the secret stays for the repeat`);
+  }
+  assert.equal(await f.submit(), true);
+  const keys = posts(f).map((c) => c.headers["Idempotency-Key"]);
+  assert.equal(new Set(keys).size, 1, "the repeats after 502, 503 and 504 have the same key");
+  type(field(f, "name"), "Info");
+  type(field(f, "password"), "pw");
+  answer = { status: 503, body: { error_id: "tenant.syncing" } };
+  await f.submit();
+  assert.equal(field(f, "password").value, "", "a 503 the server names is a refusal");
+  // a dry run still running keeps its own key; the real sending is not touched
+  type(field(f, "password"), "pw");
+  answer = { status: 409, body: { error_id: "idempotency.in_progress" } };
+  assert.equal(await f.dryRun(), false);
+  await f.dryRun();
+  const dry = posts(f).slice(-2).map((c) => c.headers["Idempotency-Key"]);
+  assert.equal(dry[0], dry[1], "the dry run repeats with its own key");
+  // still running, then changed values: a new sending
+  answer = { status: 409, body: { error_id: "idempotency.in_progress" } };
+  await f.submit();
+  type(field(f, "name"), "Changed");
+  await f.submit();
+  const last = posts(f).slice(-2).map((c) => c.headers["Idempotency-Key"]);
+  assert.notEqual(last[0], last[1], "changed values take a new key");
+  assert.ok(!dry.includes(last[0]), "a real sending never takes the key of a dry run");
+});
+
 test("the Idempotency-Key: new for each sending, the same for sending again after no answer", async () => {
   let fail = 0;
   const f = form({ [OP]: () => { if (fail > 0) { fail--; throw new NetworkError(new TypeError("offline")); } return { body: {} }; } }, { keep: "" });
