@@ -4414,10 +4414,20 @@ async fn an_invitation_is_looked_up_without_redeeming_it() {
         assert!(!v.to_string().contains("bt_") && v.get("device").is_none(), "{v}");
     }
     // the invitation still redeems once
-    let (st, _, v) = redeem(&env, &secret, &ip).await;
+    let (st, h, v) = redeem(&env, &secret, &ip).await;
     assert_eq!(st, 200, "{v}");
+    // a browser whose device was revoked still looks a new invitation up (and redeems it)
+    let device = set_cookie_token(&h);
+    let (_, _, devs) = raw(&env, "GET", &format!("/v1/devices?account={lea_id}"), None, Some(&env.init.token), None, false, &ip).await;
+    let dev = devs.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (st, _, v) = raw(&env, "DELETE", &format!("/v1/devices/{dev}"), None, Some(&env.init.token), None, false, &ip).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
+    let (st, _, v) =
+        raw(&env, "POST", "/v1/invitations/peek", Some(json!({"secret": inv["secret"]})), None, Some(&device), true, &ip).await;
+    assert_eq!((st, v["account"].clone()), (200, json!(lea_id)), "{v}");
     // used, expired, revoked, unknown, a claim and an agent's invitation answer alike
-    let mut gone = vec![secret.clone(), "inv_nothing".to_string(), "claim_nothing".to_string()];
+    let mut gone = vec![secret.clone(), "inv_nothing".to_string(), "clm_nothing".to_string()];
     let (_, inv) = invite(&env, &env.init.token, Some(lea_id)).await;
     env.store
         .client()
@@ -4441,11 +4451,19 @@ async fn an_invitation_is_looked_up_without_redeeming_it() {
             .await;
     assert_eq!(st, 200, "{agent}");
     gone.push(agent["secret"].as_str().unwrap().to_string());
+    // an open invitation of an account deactivated afterwards
+    let (bo_id, _) = env.person("bo-peek", &[]).await;
+    let (_, inv) = invite(&env, &env.init.token, Some(bo_id)).await;
+    env.admin.order(Order::new().update(bo_id, json!({"base:PersonAccount": {"deactivated": true}}))).await.unwrap();
+    gone.push(inv["secret"].as_str().unwrap().to_string());
+    let mut bodies = Vec::new();
     for g in &gone {
         let (st, v) = peek(&env, g, &some_ip()).await;
         assert_eq!((st, v["error_id"].as_str()), (404, Some("invitation.unknown")), "{g}: {v}");
         assert_eq!(v.as_object().map(|o| o.contains_key("account")), Some(false), "{v}");
+        bodies.push(v);
     }
+    assert!(bodies.windows(2).all(|w| w[0] == w[1]), "alike: {bodies:?}");
     // peek and redeem count against one limit per address
     let ip = some_ip();
     for _ in 0..5 {

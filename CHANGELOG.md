@@ -11,8 +11,8 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - `POST /v1/invitations/peek {"secret"}` (kernel feature `invitation-peek`) names whom an open
   device invitation signs in (account, display name, tenant) without redeeming it, so a user
   interface can redeem only on a click and a mail scanner opening the link uses nothing up. Every
-  secret that would not redeem answers alike (404 `invitation.unknown`); it counts against the
-  redeem limit.
+  other secret, a claim included, answers alike (404 `invitation.unknown`); it counts against the
+  redeem limit. The bundled web interface still redeems on opening for now.
 
 ## 0.13.0-beta.7 (2027-01-02)
 

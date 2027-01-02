@@ -180,7 +180,7 @@ from a backend in configuration, not in kind, and checks module signatures like 
 tenant sign in over plain HTTP: the device cookie goes without `Secure` (feature `solo-http` in
 `GET /v1/version`). `I3CM_ALLOW_DEVELOPMENT` and `I3CM_DEV_HTTP` are not needed for it.
 
-* A sign-in by the cookie, and redeeming an invitation (whatever else the request carries), counts
+* A sign-in by the cookie, and redeeming or looking up an invitation (whatever else the request carries), counts
   only when two things hold. First, the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (with or
   without port). Second, the connection comes from an allowed peer:
   * with `I3CM_SOLO_PEERS` set: from those addresses or networks (comma separated; entries that

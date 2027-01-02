@@ -172,7 +172,8 @@ pub async fn solo_guard(req: axum::extract::Request, next: axum::middleware::Nex
     let s = solo();
     if s.on {
         let h = req.headers();
-        let cookie_sign_in = req.uri().path() == "/v1/invitations/redeem" || (!has_bearer(h) && cookie_token(h).is_some());
+        let cookie_sign_in =
+            matches!(req.uri().path(), "/v1/invitations/redeem" | "/v1/invitations/peek") || (!has_bearer(h) && cookie_token(h).is_some());
         if cookie_sign_in {
             let peer = req.extensions().get::<axum::extract::ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
             if !local_host(h) || !s.peer_allowed(peer) {

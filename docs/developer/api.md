@@ -2808,9 +2808,14 @@ browser gets a token of its own for that device, kept as a cookie the page canno
   invitation signs in, without redeeming it: `{"account", "displayName", "tenant": {"id", "name"}}`
   (`displayName`: first and last name of the account's person, else its login). A user interface
   shows it and redeems only on a click, so a mail scanner that opens the link in a real browser
-  uses nothing up. Every secret that would not redeem to a device (unknown, used, revoked, expired,
-  a claim, an agent's invitation) answers alike with 404 `invitation.unknown`. It counts against the
-  same limit as redeeming (429 `invitation.rate_limited`).
+  uses nothing up. Every other secret (unknown, used, revoked, expired, an agent's invitation, one
+  for an account that is deactivated, deleted or no person account) answers alike with 404
+  `invitation.unknown`. A claim is not looked up and answers the same, though it redeems: a user
+  interface offers redeeming without a name for a secret that does not begin with `inv_`. A tenant
+  still syncing answers 503 `tenant.syncing`; the device limit shows only on redeeming
+  (`device.too_many`). It counts against the same limit as redeeming (429
+  `invitation.rate_limited`), holds for a browser with a stale device cookie and for delegated
+  accounts as redeeming does, and on a single-user installation counts only from this machine.
 - `POST /v1/invitations/redeem {"secret", "deviceName"?, "replace"?}` needs no token but the header
   `X-I3cm-Request: 1`. It succeeds once (`invitation.used`, `invitation.expired`, `invitation.revoked`,
   `invitation.unknown` otherwise; of two concurrent attempts exactly one wins). A claim (a secret
