@@ -3909,7 +3909,7 @@ tenant.
 | `registry.stale_list` | 409 | an older list, or the same version with other entries |
 | `registry.bad_entry`, `registry.bad_request` | 400 | a malformed entry or body; other check values for a known entry |
 | `registry.no_signature`, `registry.unreadable_entry` | 400 | `POST /v1/operator/modules/install`: the registry entry names no signature, or cannot be read (see [modules](modules.md)) |
-| `install.no_version`, `install.version_mismatch`, `install.name_mismatch` | 400 | `POST /v1/operator/modules/install`: the package declares no version, or its file name or registry entry names another version or module than its package |
+| `install.no_version`, `install.version_mismatch`, `install.name_mismatch` | 400 | `POST /v1/operator/modules/install`: the package's `module.json` declares no version, or the registry entry names another version or another module than its package (see [modules](modules.md)) |
 | `registry.not_found` | 404 | offering an entry, or resetting a source, that is not in the catalog |
 | `install.not_offered` | 409 | no such entry, not offered, or its source unknown (`dev` unless both `I3CM_ALLOW_DEVELOPMENT` and `I3CM_ALLOW_UNSIGNED_PACKAGES` are set; then with `params.source` `dev` and a hint naming both switches); without a version also when only pre-releases are offered; the same answer for all |
 | `install.withdrawn` | 409 | the entry was withdrawn |

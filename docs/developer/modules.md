@@ -1309,10 +1309,10 @@ export const filters: Record<string, FilterDef> = {
   `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}` (`from` the version
   the tenant last ran the hooks for). Versions come from `module.version` (in the package's
   `module.json`, which `pack --version` sets, see [Packaging and signing](#packaging-and-signing));
-  the tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
-  before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:
-  find what they set up by an attribute (a purpose), not by id; leave what exists alone and add
-  what is missing. Without module code on the server, an activation of such a module is refused
+  the tenant records the one it ran. A mandatory module in a new tenant, and a module that was
+  active before versions were recorded, run `activate` at their first sync, so write the hooks
+  idempotent: find what they set up by an attribute (a purpose), not by id; leave what exists
+  alone and add what is missing. Without module code on the server, an activation of such a module is refused
   (`module.no_runtime`) and a sync leaves the version unrecorded. The example module sets up
   `example:Template` objects by `purpose` this way.
 * Frozen objects keep their data, also against lifecycle hooks: in the order of an `activate` or
@@ -2048,8 +2048,8 @@ from the operator's keys, never from the registry:
 
 `package` and `signature` are URLs or file paths. The entry's `name` and `version` must be those
 of the package's `module.json` (else `install.name_mismatch`, `install.version_mismatch`). The
-installer refuses a package whose checksum
-differs from the entry or whose signature matches none of the trusted keys (see below). An entry
+installer refuses a package whose checksum differs from the entry or whose signature matches none
+of the trusted keys (see below). An entry
 without `signature` is not installed (`registry.no_signature`), also on a development instance
 that allows unsigned packages (install such a package from its file); an entry the server cannot read
 (a field missing or of the wrong kind) is left out with a warning in the log. Neither keeps the
