@@ -1409,8 +1409,8 @@ pub struct DryInstall {
 }
 
 /// A dry run of [`install_with`] for a package given as bytes (`file_name` as the package file
-/// would be named, `<module>-<version>.tar.gz`): every check of the installation, the tables
-/// created in a transaction that is rolled back; no file is written but the lock of the modules
+/// would be named, see [`package_version`]): every check of the installation, the tables created
+/// in a transaction that is rolled back; no file is written but the lock of the modules
 /// directory. Retried as the installation is when a table lock is not had in time.
 pub async fn dry_install_with(
     db_url: &str,
@@ -1459,6 +1459,31 @@ fn folder_added(old: &[String], new: &[String]) -> bool {
         && !old.iter().any(|t| t == FOLDER || t == STRUCTURE)
 }
 
+/// The version of the package of `module` with the part `part`, named `file_name`: the version
+/// its part (`module.json`) declares. A part that declares none is refused (`install.no_version`);
+/// a file named `<module>-<version>.tar.gz` for another version than the part's is refused
+/// (`install.version_mismatch`). A file named otherwise (`j35-a5.tar.gz`) names no version.
+pub fn package_version(module: &str, part: &Catalog, file_name: &str) -> Result<String> {
+    let declared = part.modules.iter().find(|m| m.name == module).and_then(|m| m.version.as_deref()).map(str::trim).unwrap_or_default();
+    if declared.is_empty() {
+        bail!(
+            "{NO_VERSION}: the package of the module {module} declares no version in its module.json (module.version); pack it again with a version"
+        );
+    }
+    let named = file_name.strip_prefix(&format!("{module}-")).and_then(|f| f.strip_suffix(".tar.gz"));
+    if let Some(named) = named.filter(|n| *n != declared) {
+        bail!(
+            "{VERSION_MISMATCH}: the package file {file_name} names the version {named}, its module.json declares {declared}; rename the file to {module}-{declared}.tar.gz or pack it again"
+        );
+    }
+    Ok(declared.to_string())
+}
+
+/// The error id of a package whose part declares no version.
+pub const NO_VERSION: &str = "install.no_version";
+/// The error id of a package file whose name names another version than its part.
+pub const VERSION_MISMATCH: &str = "install.version_mismatch";
+
 /// Install a package given as bytes; with `dry` check everything and keep nothing, and give
 /// back the catalog with the package as well.
 #[allow(clippy::too_many_arguments)]
@@ -1483,6 +1508,8 @@ async fn install_bytes(
     if let Some((_, how)) = i3cm_core::catalog::guardian_reached_with(&part, &[&cat]) {
         bail!("profile.guardian_not_allowed: the module {module}: {how}; only the module base brings guardian profiles");
     }
+    // the version is the one the package's part declares; a file name that names another is refused
+    let version = package_version(&module, &part, file_name)?;
     // the catalog as it was installed before, to take over a database an earlier version set up
     let before = Model::new(cat.clone()).ok();
     add_part(&mut cat, part.clone());
@@ -1515,12 +1542,9 @@ async fn install_bytes(
     }
     Box::pin(ensure::ensure(&tx, &system, Mode::Transaction)).await.map_err(be)?;
     let sha = hex_sha(&pkg);
-    // the same package installed already, with every file in place: nothing to do
-    let version = Some(file_name)
-        .and_then(|f| f.strip_prefix(&format!("{module}-")))
-        .and_then(|f| f.strip_suffix(".tar.gz"))
-        .unwrap_or("0.0.0")
-        .to_string();
+    // the same package installed already under the same version, with every file in place:
+    // nothing to do (an entry recorded under another version, such as the 0.0.0 earlier kernels
+    // wrote for a package named otherwise, is written again)
     if same_install(&tx, dir, &module, &version, &sha, &part, &files, sig.as_deref()).await? {
         return Ok((Installed { module, sha256: sha, tables: 0, files: vec![], warnings, unchanged: true }, dry.then_some(model)));
     }
@@ -1720,7 +1744,8 @@ async fn same_install(
     files: &BTreeMap<String, Vec<u8>>,
     sig: Option<&str>,
 ) -> Result<bool> {
-    // the same package under another version name is installed again: the history takes the name
+    // the same package recorded under another version (the 0.0.0 earlier kernels wrote for a
+    // package file named otherwise) is installed again: entry and history take the declared one
     let row = tx.query_opt("SELECT sha256, version FROM module_install WHERE name=$1", &[&module]).await?;
     if row.map(|r| (r.get::<_, String>(0), r.get::<_, String>(1))) != Some((sha.to_string(), version.to_string())) {
         return Ok(false);

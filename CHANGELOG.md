@@ -35,6 +35,18 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
 - **Fixed: names of objects of a module without the caller's language.** A module that brings
   only English texts showed the type name (`ns:Type`) as `displayName` to a caller asking for
   another language. Names and descriptions of types now come in English then.
+- **Fixed: a module's version came from the package's file name.** The installer took the version
+  from the file name (`<module>-<version>.tar.gz`) and recorded `0.0.0` for a package named
+  otherwise (`j35-a5.tar.gz`), in `GET /v1/modules`, `GET /v1/operator/packages` and the install
+  history, and later comparisons went wrong. The version now comes from the package's
+  `module.json` on every path (`i3cm-server module install` from a file or the registry,
+  `POST /v1/operator/modules/install`, its dry run). A package whose `module.json` declares no
+  version is refused with `install.no_version`; a file named `<module>-<version>.tar.gz` for
+  another version than its `module.json`, or a registry entry naming another version than its
+  package, is refused with `install.version_mismatch`. An entry recorded as `0.0.0` is corrected by
+  installing the same package again. `pack --version` now writes that version into `module.json`
+  as well, with the warning `pack.version_differs` when `module.ts` declares another one, so file
+  name, registry entry and `module.json` always agree.
 - **Changed: the hint of `room.protected` speaks to people.** It no longer names a route and a
   parameter but says that reading still works, that the protection may come from a room above,
   and that someone who may protect that room can remove it in the room's details.

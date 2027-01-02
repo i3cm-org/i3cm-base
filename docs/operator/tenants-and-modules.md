@@ -405,11 +405,20 @@ administrator's job and applies to one tenant ([../tenant-admin/](../tenant-admi
   `I3CM_ALLOW_DEVELOPMENT` stops the start. **Changed in 0.12.4:** `I3CM_ALLOW_DEVELOPMENT` alone
   now allows development tenants only; an existing development instance refuses unsigned packages
   after the upgrade until the second switch is set.
-* Installing the same package again (same bytes, same signature, same version name) with all its
-  files in place changes nothing: `module install` and `worker install` end with exit code 0, say
-  `unchanged` on the error output and answer `"unchanged": true`. A different signature, another
-  version name or a missing or altered file installs it again; files the package does not have
-  (for example under `ui/`) are not looked at then.
+* A module's version is the one its package's `module.json` declares, on every way of installing
+  (from a file, from the registry, over `POST /v1/operator/modules/install` and its dry run). The
+  file name does not count: a package named otherwise (`j35-a5.tar.gz`) installs with the
+  declared version. A package whose `module.json` declares no version is refused
+  (`install.no_version`); a file named `<name>-<version>.tar.gz` for another version, or a
+  registry entry naming another version than its package, is refused
+  (`install.version_mismatch`), and nothing is installed.
+* Installing the same package again (same bytes, same signature) with all its files in place
+  changes nothing: `module install` and `worker install` end with exit code 0, say `unchanged` on
+  the error output and answer `"unchanged": true`. A different signature, a missing or altered
+  file, or a recorded version other than the one the package declares installs it again; files
+  the package does not have (for example under `ui/`) are not looked at then. Earlier kernels
+  recorded `0.0.0` for a package whose file was not named `<name>-<version>.tar.gz`; installing the
+  same package again corrects the version in `GET /v1/operator/packages` and `GET /v1/modules`.
 
 The installer checks the package, its catalog part against the installed catalog, creates the tables of
 the module (all or nothing) and puts `module.json`, `module.wasm`, texts, UI templates and sources into

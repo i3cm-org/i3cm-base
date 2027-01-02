@@ -1306,7 +1306,8 @@ export const filters: Record<string, FilterDef> = {
   versioning; a version that is not one counts as higher when it differs): a recorded version
   above the installed one, as from an older container during a rolling deploy, runs nothing and
   stays recorded. A dry run of an activation does not run the hooks. `activate` gets `{"on", "module", "version"}`, `upgrade` `{"on", "module", "from", "to"}`
-  (`from` the version the tenant last ran the hooks for). Versions come from `module.version`; the
+  (`from` the version the tenant last ran the hooks for). Versions come from `module.version` (in the
+  package's `module.json`, which `pack --version` sets, see [Packaging and signing](#packaging-and-signing)); the
   tenant records the one it ran. A mandatory module in a new tenant, and a module that was active
   before versions were recorded, run `activate` at their first sync, so write the hooks idempotent:
   find what they set up by an attribute (a purpose), not by id; leave what exists alone and add
@@ -1863,6 +1864,14 @@ node $KERNEL/tools/typecat/pack.mjs $KERNEL/types . \
 | `<name>-<version>.tar.gz` | `module.json` (the module's part of the catalog, with the checked icons and the drone forms), `drones.json` (with `i3cm/drones.json`, [Drone forms](#drone-forms)), `module.wasm`, `i18n/*.ftl`, `ui/*.html`, `ui/<name>/*.js` (browser code), `ui/<name>/icons/*.svg` (the icons of `i3cm/ui/icons/`; a file there that typecat refuses, any file that is no SVG included, stops the packing: `icon.*`), `src/` (the sources under `i3cm/`), `SHA256SUMS`; reproducible (file times 0) |
 | `<name>-<version>.tar.gz.sig` | ed25519 signature over the SHA-256 of the package, hex |
 | `<name>-<version>.json` | the registry entry for this package |
+
+`module.json` names the package's version: `--version` when given, else `module.version` of
+`module.ts` (`0.0.0` without either). When `module.ts` declares another version than `--version`,
+`pack` warns with `pack.version_differs` and packs with `--version`; keep both the same. The kernel
+takes a module's version from `module.json` only: it refuses a package without one
+(`install.no_version`) and a package file named `<name>-<version>.tar.gz`, or a registry entry, for
+another version (`install.version_mismatch`). A file named otherwise installs with the version of
+its `module.json`.
 
 A required module is given by `--module` as its repo, its package (`dms-0.4.2.tar.gz`) or its
 registry entry (`dms-0.4.2.json`), see [Building against the kernel](#building-against-the-kernel).

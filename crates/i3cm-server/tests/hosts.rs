@@ -625,7 +625,7 @@ async fn packages_with_drone_forms() {
     let cat = base.join("catalog.json");
     std::fs::copy(i3cm_server::test_catalog(), &cat).unwrap();
     let pack = |section: Option<Value>, file: Option<Value>, name: &str| {
-        let mut part = json!({"format": 1, "modules": [{"name": name, "requires": [], "rooms": [], "profiles": [], "i18n": {}}], "types": [], "references": [], "textTypes": []});
+        let mut part = json!({"format": 1, "modules": [{"name": name, "version": "1.0.0", "requires": [], "rooms": [], "profiles": [], "i18n": {}}], "types": [], "references": [], "textTypes": []});
         if let Some(s) = section {
             part["modules"][0]["drones"] = s;
         }

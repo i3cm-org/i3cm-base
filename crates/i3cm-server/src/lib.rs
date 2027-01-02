@@ -494,6 +494,8 @@ pub fn operator_router_with(op: Operator, store: Option<Store>) -> axum::Router 
                                 i3cm_wasm::CODE_INVALID,
                                 install::KERNEL_FEATURE_MISSING,
                                 install::KERNEL_TOO_OLD,
+                                install::NO_VERSION,
+                                install::VERSION_MISMATCH,
                                 "registry.insecure",
                                 "registry.bad_version",
                                 "registry.only_prereleases",

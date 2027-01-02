@@ -3,8 +3,8 @@
 //
 // Usage: pack <typesDir> <moduleRepo> --wasm <component.wasm> --version <x.y.z> --out <dir>
 //             [--module <repo | package | registry entry>]... [--key <ed25519 private key PEM file> | I3CM_SIGNING_KEY]
-//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names the
-//                                   version module.ts declares, else <version>; with
+//   <out>/<name>-<version>.tar.gz   module.json (the module's part of the catalog; it names
+//                                   <version>, else the version module.ts declares; with
 //                                   i3cm/drones.json its section under `drones`), drones.json, module.wasm,
 //                                   i18n/*.ftl, ui/*.html, ui/<name>/*.js (browser code, translated),
 //                                   ui/<name>/icons/*.svg (the checked icons of i3cm/ui/icons/),
@@ -189,11 +189,19 @@ export function pack({ typesDir, repo, wasm, version, out, modules = [], keyPem 
   const cat = buildCatalog(typesDir, { modules: [...modules, repo] });
   const name = /name\s*:\s*["']([\w-]+)["']/.exec(fs.readFileSync(path.join(root, "module.ts"), "utf8"))[1];
   const part = modulePart(cat, name);
-  // module.json names a version: the one module.ts declares, else the package's (the kernel
-  // compares bundled and installed versions by it)
+  // module.json names the package's version: --version when given, else the one module.ts
+  // declares. The kernel takes a module's version from module.json only and refuses a package
+  // file named for another version, so file name, registry entry and module.json always agree
   const declared = part.modules[0].version;
   version ??= declared ?? "0.0.0";
-  if (declared == null) part.modules[0] = { ...part.modules[0], version };
+  if (declared != null && declared !== version) {
+    warnings.push({
+      severity: "warning", source: "pack", error_id: "pack.version_differs", file: "i3cm/module.ts", line: null, params: { declared, version },
+      description: `module.ts declares the version ${declared}, the package is built as ${version}; module.json names ${version}`,
+      hint: "set module.version in module.ts to the version you release",
+    });
+  }
+  part.modules[0] = { ...part.modules[0], version };
   // drone forms (i3cm/drones.json): carried as the package's drones.json and, the same section,
   // in module.json under `drones`; the kernel checks both against the drone manifest schema
   const dronesFile = path.join(root, "drones.json");
