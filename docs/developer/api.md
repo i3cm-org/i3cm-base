@@ -436,7 +436,8 @@ after the read check as well: a hook that refuses never reveals an object the ca
 see. A room the operation puts an object into or takes it out of (`create` with `room`,
 `place`, `remove`, `move`, the parent of a room) answers as an unknown room (404
 `room.unknown`) where the caller cannot read it and something there is refused (rights, a
-personal room, its place in the tree; a park room keeps `park.write_reserved`). The kernel's own orders are not affected.
+personal room, its place in the tree; a park room keeps `park.write_reserved`; a right that only
+a [protection](#protected-rooms) takes away stays `room.protected`). The kernel's own orders are not affected.
 
 ### Events of a named filter
 
@@ -1657,9 +1658,10 @@ the caller neither reads nor may protect is `room.unknown`.
   and `hide`, is refused there with **403 `room.protected`**: `params.room` the protecting room
   (the nearest protected room on the path, the room itself first; the same room `protectedBy`
   names), `params.art` the art, further params of the refusal (`type`, `op_index`) as they come.
-  Where the operation names the room (creating or placing there, moving into it) and the caller
-  does not read it, the answer is `room.protected` all the same, not `room.unknown`, and names
-  the protecting room only when the caller reads that one. A `link` with `replace` whose old
+  Where the operation puts an object into that room or takes it out of it (`create` with `room`,
+  `place`, `remove`, `move`, the parent of a room, a clone's room) and the caller does not read
+  the room, the answer is `room.protected` all the same, not `room.unknown`; there it names the
+  protecting room only when the caller reads that one. A `link` with `replace` whose old
   link the protection keeps answers as an `unlink` of that link would. A caller who would lack
   the right anyway gets the usual refusal. Seeing hidden objects stays.
 * The protected room itself is neither renamed, written, moved nor deleted; a room below it is not
