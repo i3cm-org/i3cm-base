@@ -88,6 +88,9 @@
   base-aspect-tree[data-detail="pane"] { display: grid; grid-template-columns: minmax(200px, 320px) 1fr; gap: 16px; }
   base-aspect-tree .at-nav { min-width: 0; overflow: auto; }
   base-aspect-tree .at-choose { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  /* tabs that do not fit wrap to the next line: the column does not scroll sideways for them
+     (Firefox stops with Tab on a column that scrolls, and a tab at its edge would be cut off) */
+  base-aspect-tree .at-tabs { flex-wrap: wrap; row-gap: 4px; margin-bottom: 8px; padding: 4px; }
   base-aspect-tree .at-pane { min-width: 0; }
   base-aspect-tree .at-pane h2 { margin: 0 0 8px; font-size: var(--fontSizeBase500); font-weight: var(--fontWeightSemibold); }
   @media (max-width: 720px) { base-aspect-tree[data-detail="pane"] { grid-template-columns: 1fr; } }

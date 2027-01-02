@@ -3,7 +3,7 @@
 // context of folders and the root, Back and Forward, select() from code.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { treeAspects, treeDetail, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
+import { treeAspects, treeDetail, treeSwitch, tabSwitch, markTab, nodeAddress, addressStep, addressTarget, objectOf, aspectTreeNav, searched, buildFocus, STATE_KEY, DROPPED } from "../lib/aspect-tree.js";
 import { placeContext, readNodeContext, placeNode, isFolderNode } from "../lib/pagenav.js";
 import { fakeApi } from "../lib/testing.js";
 
@@ -51,6 +51,60 @@ test("treeDetail: pane by default, page and none as given", () => {
   assert.equal(treeDetail("page"), "page");
   assert.equal(treeDetail("none"), "none");
   assert.equal(treeDetail("side"), "pane");
+});
+
+test("treeSwitch: tabs as given, otherwise the select", () => {
+  assert.equal(treeSwitch("tabs"), "tabs");
+  assert.equal(treeSwitch(null), "select");
+  assert.equal(treeSwitch("select"), "select");
+  assert.equal(treeSwitch("Tabs"), "select");
+});
+
+const fakeTab = (id) => {
+  const t = { id, tabIndex: 0, attrs: new Set(), focused: 0 };
+  t.toggleAttribute = (n, on) => (on ? t.attrs.add(n) : t.attrs.delete(n));
+  t.focus = () => { t.focused++; };
+  return t;
+};
+
+test("markTab: activeid as property, one tab stop with focusgroupstart, the focus moved only from another tab of the list", () => {
+  const tabs = ["a", "b", "c"].map(fakeTab);
+  const list = { activeid: "a" };
+  tabs[0].attrs.add("focusgroupstart");
+  // a deep link to b: the list started on a, nothing focused
+  assert.equal(markTab(list, tabs, "b", null), false);
+  assert.equal(list.activeid, "b");
+  assert.deepEqual(tabs.map((t) => t.tabIndex), [-1, 0, -1]);
+  assert.deepEqual(tabs.map((t) => t.attrs.has("focusgroupstart")), [false, true, false]);
+  // Back to a while the focus stands on b: the focus goes to a
+  assert.equal(markTab(list, tabs, "a", tabs[1]), true);
+  assert.equal(tabs[0].focused, 1);
+  assert.equal(list.activeid, "a");
+  // the focus on the tab marked, or outside the list: it stays
+  assert.equal(markTab(list, tabs, "a", tabs[0]), false);
+  assert.equal(markTab(list, tabs, "c", { id: "tree" }), false);
+  assert.equal(tabs[0].focused, 1);
+  assert.equal(tabs[2].focused, 0);
+  // an unknown tab: nothing changes
+  assert.equal(markTab(list, tabs, "x", tabs[2]), false);
+  assert.equal(list.activeid, "c");
+  // activeid already set: not written again (the list reports every write as a change)
+  let writes = 0;
+  const watched = { get activeid() { return "c"; }, set activeid(v) { writes++; } };
+  markTab(watched, tabs, "c", null);
+  assert.equal(writes, 0);
+});
+
+test("tabSwitch: only a change of the list itself, after an aspect is shown, to another aspect", () => {
+  const list = {};
+  const tab = (aspect) => ({ dataset: { aspect } });
+  assert.equal(tabSwitch({ target: list, detail: tab("b") }, list, "a"), "b");
+  assert.equal(tabSwitch({ target: list, detail: tab("a") }, list, "a"), null, "the aspect shown: the frame's own marking");
+  assert.equal(tabSwitch({ target: list, detail: tab("b") }, list, null), null, "the list's start before the address is read");
+  assert.equal(tabSwitch({ target: {}, detail: tab("b") }, list, "a"), null, "a change from inside");
+  assert.equal(tabSwitch({ target: list, detail: null }, list, "a"), null);
+  assert.equal(tabSwitch({ target: list, detail: {} }, list, "a"), null);
+  assert.equal(tabSwitch(null, list, "a"), null);
 });
 
 test("nodeAddress: a different node drops v, q, filter and all; the same node keeps them; other parameters stay", () => {
