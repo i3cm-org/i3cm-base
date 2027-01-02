@@ -115,3 +115,9 @@ of the person's rights.
 - An invited agent gets an upload token only with a right to write or create somewhere, never in
   read mode. Other accounts keep getting one without a right: a caller may hand the ticket to
   module code that attaches it as a carrier.
+
+## Amendment (0.13)
+
+Point 7 changed: deactivating the person leaves their agents working, so work an agent does for
+others does not stop with its person. An order that confirms `agents` (`"confirm": ["agents"]`)
+deactivates them with the person, as before. Deleting the person is unchanged.

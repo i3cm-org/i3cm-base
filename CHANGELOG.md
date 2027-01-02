@@ -16,6 +16,12 @@ deploying it; the details are in [docs/operator/README.md](docs/operator/README.
   document a processing type hangs on), or holds `derive` for derived texts; apart from derived
   texts it leaves write-protected objects out. Write on another type of the object no longer counts. A drone that wrote only another type of the object gets no lock now:
   give it `write` on the filter's type.
+- **Changed: deactivating a person leaves their agents working.** Until now the agents a person
+  invited were deactivated with the person. They now go on, so work an agent does for others does
+  not stop with its person. An order that confirms `agents` (`"confirm": ["agents"]`, or
+  `I3cm-Confirm: agents` on `PATCH /v1/objects/{id}`) switches them off with the person as before.
+  Deleting a person is unchanged, as are the agent accounts modules made for a person. Feature
+  `agents-keep-running` in `GET /v1/version`.
 - **Added: module code seats the person who asked without reading their account.** Module code
   acting as a module's carrier may now seat the person whose request started the operation, and
   take them off a seat, also where the carrier does not read that person's account. Until now
