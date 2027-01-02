@@ -11559,6 +11559,7 @@ fn a_carrier_seats_the_person_who_asked_without_reading_accounts() {
             .post("/v1/orders", json!({"ops": [{"op": "update", "id": note, "types": {"example:Note": {"title": format!("usher seat {room}")}}}]}))
             .await;
         assert_eq!((code, v["error_id"].as_str()), (404, Some("object.not_found")), "{v}");
+        assert_eq!(v["params"]["id"].as_str(), Some(admin.as_str()), "the writer: {v}");
         let (_, v) = e.get(&format!("/v1/rooms/{room}/seats")).await;
         assert_eq!(v["seats"][0]["holders"], json!([]), "{v}");
     });
