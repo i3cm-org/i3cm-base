@@ -44,7 +44,7 @@ function fakeFetch(routes, log) {
  * One invitation link: routes for me, version, peek and redeem; `click` says whether the person
  * clicks the offer (true), leaves the page (false), or the test clicks itself (null: `s.click()`).
  */
-function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }, redeem = { body: {} }, confirmed = true, running = false, click = true, secret = SECRET, live = () => true, signal } = {}) {
+function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }, redeem = { body: {} }, confirmed = true, running = false, click = true, secret = SECRET, live = () => true, signal, onStart = () => {} } = {}) {
   const log = [];
   const fetch = fakeFetch({ "GET /v1/me": me, "GET /v1/version": version, "POST /v1/invitations/peek": peek, "POST /v1/invitations/redeem": redeem }, log);
   const location = { hash: `#invite=${secret}`, pathname: "/", search: "" };
@@ -61,7 +61,7 @@ function opening({ me = { status: 401 }, version = WITH, peek = { body: PEEKED }
     running: () => running,
     clear: () => log.push("clear"),
     loading: () => log.push("loading"),
-    start: async () => { log.push("start"); return "started"; },
+    start: async () => { log.push("start"); onStart(); return "started"; },
     refused: (e, how = {}) => { log.push(how.kept ? "refused kept" : "refused"); s.refusals.push(e); },
     offer: (who) => new Promise((resolve) => {
       log.push("offer");
@@ -365,6 +365,93 @@ test("a signal aborted before the start: nothing is looked up or redeemed", asyn
   assert.deepEqual(await s.done, { superseded: true });
   assert.deepEqual(s.log, ["GET /v1/me"]);
 });
+
+// ---- a newer link at the moment a step fails -------------------------------------------------
+
+/** `live` for `opening`: `take()` makes a newer link take over and marks the log there. */
+function takeOver() {
+  const t = { on: true, at: null, live: () => t.on };
+  t.take = (s) => { t.on = false; t.at = s.log.length; };
+  return t;
+}
+/** A response of `status` whose body `read()` is called when it is read; `fail` makes the read throw. */
+function rawAnswer(status, body, read, fail = false) {
+  return { raw: { status, ok: status >= 200 && status < 300, headers: new Map(), json: async () => { read(); if (fail) throw new SyntaxError("Unexpected token <"); return body; } } };
+}
+/** Superseded, and after the take-over nothing more: no refusal, no start, no request, no offer. */
+async function quietAfter(s, t) {
+  assert.deepEqual(await s.done, { superseded: true });
+  assert.ok(t.at !== null, "the take-over happened");
+  assert.deepEqual(s.log.slice(t.at), [], `nothing after the take-over: ${s.log.join(", ")}`);
+  assert.ok(!s.log.some((l) => l.startsWith("refused")), s.log.join(", "));
+}
+
+test("signed in, the look-up refused, a newer link while the app starts: no refusal follows the start", async () => {
+  const t = takeOver();
+  let s;
+  s = opening({ me: { body: { displayName: "Someone" } }, peek: { status: 404, body: { error_id: "invitation.unknown" } }, live: t.live, onStart: () => t.take(s) });
+  await quietAfter(s, t);
+  assert.deepEqual(s.log, ["GET /v1/me", "GET /v1/version", "POST /v1/invitations/peek", "start"]);
+});
+
+test("a newer link as the look-up fails on the network: no refusal, nothing started", async () => {
+  const t = takeOver();
+  let s;
+  s = opening({ peek: () => { t.take(s); return "network"; }, live: t.live });
+  await quietAfter(s, t);
+  assert.ok(!s.log.includes("start"));
+});
+
+test("a newer link while the body of a refused look-up is read: no refusal, nothing started", async () => {
+  const t = takeOver();
+  let s;
+  s = opening({ peek: () => rawAnswer(404, { error_id: "invitation.unknown" }, () => t.take(s)), live: t.live });
+  await quietAfter(s, t);
+  assert.ok(!s.log.includes("start"));
+});
+
+test("a newer link while a look-up answer that is no JSON is read: no refusal, nothing started", async () => {
+  const t = takeOver();
+  let s;
+  s = opening({ peek: () => rawAnswer(200, null, () => t.take(s), true), live: t.live });
+  await quietAfter(s, t);
+  assert.ok(!s.log.includes("start"));
+});
+
+for (const me of [{ status: 401 }, { body: { displayName: "Someone" } }]) {
+  test(`a newer link while the look-up answer is read (${me.status ?? 200}): no offer, no question, nothing redeemed`, async () => {
+    const t = takeOver();
+    let s;
+    s = opening({ me, peek: () => rawAnswer(200, PEEKED, () => t.take(s)), live: t.live });
+    await quietAfter(s, t);
+    assert.equal(s.offered.length + s.asked.length + redeems(s).length, 0, s.log.join(", "));
+  });
+}
+
+test("a newer link as the redeem fails on the network: no refusal, nothing started", async () => {
+  const t = takeOver();
+  let s;
+  s = opening({ redeem: () => { t.take(s); return "network"; }, live: t.live });
+  await quietAfter(s, t);
+  assert.equal(redeems(s).length, 1);
+});
+
+for (const [what, second] of [["fails on the network", () => "network"], ["answers 200", () => ({ body: {} })],
+  ["is refused (409 invitation.used)", (take) => rawAnswer(409, { error_id: "invitation.used" }, take)]]) {
+  test(`a newer link as the second redeem (replace) ${what}: no refusal, nothing started`, async () => {
+    const t = takeOver();
+    let s;
+    const take = () => t.take(s);
+    s = opening({ live: t.live, redeem: (body) => {
+      if (!body.replace) return ACTIVE;
+      const answer = second(take);
+      if (!answer.raw) take();
+      return answer;
+    } });
+    await quietAfter(s, t);
+    assert.deepEqual(redeems(s).map((c) => JSON.parse(c.body).replace), [false, true]);
+  });
+}
 
 // ---- a browser signed in already ------------------------------------------------------------
 

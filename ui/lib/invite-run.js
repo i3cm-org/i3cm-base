@@ -18,7 +18,7 @@ import { placeInviteOffer, switchQuestion, inviteFailure } from "./invite-offer.
  * Each link gets a generation: a newer link makes every older one still running give way, in any
  * step (GET /v1/me, the version, the look-up, the offer, the redeem). A superseded invitation shows,
  * hides and clears nothing more, its offer goes (its promise resolves), and its secret is dropped
-at once (the navigation's `signal` aborts), also while its redeem still runs (that request runs on);
+ * at once (the navigation's `signal` aborts), also while its redeem still runs (that request runs on);
  * where it had shown a screen of its own (the offer, the loading screen) the loading screen stands
  * until the newer link decides, and the address the older one replaced (`restore`) comes back with the
  * newer one unless it replaced one of its own. The error of a refusal kept in the bar goes with the
