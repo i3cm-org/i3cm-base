@@ -326,7 +326,25 @@ impl Guest for Example {
             // one comes back. The last run is noted with its versions (purpose `setup-log`). A
             // template with purpose `refuse` makes it fail (tests: a failing hook refuses the
             // activation or sync as a whole).
+            // lifecycle hook in a test catalog, after `setup`: two sections; the second fails
+            // while a template with purpose `fail-section` exists
+            "sectionsThenFail" => {
+                if !args["reports"].is_null() {
+                    return Err(json!({ "error_id": "example.reports_seen", "description": "the kernel's reports reached module code", "params": {} }).to_string());
+                }
+                let raw = conn.query("example:Template", &json!({ "purpose": "fail-section" }).to_string())?;
+                let fail = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?.as_array().is_some_and(|a| !a.is_empty());
+                match args["section"].as_u64() {
+                    None => Ok(json!({ "more": true, "state": 1 }).to_string()),
+                    Some(_) if fail => Err(json!({ "error_id": "example.section_failed", "description": "a template asks the second section to fail", "params": {} }).to_string()),
+                    Some(_) => Ok("{}".into()),
+                }
+            }
             "setup" => {
+                // the reports the kernel carries between sections are its own
+                if !args["reports"].is_null() {
+                    return Err(json!({ "error_id": "example.reports_seen", "description": "the kernel's reports reached module code", "params": {} }).to_string());
+                }
                 let on = args["on"].as_str().unwrap_or_default();
                 if on != "activate" && on != "upgrade" {
                     return Err(json!({ "error_id": "example.hook_only", "description": "setup runs as a lifecycle hook", "params": {} }).to_string());
@@ -355,21 +373,46 @@ impl Guest for Example {
                     Some(id) => ops.push(json!({ "op": "update", "id": id, "types": { "example:Template": { "title": log } } })),
                     None => ops.push(json!({ "op": "create", "ref": "log", "types": { "example:Template": { "purpose": "setup-log", "title": log } } })),
                 }
-                conn.order(&Value::Array(ops).to_string())?;
                 // in sections: a template with purpose `sections` asks for as many calls as its
                 // title says; each call notes its section and hands the next one on in `state`
                 let sections = find("sections")?.first().and_then(|t| {
                     t["parts"].as_array()?.iter().find(|p| p["type"] == "example:Template")?["attributes"]["title"].as_str()?.parse::<u64>().ok()
                 });
+                // a template with purpose `report` (or, at activation, a version with `report` in
+                // it) asks for a `report` in the answer: what this call set up and the section it
+                // ran as; with title `big` one larger than the kernel keeps, with title `early` one
+                // in the answers with `more` only
+                let title = find("report")?.first().map(|t| {
+                    t["parts"]
+                        .as_array()
+                        .and_then(|p| p.iter().find(|p| p["type"] == "example:Template"))
+                        .and_then(|p| p["attributes"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                });
+                let title = title.or_else(|| args["version"].as_str().filter(|v| v.contains("report")).map(|_| String::new()));
+                let report = title.as_ref().map(|title| {
+                    let created = ops.iter().filter(|o| o["op"] == "create").count();
+                    let section = args["state"].as_u64().unwrap_or(0);
+                    if title == "big" {
+                        json!({ "on": on, "pad": "x".repeat(20 * 1024) })
+                    } else {
+                        json!({ "on": on, "created": created, "section": section })
+                    }
+                });
+                conn.order(&Value::Array(ops).to_string())?;
                 if let Some(n) = sections {
                     let state = args["state"].as_u64().unwrap_or(0);
                     let note = json!([{ "op": "create", "types": { "example:Template": { "purpose": "section-log", "title": format!("section {state} of {n}") } } }]);
                     conn.order(&note.to_string())?;
                     if state + 1 < n {
-                        return Ok(json!({ "more": true, "state": state + 1 }).to_string());
+                        return Ok(json!({ "more": true, "state": state + 1, "report": report }).to_string());
                     }
                 }
-                Ok("{}".into())
+                Ok(match report {
+                    Some(r) if title.as_deref() != Some("early") => json!({ "report": r }).to_string(),
+                    _ => "{}".into(),
+                })
             }
             "stampDenied" => {
                 let sys = conn.impersonate("example:system")?;

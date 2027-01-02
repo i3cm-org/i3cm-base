@@ -821,8 +821,15 @@ background lane) and slots. It answers `202 {"job", "status": "running"}` at onc
 (`404 tenant.not_found` for an unknown name). `GET /v1/operator/modules/sync/{job}` answers the
 status (`running`, `done`, `failed`) and, once done, per tenant what changed, what it noticed and
 which modules failed (`tenants`), each tenant also as a `report` of the fixed form the dry run of
-an installation gives ([Installing modules](#installing-modules)). Jobs live in the server process that runs them (the last 100):
-ask the same container.
+an installation gives ([Installing modules](#installing-modules)). Where an `activate` or
+`upgrade` hook of a module answered a `report` (kernel feature `hook-report`), the tenant's sync
+and its `report` carry `modules` with an entry per such module:
+`{"hook", "from", "to", "report"}`, the report of the hook's last answer, at most 16 KiB (a larger
+one shows as `{"truncated": true, "bytes": n}`, with a warning in the log). The same report is in
+the server log at `info` as `lifecycle hook report` (fields `module`, `tenant`, `hook`, `op`,
+`from`, `to`, `report`), also for the syncs of a start. A module whose hook gave none has no entry;
+see [hook reports](../developer/modules.md#hook-reports). Jobs live in the server process that
+runs them (the last 100): ask the same container.
 
 The forced sync always syncs to the catalog of the container that receives it, also when a
 container started later recorded another one. On an older container, while a later-started

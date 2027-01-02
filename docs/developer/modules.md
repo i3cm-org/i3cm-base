@@ -9,9 +9,10 @@ For module code: an order of module code (operation, hook, schedule) has 10 s (`
 `module.timeout`; at the end of an explicit transaction each hook has 10 s from its own start), chains of hooks and calls end at depth 16 (`module.depth`), paths in filters have at
 most 3 steps (`MAX_RIGHTS_STEPS`). Content module code reads or hands over (`content`, `text`,
 `upload`, `put-upload`) is at most 16 MiB (`MAX_MODULE_CONTENT`, `module.content_too_large`), at
-most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). Contents written as base64 are not
-limited yet; use `put-upload`. All limits of the API with value, reason and
-error: [api.md](api.md#limits).
+most 200 new uploads per order (`MAX_ORDER_PUT_UPLOADS`). The `report` of a lifecycle hook is
+kept up to 16 KiB serialized (`MAX_HOOK_REPORT`, see [hook reports](#hook-reports)). Contents
+written as base64 are not limited yet; use `put-upload`. All limits of the API with value, reason
+and error: [api.md](api.md#limits).
 
 Each call of module code leaves a line `module call` in the kernel's log with its duration
 (`duration_ms`) and outcome, at `info` from 1 s on (`I3CM_MODULE_CALL_LOG_MS`, see
@@ -1514,6 +1515,30 @@ export const filters: Record<string, FilterDef> = {
   declares that hook, the sync fails with `module.section_hook_gone`; if a newer version arrives
   meanwhile, the unfinished sections are dropped and the new version's hooks run from the start.
   Write such hooks so that a section can run twice.
+* <a id="hook-reports"></a>**Hook reports** (kernel feature `hook-report`). The answer of a
+  lifecycle hook is a JSON object; the kernel reads `more` and `state` (sections, above) and
+  `report`, and ignores any other field. `report` is any JSON value (an object is expected;
+  `null` counts as none) that says what the hook did, for example `{"created": 12, "skipped": 3}`.
+  Only the report of the last answer counts, the one without `more`; reports of earlier sections
+  are ignored, so a hook in sections carries its running totals in `state` and reports them at
+  the end. The kernel keeps at most 16 KiB of it, serialized (`MAX_HOOK_REPORT`); a larger report
+  is replaced by `{"truncated": true, "bytes": n}` and a warning goes to the log (module, tenant,
+  hook, bytes).
+  Once the order that ran the hooks is committed, the kernel writes the report to the server log
+  at `info` (`lifecycle hook report`, with `module`, `tenant`, `hook`, `op`, `from`, `to`,
+  `report`) and puts it into the module's entry of the sync report: `modules` of the tenant's
+  sync (the answer of `GET /v1/operator/modules/sync/{job}`, per tenant and in its `report`)
+  carries per module `{"hook": "upgrade", "from": "1.0.0", "to": "1.1.0", "report": {…}}` (`from`
+  is `null` for `activate`); an activation answers it as `hookReport`. A failed activation logs
+  and reports nothing; in a sync this holds per module: a module whose sync fails has no entry and
+  no log line, the other modules keep theirs. The retry runs the hooks again for reports of its
+  own. A run in
+  sections that resumes (after a restart or a failed sync) still carries the reports of the hooks
+  that ended in sections already committed. A module whose hooks gave no report has no entry, and
+  `modules` is absent when no module has one. With several hooks on the same `on`, each report is
+  logged and the entry carries the last one. A hook whose operation is marked `secretResult`
+  gives no report: the kernel neither logs nor keeps it. A report is a summary for the operator,
+  not data: keep it to counts and short notes, and never put personal data or secrets in it.
 * Schedules are module generators: they run per tenant in the identity of the module's first
   carrier, exactly once per occurrence even with several main containers (rules as for
   [generators](api.md#generators); module generators may run more often than hourly). In a
@@ -2143,7 +2168,8 @@ Other installed modules are activated by the tenant administrator:
 `POST /v1/modules/{name}/activate` checks that required modules are active, creates the module's
 rooms, profiles and carriers, applies imprinting rules to existing objects, runs its `activate`
 hooks, all or nothing, and reports the new rights (`red` where they reach the root room or types
-of other modules). `?dry_run=true` gives the same answer and keeps nothing. Types of
+of other modules). A `report` of its `activate` hooks is in the answer as `hookReport` (see
+[hook reports](#hook-reports)). `?dry_run=true` gives the same answer and keeps nothing. Types of
 modules not active in a tenant do not exist for it. The carriers' profiles are assigned by the
 kernel, as in the module sync.
 
